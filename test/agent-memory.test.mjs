@@ -9,7 +9,7 @@ import { collectAll } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
-import { recommendContext } from "../src/recommender.mjs";
+import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import { upsertMarkerBlock } from "../src/utils.mjs";
@@ -227,4 +227,11 @@ test("upsertMarkerBlock is idempotent", () => {
   assert.match(twice, /magpie:begin/);
   assert.match(twice, /v2/);
   assert.doesNotMatch(twice, /v1/);
+});
+
+test("canonicalSessionKey deduplicates agy and obelisk antigravity-cli IDs", () => {
+  assert.equal(
+    canonicalSessionKey("agy:ef0676a9-9dbf-4e96-a367-7992c507f7d3"),
+    canonicalSessionKey("antigravity-cli:ef0676a9-9dbf-4e96-a367-7992c507f7d3"),
+  );
 });

@@ -143,7 +143,7 @@ in
       };
       timeoutMs = lib.mkOption {
         type = lib.types.int;
-        default = 2500;
+        default = 4500;
       };
       maxSelected = lib.mkOption {
         type = lib.types.int;

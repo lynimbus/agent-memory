@@ -24,7 +24,7 @@ export default function agentMemoryExtension(pi: any) {
       if (cwd) args.push("--cwd", String(cwd));
 
       const { stdout } = await execFileAsync(CLI_BIN, args, {
-        timeout: 3200,
+        timeout: 5200,
         maxBuffer: 256 * 1024,
       });
       const parsed = JSON.parse(stdout || "{}");

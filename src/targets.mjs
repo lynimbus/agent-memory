@@ -64,7 +64,7 @@ export function injectTargets(cfg) {
   return { skipped: false, results };
 }
 
-function upsertMcpJson(jsonPath, serverName, entry) {
+function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [] } = {}) {
   let doc = { mcpServers: {} };
   if (fs.existsSync(jsonPath)) {
     const raw = fs.readFileSync(jsonPath, "utf8").trim();
@@ -76,8 +76,15 @@ function upsertMcpJson(jsonPath, serverName, entry) {
     doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
       ? { ...doc.mcpServers }
       : {};
+  let removedAny = false;
+  for (const key of removeKeys) {
+    if (key !== serverName && Object.prototype.hasOwnProperty.call(servers, key)) {
+      delete servers[key];
+      removedAny = true;
+    }
+  }
   const prev = servers[serverName];
-  if (JSON.stringify(prev) === JSON.stringify(entry)) {
+  if (!removedAny && JSON.stringify(prev) === JSON.stringify(entry)) {
     return { path: jsonPath, changed: false };
   }
   servers[serverName] = entry;
@@ -141,7 +148,7 @@ export async function installTargetIntegrations(
   if (cfg.targets?.alma?.enable) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    out.almaMcp = upsertMcpJson(mcpPath, serverName, mcpEntry);
+    out.almaMcp = upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys: ["alma-memory"] });
     out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl });
   }
 

@@ -18,21 +18,33 @@ import {
 } from "./utils.mjs";
 
 const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-model Recommender）。
-给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单，请只挑选**对回答当前问题真正有帮助**的 0~3 条记录。
+给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~3 条记录。
 铁律：
 - 宁缺毋滥：若候选都无关或只是噪声，必须返回 {"selected": []}。
-- 不要编造清单之外的 id 或事实。
+- 不要编造清单之外的 idx 或事实。
 - 每条 summary 用一句话高密度提炼关键上下文（保留具体命令、文件名、报错或结论）。
 
 严格返回 JSON（无多余文字）：
 {
   "selected": [
-    { "id": "原样复制候选 id", "reason": "为何相关", "summary": "一句高密度上下文" }
+    { "idx": 0, "reason": "为何相关", "summary": "一句高密度上下文" }
   ]
 }`;
 
 function candidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.id}`;
+}
+
+export function canonicalSessionKey(sessionId) {
+  const s = String(sessionId ?? "").trim();
+  const colonIdx = s.indexOf(":");
+  if (colonIdx > 0) {
+    const prefix = s.slice(0, colonIdx);
+    if (["agy", "antigravity", "antigravity-cli", "alma", "pi", "claude", "codex"].includes(prefix)) {
+      return s.slice(colonIdx + 1);
+    }
+  }
+  return s;
 }
 
 function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now() } = {}) {
@@ -78,8 +90,9 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
   const selected = [];
   for (const s of scored) {
     if (selected.length >= maxSelected) break;
-    if (seenSession.has(s.hit.session_id)) continue;
-    seenSession.add(s.hit.session_id);
+    const sessKey = canonicalSessionKey(s.hit.session_id);
+    if (seenSession.has(sessKey)) continue;
+    seenSession.add(sessKey);
     selected.push(s);
   }
   return selected;
@@ -108,6 +121,7 @@ async function callRecommenderLlm(
     body: JSON.stringify({
       model,
       temperature: 0,
+      max_tokens: 600,
       response_format: { type: "json_object" },
       messages: [
         { role: "system", content: RECOMMENDER_SYSTEM_PROMPT },
@@ -186,14 +200,20 @@ export async function recommendContext(
   }
 
   const terms = extractQueryTerms(cleanPrompt);
-  const hitById = new Map();
+  const hitByIdx = [];
+  const seenIds = new Set();
+  const seenManifestSessions = new Set();
   const manifest = [];
   for (const h of rawHits) {
     const id = candidateId(h);
-    if (hitById.has(id)) continue;
-    hitById.set(id, h);
+    const sessKey = canonicalSessionKey(h.session_id);
+    if (seenIds.has(id) || seenManifestSessions.has(sessKey)) continue;
+    const idx = hitByIdx.length;
+    hitByIdx.push(h);
+    seenIds.add(id);
+    seenManifestSessions.add(sessKey);
     manifest.push({
-      id,
+      idx,
       source: h.source,
       date: String(h.created_at || "").slice(0, 10),
       title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
@@ -228,7 +248,7 @@ export async function recommendContext(
       );
       selectedItems = picks
         .map((p) => {
-          const hit = hitById.get(String(p.id || ""));
+          const hit = hitByIdx[Number(p.idx)];
           if (!hit) return null;
           return formatMemoryItem(hit, {
             summary: p.summary || extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
