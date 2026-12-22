@@ -1,0 +1,166 @@
+/**
+ * Target synchronization:
+ *   1. Injects shared L0 (MEMORY.md) + L1 (INDEX.md) into Alma, Pi, and Antigravity
+ *      using safe marker blocks that never disturb Magpie or user-authored rules.
+ *   2. Registers the unified `agent-memory` MCP server in Alma and Antigravity.
+ *   3. Installs the Pi side-model Recommender extension.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+
+import { readCurrentMemory } from "./dreaming.mjs";
+import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
+
+const USAGE_NOTE =
+  "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然参考，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。需要精确历史命令、报错或原话时，请查 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。";
+
+export function buildSharedMemoryBlock(cfg) {
+  const { memoryMd, indexMd } = readCurrentMemory(cfg);
+  if (!memoryMd && !indexMd) return "";
+
+  const parts = ["# Agent Memory (Unified L0/L1)", USAGE_NOTE];
+  if (memoryMd) parts.push(memoryMd);
+  if (indexMd) parts.push(`## 近期历史目录 (L1 Index)\n\n${indexMd}`);
+  return parts.join("\n\n");
+}
+
+function syncMarkerFile(filePath, innerBody) {
+  const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+  const next = upsertMarkerBlock(prev, innerBody);
+  if (next === prev) return { path: filePath, changed: false };
+  atomicWriteText(filePath, next);
+  return { path: filePath, changed: true };
+}
+
+export function injectTargets(cfg) {
+  const shared = buildSharedMemoryBlock(cfg);
+  const results = {};
+
+  if (!shared) {
+    return { skipped: true, reason: "no synthesized MEMORY.md/INDEX.md yet", results };
+  }
+
+  if (cfg.targets?.alma?.enable) {
+    const target = cfg.targets.alma.memoryFile;
+    const prev = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
+    const next = `${shared}\n`;
+    if (prev !== next) {
+      atomicWriteText(target, next);
+      results.alma = { path: target, changed: true };
+    } else {
+      results.alma = { path: target, changed: false };
+    }
+  }
+
+  if (cfg.targets?.pi?.enable) {
+    results.pi = syncMarkerFile(cfg.targets.pi.agentsFile, shared);
+  }
+
+  if (cfg.targets?.antigravity?.enable) {
+    results.antigravity = syncMarkerFile(cfg.targets.antigravity.geminiFile, shared);
+  }
+
+  return { skipped: false, results };
+}
+
+function upsertMcpJson(jsonPath, serverName, entry) {
+  let doc = { mcpServers: {} };
+  if (fs.existsSync(jsonPath)) {
+    const raw = fs.readFileSync(jsonPath, "utf8").trim();
+    if (raw) {
+      doc = JSON.parse(raw);
+    }
+  }
+  const servers =
+    doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
+      ? { ...doc.mcpServers }
+      : {};
+  const prev = servers[serverName];
+  if (JSON.stringify(prev) === JSON.stringify(entry)) {
+    return { path: jsonPath, changed: false };
+  }
+  servers[serverName] = entry;
+  doc.mcpServers = servers;
+  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`);
+  return { path: jsonPath, changed: true };
+}
+
+async function configureAlmaAutoRetrieve(almaCfg, { fetchImpl = fetch } = {}) {
+  const baseUrl = String(almaCfg.apiUrl || "http://127.0.0.1:23001").replace(/\/+$/, "");
+  const settingsUrl = `${baseUrl}/api/settings`;
+  try {
+    const res = await fetchImpl(settingsUrl, { method: "GET", signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return { skipped: true, reason: `HTTP ${res.status}` };
+    const current = await res.json();
+    const prevMem = current?.memory && typeof current.memory === "object" ? current.memory : {};
+    const desired = {
+      ...prevMem,
+      enabled: true,
+      source: "mcp",
+      mcpServer: almaCfg.mcpServerName || "agent-memory",
+      autoRetrieve: Boolean(almaCfg.autoRetrieve ?? true),
+      autoSummarize: false,
+      maxRetrievedMemories: Math.max(1, Math.min(20, Number(almaCfg.maxRetrievedMemories) || 5)),
+    };
+    if (
+      prevMem.enabled === desired.enabled &&
+      prevMem.source === desired.source &&
+      prevMem.mcpServer === desired.mcpServer &&
+      prevMem.autoRetrieve === desired.autoRetrieve &&
+      prevMem.autoSummarize === desired.autoSummarize &&
+      prevMem.maxRetrievedMemories === desired.maxRetrievedMemories
+    ) {
+      return { skipped: false, changed: false };
+    }
+    const put = await fetchImpl(settingsUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...current, memory: desired }),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!put.ok) return { skipped: true, reason: `PUT HTTP ${put.status}` };
+    return { skipped: false, changed: true };
+  } catch (err) {
+    return { skipped: true, reason: `Alma offline (${err?.message || err})` };
+  }
+}
+
+export async function installTargetIntegrations(
+  cfg,
+  {
+    mcpCommand = "agent-memory-mcp",
+    cliCommand = "agent-memory",
+    piExtensionSrc = null,
+    fetchImpl = fetch,
+  } = {},
+) {
+  const out = {};
+  const mcpEntry = { command: mcpCommand, args: [] };
+
+  if (cfg.targets?.alma?.enable) {
+    const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
+    const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
+    out.almaMcp = upsertMcpJson(mcpPath, serverName, mcpEntry);
+    out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl });
+  }
+
+  if (cfg.targets?.antigravity?.enable) {
+    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
+    out.antigravityMcp = upsertMcpJson(cfg.targets.antigravity.mcpConfigPath, serverName, mcpEntry);
+  }
+
+  if (cfg.targets?.pi?.enable && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
+    const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
+    const raw = fs.readFileSync(piExtensionSrc, "utf8").replaceAll("__AGENT_MEMORY_CLI__", cliCommand);
+    const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
+    if (prev !== raw) {
+      atomicWriteText(extDest, raw);
+      out.piExtension = { path: extDest, changed: true };
+    } else {
+      out.piExtension = { path: extDest, changed: false };
+    }
+  }
+
+  return out;
+}

@@ -1,0 +1,300 @@
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.programs.agent-memory;
+  pkg = cfg.package;
+
+  configJson = builtins.toJSON {
+    dataDir = cfg.dataDir;
+    apiUrl = cfg.apiUrl;
+    apiKey = cfg.apiKey;
+    dreaming = {
+      model = cfg.dreaming.model;
+      lookbackHours = cfg.dreaming.lookbackHours;
+      maxMemoryChars = cfg.dreaming.maxMemoryChars;
+      maxIndexChars = cfg.dreaming.maxIndexChars;
+    };
+    recommender = {
+      enabled = cfg.recommender.enabled;
+      mode = cfg.recommender.mode;
+      model = cfg.recommender.model;
+      timeoutMs = cfg.recommender.timeoutMs;
+      maxSelected = cfg.recommender.maxSelected;
+    };
+    sources = {
+      alma = {
+        enable = cfg.sources.alma.enable;
+        dbPath = cfg.sources.alma.dbPath;
+      };
+      obelisk = {
+        enable = cfg.sources.obelisk.enable;
+        dbPath = cfg.sources.obelisk.dbPath;
+      };
+      antigravity = {
+        enable = cfg.sources.antigravity.enable;
+        brainDir = cfg.sources.antigravity.brainDir;
+      };
+    };
+    targets = {
+      alma = {
+        enable = cfg.targets.alma.enable;
+        dir = cfg.targets.alma.dir;
+        memoryFile = cfg.targets.alma.memoryFile;
+        mcpServerName = cfg.targets.alma.mcpServerName;
+        apiUrl = cfg.targets.alma.apiUrl;
+        autoRetrieve = cfg.targets.alma.autoRetrieve;
+        maxRetrievedMemories = cfg.targets.alma.maxRetrievedMemories;
+      };
+      pi = {
+        enable = cfg.targets.pi.enable;
+        dir = cfg.targets.pi.dir;
+        agentsFile = cfg.targets.pi.agentsFile;
+      };
+      antigravity = {
+        enable = cfg.targets.antigravity.enable;
+        geminiFile = cfg.targets.antigravity.geminiFile;
+        mcpConfigPath = cfg.targets.antigravity.mcpConfigPath;
+        mcpServerName = cfg.targets.antigravity.mcpServerName;
+      };
+    };
+  };
+in
+{
+  options.programs.agent-memory = {
+    enable = lib.mkEnableOption "unified cross-agent memory (L2 SQLite + Dreaming v3 + Recommender)";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-memory;
+      description = "The agent-memory package to install.";
+    };
+
+    dataDir = lib.mkOption {
+      type = lib.types.str;
+      default = "~/.local/state/agent-memory";
+      description = "Directory storing archive.sqlite and Git-versioned L0/L1 markdown.";
+    };
+
+    apiUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "https://api.openai.com/v1/chat/completions";
+      description = "OpenAI-compatible chat completions endpoint (e.g. OpenAI, OpenRouter, Ollama, or a local gateway).";
+    };
+
+    apiKey = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional bearer token for the chat completions endpoint (falls back to AGENT_MEMORY_API_KEY / OPENAI_API_KEY).";
+    };
+
+    archiveInterval = lib.mkOption {
+      type = lib.types.str;
+      default = "*:0/15";
+      description = "systemd OnCalendar schedule for zero-LLM L2 archive collection.";
+    };
+
+    dreaming = {
+      model = lib.mkOption {
+        type = lib.types.str;
+        default = "gpt-4o-mini";
+      };
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "*-*-* 04,12,20:00:00";
+        description = "systemd OnCalendar schedule for offline Dreaming v3 synthesis.";
+      };
+      lookbackHours = lib.mkOption {
+        type = lib.types.int;
+        default = 72;
+      };
+      maxMemoryChars = lib.mkOption {
+        type = lib.types.int;
+        default = 2600;
+      };
+      maxIndexChars = lib.mkOption {
+        type = lib.types.int;
+        default = 1600;
+      };
+    };
+
+    recommender = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+      };
+      mode = lib.mkOption {
+        type = lib.types.enum [
+          "auto"
+          "llm"
+          "heuristic"
+          "off"
+        ];
+        default = "auto";
+      };
+      model = lib.mkOption {
+        type = lib.types.str;
+        default = "gpt-4o-mini";
+      };
+      timeoutMs = lib.mkOption {
+        type = lib.types.int;
+        default = 2500;
+      };
+      maxSelected = lib.mkOption {
+        type = lib.types.int;
+        default = 3;
+      };
+    };
+
+    sources = {
+      alma = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        dbPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.config/alma/chat_threads.db";
+        };
+      };
+      obelisk = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        dbPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.obelisk/obelisk.sqlite";
+        };
+      };
+      antigravity = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        brainDir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.gemini/antigravity-cli/brain";
+        };
+      };
+    };
+
+    targets = {
+      alma = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.config/alma";
+        };
+        memoryFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.config/alma/MEMORY.md";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        apiUrl = lib.mkOption {
+          type = lib.types.str;
+          default = "http://127.0.0.1:23001";
+        };
+        autoRetrieve = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        maxRetrievedMemories = lib.mkOption {
+          type = lib.types.int;
+          default = 5;
+        };
+      };
+      pi = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.pi/agent";
+        };
+        agentsFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.pi/agent/AGENTS.md";
+        };
+      };
+      antigravity = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        geminiFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.gemini/GEMINI.md";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.gemini/config/mcp_config.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    home.packages = [ pkg ];
+
+    xdg.configFile."agent-memory/config.json".text = configJson;
+
+    home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
+        --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
+        --cli-cmd "${pkg}/bin/agent-memory" \
+        >/dev/null || true
+    '';
+
+    systemd.user.services.agent-memory-archive = {
+      Unit.Description = "Collect lossless L2 conversations into agent-memory SQLite archive";
+      Service = {
+        Type = "oneshot";
+        ExecStart = "${pkg}/bin/agent-memory archive";
+      };
+    };
+
+    systemd.user.timers.agent-memory-archive = {
+      Unit.Description = "Periodic lossless L2 conversation archiving";
+      Timer = {
+        OnCalendar = cfg.archiveInterval;
+        Persistent = true;
+      };
+      Install.WantedBy = [ "timers.target" ];
+    };
+
+    systemd.user.services.agent-memory-dream = {
+      Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
+      Service = {
+        Type = "oneshot";
+        ExecStart = "${pkg}/bin/agent-memory sync";
+      };
+    };
+
+    systemd.user.timers.agent-memory-dream = {
+      Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
+      Timer = {
+        OnCalendar = cfg.dreaming.interval;
+        RandomizedDelaySec = "5m";
+        Persistent = true;
+      };
+      Install.WantedBy = [ "timers.target" ];
+    };
+  };
+}

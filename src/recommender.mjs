@@ -1,0 +1,267 @@
+/**
+ * L1 Side-Model Recommender (inspired by @code_hiyouga's recommender view of memory).
+ * Instead of betting on the main LLM to remember to search memory, this module:
+ *   1. Skips low-information / chit-chat prompts in <1ms.
+ *   2. Over-fetches compact candidates from L2 (local archive + Obelisk FTS5).
+ *   3. Asks a fast side-model (e.g. Magpie `deepseek-flash`, 2.5s budget) to pick 0..3
+ *      genuinely useful background snippets — falling back cleanly to deterministic
+ *      heuristic ranking on timeout or network error.
+ */
+
+import { readCurrentMemory } from "./dreaming.mjs";
+import { createStoreApi } from "./store.mjs";
+import {
+  extractFocusedSnippet,
+  extractQueryTerms,
+  isLowInformationQuery,
+  sanitizeSingleLine,
+} from "./utils.mjs";
+
+const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-model Recommender）。
+给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单，请只挑选**对回答当前问题真正有帮助**的 0~3 条记录。
+铁律：
+- 宁缺毋滥：若候选都无关或只是噪声，必须返回 {"selected": []}。
+- 不要编造清单之外的 id 或事实。
+- 每条 summary 用一句话高密度提炼关键上下文（保留具体命令、文件名、报错或结论）。
+
+严格返回 JSON（无多余文字）：
+{
+  "selected": [
+    { "id": "原样复制候选 id", "reason": "为何相关", "summary": "一句高密度上下文" }
+  ]
+}`;
+
+function candidateId(hit) {
+  return `${hit.source}|${hit.session_id}|${hit.id}`;
+}
+
+function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now() } = {}) {
+  const terms = extractQueryTerms(query);
+  if (terms.length === 0) return [];
+
+  const scored = [];
+  const seenSession = new Set();
+
+  for (let i = 0; i < hits.length; i += 1) {
+    const h = hits[i];
+    const textLower = `${h.session_title} ${h.content}`.toLowerCase();
+    const titleLower = String(h.session_title || "").toLowerCase();
+    let matched = 0;
+    let titleHit = false;
+    for (const t of terms) {
+      if (textLower.includes(t)) matched += 1;
+      if (titleLower.includes(t)) titleHit = true;
+    }
+    if (matched === 0) continue;
+
+    const denom = Math.max(1, Math.min(terms.length, 4));
+    let score = Math.min(1, matched / denom) * 0.72;
+    if (titleHit) score += 0.12;
+    score += Math.max(0.02, 0.08 / (1 + i * 0.3));
+    const ageDays = Math.max(0, (nowMs - Number(h.created_at_ms || 0)) / 86_400_000);
+    score += 0.06 / (1 + ageDays / 30);
+
+    const rounded = Math.round(Math.min(1, score) * 100) / 100;
+    if (rounded < minScore) continue;
+
+    scored.push({
+      id: candidateId(h),
+      hit: h,
+      score: rounded,
+      reason: `命中 ${matched} 个关键词（${h.source}）`,
+      summary: extractFocusedSnippet(h.content, terms, snippetChars),
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.hit.created_at_ms - a.hit.created_at_ms);
+
+  const selected = [];
+  for (const s of scored) {
+    if (selected.length >= maxSelected) break;
+    if (seenSession.has(s.hit.session_id)) continue;
+    seenSession.add(s.hit.session_id);
+    selected.push(s);
+  }
+  return selected;
+}
+
+async function callRecommenderLlm(
+  { prompt, cwd, indexSnippet, manifest, maxSelected },
+  { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch },
+) {
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const userContent = [
+    `当前提问：${sanitizeSingleLine(prompt)}`,
+    cwd ? `当前目录：${cwd}` : "",
+    indexSnippet ? `\n近期目录参考：\n${indexSnippet.slice(0, 800)}` : "",
+    `\n最多选择 ${maxSelected} 条。候选清单：`,
+    JSON.stringify(manifest),
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const res = await fetchImpl(apiUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: RECOMMENDER_SYSTEM_PROMPT },
+        { role: "user", content: userContent },
+      ],
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Recommender HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  let text = String(data?.choices?.[0]?.message?.content ?? "").trim();
+  if (text.startsWith("```")) {
+    const m = /^```(?:json)?\s*\n([\s\S]*?)\n```$/.exec(text);
+    if (m) text = m[1].trim();
+  }
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed?.selected)) {
+    throw new Error("Recommender returned invalid selected array");
+  }
+  return parsed.selected.slice(0, maxSelected);
+}
+
+function formatMemoryItem(hit, { summary, reason, score = null }) {
+  const date = String(hit.created_at || "").slice(0, 10) || "unknown";
+  const title = sanitizeSingleLine(hit.session_title || "(untitled)").slice(0, 60);
+  const body = sanitizeSingleLine(summary || hit.content).slice(0, 320);
+  return {
+    id: candidateId(hit),
+    content: `[${hit.source} | ${date} | ${title}] ${body} (session=${hit.session_id})`,
+    source: hit.source,
+    session_id: hit.session_id,
+    message_id: hit.id,
+    timestamp: hit.created_at,
+    score,
+    reason,
+  };
+}
+
+export function renderRecalledBlock(memories) {
+  if (!memories || memories.length === 0) return "";
+  const lines = [
+    "以下为系统根据当前提问自动召回的历史上下文（仅在与当前任务直接相关时自然参考，如需完整细节可调用 L2 检索工具）：",
+    ...memories.map((m) => `- ${m.content}`),
+  ];
+  return lines.join("\n");
+}
+
+export async function recommendContext(
+  cfg,
+  {
+    prompt = "",
+    cwd = null,
+    limit = cfg.recommender.maxSelected,
+    mode = cfg.recommender.mode,
+    timeoutMs = cfg.recommender.timeoutMs,
+    fetchImpl = fetch,
+  } = {},
+) {
+  const cleanPrompt = sanitizeSingleLine(prompt);
+  if (!cfg.recommender.enabled || mode === "off" || isLowInformationQuery(cleanPrompt)) {
+    return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
+  }
+
+  const store = createStoreApi(cfg);
+  const rawHits = store.search({
+    query: cleanPrompt,
+    limit: cfg.recommender.maxCandidates,
+    includeObelisk: true,
+  });
+
+  if (rawHits.length === 0) {
+    return { memories: [], rendered: "", mode, fallback: false, candidateCount: 0 };
+  }
+
+  const terms = extractQueryTerms(cleanPrompt);
+  const hitById = new Map();
+  const manifest = [];
+  for (const h of rawHits) {
+    const id = candidateId(h);
+    if (hitById.has(id)) continue;
+    hitById.set(id, h);
+    manifest.push({
+      id,
+      source: h.source,
+      date: String(h.created_at || "").slice(0, 10),
+      title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
+      role: h.role,
+      snippet: extractFocusedSnippet(h.content, terms, cfg.recommender.snippetChars),
+    });
+  }
+
+  let selectedItems = null;
+  let usedMode = mode;
+  let fallback = false;
+  let fallbackReason = null;
+
+  if (mode === "auto" || mode === "llm") {
+    try {
+      const { indexMd } = readCurrentMemory(cfg);
+      const picks = await callRecommenderLlm(
+        {
+          prompt: cleanPrompt,
+          cwd,
+          indexSnippet: indexMd,
+          manifest: manifest.slice(0, cfg.recommender.maxCandidates),
+          maxSelected: limit,
+        },
+        {
+          apiUrl: cfg.apiUrl,
+          apiKey: cfg.apiKey,
+          model: cfg.recommender.model,
+          timeoutMs,
+          fetchImpl,
+        },
+      );
+      selectedItems = picks
+        .map((p) => {
+          const hit = hitById.get(String(p.id || ""));
+          if (!hit) return null;
+          return formatMemoryItem(hit, {
+            summary: p.summary || extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
+            reason: sanitizeSingleLine(p.reason || "side-model selected"),
+            score: 0.9,
+          });
+        })
+        .filter(Boolean);
+      usedMode = "llm";
+    } catch (err) {
+      if (mode === "llm") throw err;
+      fallback = true;
+      fallbackReason = err?.message || String(err);
+      usedMode = "heuristic";
+    }
+  }
+
+  if (selectedItems === null) {
+    const heur = scoreHeuristic(rawHits, cleanPrompt, {
+      maxSelected: limit,
+      minScore: cfg.recommender.minScore,
+      snippetChars: cfg.recommender.snippetChars,
+    });
+    selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
+    usedMode = "heuristic";
+  }
+
+  return {
+    memories: selectedItems,
+    rendered: renderRecalledBlock(selectedItems),
+    mode: usedMode,
+    fallback,
+    ...(fallbackReason ? { fallbackReason } : {}),
+    candidateCount: manifest.length,
+  };
+}
