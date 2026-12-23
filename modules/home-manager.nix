@@ -20,6 +20,14 @@ let
       maxMemoryChars = cfg.dreaming.maxMemoryChars;
       maxIndexChars = cfg.dreaming.maxIndexChars;
     };
+    recentConversations = {
+      enabled = cfg.recentConversations.enabled;
+      maxSessions = cfg.recentConversations.maxSessions;
+      maxMsgChars = cfg.recentConversations.maxMsgChars;
+      maxMsgsPerSession = cfg.recentConversations.maxMsgsPerSession;
+      maxTotalChars = cfg.recentConversations.maxTotalChars;
+      filterNoise = cfg.recentConversations.filterNoise;
+    };
     recommender = {
       enabled = cfg.recommender.enabled;
       mode = cfg.recommender.mode;
@@ -120,6 +128,34 @@ in
       maxIndexChars = lib.mkOption {
         type = lib.types.int;
         default = 1600;
+      };
+    };
+
+    recentConversations = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Inject recent user-only conversation excerpts (ChatGPT Dreaming V3 style) into shared prompt memory.";
+      };
+      maxSessions = lib.mkOption {
+        type = lib.types.int;
+        default = 40;
+      };
+      maxMsgChars = lib.mkOption {
+        type = lib.types.int;
+        default = 220;
+      };
+      maxMsgsPerSession = lib.mkOption {
+        type = lib.types.int;
+        default = 8;
+      };
+      maxTotalChars = lib.mkOption {
+        type = lib.types.int;
+        default = 10000;
+      };
+      filterNoise = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
       };
     };
 
@@ -263,7 +299,7 @@ in
     '';
 
     systemd.user.services.agent-memory-archive = {
-      Unit.Description = "Collect lossless L2 conversations into agent-memory SQLite archive";
+      Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
       Service = {
         Type = "oneshot";
         ExecStart = "${pkg}/bin/agent-memory archive";
