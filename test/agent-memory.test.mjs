@@ -760,3 +760,92 @@ test("end-to-end archive, inject, refresh, dreaming, and rollback prevent marker
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("loadConfig loads apiKey from apiKeyFile with trimming, ~ expansion, precedence, and missing/empty handling", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-apikey-"));
+  const savedEnv = {
+    HOME: process.env.HOME,
+    AGENT_MEMORY_API_KEY: process.env.AGENT_MEMORY_API_KEY,
+    AGENT_MEMORY_API_KEY_FILE: process.env.AGENT_MEMORY_API_KEY_FILE,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    AGENT_MEMORY_CONFIG: process.env.AGENT_MEMORY_CONFIG,
+  };
+  const restoreEnv = () => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+
+  try {
+    process.env.HOME = root;
+    delete process.env.AGENT_MEMORY_API_KEY;
+    delete process.env.AGENT_MEMORY_API_KEY_FILE;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.AGENT_MEMORY_CONFIG;
+
+    const secretDir = path.join(root, "secrets");
+    fs.mkdirSync(secretDir, { recursive: true });
+
+    const keyFile = path.join(secretDir, "api-key");
+    fs.writeFileSync(keyFile, "sk-from-file-123\r\n");
+
+    const envKeyFile = path.join(secretDir, "env-api-key");
+    fs.writeFileSync(envKeyFile, "sk-from-env-file-456\n  ");
+
+    const emptyKeyFile = path.join(secretDir, "empty-key");
+    fs.writeFileSync(emptyKeyFile, "   \n\t\r\n");
+
+    const configPath = path.join(root, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify({ apiKeyFile: "~/secrets/api-key" }));
+
+    // 1. Loads apiKey from config.json apiKeyFile with ~ expansion and newline trimming
+    const cfgFromFile = loadConfig({ configPath });
+    assert.equal(cfgFromFile.apiKeyFile, keyFile);
+    assert.equal(cfgFromFile.apiKey, "sk-from-file-123");
+
+    // 2. apiKeyFile takes precedence over OPENAI_API_KEY
+    process.env.OPENAI_API_KEY = "sk-openai-fallback";
+    const cfgFileOverOpenAi = loadConfig({ configPath });
+    assert.equal(cfgFileOverOpenAi.apiKey, "sk-from-file-123");
+
+    // 3. AGENT_MEMORY_API_KEY_FILE takes precedence over config.json apiKeyFile
+    process.env.AGENT_MEMORY_API_KEY_FILE = "~/secrets/env-api-key";
+    const cfgEnvFile = loadConfig({ configPath });
+    assert.equal(cfgEnvFile.apiKeyFile, envKeyFile);
+    assert.equal(cfgEnvFile.apiKey, "sk-from-env-file-456");
+
+    // 4. AGENT_MEMORY_API_KEY takes precedence over apiKeyFile and AGENT_MEMORY_API_KEY_FILE
+    process.env.AGENT_MEMORY_API_KEY = "sk-env-override";
+    const cfgEnvKey = loadConfig({ configPath });
+    assert.equal(cfgEnvKey.apiKey, "sk-env-override");
+
+    // 5. Explicit override apiKey takes precedence over AGENT_MEMORY_API_KEY and apiKeyFile
+    const cfgExplicitOverride = loadConfig({ configPath, apiKey: "sk-explicit" });
+    assert.equal(cfgExplicitOverride.apiKey, "sk-explicit");
+
+    // 6. Missing apiKeyFile is handled cleanly without throwing
+    delete process.env.AGENT_MEMORY_API_KEY;
+    delete process.env.AGENT_MEMORY_API_KEY_FILE;
+    delete process.env.OPENAI_API_KEY;
+    const missingConfigPath = path.join(root, "missing-key-config.json");
+    fs.writeFileSync(missingConfigPath, JSON.stringify({ apiKeyFile: "~/secrets/does-not-exist" }));
+    const cfgMissing = loadConfig({ configPath: missingConfigPath });
+    assert.equal(cfgMissing.apiKeyFile, path.join(root, "secrets", "does-not-exist"));
+    assert.equal(cfgMissing.apiKey, null);
+
+    // 7. Empty / whitespace-only apiKeyFile is handled cleanly without throwing
+    const emptyConfigPath = path.join(root, "empty-key-config.json");
+    fs.writeFileSync(emptyConfigPath, JSON.stringify({ apiKeyFile: emptyKeyFile }));
+    const cfgEmpty = loadConfig({ configPath: emptyConfigPath });
+    assert.equal(cfgEmpty.apiKey, null);
+
+    // 8. Missing/empty apiKeyFile falls back to OPENAI_API_KEY when set
+    process.env.OPENAI_API_KEY = "sk-openai-fallback";
+    assert.equal(loadConfig({ configPath: missingConfigPath }).apiKey, "sk-openai-fallback");
+    assert.equal(loadConfig({ configPath: emptyConfigPath }).apiKey, "sk-openai-fallback");
+  } finally {
+    restoreEnv();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

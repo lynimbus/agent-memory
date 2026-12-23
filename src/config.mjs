@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG = {
   configDir: "~/.config/agent-memory",
   apiUrl: "https://api.openai.com/v1/chat/completions",
   apiKey: null,
+  apiKeyFile: null,
   dreaming: {
     model: "gpt-4o-mini",
     timeoutMs: 120_000,
@@ -99,6 +100,17 @@ function deepMerge(base, patch) {
   return out;
 }
 
+function readApiKeyFile(filePath) {
+  if (!filePath || typeof filePath !== "string") return null;
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const value = fs.readFileSync(filePath, "utf8").trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
 export function loadConfig(overrides = {}) {
   const configPath = expandHome(
     overrides.configPath ||
@@ -120,10 +132,33 @@ export function loadConfig(overrides = {}) {
   } else if (!fileCfg.apiUrl && !overrides.apiUrl && process.env.OPENAI_BASE_URL) {
     cfg.apiUrl = `${process.env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
   }
-  if (process.env.AGENT_MEMORY_API_KEY) {
+
+  const rawApiKeyFile =
+    overrides.apiKeyFile ||
+    process.env.AGENT_MEMORY_API_KEY_FILE ||
+    cfg.apiKeyFile ||
+    null;
+  const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
+  cfg.apiKeyFile = apiKeyFile;
+
+  if (overrides.apiKey) {
+    cfg.apiKey = overrides.apiKey;
+  } else if (process.env.AGENT_MEMORY_API_KEY) {
     cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
-  } else if (!cfg.apiKey && process.env.OPENAI_API_KEY) {
-    cfg.apiKey = process.env.OPENAI_API_KEY;
+  } else if (overrides.apiKeyFile) {
+    cfg.apiKey =
+      readApiKeyFile(expandHome(overrides.apiKeyFile)) ||
+      fileCfg.apiKey ||
+      process.env.OPENAI_API_KEY ||
+      null;
+  } else if (process.env.AGENT_MEMORY_API_KEY_FILE) {
+    cfg.apiKey =
+      readApiKeyFile(expandHome(process.env.AGENT_MEMORY_API_KEY_FILE)) ||
+      fileCfg.apiKey ||
+      process.env.OPENAI_API_KEY ||
+      null;
+  } else if (!cfg.apiKey) {
+    cfg.apiKey = readApiKeyFile(apiKeyFile) || process.env.OPENAI_API_KEY || null;
   }
   if (process.env.AGENT_MEMORY_DREAM_MODEL) cfg.dreaming.model = process.env.AGENT_MEMORY_DREAM_MODEL;
   if (process.env.AGENT_MEMORY_REC_MODEL) cfg.recommender.model = process.env.AGENT_MEMORY_REC_MODEL;
