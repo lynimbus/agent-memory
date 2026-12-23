@@ -10,6 +10,7 @@
 
 import fs from "node:fs";
 
+import { isEnabled } from "./config.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
@@ -202,7 +203,7 @@ export function refreshRecentConversations(
     filterNoise = cfg.recentConversations?.filterNoise ?? true,
   } = {},
 ) {
-  if (cfg.recentConversations?.enabled === false) {
+  if (!isEnabled(cfg.recentConversations)) {
     return { skipped: true, reason: "disabled", sessionCount: 0, totalChars: 0 };
   }
 

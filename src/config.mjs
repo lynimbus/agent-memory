@@ -14,11 +14,35 @@ export function expandHome(p) {
   return p;
 }
 
+/**
+ * Compatible boolean switch reader for config sections.
+ * Accepts both `enabled` (recentConversations, recommender) and `enable` (sources.*, targets.*)
+ * without mutating or migrating existing config.json / Home Manager schemas.
+ * If both boolean keys are present (e.g. after merging user config with DEFAULT_CONFIG),
+ * an explicit `false` on either key disables the section.
+ */
+export function isEnabled(section, defaultValue = true) {
+  if (!section || typeof section !== "object") return Boolean(defaultValue);
+  const hasEnabled = typeof section.enabled === "boolean";
+  const hasEnable = typeof section.enable === "boolean";
+  if (hasEnabled && hasEnable) return section.enabled && section.enable;
+  if (hasEnabled) return section.enabled;
+  if (hasEnable) return section.enable;
+  return Boolean(defaultValue);
+}
+
+/**
+ * Default configuration (camelCase keys).
+ * Compatibility note: `recentConversations` / `recommender` use `enabled`, while
+ * `sources.*` / `targets.*` use `enable` to match existing `config.json` and
+ * `modules/home-manager.nix` options. Always read switches via `isEnabled()`.
+ */
 export const DEFAULT_CONFIG = {
   dataDir: "~/.local/state/agent-memory",
   configDir: "~/.config/agent-memory",
   apiUrl: "https://api.openai.com/v1/chat/completions",
   apiKey: null,
+  apiKeyFile: null,
   dreaming: {
     model: "gpt-4o-mini",
     timeoutMs: 120_000,
@@ -99,6 +123,17 @@ function deepMerge(base, patch) {
   return out;
 }
 
+function readApiKeyFile(filePath) {
+  if (!filePath || typeof filePath !== "string") return null;
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const value = fs.readFileSync(filePath, "utf8").trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
 export function loadConfig(overrides = {}) {
   const configPath = expandHome(
     overrides.configPath ||
@@ -112,21 +147,52 @@ export function loadConfig(overrides = {}) {
   }
 
   let cfg = deepMerge(DEFAULT_CONFIG, fileCfg);
+
+  const envOverrides = {};
+  if (process.env.AGENT_MEMORY_DATA_DIR) envOverrides.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
+  if (process.env.AGENT_MEMORY_API_URL) {
+    envOverrides.apiUrl = process.env.AGENT_MEMORY_API_URL;
+  } else if (!fileCfg.apiUrl && process.env.OPENAI_BASE_URL) {
+    envOverrides.apiUrl = `${process.env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
+  }
+  if (process.env.AGENT_MEMORY_DREAM_MODEL) {
+    envOverrides.dreaming = { model: process.env.AGENT_MEMORY_DREAM_MODEL };
+  }
+  if (process.env.AGENT_MEMORY_REC_MODEL) {
+    envOverrides.recommender = { model: process.env.AGENT_MEMORY_REC_MODEL };
+  }
+
+  cfg = deepMerge(cfg, envOverrides);
   cfg = deepMerge(cfg, overrides);
 
-  if (process.env.AGENT_MEMORY_DATA_DIR) cfg.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
-  if (process.env.AGENT_MEMORY_API_URL) {
-    cfg.apiUrl = process.env.AGENT_MEMORY_API_URL;
-  } else if (!fileCfg.apiUrl && !overrides.apiUrl && process.env.OPENAI_BASE_URL) {
-    cfg.apiUrl = `${process.env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
-  }
-  if (process.env.AGENT_MEMORY_API_KEY) {
+  const rawApiKeyFile =
+    overrides.apiKeyFile ||
+    process.env.AGENT_MEMORY_API_KEY_FILE ||
+    fileCfg.apiKeyFile ||
+    null;
+  const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
+  cfg.apiKeyFile = apiKeyFile;
+
+  if (overrides.apiKey) {
+    cfg.apiKey = overrides.apiKey;
+  } else if (overrides.apiKeyFile) {
+    cfg.apiKey =
+      readApiKeyFile(expandHome(overrides.apiKeyFile)) ||
+      process.env.AGENT_MEMORY_API_KEY ||
+      fileCfg.apiKey ||
+      process.env.OPENAI_API_KEY ||
+      null;
+  } else if (process.env.AGENT_MEMORY_API_KEY) {
     cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
-  } else if (!cfg.apiKey && process.env.OPENAI_API_KEY) {
-    cfg.apiKey = process.env.OPENAI_API_KEY;
+  } else if (process.env.AGENT_MEMORY_API_KEY_FILE) {
+    cfg.apiKey =
+      readApiKeyFile(expandHome(process.env.AGENT_MEMORY_API_KEY_FILE)) ||
+      fileCfg.apiKey ||
+      process.env.OPENAI_API_KEY ||
+      null;
+  } else if (!fileCfg.apiKey) {
+    cfg.apiKey = readApiKeyFile(apiKeyFile) || process.env.OPENAI_API_KEY || null;
   }
-  if (process.env.AGENT_MEMORY_DREAM_MODEL) cfg.dreaming.model = process.env.AGENT_MEMORY_DREAM_MODEL;
-  if (process.env.AGENT_MEMORY_REC_MODEL) cfg.recommender.model = process.env.AGENT_MEMORY_REC_MODEL;
 
   const dataDir = expandHome(cfg.dataDir);
   const configDir = expandHome(cfg.configDir);
