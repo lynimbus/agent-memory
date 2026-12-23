@@ -1,6 +1,7 @@
 /**
  * Configuration loader for agent-memory.
- * Precedence: CLI/explicit overrides > env vars > config.json > defaults.
+ * Precedence: CLI/explicit overrides > AGENT_MEMORY_* env vars > config.json > defaults
+ * (with OPENAI_* env vars as fallback when API URL/key are unset).
  */
 
 import fs from "node:fs";

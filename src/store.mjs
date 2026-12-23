@@ -1,5 +1,5 @@
 /**
- * L2 Lossless Archive Store (SQLite + FTS5 via Node 24 node:sqlite).
+ * L2 Lossless Archive Store (SQLite + FTS5 via Node 22+ built-in node:sqlite).
  * Stores raw conversations & tool calls from Alma and Antigravity,
  * and federates read-only queries with Obelisk's SQLite DB (Pi / Claude / Codex).
  */
@@ -835,6 +835,7 @@ function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null
       });
     });
   } catch {
+    // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
     return [];
   }
 }
@@ -948,7 +949,9 @@ export function createStoreApi(cfg) {
               });
             }
           });
-        } catch {}
+        } catch {
+          // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
+        }
       }
 
       results.sort((a, b) => Number(b.updated_at_ms ?? 0) - Number(a.updated_at_ms ?? 0));
@@ -1045,7 +1048,9 @@ export function createStoreApi(cfg) {
               });
             }
           });
-        } catch {}
+        } catch {
+          // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
+        }
       }
 
       all.sort((a, b) => a.created_at_ms - b.created_at_ms);
@@ -1185,7 +1190,9 @@ export function createStoreApi(cfg) {
               });
             }
           });
-        } catch {}
+        } catch {
+          // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
+        }
       }
 
       return [...byKey.values()].sort((a, b) => b.last_user_ms - a.last_user_ms);
@@ -1264,6 +1271,7 @@ export function createStoreApi(cfg) {
             }
             return {
               session: { ...session, source: `obelisk:${session.source}` },
+              // Obelisk messages table has no persisted turn_index column; synthesize from slice position.
               messages: slice.map((r, i) => ({
                 id: r.id,
                 turn_index: i + safeOffset,
@@ -1274,7 +1282,9 @@ export function createStoreApi(cfg) {
               })),
             };
           });
-        } catch {}
+        } catch {
+          // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
+        }
       }
       return null;
     },
