@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { isEnabled } from "./config.mjs";
 import {
   buildSafeFtsQuery,
   canonicalSessionKey,
@@ -383,8 +384,15 @@ function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null
   }
 }
 
+/**
+ * Create the L2 store query API.
+ * Naming boundary: aggregated summary objects (`overview()` -> `sessionCount`, `messageCount`,
+ * `earliestAt`, `latestAt`, `bySource`) and config objects use `camelCase`; underlying SQLite/MCP
+ * row records (`sessions()`, `search()`, `recentMessages()`, `recentUserConversations()`, `turns()`)
+ * preserve `snake_case` columns (`session_id`, `created_at_ms`, `last_user_ms`, `message_count`, etc.).
+ */
 export function createStoreApi(cfg) {
-  const obeliskPath = cfg.sources?.obelisk?.enable ? cfg.sources.obelisk.dbPath : null;
+  const obeliskPath = isEnabled(cfg.sources?.obelisk, false) ? cfg.sources.obelisk.dbPath : null;
 
   return {
     overview() {

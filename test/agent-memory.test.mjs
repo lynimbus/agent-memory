@@ -6,16 +6,18 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { collectAll } from "../src/collectors.mjs";
-import { loadConfig } from "../src/config.mjs";
+import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
 import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
-import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
+import * as recommenderMod from "../src/recommender.mjs";
+import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
-import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
+import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
   MARKER_END,
+  canonicalSessionKey,
   stripMemoryMarkers,
   stripSystemWrappers,
   upsertMarkerBlock,
@@ -848,4 +850,236 @@ test("loadConfig loads apiKey from apiKeyFile with trimming, ~ expansion, preced
     restoreEnv();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+function withEnv(vars, fn) {
+  const keys = [
+    "AGENT_MEMORY_CONFIG",
+    "AGENT_MEMORY_DATA_DIR",
+    "AGENT_MEMORY_API_URL",
+    "AGENT_MEMORY_API_KEY",
+    "AGENT_MEMORY_DREAM_MODEL",
+    "AGENT_MEMORY_REC_MODEL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+  ];
+  const saved = new Map();
+  for (const k of keys) {
+    saved.set(k, process.env[k]);
+    delete process.env[k];
+  }
+  for (const [k, v] of Object.entries(vars)) {
+    if (v !== undefined) process.env[k] = v;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of saved.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test("loadConfig enforces precedence: overrides > env vars > config.json > defaults (with OPENAI_* fallback only)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cfg-"));
+  const missingCfgPath = path.join(root, "missing.json");
+  const cfgPath = path.join(root, "config.json");
+  const fileDataDir = path.join(root, "file-state");
+  const envDataDir = path.join(root, "env-state");
+  const overrideDataDir = path.join(root, "override-state");
+
+  try {
+    // 1. Defaults when no config.json, no env vars, no overrides
+    const defaultsCfg = withEnv({}, () => loadConfig({ configPath: missingCfgPath }));
+    assert.equal(defaultsCfg.apiUrl, DEFAULT_CONFIG.apiUrl);
+    assert.equal(defaultsCfg.apiKey, DEFAULT_CONFIG.apiKey);
+    assert.equal(defaultsCfg.dreaming.model, DEFAULT_CONFIG.dreaming.model);
+    assert.equal(defaultsCfg.recommender.model, DEFAULT_CONFIG.recommender.model);
+
+    // 2. OPENAI_BASE_URL and OPENAI_API_KEY work as fallbacks when neither config.json nor AGENT_MEMORY_* is set
+    const fallbackCfg = withEnv(
+      {
+        OPENAI_BASE_URL: "https://fallback.example.com/v1///",
+        OPENAI_API_KEY: "sk-openai-fallback",
+      },
+      () => loadConfig({ configPath: missingCfgPath }),
+    );
+    assert.equal(fallbackCfg.apiUrl, "https://fallback.example.com/v1/chat/completions");
+    assert.equal(fallbackCfg.apiKey, "sk-openai-fallback");
+
+    // 3. config.json overrides DEFAULT_CONFIG and prevents OPENAI_* fallback from overriding it
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: fileDataDir,
+        apiUrl: "https://file.example.com/v1/chat/completions",
+        apiKey: "sk-file",
+        dreaming: { model: "file-dream-model" },
+        recommender: { model: "file-rec-model" },
+      }),
+    );
+    const fileCfg = withEnv(
+      {
+        OPENAI_BASE_URL: "https://fallback.example.com/v1",
+        OPENAI_API_KEY: "sk-openai-fallback",
+      },
+      () => loadConfig({ configPath: cfgPath }),
+    );
+    assert.equal(fileCfg.dataDir, fileDataDir);
+    assert.equal(fileCfg.apiUrl, "https://file.example.com/v1/chat/completions");
+    assert.equal(fileCfg.apiKey, "sk-file");
+    assert.equal(fileCfg.dreaming.model, "file-dream-model");
+    assert.equal(fileCfg.recommender.model, "file-rec-model");
+
+    // 4. AGENT_MEMORY_* env vars override config.json and OPENAI_* fallbacks
+    const envCfg = withEnv(
+      {
+        AGENT_MEMORY_DATA_DIR: envDataDir,
+        AGENT_MEMORY_API_URL: "https://env.example.com/v1/chat/completions",
+        AGENT_MEMORY_API_KEY: "sk-env",
+        AGENT_MEMORY_DREAM_MODEL: "env-dream-model",
+        AGENT_MEMORY_REC_MODEL: "env-rec-model",
+        OPENAI_BASE_URL: "https://fallback.example.com/v1",
+        OPENAI_API_KEY: "sk-openai-fallback",
+      },
+      () => loadConfig({ configPath: cfgPath }),
+    );
+    assert.equal(envCfg.dataDir, envDataDir);
+    assert.equal(envCfg.apiUrl, "https://env.example.com/v1/chat/completions");
+    assert.equal(envCfg.apiKey, "sk-env");
+    assert.equal(envCfg.dreaming.model, "env-dream-model");
+    assert.equal(envCfg.recommender.model, "env-rec-model");
+
+    // 5. Explicit overrides take highest precedence over AGENT_MEMORY_* and OPENAI_* env vars
+    const overrideCfg = withEnv(
+      {
+        AGENT_MEMORY_DATA_DIR: envDataDir,
+        AGENT_MEMORY_API_URL: "https://env.example.com/v1/chat/completions",
+        AGENT_MEMORY_API_KEY: "sk-env",
+        AGENT_MEMORY_DREAM_MODEL: "env-dream-model",
+        AGENT_MEMORY_REC_MODEL: "env-rec-model",
+        OPENAI_BASE_URL: "https://fallback.example.com/v1",
+        OPENAI_API_KEY: "sk-openai-fallback",
+      },
+      () =>
+        loadConfig({
+          configPath: cfgPath,
+          dataDir: overrideDataDir,
+          apiUrl: "https://override.example.com/v1/chat/completions",
+          apiKey: "sk-override",
+          dreaming: { model: "override-dream-model" },
+          recommender: { model: "override-rec-model" },
+        }),
+    );
+    assert.equal(overrideCfg.dataDir, overrideDataDir);
+    assert.equal(overrideCfg.apiUrl, "https://override.example.com/v1/chat/completions");
+    assert.equal(overrideCfg.apiKey, "sk-override");
+    assert.equal(overrideCfg.dreaming.model, "override-dream-model");
+    assert.equal(overrideCfg.recommender.model, "override-rec-model");
+
+    // 6. DEFAULT_CONFIG must remain unmutated after env/override loads
+    assert.equal(DEFAULT_CONFIG.dreaming.model, "gpt-4o-mini");
+    assert.equal(DEFAULT_CONFIG.recommender.model, "gpt-4o-mini");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isEnabled reads enable and enabled compatibly across config sections and modules", async () => {
+  // Direct unit checks
+  assert.equal(isEnabled(undefined), true);
+  assert.equal(isEnabled(null, false), false);
+  assert.equal(isEnabled({}), true);
+  assert.equal(isEnabled({}, false), false);
+
+  assert.equal(isEnabled({ enable: true }), true);
+  assert.equal(isEnabled({ enabled: true }), true);
+  assert.equal(isEnabled({ enable: false }), false);
+  assert.equal(isEnabled({ enabled: false }), false);
+
+  assert.equal(isEnabled({ enable: true, enabled: true }), true);
+  assert.equal(isEnabled({ enable: false, enabled: false }), false);
+  assert.equal(isEnabled({ enable: true, enabled: false }), false);
+  assert.equal(isEnabled({ enable: false, enabled: true }), false);
+
+  // Default behavior matches DEFAULT_CONFIG
+  assert.equal(isEnabled(DEFAULT_CONFIG.recentConversations), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.recommender), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.sources.alma, false), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.sources.obelisk, false), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.sources.antigravity, false), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.targets.alma, false), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.targets.pi, false), true);
+  assert.equal(isEnabled(DEFAULT_CONFIG.targets.antigravity, false), true);
+
+  // Cross-module compatibility when using alternate key names (`enable` vs `enabled`)
+  const { root, cfg } = makeFixture();
+  try {
+    const disabledViaAlternateKeys = loadConfig({
+      configPath: path.join(root, "missing.json"),
+      dataDir: cfg.dataDir,
+      recentConversations: { enable: false },
+      recommender: { enable: false },
+      sources: {
+        alma: { enabled: false, dbPath: cfg.sources.alma.dbPath },
+        obelisk: { enabled: false, dbPath: cfg.sources.obelisk.dbPath },
+        antigravity: { enabled: false, brainDir: cfg.sources.antigravity.brainDir },
+      },
+      targets: {
+        alma: { enabled: false, dir: cfg.targets.alma.dir, memoryFile: cfg.targets.alma.memoryFile },
+        pi: { enabled: false, dir: cfg.targets.pi.dir, agentsFile: cfg.targets.pi.agentsFile },
+        antigravity: {
+          enabled: false,
+          geminiFile: cfg.targets.antigravity.geminiFile,
+          mcpConfigPath: cfg.targets.antigravity.mcpConfigPath,
+        },
+      },
+    });
+
+    const collected = collectAll(disabledViaAlternateKeys);
+    assert.equal(collected.alma.skipped, true);
+    assert.equal(collected.alma.reason, "disabled");
+    assert.equal(collected.antigravity.skipped, true);
+    assert.equal(collected.antigravity.reason, "disabled");
+
+    const recent = refreshRecentConversations(disabledViaAlternateKeys);
+    assert.equal(recent.skipped, true);
+    assert.equal(recent.reason, "disabled");
+
+    const rec = await recommendContext(disabledViaAlternateKeys, {
+      prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
+      mode: "heuristic",
+    });
+    assert.equal(rec.mode, "skipped");
+    assert.equal(rec.memories.length, 0);
+
+    // Seed MEMORY.md + RECENT.md so injectTargets & buildSharedMemoryBlock exercise target/recent switches
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## 画像\n- test");
+    fs.writeFileSync(cfg.recentMdPath, "- [2026-12-23 05:00 | alma] recent user turn");
+
+    const sharedWithoutRecent = buildSharedMemoryBlock(disabledViaAlternateKeys);
+    assert.doesNotMatch(sharedWithoutRecent, /近期会话原文|recent user turn/);
+
+    const injectedNone = injectTargets(disabledViaAlternateKeys);
+    assert.equal(injectedNone.skipped, false);
+    assert.deepEqual(Object.keys(injectedNone.results), []);
+
+    // Store obelisk switch works with `enabled: false`
+    const store = createStoreApi(disabledViaAlternateKeys);
+    assert.equal(store.overview().obelisk, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommender no longer re-exports canonicalSessionKey and STOPWORDS has no duplicates", () => {
+  assert.equal("canonicalSessionKey" in recommenderMod, false);
+
+  const utilsSrc = fs.readFileSync(path.resolve("src/utils.mjs"), "utf8");
+  const match = /const STOPWORDS = new Set\(\[([\s\S]*?)\]\);/.exec(utilsSrc);
+  assert.ok(match, "STOPWORDS set should exist in src/utils.mjs");
+  const words = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(words.length, new Set(words).size, "STOPWORDS should not contain duplicate entries");
 });
