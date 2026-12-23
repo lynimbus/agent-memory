@@ -48,6 +48,18 @@ function out(data) {
   process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
 }
 
+function optStr(flags, key, fallback = null) {
+  return flags[key] ? String(flags[key]) : fallback;
+}
+
+function optNum(flags, key, fallback) {
+  return flags[key] ? Number(flags[key]) : fallback;
+}
+
+function optBool(flags, key) {
+  return Boolean(flags[key]);
+}
+
 export async function runArchiveCommand(cfg, { full = false, noRecent = false, noInject = false } = {}) {
   return await withLock(cfg.lockPath, () => {
     const archive = collectAll(cfg, { full });
@@ -210,170 +222,158 @@ export async function runRollbackCommand(cfg, ref) {
   });
 }
 
+function handleArchive({ cfg, flags }) {
+  return runArchiveCommand(cfg, {
+    full: optBool(flags, "full"),
+    noRecent: optBool(flags, "no-recent"),
+    noInject: optBool(flags, "no-inject"),
+  });
+}
+
+function handleRecent({ cfg, flags }) {
+  return runRecentCommand(cfg, {
+    dryRun: optBool(flags, "dry-run"),
+    noInject: optBool(flags, "no-inject"),
+    maxSessions: optNum(flags, "limit", cfg.recentConversations.maxSessions),
+    maxMsgChars: optNum(flags, "max-chars", cfg.recentConversations.maxMsgChars),
+    maxTotalChars: optNum(flags, "max-total-chars", cfg.recentConversations.maxTotalChars),
+    filterNoise: optBool(flags, "no-filter") ? false : cfg.recentConversations.filterNoise,
+  });
+}
+
+function handleDream({ cfg, flags }) {
+  return runDreamCommand(cfg, {
+    lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
+    dryRun: optBool(flags, "dry-run"),
+  });
+}
+
+function handleSync({ cfg, flags }) {
+  return runSyncCommand(cfg, {
+    full: optBool(flags, "full"),
+    archiveOnly: optBool(flags, "archive-only"),
+    lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
+    dryRun: optBool(flags, "dry-run"),
+  });
+}
+
+function handleRecommend({ cfg, positional, flags }) {
+  const prompt = String(flags.prompt ?? positional.join(" "));
+  return recommendContext(cfg, {
+    prompt,
+    cwd: optStr(flags, "cwd"),
+    limit: optNum(flags, "limit", cfg.recommender.maxSelected),
+    mode: optStr(flags, "mode", cfg.recommender.mode),
+  });
+}
+
+function handleSearch({ cfg, positional, flags }) {
+  const store = createStoreApi(cfg);
+  const query = String(flags.query ?? positional.join(" "));
+  return store.search({
+    query,
+    source: optStr(flags, "source"),
+    since: optStr(flags, "since"),
+    until: optStr(flags, "until"),
+    limit: optNum(flags, "limit", 15),
+  });
+}
+
+function handleSessions({ cfg, flags }) {
+  const store = createStoreApi(cfg);
+  return store.sessions({
+    source: optStr(flags, "source"),
+    since: optStr(flags, "since"),
+    limit: optNum(flags, "limit", 25),
+  });
+}
+
+function handleTurns({ cfg, positional, flags }) {
+  const store = createStoreApi(cfg);
+  const sid = String(flags.session || positional[0] || "");
+  if (!sid) throw new Error("session_id is required");
+  return store.turns(sid, {
+    messageId: optStr(flags, "message"),
+    before: optNum(flags, "before", 3),
+    after: optNum(flags, "after", 3),
+    limit: optNum(flags, "limit", 30),
+    offset: optNum(flags, "offset", 0),
+  });
+}
+
+function handleSql({ cfg, positional, flags }) {
+  const store = createStoreApi(cfg);
+  const stmt = String(flags.sql ?? positional.join(" "));
+  return store.sql(stmt, [], { target: optStr(flags, "target", "local") });
+}
+
+function handleInject({ cfg }) {
+  return injectTargets(cfg);
+}
+
+function handleInstallTargets({ cfg, flags }) {
+  return installTargetIntegrations(cfg, {
+    mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
+    cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
+    piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
+  });
+}
+
+function handleHistory({ cfg, flags }) {
+  return getHistory(cfg.repoDir, { limit: optNum(flags, "limit", 15) });
+}
+
+function handleRollback({ cfg, positional, flags }) {
+  return runRollbackCommand(cfg, String(flags.commit || positional[0] || ""));
+}
+
+function handleStatus({ cfg }) {
+  const store = createStoreApi(cfg);
+  const cur = readCurrentMemory(cfg);
+  const recentMd = readRecentConversations(cfg);
+  return {
+    dataDir: cfg.dataDir,
+    apiUrl: cfg.apiUrl,
+    dreamingModel: cfg.dreaming.model,
+    recommenderModel: cfg.recommender.model,
+    l0MemoryChars: cur.memoryMd.length,
+    recentConversationsChars: recentMd.length,
+    recentConversationsLines: recentMd ? recentMd.split("\n").length : 0,
+    l1IndexChars: cur.indexMd.length,
+    gitHead: getHeadCommit(cfg.repoDir),
+    recentCommits: getHistory(cfg.repoDir, { limit: 5 }),
+    l2: store.overview(),
+  };
+}
+
+const COMMAND_HANDLERS = Object.freeze({
+  archive: handleArchive,
+  recent: handleRecent,
+  dream: handleDream,
+  sync: handleSync,
+  recommend: handleRecommend,
+  search: handleSearch,
+  sessions: handleSessions,
+  turns: handleTurns,
+  sql: handleSql,
+  inject: handleInject,
+  "install-targets": handleInstallTargets,
+  history: handleHistory,
+  rollback: handleRollback,
+  status: handleStatus,
+});
+
 async function main() {
   const { cmd, positional, flags } = parseArgs(process.argv.slice(2));
-  const cfg = loadConfig(flags.config ? { configPath: String(flags.config) } : {});
-
-  switch (cmd) {
-    case "archive": {
-      const res = await runArchiveCommand(cfg, {
-        full: Boolean(flags.full),
-        noRecent: Boolean(flags["no-recent"]),
-        noInject: Boolean(flags["no-inject"]),
-      });
-      out(res);
-      return;
-    }
-
-    case "recent": {
-      const res = await runRecentCommand(cfg, {
-        dryRun: Boolean(flags["dry-run"]),
-        noInject: Boolean(flags["no-inject"]),
-        maxSessions: flags.limit ? Number(flags.limit) : cfg.recentConversations.maxSessions,
-        maxMsgChars: flags["max-chars"] ? Number(flags["max-chars"]) : cfg.recentConversations.maxMsgChars,
-        maxTotalChars: flags["max-total-chars"]
-          ? Number(flags["max-total-chars"])
-          : cfg.recentConversations.maxTotalChars,
-        filterNoise: flags["no-filter"] ? false : cfg.recentConversations.filterNoise,
-      });
-      out(res);
-      return;
-    }
-
-    case "dream": {
-      const res = await runDreamCommand(cfg, {
-        lookbackHours: flags.hours ? Number(flags.hours) : cfg.dreaming.lookbackHours,
-        dryRun: Boolean(flags["dry-run"]),
-      });
-      out(res);
-      return;
-    }
-
-    case "sync": {
-      const res = await runSyncCommand(cfg, {
-        full: Boolean(flags.full),
-        archiveOnly: Boolean(flags["archive-only"]),
-        lookbackHours: flags.hours ? Number(flags.hours) : cfg.dreaming.lookbackHours,
-        dryRun: Boolean(flags["dry-run"]),
-      });
-      out(res);
-      return;
-    }
-
-    case "recommend": {
-      const prompt = String(flags.prompt ?? positional.join(" "));
-      const res = await recommendContext(cfg, {
-        prompt,
-        cwd: flags.cwd ? String(flags.cwd) : null,
-        limit: flags.limit ? Number(flags.limit) : cfg.recommender.maxSelected,
-        mode: flags.mode ? String(flags.mode) : cfg.recommender.mode,
-      });
-      out(res);
-      return;
-    }
-
-    case "search": {
-      const store = createStoreApi(cfg);
-      const query = String(flags.query ?? positional.join(" "));
-      out(
-        store.search({
-          query,
-          source: flags.source ? String(flags.source) : null,
-          since: flags.since ? String(flags.since) : null,
-          until: flags.until ? String(flags.until) : null,
-          limit: flags.limit ? Number(flags.limit) : 15,
-        }),
-      );
-      return;
-    }
-
-    case "sessions": {
-      const store = createStoreApi(cfg);
-      out(
-        store.sessions({
-          source: flags.source ? String(flags.source) : null,
-          since: flags.since ? String(flags.since) : null,
-          limit: flags.limit ? Number(flags.limit) : 25,
-        }),
-      );
-      return;
-    }
-
-    case "turns": {
-      const store = createStoreApi(cfg);
-      const sid = String(flags.session || positional[0] || "");
-      if (!sid) throw new Error("session_id is required");
-      out(
-        store.turns(sid, {
-          messageId: flags.message ? String(flags.message) : null,
-          before: flags.before ? Number(flags.before) : 3,
-          after: flags.after ? Number(flags.after) : 3,
-          limit: flags.limit ? Number(flags.limit) : 30,
-          offset: flags.offset ? Number(flags.offset) : 0,
-        }),
-      );
-      return;
-    }
-
-    case "sql": {
-      const store = createStoreApi(cfg);
-      const stmt = String(flags.sql ?? positional.join(" "));
-      out(store.sql(stmt, [], { target: flags.target ? String(flags.target) : "local" }));
-      return;
-    }
-
-    case "inject": {
-      out(injectTargets(cfg));
-      return;
-    }
-
-    case "install-targets": {
-      out(
-        await installTargetIntegrations(cfg, {
-          mcpCommand: flags["mcp-cmd"] ? String(flags["mcp-cmd"]) : "agent-memory-mcp",
-          cliCommand: flags["cli-cmd"] ? String(flags["cli-cmd"]) : "agent-memory",
-          piExtensionSrc: flags["pi-ext"] ? String(flags["pi-ext"]) : DEFAULT_PI_EXT,
-        }),
-      );
-      return;
-    }
-
-    case "history": {
-      out(getHistory(cfg.repoDir, { limit: flags.limit ? Number(flags.limit) : 15 }));
-      return;
-    }
-
-    case "rollback": {
-      const ref = String(flags.commit || positional[0] || "");
-      out(await runRollbackCommand(cfg, ref));
-      return;
-    }
-
-    case "status": {
-      const store = createStoreApi(cfg);
-      const cur = readCurrentMemory(cfg);
-      const recentMd = readRecentConversations(cfg);
-      out({
-        dataDir: cfg.dataDir,
-        apiUrl: cfg.apiUrl,
-        dreamingModel: cfg.dreaming.model,
-        recommenderModel: cfg.recommender.model,
-        l0MemoryChars: cur.memoryMd.length,
-        recentConversationsChars: recentMd.length,
-        recentConversationsLines: recentMd ? recentMd.split("\n").length : 0,
-        l1IndexChars: cur.indexMd.length,
-        gitHead: getHeadCommit(cfg.repoDir),
-        recentCommits: getHistory(cfg.repoDir, { limit: 5 }),
-        l2: store.overview(),
-      });
-      return;
-    }
-
-    default:
-      throw new Error(
-        `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback`,
-      );
+  const configPath = optStr(flags, "config");
+  const cfg = loadConfig(configPath ? { configPath } : {});
+  const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
+  if (!handler) {
+    throw new Error(
+      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback`,
+    );
   }
+  out(await handler({ cfg, positional, flags }));
 }
 
 function isMainModule() {

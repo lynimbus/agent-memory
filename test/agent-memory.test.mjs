@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +17,14 @@ import {
 import { collectAll, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
 import { ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
-import { handleMcpMessage } from "../src/mcp.mjs";
+import {
+  MCP_PROTOCOL_VERSION,
+  MCP_RESOURCES,
+  MCP_TOOLS,
+  SERVER_INFO,
+  handleMcpMessage,
+  startMcpStdioServer,
+} from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
@@ -576,6 +584,160 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
 test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", () => {
   assert.equal(stripSystemWrappers("hello <paseo-message kind=\"x\" /> world"), "hello  world");
   assert.equal(stripSystemWrappers("<system-reminder>noise</system-reminder>"), "");
+});
+
+test("MCP handleMcpMessage dispatches all 5 tools, 3 resources, notifications, and error contracts", async () => {
+  assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
+  assert.equal(SERVER_INFO.name, "agent-memory");
+  assert.equal(MCP_TOOLS.length, 5);
+  assert.equal(MCP_RESOURCES.length, 3);
+  assert.equal(typeof startMcpStdioServer, "function");
+
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Memory\n- NixOS",
+        index_md: "- [2026-12-23 | alma | alma:t1] valgrind",
+        summary: "seed",
+      }),
+    });
+    refreshRecentConversations(cfg);
+
+    // Invalid request (-32600)
+    const invalid = await handleMcpMessage({ jsonrpc: "1.0", id: 9 }, { cfg });
+    assert.equal(invalid.error.code, -32600);
+
+    // Unknown method (-32601)
+    const unknownMethod = await handleMcpMessage({ jsonrpc: "2.0", id: 10, method: "nope/method" }, { cfg });
+    assert.equal(unknownMethod.error.code, -32601);
+
+    // Notification returns null silently
+    const notif = await handleMcpMessage({ jsonrpc: "2.0", method: "ping" }, { cfg });
+    assert.equal(notif, null);
+
+    // All 3 resources + unknown resource (-32602)
+    for (const [uri, pattern] of [
+      ["memory://MEMORY.md", /NixOS/],
+      ["memory://RECENT.md", /valgrind|Magpie/],
+      ["memory://INDEX.md", /valgrind/],
+    ]) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 11, method: "resources/read", params: { uri } },
+        { cfg },
+      );
+      assert.equal(res.result.contents[0].uri, uri);
+      assert.equal(res.result.contents[0].mimeType, "text/markdown");
+      assert.match(res.result.contents[0].text, pattern);
+    }
+    const badRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 12, method: "resources/read", params: { uri: "memory://MISSING.md" } },
+      { cfg },
+    );
+    assert.equal(badRes.error.code, -32602);
+    assert.match(badRes.error.message, /Unknown resource URI: memory:\/\/MISSING\.md/);
+
+    // All 5 tools
+    const searchRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "memory_search", arguments: { query: "valgrind", mode: "heuristic" } } },
+      { cfg },
+    );
+    assert.ok(Array.isArray(searchRes.result.structuredContent.memories));
+
+    const sessionsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "memory_sessions", arguments: { limit: 10 } } },
+      { cfg },
+    );
+    assert.equal(sessionsRes.result.structuredContent.count, 2);
+    const firstSessionId = sessionsRes.result.structuredContent.sessions[0].id;
+
+    const turnsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: firstSessionId } } },
+      { cfg },
+    );
+    assert.ok(turnsRes.result.structuredContent.messages.length >= 1);
+
+    const missingTurnsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "nonexistent" } } },
+      { cfg },
+    );
+    assert.deepEqual(missingTurnsRes.result.structuredContent, { found: false, session_id: "nonexistent" });
+
+    const sqlRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 24, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT COUNT(*) AS c FROM messages" } } },
+      { cfg },
+    );
+    assert.equal(sqlRes.result.structuredContent.count, 1);
+    assert.equal(Number(sqlRes.result.structuredContent.rows[0].c), 4);
+
+    const readRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 25, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    assert.match(readRes.result.structuredContent.memoryMd, /NixOS/);
+    assert.match(readRes.result.structuredContent.indexMd, /valgrind/);
+    assert.match(readRes.result.structuredContent.recentMd, /valgrind|Magpie/);
+
+    // Unknown tool & runtime error return isError: true
+    const unknownTool = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 26, method: "tools/call", params: { name: "memory_nope", arguments: {} } },
+      { cfg },
+    );
+    assert.equal(unknownTool.result.isError, true);
+    assert.match(unknownTool.result.content[0].text, /Unknown tool: memory_nope/);
+
+    const errTool = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 27, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "DELETE FROM messages" } } },
+      { cfg },
+    );
+    assert.equal(errTool.result.isError, true);
+    assert.match(errTool.result.content[0].text, /Error: .*read-only/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command error contract", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const stdout = execFileSync(process.execPath, [cliPath, "status", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.dataDir, cfg.dataDir);
+    assert.equal(typeof parsed.l0MemoryChars, "number");
+    assert.equal(typeof parsed.l2, "object");
+
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [cliPath, "nonexistent-cmd", "--config", cfgPath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      failed = true;
+      assert.equal(err.status, 1);
+      assert.match(
+        err.stderr,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| status \| history \| rollback\n$/,
+      );
+    }
+    assert.equal(failed, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("stripMemoryMarkers and stripSystemWrappers neutralize standalone, variant, and nested markers while preserving other markers", () => {
