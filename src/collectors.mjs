@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isEnabled } from "./config.mjs";
 import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
 import { sanitizeSingleLine, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
@@ -47,7 +48,7 @@ function extractAlmaMessage(rawJson) {
 }
 
 export function collectAlma(cfg, { full = false } = {}) {
-  if (!cfg.sources?.alma?.enable) return { skipped: true, reason: "disabled" };
+  if (!isEnabled(cfg.sources?.alma, false)) return { skipped: true, reason: "disabled" };
   const dbPath = cfg.sources.alma.dbPath;
   if (!dbPath || !fs.existsSync(dbPath)) return { skipped: true, reason: `not found: ${dbPath}` };
 
@@ -175,7 +176,7 @@ function parseAntigravityEvent(obj, convId) {
 }
 
 export function collectAntigravity(cfg, { full = false } = {}) {
-  if (!cfg.sources?.antigravity?.enable) return { skipped: true, reason: "disabled" };
+  if (!isEnabled(cfg.sources?.antigravity, false)) return { skipped: true, reason: "disabled" };
   const brainDir = cfg.sources.antigravity.brainDir;
   if (!brainDir || !fs.existsSync(brainDir)) return { skipped: true, reason: `not found: ${brainDir}` };
 

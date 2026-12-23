@@ -8,6 +8,7 @@
  *      heuristic ranking on timeout or network error.
  */
 
+import { isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
@@ -17,8 +18,6 @@ import {
   isLowInformationQuery,
   sanitizeSingleLine,
 } from "./utils.mjs";
-
-export { canonicalSessionKey };
 
 const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-model Recommender）。
 给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~3 条记录。
@@ -138,6 +137,12 @@ async function callRecommenderLlm(
   return parsed.selected.slice(0, maxSelected);
 }
 
+/**
+ * Format a single recalled hit for MCP/CLI consumers.
+ * Naming boundary: item-level SQLite/MCP contract identifiers (`session_id`, `message_id`)
+ * stay `snake_case`, while top-level recommendation summaries (`candidateCount`, `fallbackReason`)
+ * and config objects use `camelCase`.
+ */
 function formatMemoryItem(hit, { summary, reason, score = null }) {
   const date = String(hit.created_at || "").slice(0, 10) || "unknown";
   const title = sanitizeSingleLine(hit.session_title || "(untitled)").slice(0, 60);
@@ -175,7 +180,7 @@ export async function recommendContext(
   } = {},
 ) {
   const cleanPrompt = sanitizeSingleLine(prompt);
-  if (!cfg.recommender.enabled || mode === "off" || isLowInformationQuery(cleanPrompt)) {
+  if (!isEnabled(cfg.recommender) || mode === "off" || isLowInformationQuery(cleanPrompt)) {
     return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
   }
 

@@ -27,7 +27,7 @@ const STOPWORDS = new Set([
   "why", "who", "are", "was", "were", "will", "would", "could", "should", "about", "into",
   "can", "you", "your", "please", "help", "me", "my", "our", "we", "they", "it", "is", "be",
   "的", "了", "吗", "呢", "吧", "啊", "帮我", "请问", "一下", "什么", "怎么", "这个", "那个",
-  "我们", "可以", "一下", "有没有", "现在", "今天", "刚才",
+  "我们", "可以", "有没有", "现在", "今天", "刚才",
 ]);
 
 export function atomicWriteText(targetPath, content) {
