@@ -20,7 +20,7 @@ import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { createStoreApi, getMeta, ingestBatch, openArchiveDb, setMeta, withArchiveDb } from "../src/store.mjs";
+import { buildLocalFtsSearchSql, buildObeliskFtsSearchSql, createStoreApi, getMeta, ingestBatch, openArchiveDb, setMeta, withArchiveDb } from "../src/store.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
@@ -2357,6 +2357,289 @@ test("Obelisk store.turns() pushes pagination and anchor windowing into SQLite w
 
     const metaAnchor = store.turns("ob-s1", { messageId: "meta-1", before: 1, after: 1 });
     assert.deepEqual(metaAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function createObeliskFixtureDb(dbPath) {
+  const obDb = new DatabaseSync(dbPath);
+  obDb.exec(`
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY,
+      source TEXT,
+      title TEXT,
+      project_path TEXT,
+      started_at TEXT,
+      ended_at TEXT,
+      message_count INTEGER
+    );
+    CREATE TABLE messages (
+      uuid TEXT PRIMARY KEY,
+      session_id TEXT,
+      role TEXT,
+      text TEXT,
+      timestamp TEXT,
+      visibility TEXT,
+      is_meta INTEGER
+    );
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+      text,
+      content = 'messages',
+      content_rowid = 'rowid',
+      tokenize = 'unicode61'
+    );
+  `);
+  return obDb;
+}
+
+test("Two-stage FTS5 CTE query plans avoid full-match join before LIMIT for local and Obelisk DBs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-plan-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "state") });
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const localSql = buildLocalFtsSearchSql();
+      assert.match(localSql, /WITH\s+hits\s+AS\s*\(/i);
+
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${localSql}`).all('"valgrind"', 14, 14);
+      const topLevel = plan.filter((row) => Number(row.parent) === 0).map((row) => String(row.detail));
+      const coroutineIdx = topLevel.findIndex((d) => /CO-ROUTINE\s+hits/i.test(d));
+      const scanHitsIdx = topLevel.findIndex((d) => /SCAN\s+hits/i.test(d));
+      const searchMsgIdx = topLevel.findIndex((d) => /SEARCH\s+m\b/i.test(d));
+
+      assert.ok(coroutineIdx >= 0, `expected CO-ROUTINE hits in local plan: ${JSON.stringify(plan)}`);
+      assert.ok(scanHitsIdx > coroutineIdx, `expected SCAN hits after CO-ROUTINE hits: ${JSON.stringify(plan)}`);
+      assert.ok(searchMsgIdx > scanHitsIdx, `expected messages join after SCAN hits: ${JSON.stringify(plan)}`);
+      assert.equal(
+        topLevel.some((d) => /^USE TEMP B-TREE FOR ORDER BY$/i.test(d)),
+        false,
+        `expected no full-match temp B-tree sort at outer level: ${JSON.stringify(plan)}`,
+      );
+    });
+
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const obSql = buildObeliskFtsSearchSql([
+        "m.visibility = 'visible'",
+        "m.is_meta = 0",
+        "m.text IS NOT NULL",
+        "m.text != ''",
+      ]);
+      assert.match(obSql, /WITH\s+hits\s+AS\s*\(/i);
+
+      const plan = obDb.prepare(`EXPLAIN QUERY PLAN ${obSql}`).all('"valgrind"', 56, 14);
+      const topLevel = plan.filter((row) => Number(row.parent) === 0).map((row) => String(row.detail));
+      const coroutineIdx = topLevel.findIndex((d) => /CO-ROUTINE\s+hits/i.test(d));
+      const scanHitsIdx = topLevel.findIndex((d) => /SCAN\s+hits/i.test(d));
+      const searchMsgIdx = topLevel.findIndex((d) => /SEARCH\s+m\b/i.test(d));
+
+      assert.ok(coroutineIdx >= 0, `expected CO-ROUTINE hits in Obelisk plan: ${JSON.stringify(plan)}`);
+      assert.ok(scanHitsIdx > coroutineIdx, `expected SCAN hits after CO-ROUTINE hits: ${JSON.stringify(plan)}`);
+      assert.ok(searchMsgIdx > scanHitsIdx, `expected messages join after SCAN hits: ${JSON.stringify(plan)}`);
+      assert.equal(
+        topLevel.some((d) => /^USE TEMP B-TREE FOR ORDER BY$/i.test(d)),
+        false,
+        `expected no full-match temp B-tree sort at outer level: ${JSON.stringify(plan)}`,
+      );
+    } finally {
+      obDb.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Local FTS5 search preserves top-K tie-break ordering and falls back accurately for since/until/source filters", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-local-fts-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const sessions = [
+      { id: "s-alma", source: "alma", title: "Alma session", created_at_ms: baseMs, updated_at_ms: baseMs },
+      { id: "s-agy", source: "antigravity", title: "Antigravity session", created_at_ms: baseMs, updated_at_ms: baseMs },
+    ];
+    const messages = [];
+
+    // 25 high-ranking Alma messages outside the target time window (exceeds candidateLimit = 2 * 10 = 20)
+    for (let i = 0; i < 25; i += 1) {
+      messages.push({
+        id: `alma-high-${i}`,
+        session_id: "s-alma",
+        source: "alma",
+        role: "user",
+        content: "hyperion hyperion hyperion hyperion diagnostics",
+        created_at_ms: baseMs + i * 60_000,
+      });
+    }
+
+    // 2 lower-ranking Antigravity messages inside a later time window with identical content (tie-break test)
+    const winStartMs = Date.parse("2026-12-10T10:00:00.000Z");
+    messages.push({
+      id: "agy-older",
+      session_id: "s-agy",
+      source: "antigravity",
+      role: "user",
+      content: "hyperion note with extra filler words to lower bm25 score",
+      created_at_ms: winStartMs,
+    });
+    messages.push({
+      id: "agy-newer",
+      session_id: "s-agy",
+      source: "antigravity",
+      role: "user",
+      content: "hyperion note with extra filler words to lower bm25 score",
+      created_at_ms: winStartMs + 3_600_000,
+    });
+
+    // 3 equal-rank unfiltered tie-break messages with a distinct token
+    for (let i = 0; i < 3; i += 1) {
+      messages.push({
+        id: `tie-${i}`,
+        session_id: "s-alma",
+        source: "alma",
+        role: "user",
+        content: "zephyrus exact match",
+        created_at_ms: baseMs + (i + 1) * 1_000,
+      });
+    }
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const store = createStoreApi(cfg);
+
+    // Unfiltered top-K tie-break: equal BM25 ranks ordered by created_at_ms DESC
+    const tieHits = store.search({ query: "zephyrus", limit: 3, includeObelisk: false });
+    assert.deepEqual(
+      tieHits.map((h) => h.id),
+      ["tie-2", "tie-1", "tie-0"],
+    );
+
+    // Filtered by source where top 25 global hits are from another source -> fallback must find both
+    const sourceHits = store.search({
+      query: "hyperion",
+      source: "antigravity",
+      limit: 2,
+      includeObelisk: false,
+    });
+    assert.deepEqual(
+      sourceHits.map((h) => h.id),
+      ["agy-newer", "agy-older"],
+    );
+
+    // Filtered by since/until window where top 25 global hits fall outside window -> fallback must find both
+    const windowHits = store.search({
+      query: "hyperion",
+      since: "2026-12-10T00:00:00.000Z",
+      until: "2026-12-10T23:59:59.999Z",
+      limit: 2,
+      includeObelisk: false,
+    });
+    assert.deepEqual(
+      windowHits.map((h) => h.id),
+      ["agy-newer", "agy-older"],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Obelisk FTS5 search handles visibility filtering, tie-break ordering, and filtered fallback accurately", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-fts-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    const insertSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertFts = obDb.prepare("INSERT INTO messages_fts (rowid, text) VALUES (?, ?)");
+
+    obDb.exec("BEGIN IMMEDIATE;");
+    insertSess.run("ob-pi", "pi", "Pi session", "/repo/pi", "2026-12-01T00:00:00.000Z", "2026-12-15T00:00:00.000Z", 50);
+    insertSess.run("ob-codex", "codex", "Codex session", "/repo/codex", "2026-12-10T00:00:00.000Z", "2026-12-15T00:00:00.000Z", 10);
+
+    let rowid = 1;
+    const addObMsg = (uuid, sessionId, text, timestamp, { visibility = "visible", isMeta = 0, ftsText = text } = {}) => {
+      insertMsg.run(uuid, sessionId, "user", text, timestamp, visibility, isMeta);
+      insertFts.run(rowid, ftsText);
+      rowid += 1;
+    };
+
+    // 15 hidden/meta/empty high-ranking rows (exceeds unfiltered over-fetch = 2 * 4 = 8 for limit = 2)
+    for (let i = 0; i < 15; i += 1) {
+      const visibility = i % 3 === 0 ? "hidden" : "visible";
+      const isMeta = i % 3 === 1 ? 1 : 0;
+      const text = i % 3 === 2 ? "" : "solaris solaris solaris solaris hidden";
+      addObMsg(
+        `ob-invisible-${i}`,
+        "ob-pi",
+        text,
+        `2026-12-01T00:${String(i).padStart(2, "0")}:00.000Z`,
+        { visibility, isMeta, ftsText: "solaris solaris solaris solaris hidden" },
+      );
+    }
+
+    // 2 visible rows with lower BM25 rank and equal score (tests visibility fallback + timestamp DESC tie-break)
+    addObMsg("ob-vis-older", "ob-pi", "solaris visible note with extra words", "2026-12-02T10:00:00.000Z");
+    addObMsg("ob-vis-newer", "ob-pi", "solaris visible note with extra words", "2026-12-02T12:00:00.000Z");
+
+    // 25 high-ranking visible pi rows outside codex subSource & time window (exceeds filtered over-fetch = 2 * 10 = 20)
+    for (let i = 0; i < 25; i += 1) {
+      addObMsg(
+        `ob-pi-high-${i}`,
+        "ob-pi",
+        "quasar quasar quasar quasar diagnostics",
+        `2026-12-03T00:${String(i).padStart(2, "0")}:00.000Z`,
+      );
+    }
+
+    // 2 lower-ranking visible codex rows inside later time window
+    addObMsg("ob-codex-older", "ob-codex", "quasar codex note with extra filler words", "2026-12-12T08:00:00.000Z");
+    addObMsg("ob-codex-newer", "ob-codex", "quasar codex note with extra filler words", "2026-12-12T09:00:00.000Z");
+    obDb.exec("COMMIT;");
+
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false },
+      },
+    });
+    const store = createStoreApi(cfg);
+
+    // Unfiltered Obelisk search must skip all 15 hidden/meta/empty hits and fall back to return both visible hits
+    const visHits = store.search({ query: "solaris", source: "obelisk", limit: 2, includeObelisk: true });
+    assert.deepEqual(
+      visHits.map((h) => h.id),
+      ["ob-vis-newer", "ob-vis-older"],
+    );
+
+    // Filtered by obelisk:<subSource> + since/until -> fallback must return both codex hits in timestamp DESC order
+    const subSourceHits = store.search({
+      query: "quasar",
+      source: "obelisk:codex",
+      since: "2026-12-12T00:00:00.000Z",
+      until: "2026-12-12",
+      limit: 2,
+      includeObelisk: true,
+    });
+    assert.deepEqual(
+      subSourceHits.map((h) => h.id),
+      ["ob-codex-newer", "ob-codex-older"],
+    );
+    assert.equal(subSourceHits[0].source, "obelisk:codex");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
