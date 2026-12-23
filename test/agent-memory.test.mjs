@@ -11,7 +11,15 @@ import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
-import { createStoreApi } from "../src/store.mjs";
+import {
+  createStoreApi,
+  getMeta,
+  ingestBatch,
+  openArchiveDb,
+  setMeta,
+  withArchiveDb,
+  withReadonlyDb,
+} from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import { stripSystemWrappers, upsertMarkerBlock } from "../src/utils.mjs";
 
@@ -559,4 +567,303 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
 test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", () => {
   assert.equal(stripSystemWrappers("hello <paseo-message kind=\"x\" /> world"), "hello  world");
   assert.equal(stripSystemWrappers("<system-reminder>noise</system-reminder>"), "");
+});
+
+function createObeliskDb(dbPath, { sessions = [], messages = [] } = {}) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY,
+      source TEXT,
+      title TEXT,
+      project_path TEXT,
+      started_at TEXT,
+      ended_at TEXT,
+      message_count INTEGER
+    );
+    CREATE TABLE messages (
+      uuid TEXT PRIMARY KEY,
+      session_id TEXT,
+      role TEXT,
+      text TEXT,
+      timestamp TEXT,
+      visibility TEXT,
+      is_meta INTEGER
+    );
+    CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+  `);
+  const insSess = db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+  for (const s of sessions) {
+    insSess.run(s.id, s.source, s.title ?? "", s.project_path ?? null, s.started_at, s.ended_at ?? s.started_at, s.message_count ?? 0);
+  }
+  const insMsg = db.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+  const insFts = db.prepare("INSERT INTO messages_fts (rowid, text) VALUES (?, ?)");
+  for (const m of messages) {
+    const info = insMsg.run(
+      m.uuid,
+      m.session_id,
+      m.role ?? "user",
+      m.text,
+      m.timestamp,
+      m.visibility ?? "visible",
+      m.is_meta ?? 0,
+    );
+    if (m.text) {
+      insFts.run(info.lastInsertRowid, m.text);
+    }
+  }
+  db.close();
+}
+
+test("store.mjs facade exports all 7 primitives and handles meta, readonly, and idempotent ingest", () => {
+  for (const fn of [withReadonlyDb, openArchiveDb, withArchiveDb, getMeta, setMeta, ingestBatch, createStoreApi]) {
+    assert.equal(typeof fn, "function");
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-store-primitives-"));
+  try {
+    const dbPath = path.join(root, "archive.sqlite");
+    const db = openArchiveDb(dbPath);
+    db.close();
+
+    withArchiveDb(dbPath, (archive) => {
+      assert.equal(getMeta(archive, "missing"), null);
+      setMeta(archive, "cursor", { offset: 42 });
+      setMeta(archive, "raw", "plain-text");
+      assert.deepEqual(getMeta(archive, "cursor"), { offset: 42 });
+      assert.equal(getMeta(archive, "raw"), "plain-text");
+
+      const r1 = ingestBatch(archive, {
+        messages: [
+          {
+            id: "m1",
+            session_id: "implicit-s1",
+            session_title: "Implicit Session",
+            source: "alma",
+            role: "user",
+            content: "hello implicit session",
+            created_at: "2026-12-20T01:00:00.000Z",
+          },
+          {
+            id: "m-empty",
+            session_id: "implicit-s1",
+            source: "alma",
+            role: "user",
+            content: "<system-reminder>only wrapper</system-reminder>",
+            created_at: "2026-12-20T01:01:00.000Z",
+          },
+        ],
+      });
+      assert.equal(r1.sessionsUpserted, 1);
+      assert.equal(r1.messagesInserted, 1);
+
+      // Idempotent duplicate message
+      const r2 = ingestBatch(archive, {
+        messages: [
+          {
+            id: "m1",
+            session_id: "implicit-s1",
+            source: "alma",
+            role: "user",
+            content: "hello implicit session",
+            created_at: "2026-12-20T01:00:00.000Z",
+          },
+        ],
+      });
+      assert.equal(r2.messagesInserted, 0);
+    });
+
+    const count = withReadonlyDb(dbPath, (ro) => Number(ro.prepare("SELECT COUNT(*) AS c FROM messages").get().c));
+    assert.equal(count, 1);
+    assert.throws(() => withReadonlyDb(path.join(root, "nope.sqlite"), () => {}), /not found/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("store overview, sessions, search, recentMessages, recentUserConversations, and turns handle Obelisk federation and degradation", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-store-federation-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const corruptObeliskPath = path.join(root, "corrupt-obelisk.sqlite");
+    fs.writeFileSync(corruptObeliskPath, "NOT_A_VALID_SQLITE_FILE");
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+
+    // Seed local archive with an alma session and an agy session that overlaps Obelisk
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:t1",
+            source: "alma",
+            title: "Local Squircle Notes",
+            project: "/repo/local",
+            created_at: "2026-12-20T10:00:00.000Z",
+            updated_at: "2026-12-20T10:05:00.000Z",
+          },
+          {
+            id: "agy:shared-uuid-1",
+            source: "antigravity",
+            title: "Shared Local Session",
+            project: "/repo/shared",
+            created_at: "2026-12-22T10:00:00.000Z",
+            updated_at: "2026-12-22T10:05:00.000Z",
+          },
+        ],
+        messages: [
+          { id: "lm0", session_id: "alma:t1", source: "alma", role: "user", content: "local squircle question 0", created_at: "2026-12-20T10:00:00.000Z" },
+          { id: "lm1", session_id: "alma:t1", source: "alma", role: "assistant", content: "local reply 1", created_at: "2026-12-20T10:01:00.000Z" },
+          { id: "lm2", session_id: "alma:t1", source: "alma", role: "user", content: "local follow-up 2", created_at: "2026-12-20T10:02:00.000Z" },
+          { id: "lm3", session_id: "alma:t1", source: "alma", role: "assistant", content: "local reply 3", created_at: "2026-12-20T10:03:00.000Z" },
+          { id: "lm4", session_id: "alma:t1", source: "alma", role: "user", content: "local follow-up 4", created_at: "2026-12-20T10:04:00.000Z" },
+          { id: "ag1", session_id: "agy:shared-uuid-1", source: "antigravity", role: "user", content: "local shared user msg", created_at: "2026-12-22T10:05:00.000Z" },
+        ],
+      });
+    });
+
+    // Seed Obelisk DB with a duplicate of shared-uuid-1 plus distinct Pi and Codex sessions
+    createObeliskDb(obeliskDbPath, {
+      sessions: [
+        {
+          id: "antigravity-cli:shared-uuid-1",
+          source: "antigravity-cli",
+          title: "Obelisk Mirror Should Lose",
+          started_at: "2026-12-22T10:00:00.000Z",
+          ended_at: "2026-12-22T10:06:00.000Z",
+          message_count: 1,
+        },
+        {
+          id: "ob-pi-1",
+          source: "pi",
+          title: "Obelisk Pi Squircle",
+          project_path: "/repo/umbriel",
+          started_at: "2026-12-21T10:00:00.000Z",
+          ended_at: "2026-12-21T10:10:00.000Z",
+          message_count: 5,
+        },
+        {
+          id: "ob-codex-1",
+          source: "codex",
+          title: "Obelisk Codex Latest",
+          project_path: "/repo/codex",
+          started_at: "2026-12-23T08:00:00.000Z",
+          ended_at: "2026-12-23T08:05:00.000Z",
+          message_count: 1,
+        },
+      ],
+      messages: [
+        { uuid: "ob-dup", session_id: "antigravity-cli:shared-uuid-1", role: "user", text: "OBELISK_DUP_MSG", timestamp: "2026-12-22T10:06:00.000Z" },
+        { uuid: "o0", session_id: "ob-pi-1", role: "user", text: "obelisk squircle turn 0", timestamp: "2026-12-21T10:00:00.000Z" },
+        { uuid: "o-empty", session_id: "ob-pi-1", role: "user", text: "", timestamp: "2026-12-21T10:01:00.000Z" },
+        { uuid: "o-null", session_id: "ob-pi-1", role: "user", text: null, timestamp: "2026-12-21T10:02:00.000Z" },
+        { uuid: "o-meta", session_id: "ob-pi-1", role: "user", text: "meta noise", timestamp: "2026-12-21T10:03:00.000Z", is_meta: 1 },
+        { uuid: "o-hidden", session_id: "ob-pi-1", role: "user", text: "hidden noise", timestamp: "2026-12-21T10:04:00.000Z", visibility: "hidden" },
+        { uuid: "o1", session_id: "ob-pi-1", role: "assistant", text: "obelisk turn 1", timestamp: "2026-12-21T10:05:00.000Z" },
+        { uuid: "o2", session_id: "ob-pi-1", role: "user", text: "obelisk turn 2", timestamp: "2026-12-21T10:06:00.000Z" },
+        { uuid: "o3", session_id: "ob-pi-1", role: "assistant", text: "obelisk turn 3", timestamp: "2026-12-21T10:07:00.000Z" },
+        { uuid: "o4", session_id: "ob-pi-1", role: "user", text: "obelisk turn 4", timestamp: "2026-12-21T10:08:00.000Z" },
+        { uuid: "oc0", session_id: "ob-codex-1", role: "user", text: "codex latest message", timestamp: "2026-12-23T08:05:00.000Z" },
+      ],
+    });
+
+    const store = createStoreApi(cfg);
+
+    // 1. overview: local + Obelisk stats
+    const ov = store.overview();
+    assert.equal(ov.local.sessionCount, 2);
+    assert.equal(ov.local.messageCount, 6);
+    assert.equal(ov.obelisk.sessionCount, 3);
+    assert.ok(ov.obelisk.bySource.some((s) => s.source === "obelisk:pi"));
+
+    // 2. sessions: local-first dedupe + descending sort + no updated_at_ms leak
+    const allSessions = store.sessions({ limit: 10 });
+    assert.deepEqual(
+      allSessions.map((s) => [s.id, s.source]),
+      [
+        ["ob-codex-1", "obelisk:codex"],
+        ["agy:shared-uuid-1", "antigravity"],
+        ["ob-pi-1", "obelisk:pi"],
+        ["alma:t1", "alma"],
+      ],
+    );
+    assert.equal("updated_at_ms" in allSessions[0], false);
+    assert.deepEqual(store.sessions({ source: "obelisk:pi" }).map((s) => s.id), ["ob-pi-1"]);
+    assert.deepEqual(store.sessions({ includeObelisk: false }).map((s) => s.id), ["agy:shared-uuid-1", "alma:t1"]);
+
+    // 3. search: dual-source FTS5 merge + source filter + includeObelisk: false
+    const mergedHits = store.search({ query: "squircle" });
+    assert.ok(mergedHits.some((h) => h.source === "alma" && /local squircle/.test(h.content)));
+    assert.ok(mergedHits.some((h) => h.source === "obelisk:pi" && /obelisk squircle/.test(h.content)));
+    const localOnlyHits = store.search({ query: "squircle", includeObelisk: false });
+    assert.ok(localOnlyHits.every((h) => !h.source.startsWith("obelisk:")));
+    const obSourceHits = store.search({ query: "", source: "obelisk:codex" });
+    assert.deepEqual(obSourceHits.map((h) => h.id), ["oc0"]);
+
+    // 4. recentMessages: excludes Obelisk duplicate session and truncates to limit
+    const recentMsgs = store.recentMessages({ sinceIso: "2026-12-20T00:00:00.000Z", limit: 3 });
+    assert.equal(recentMsgs.length, 3);
+    assert.ok(recentMsgs.every((m) => m.id !== "ob-dup"));
+    assert.equal(recentMsgs[2].id, "oc0");
+
+    // 5. recentUserConversations: dual-source user-only aggregation + local-first dedupe
+    const convs = store.recentUserConversations({ limit: 10 });
+    assert.deepEqual(
+      convs.map((c) => [c.session_id, c.source]),
+      [
+        ["ob-codex-1", "obelisk:codex"],
+        ["agy:shared-uuid-1", "antigravity"],
+        ["ob-pi-1", "obelisk:pi"],
+        ["alma:t1", "alma"],
+      ],
+    );
+    const piConv = convs.find((c) => c.session_id === "ob-pi-1");
+    assert.deepEqual(piConv.messages.map((m) => m.content), ["obelisk squircle turn 0", "obelisk turn 2", "obelisk turn 4"]);
+
+    // 6. turns: local anchor slicing & pagination
+    const localAnchored = store.turns("alma:t1", { messageId: "lm2", before: 1, after: 1 });
+    assert.deepEqual(localAnchored.messages.map((m) => m.id), ["lm1", "lm2", "lm3"]);
+    const localPaged = store.turns("alma:t1", { limit: 2, offset: 1 });
+    assert.deepEqual(localPaged.messages.map((m) => m.id), ["lm1", "lm2"]);
+    assert.equal(store.turns("alma:t1", { messageId: "missing-msg" }), null);
+
+    // 7. turns: Obelisk anchor slicing, pagination, and unified OBELISK_VISIBLE_MESSAGE_FILTER (excludes empty/null/meta/hidden)
+    const obAnchored = store.turns("ob-pi-1", { messageId: "o2", before: 1, after: 1 });
+    assert.equal(obAnchored.session.source, "obelisk:pi");
+    assert.deepEqual(obAnchored.messages.map((m) => m.id), ["o1", "o2", "o3"]);
+    const obAll = store.turns("ob-pi-1", { limit: 20, offset: 0 });
+    assert.deepEqual(obAll.messages.map((m) => m.id), ["o0", "o1", "o2", "o3", "o4"]);
+
+    // 8. sql targeting obelisk
+    const obSql = store.sql("SELECT COUNT(*) AS c FROM sessions", [], { target: "obelisk" });
+    assert.equal(Number(obSql[0].c), 3);
+
+    // 9. Error degradation when Obelisk DB is corrupted
+    const corruptCfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+        obelisk: { enable: true, dbPath: corruptObeliskPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    const corruptStore = createStoreApi(corruptCfg);
+    const degradedOv = corruptStore.overview();
+    assert.equal(degradedOv.local.sessionCount, 2);
+    assert.equal(degradedOv.obelisk.dbPath, corruptObeliskPath);
+    assert.ok(typeof degradedOv.obelisk.error === "string" && degradedOv.obelisk.error.length > 0);
+    assert.deepEqual(corruptStore.sessions().map((s) => s.id), ["agy:shared-uuid-1", "alma:t1"]);
+    assert.ok(corruptStore.search({ query: "squircle" }).every((h) => h.source === "alma"));
+    assert.ok(corruptStore.recentMessages({ sinceIso: "2026-12-20T00:00:00.000Z" }).every((m) => !m.source.startsWith("obelisk:")));
+    assert.deepEqual(corruptStore.recentUserConversations().map((c) => c.session_id), ["agy:shared-uuid-1", "alma:t1"]);
+    assert.equal(corruptStore.turns("ob-pi-1"), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

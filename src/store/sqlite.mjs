@@ -1,0 +1,292 @@
+/**
+ * Local SQLite archive lifecycle, transactional ingestion, and read-only queries.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import {
+  buildSafeFtsQuery, makeTempDir, parseTimeBoundMs, sanitizeSingleLine,
+  segmentForFts, stripSystemWrappers, toIsoAndMs,
+} from "../utils.mjs";
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+  created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+  updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, message_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+  role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+  created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_messages_created_ms ON messages(created_at_ms, id);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  message_id UNINDEXED, session_id UNINDEXED, source UNINDEXED, role UNINDEXED,
+  title, content, search_text, tokenize = 'unicode61'
+);`;
+
+function openSnapshotFallback(resolved, directErr, fn) {
+  const tmpDir = makeTempDir("agent-memory-ro-");
+  const tmpDb = path.join(tmpDir, path.basename(resolved));
+  let snap = null;
+  try {
+    fs.copyFileSync(resolved, tmpDb);
+    for (const suffix of ["-wal", "-shm"]) {
+      if (fs.existsSync(`${resolved}${suffix}`)) fs.copyFileSync(`${resolved}${suffix}`, `${tmpDb}${suffix}`);
+    }
+    snap = new DatabaseSync(tmpDb, { readOnly: true, timeout: 5000 });
+    snap.exec("PRAGMA query_only = ON;");
+    return fn(snap);
+  } catch {
+    throw directErr;
+  } finally {
+    if (snap) try { snap.close(); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function withReadonlyDb(dbPath, fn) {
+  if (!dbPath || !fs.existsSync(dbPath)) throw new Error(`SQLite database not found: ${dbPath}`);
+  const resolved = fs.realpathSync(dbPath);
+  let db = null;
+  try {
+    db = new DatabaseSync(resolved, { readOnly: true, timeout: 5000 });
+    db.exec("PRAGMA query_only = ON;");
+    db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    return fn(db);
+  } catch (directErr) {
+    if (db) {
+      try { db.close(); } catch {}
+      db = null;
+    }
+    return openSnapshotFallback(resolved, directErr, fn);
+  } finally {
+    if (db) try { db.close(); } catch {}
+  }
+}
+
+export function openArchiveDb(archiveDbPath) {
+  fs.mkdirSync(path.dirname(archiveDbPath), { recursive: true });
+  const db = new DatabaseSync(archiveDbPath, { timeout: 5000 });
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec(SCHEMA_SQL);
+  return db;
+}
+
+export function withArchiveDb(archiveDbPath, fn) {
+  const db = openArchiveDb(archiveDbPath);
+  try { return fn(db); } finally { db.close(); }
+}
+
+export function getMeta(db, key) {
+  const row = db.prepare("SELECT value FROM ingest_meta WHERE key = ?").get(key);
+  if (!row) return null;
+  try { return JSON.parse(row.value); } catch { return row.value; }
+}
+
+export function setMeta(db, key, value) {
+  const raw = typeof value === "string" ? value : JSON.stringify(value);
+  db.prepare("INSERT OR REPLACE INTO ingest_meta (key, value) VALUES (?, ?)").run(key, raw);
+}
+
+function prepareIngestStatements(db) {
+  return {
+    upsertSession: db.prepare(`INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET
+        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
+        project = COALESCE(excluded.project, sessions.project),
+        updated_at = CASE WHEN excluded.updated_at_ms >= sessions.updated_at_ms THEN excluded.updated_at ELSE sessions.updated_at END,
+        updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)`),
+    msgExists: db.prepare("SELECT 1 FROM messages WHERE id = ?"),
+    maxTurn: db.prepare("SELECT COALESCE(MAX(turn_index), -1) AS m FROM messages WHERE session_id = ?"),
+    getTitle: db.prepare("SELECT title FROM sessions WHERE id = ?"),
+    insertMsg: db.prepare("INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+    insertFts: db.prepare("INSERT INTO messages_fts (message_id, session_id, source, role, title, content, search_text) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+    refreshCount: db.prepare("UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) WHERE id = ?"),
+  };
+}
+
+function ensureMessageSession(m, stmts, state) {
+  if (state.titleMap.has(m.session_id)) return;
+  const row = stmts.getTitle.get(m.session_id);
+  if (row) {
+    state.titleMap.set(m.session_id, sanitizeSingleLine(row.title || ""));
+    return;
+  }
+  const c = toIsoAndMs(m.created_at_ms ?? m.created_at);
+  const title = sanitizeSingleLine(m.session_title || "");
+  stmts.upsertSession.run(m.session_id, m.source, title, m.project ?? null, c.iso, c.ms, c.iso, c.ms);
+  state.titleMap.set(m.session_id, title);
+  state.sessionsUpserted += 1;
+}
+
+function ingestMessage(m, stmts, state) {
+  if (stmts.msgExists.get(m.id)) return;
+  const cleanContent = stripSystemWrappers(m.content);
+  if (!cleanContent) return;
+
+  ensureMessageSession(m, stmts, state);
+  const nextTurn = state.turnMap.get(m.session_id) ?? Number(stmts.maxTurn.get(m.session_id)?.m ?? -1) + 1;
+  state.turnMap.set(m.session_id, nextTurn + 1);
+
+  const c = toIsoAndMs(m.created_at_ms ?? m.created_at);
+  const searchText = segmentForFts(cleanContent);
+  const titleSeg = segmentForFts(state.titleMap.get(m.session_id) || "");
+
+  stmts.insertMsg.run(m.id, m.session_id, nextTurn, m.source, m.role, cleanContent, searchText, m.model ?? null, c.iso, c.ms);
+  stmts.insertFts.run(m.id, m.session_id, m.source, m.role, titleSeg, cleanContent, searchText);
+  state.touched.add(m.session_id);
+  state.messagesInserted += 1;
+}
+
+/** Losslessly ingest sessions and messages into local archive.sqlite (idempotent on message.id). */
+export function ingestBatch(db, { sessions = [], messages = [] }) {
+  if (sessions.length === 0 && messages.length === 0) return { sessionsUpserted: 0, messagesInserted: 0 };
+  const stmts = prepareIngestStatements(db);
+  const state = { sessionsUpserted: 0, messagesInserted: 0, touched: new Set(), turnMap: new Map(), titleMap: new Map() };
+
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    for (const s of sessions) {
+      const c = toIsoAndMs(s.created_at_ms ?? s.created_at);
+      const u = toIsoAndMs(s.updated_at_ms ?? s.updated_at ?? c.ms);
+      const title = sanitizeSingleLine(s.title || "");
+      stmts.upsertSession.run(s.id, s.source, title, s.project ?? null, c.iso, c.ms, u.iso, u.ms);
+      state.titleMap.set(s.id, title);
+      state.sessionsUpserted += 1;
+    }
+    for (const m of messages) ingestMessage(m, stmts, state);
+    for (const sid of state.touched) stmts.refreshCount.run(sid);
+    db.exec("COMMIT;");
+  } catch (err) {
+    try { db.exec("ROLLBACK;"); } catch {}
+    throw err;
+  }
+  return { sessionsUpserted: state.sessionsUpserted, messagesInserted: state.messagesInserted };
+}
+
+function buildLocalSearchWhere({ since, until, source }) {
+  const where = [];
+  const params = [];
+  const sinceMs = parseTimeBoundMs(since, { isEnd: false });
+  const untilMs = parseTimeBoundMs(until, { isEnd: true });
+  if (sinceMs !== null) { where.push("m.created_at_ms >= ?"); params.push(sinceMs); }
+  if (untilMs !== null) { where.push("m.created_at_ms <= ?"); params.push(untilMs); }
+  if (source) { where.push("m.source = ?"); params.push(source); }
+  return { where, params };
+}
+
+const LOCAL_SEARCH_COLS =
+  "m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms, s.title AS session_title, s.project";
+
+export function searchLocalDb(db, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
+  const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
+  const { where, params } = buildLocalSearchWhere({ since, until, source });
+  const capped = Math.max(1, Math.min(100, Number(limit) || 15));
+  let sql;
+  if (ftsExpr) {
+    where.unshift("messages_fts MATCH ?");
+    params.unshift(ftsExpr);
+    sql = `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
+           FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id
+           LEFT JOIN sessions s ON s.id = m.session_id WHERE ${where.join(" AND ")}
+           ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`;
+  } else {
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    sql = `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
+           ORDER BY m.created_at_ms DESC LIMIT ?`;
+  }
+  return db.prepare(sql).all(...params, capped).map((r) => ({
+    id: r.id, session_id: r.session_id, session_title: r.session_title || "(untitled)",
+    project: r.project || null, turn_index: Number(r.turn_index), source: r.source, role: r.role,
+    content: r.content, created_at: r.created_at, created_at_ms: Number(r.created_at_ms), rank: Number(r.rank ?? 0),
+  }));
+}
+
+export function queryLocalOverview(archiveDbPath) {
+  if (!fs.existsSync(archiveDbPath)) {
+    return { sessionCount: 0, messageCount: 0, earliestAt: null, latestAt: null, bySource: [] };
+  }
+  return withArchiveDb(archiveDbPath, (db) => {
+    const sessions = db.prepare("SELECT COUNT(*) AS c, MIN(created_at) AS min_at, MAX(updated_at) AS max_at FROM sessions").get();
+    const messages = db.prepare("SELECT COUNT(*) AS c FROM messages").get();
+    const bySource = db.prepare("SELECT source, COUNT(*) AS c FROM messages GROUP BY source ORDER BY source").all();
+    return {
+      sessionCount: Number(sessions?.c ?? 0), messageCount: Number(messages?.c ?? 0),
+      earliestAt: sessions?.min_at ?? null, latestAt: sessions?.max_at ?? null,
+      bySource: bySource.map((r) => ({ source: r.source, count: Number(r.c) })),
+    };
+  });
+}
+
+export function queryLocalSessions(archiveDbPath, { source = null, since = null, limit = 25 } = {}) {
+  if (!fs.existsSync(archiveDbPath) || (source && source.startsWith("obelisk"))) return [];
+  return withArchiveDb(archiveDbPath, (db) => {
+    const where = [];
+    const params = [];
+    if (source) { where.push("source = ?"); params.push(source); }
+    const sinceMs = parseTimeBoundMs(since, { isEnd: false });
+    if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const sql = `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC LIMIT ?`;
+    return db.prepare(sql).all(...params, limit);
+  });
+}
+
+export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit }) {
+  if (!fs.existsSync(archiveDbPath)) return [];
+  const sql = `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+                      s.title AS session_title, s.project
+               FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+               WHERE m.created_at_ms >= ? ORDER BY m.created_at_ms DESC LIMIT ?`;
+  return withArchiveDb(archiveDbPath, (db) => db.prepare(sql).all(sinceMs, limit).reverse());
+}
+
+export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
+  if (!fs.existsSync(archiveDbPath)) return { sessions: [], messages: [] };
+  return withArchiveDb(archiveDbPath, (db) => {
+    const sessRows = db.prepare(
+      `SELECT s.id, s.source, s.title, s.project, MAX(m.created_at_ms) AS last_user_ms
+       FROM messages m JOIN sessions s ON s.id = m.session_id
+       WHERE m.role = 'user' GROUP BY m.session_id ORDER BY last_user_ms DESC LIMIT ?`,
+    ).all(fetchLimit);
+    if (sessRows.length === 0) return { sessions: [], messages: [] };
+    const ph = sessRows.map(() => "?").join(", ");
+    const msgRows = db.prepare(
+      `SELECT session_id, content, created_at, created_at_ms FROM messages
+       WHERE role = 'user' AND session_id IN (${ph}) ORDER BY turn_index ASC, created_at_ms ASC`,
+    ).all(...sessRows.map((r) => r.id));
+    return {
+      sessions: sessRows.map((s) => ({ id: s.id, source: s.source, title: s.title, project: s.project, last_user_at: Number(s.last_user_ms) })),
+      messages: msgRows,
+    };
+  });
+}
+
+export function queryLocalTurns(archiveDbPath, sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {
+  if (!fs.existsSync(archiveDbPath)) return null;
+  const cols = "id, turn_index, source, role, content, created_at";
+  return withArchiveDb(archiveDbPath, (db) => {
+    const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
+    if (!session) return null;
+    if (messageId) {
+      const anchor = db.prepare("SELECT turn_index FROM messages WHERE session_id = ? AND id = ?").get(sessionId, messageId);
+      if (!anchor) return null;
+      const t = Number(anchor.turn_index);
+      const rows = db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? AND turn_index BETWEEN ? AND ? ORDER BY turn_index ASC`)
+        .all(sessionId, Math.max(0, t - before), t + after);
+      return { session, messages: rows };
+    }
+    const rows = db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? ORDER BY turn_index ASC LIMIT ? OFFSET ?`)
+      .all(sessionId, limit, offset);
+    return { session, messages: rows };
+  });
+}
