@@ -5,6 +5,13 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import {
+  runArchiveCommand,
+  runDreamCommand,
+  runRecentCommand,
+  runRollbackCommand,
+  runSyncCommand,
+} from "../bin/agent-memory.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
 import { ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
@@ -1170,3 +1177,283 @@ test(
     }
   },
 );
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("archive and recent succeed while dream and sync await a paused LLM request", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // 1. Pause callApi inside dream
+    const dreamStarted = deferred();
+    const dreamRelease = deferred();
+    const dreamPromise = runDreamCommand(cfg, {
+      callApi: async () => {
+        dreamStarted.resolve();
+        await dreamRelease.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- Dream concurrent v1",
+          index_md: "- [2026-12-23 | alma | alma:t1] dream concurrent v1",
+          summary: "dream concurrent v1",
+        };
+      },
+    });
+
+    await dreamStarted.promise;
+    assert.equal(fs.existsSync(cfg.dreamLockPath), true);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // archive and recent both acquire cfg.lockPath and succeed while dream awaits LLM
+    const archiveDuringDream = await runArchiveCommand(cfg);
+    assert.ok(archiveDuringDream.archive);
+    const recentDuringDream = await runRecentCommand(cfg);
+    assert.equal(recentDuringDream.recent.skipped, false);
+
+    dreamRelease.resolve();
+    const dreamRes = await dreamPromise;
+    assert.equal(dreamRes.dreamed.skipped, false);
+    assert.equal(dreamRes.dreamed.git.committed, true);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // 2. Pause callApi inside sync
+    const syncStarted = deferred();
+    const syncRelease = deferred();
+    const syncPromise = runSyncCommand(cfg, {
+      callApi: async () => {
+        syncStarted.resolve();
+        await syncRelease.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- Sync concurrent v2",
+          index_md: "- [2026-12-23 | alma | alma:t1] sync concurrent v2",
+          summary: "sync concurrent v2",
+        };
+      },
+    });
+
+    await syncStarted.promise;
+    assert.equal(fs.existsSync(cfg.dreamLockPath), true);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    const archiveDuringSync = await runArchiveCommand(cfg);
+    assert.ok(archiveDuringSync.archive);
+    const recentDuringSync = await runRecentCommand(cfg);
+    assert.equal(recentDuringSync.recent.skipped, false);
+
+    syncRelease.resolve();
+    const syncRes = await syncPromise;
+    assert.equal(syncRes.dream.skipped, false);
+    assert.equal(syncRes.dream.git.committed, true);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("second concurrent dream fails fast on dream.lock without sending a duplicate LLM request", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const started = deferred();
+    const release = deferred();
+    let apiCalls = 0;
+
+    const firstDream = runDreamCommand(cfg, {
+      callApi: async () => {
+        apiCalls += 1;
+        started.resolve();
+        await release.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- First dream",
+          index_md: "- [2026-12-23 | alma | alma:t1] first dream",
+          summary: "first dream",
+        };
+      },
+    });
+
+    await started.promise;
+
+    await assert.rejects(
+      () =>
+        runDreamCommand(cfg, {
+          callApi: async () => {
+            apiCalls += 1;
+            return { memory_md: "should not run", index_md: "", summary: "dup" };
+          },
+        }),
+      (err) => {
+        assert.match(err.message, /agent-memory lock is held/);
+        assert.ok(err.message.includes(cfg.dreamLockPath));
+        return true;
+      },
+    );
+
+    assert.equal(apiCalls, 1);
+
+    release.resolve();
+    const res = await firstDream;
+    assert.equal(res.dreamed.git.committed, true);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback during a paused LLM call prevents stale dreaming commit from overwriting restored MEMORY.md", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- Restored v1 baseline",
+        index_md: "- [2026-12-23 | alma | alma:t1] v1",
+        summary: "v1",
+      }),
+    });
+    const r2 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- Bad v2 memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] v2",
+        summary: "v2",
+      }),
+    });
+    assert.equal(r1.git.committed, true);
+    assert.equal(r2.git.committed, true);
+
+    const started = deferred();
+    const release = deferred();
+
+    const dreamPromise = runDreamCommand(cfg, {
+      callApi: async () => {
+        started.resolve();
+        await release.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- Stale v3 synthesized from v2",
+          index_md: "- [2026-12-23 | alma | alma:t1] stale v3",
+          summary: "stale v3",
+        };
+      },
+    });
+
+    await started.promise;
+
+    // Concurrent rollback succeeds via cfg.lockPath while dream awaits LLM
+    const rolledBack = await runRollbackCommand(cfg, r1.git.head);
+    assert.equal(rolledBack.git.committed, true);
+    assert.match(fs.readFileSync(cfg.memoryMdPath, "utf8"), /Restored v1 baseline/);
+
+    // Release paused LLM response; dreaming commit must detect HEAD conflict and skip
+    release.resolve();
+    const dreamRes = await dreamPromise;
+    assert.equal(dreamRes.dreamed.skipped, true);
+    assert.equal(dreamRes.dreamed.conflict, true);
+    assert.match(dreamRes.dreamed.reason, /HEAD changed/i);
+    assert.equal(dreamRes.dreamed.baseHead, r2.git.head);
+    assert.equal(dreamRes.dreamed.currentHead, rolledBack.git.head);
+
+    // Restored MEMORY.md must remain intact
+    const currentMem = fs.readFileSync(cfg.memoryMdPath, "utf8");
+    assert.match(currentMem, /Restored v1 baseline/);
+    assert.doesNotMatch(currentMem, /Stale v3/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback acquires cfg.lockPath and dry-run skips both lockPath and dreamLockPath", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- v1",
+        index_md: "- [2026-12-23 | alma | alma:t1] v1",
+        summary: "v1",
+      }),
+    });
+
+    // Holding cfg.lockPath blocks rollback
+    await withLock(cfg.lockPath, async () => {
+      await assert.rejects(
+        () => runRollbackCommand(cfg, r1.git.head),
+        /agent-memory lock is held/,
+      );
+    });
+
+    // Holding BOTH cfg.lockPath and cfg.dreamLockPath still allows dream --dry-run and sync --dry-run
+    await withLock(cfg.dreamLockPath, async () => {
+      await withLock(cfg.lockPath, async () => {
+        const dryDream = await runDreamCommand(cfg, {
+          dryRun: true,
+          callApi: async () => ({
+            memory_md: "## 画像与技术栈\n- dry dream",
+            index_md: "- [2026-12-23 | alma | alma:t1] dry dream",
+            summary: "dry dream",
+          }),
+        });
+        assert.equal(dryDream.dreamed.dryRun, true);
+        assert.equal(dryDream.recent, null);
+        assert.equal(dryDream.injected, null);
+
+        const drySync = await runSyncCommand(cfg, {
+          dryRun: true,
+          callApi: async () => ({
+            memory_md: "## 画像与技术栈\n- dry sync",
+            index_md: "- [2026-12-23 | alma | alma:t1] dry sync",
+            summary: "dry sync",
+          }),
+        });
+        assert.equal(drySync.dream.dryRun, true);
+        assert.equal(drySync.recent, null);
+        assert.equal(drySync.inject, null);
+      });
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dream does not hold cfg.lockPath across a 500ms LLM delay", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    let lockSeenDuringLlm = false;
+    let commitPhaseMs = 0;
+
+    const res = await runDreamCommand(cfg, {
+      callApi: async () => {
+        await new Promise((r) => setTimeout(r, 250));
+        if (fs.existsSync(cfg.lockPath)) lockSeenDuringLlm = true;
+        await new Promise((r) => setTimeout(r, 250));
+        if (fs.existsSync(cfg.lockPath)) lockSeenDuringLlm = true;
+        commitPhaseMs = performance.now();
+        return {
+          memory_md: "## 画像与技术栈\n- Latency check",
+          index_md: "- [2026-12-23 | alma | alma:t1] latency check",
+          summary: "latency check",
+        };
+      },
+    });
+    const postLlmElapsedMs = performance.now() - commitPhaseMs;
+
+    assert.equal(res.dreamed.git.committed, true);
+    assert.equal(lockSeenDuringLlm, false);
+    // Lock was only acquired during the local commit/refresh/inject phase, well below the 500ms LLM delay
+    assert.ok(postLlmElapsedMs < 500, `expected post-LLM commit phase < 500ms, got ${postLlmElapsedMs.toFixed(1)}ms`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
