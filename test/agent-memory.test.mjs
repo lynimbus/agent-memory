@@ -20,7 +20,7 @@ import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { createStoreApi, getMeta, openArchiveDb, setMeta, withArchiveDb } from "../src/store.mjs";
+import { createStoreApi, getMeta, ingestBatch, openArchiveDb, setMeta, withArchiveDb } from "../src/store.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
@@ -2001,6 +2001,241 @@ test("Pi extension handles malformed stdout, timeout fallback, and respawns afte
         process.kill(pid, "SIGTERM");
       } catch {}
     }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sessions.last_user_at_ms index, query plan, and ingestBatch monotonicity/idempotency", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-last-user-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+
+    // Fresh DB creates column, index, and migration marker without extra migration work
+    const db = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const cols = db.prepare("PRAGMA table_info(sessions)").all();
+      assert.ok(cols.some((c) => c.name === "last_user_at_ms"));
+
+      const indexes = db.prepare("PRAGMA index_list(sessions)").all();
+      assert.ok(indexes.some((idx) => idx.name === "idx_sessions_last_user_ms"));
+
+      assert.deepEqual(getMeta(db, "migration:sessions_last_user_at_ms_v1"), { completed: true });
+
+      const t1 = Date.parse("2026-12-20T08:00:00.000Z");
+      const t2 = Date.parse("2026-12-20T09:00:00.000Z");
+      const t3 = Date.parse("2026-12-20T10:00:00.000Z");
+      const t4 = Date.parse("2026-12-20T11:00:00.000Z");
+
+      // Session with only assistant/system messages keeps last_user_at_ms = NULL
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-assistant-only", source: "alma", title: "Assistant only", created_at_ms: t1, updated_at_ms: t2 },
+          { id: "s-user", source: "alma", title: "User session", created_at_ms: t1, updated_at_ms: t2 },
+        ],
+        messages: [
+          { id: "a1", session_id: "s-assistant-only", source: "alma", role: "assistant", content: "Hello", created_at_ms: t1 },
+          { id: "sys1", session_id: "s-assistant-only", source: "alma", role: "system", content: "System note", created_at_ms: t2 },
+          // Wrapper-only user message strips to empty and must not set last_user_at_ms
+          { id: "empty-u", session_id: "s-assistant-only", source: "alma", role: "user", content: "<system-reminder>ignore</system-reminder>", created_at_ms: t3 },
+          // Normal user + newer assistant message
+          { id: "u1", session_id: "s-user", source: "alma", role: "user", content: "First user question about SQLite", created_at_ms: t2 },
+          { id: "a2", session_id: "s-user", source: "alma", role: "assistant", content: "Assistant answer", created_at_ms: t3 },
+        ],
+      });
+
+      const assistantRow = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-assistant-only");
+      assert.equal(assistantRow.last_user_at_ms, null);
+
+      const userRow1 = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-user");
+      assert.equal(userRow1.last_user_at_ms, t2);
+
+      // Out-of-order older user message must not regress last_user_at_ms; duplicate id is idempotent
+      ingestBatch(db, {
+        sessions: [],
+        messages: [
+          { id: "u0-older", session_id: "s-user", source: "alma", role: "user", content: "Older backfilled user prompt", created_at_ms: t1 },
+          { id: "u1", session_id: "s-user", source: "alma", role: "user", content: "Duplicate message id", created_at_ms: t4 },
+        ],
+      });
+      const userRow2 = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-user");
+      assert.equal(userRow2.last_user_at_ms, t2);
+
+      // Newer user message advances last_user_at_ms
+      ingestBatch(db, {
+        sessions: [],
+        messages: [
+          { id: "u2-newer", session_id: "s-user", source: "alma", role: "user", content: "Follow-up user question", created_at_ms: t4 },
+        ],
+      });
+      const userRow3 = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-user");
+      assert.equal(userRow3.last_user_at_ms, t4);
+
+      // Verify EXPLAIN QUERY PLAN uses idx_sessions_last_user_ms with no messages scan and no temp B-tree
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT id, source, title, project,
+                  last_user_at_ms AS last_user_ms
+           FROM sessions
+           WHERE last_user_at_ms IS NOT NULL
+           ORDER BY last_user_at_ms DESC
+           LIMIT ?`,
+        )
+        .all(120);
+      const details = plan.map((row) => String(row.detail || "")).join(" | ");
+      assert.match(details, /idx_sessions_last_user_ms/);
+      assert.doesNotMatch(details, /\bmessages\b/i);
+      assert.doesNotMatch(details, /USE TEMP B-TREE FOR ORDER BY/i);
+    } finally {
+      db.close();
+    }
+
+    // Verify assistant-only session is excluded from recentUserConversations
+    const store = createStoreApi(cfg);
+    const recent = store.recentUserConversations({ limit: 20 });
+    assert.deepEqual(recent.map((c) => c.session_id), ["s-user"]);
+    assert.equal(recent[0].last_user_ms, Date.parse("2026-12-20T11:00:00.000Z"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb migrates legacy database without last_user_at_ms, backfills once, and preserves recentUserConversations parity", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-legacy-mig-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+    fs.mkdirSync(path.dirname(cfg.archiveDbPath), { recursive: true });
+
+    const t1 = Date.parse("2026-12-18T10:00:00.000Z");
+    const t2 = Date.parse("2026-12-19T12:00:00.000Z");
+    const t3 = Date.parse("2026-12-20T14:00:00.000Z");
+    const t4 = Date.parse("2026-12-21T16:00:00.000Z");
+
+    // Seed a legacy archive.sqlite without sessions.last_user_at_ms or idx_sessions_last_user_ms
+    const legacyDb = new DatabaseSync(cfg.archiveDbPath);
+    legacyDb.exec(`
+      CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        project TEXT,
+        created_at TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        search_text TEXT NOT NULL,
+        model TEXT,
+        created_at TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX idx_messages_session_turn ON messages(session_id, turn_index);
+      CREATE INDEX idx_messages_created_ms ON messages(created_at_ms, id);
+      CREATE INDEX idx_sessions_updated_ms ON sessions(updated_at_ms);
+    `);
+
+    const insertSession = legacyDb.prepare(
+      "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    const insertMsg = legacyDb.prepare(
+      "INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+
+    insertSession.run("legacy-older", "alma", "Older Topic", null, new Date(t1).toISOString(), t1, new Date(t4).toISOString(), t4, 2);
+    insertMsg.run("lm1", "legacy-older", 0, "alma", "user", "Explain SQLite B-tree indexes", "explain sqlite b-tree indexes", null, new Date(t1).toISOString(), t1);
+    insertMsg.run("lm2", "legacy-older", 1, "alma", "assistant", "Assistant reply much later", "assistant reply much later", null, new Date(t4).toISOString(), t4);
+
+    insertSession.run("legacy-newer", "alma", "Newer Topic", "/repo/app", new Date(t2).toISOString(), t2, new Date(t3).toISOString(), t3, 2);
+    insertMsg.run("lm3", "legacy-newer", 0, "alma", "user", "First prompt in newer session", "first prompt in newer session", null, new Date(t2).toISOString(), t2);
+    insertMsg.run("lm4", "legacy-newer", 1, "alma", "user", "Second prompt in newer session", "second prompt in newer session", null, new Date(t3).toISOString(), t3);
+
+    insertSession.run("legacy-no-user", "alma", "System Only", null, new Date(t4).toISOString(), t4, new Date(t4).toISOString(), t4, 1);
+    insertMsg.run("lm5", "legacy-no-user", 0, "alma", "assistant", "Background system message", "background system message", null, new Date(t4).toISOString(), t4);
+
+    // Compute baseline expected ordering using the legacy aggregate query before migration
+    const legacyExpected = legacyDb
+      .prepare(
+        `SELECT s.id, MAX(m.created_at_ms) AS last_user_ms
+         FROM messages m
+         JOIN sessions s ON s.id = m.session_id
+         WHERE m.role = 'user'
+         GROUP BY m.session_id
+         ORDER BY last_user_ms DESC`,
+      )
+      .all();
+    legacyDb.close();
+
+    // Opening via openArchiveDb migrates schema and backfills last_user_at_ms
+    const migratedDb = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const cols = migratedDb.prepare("PRAGMA table_info(sessions)").all();
+      assert.ok(cols.some((c) => c.name === "last_user_at_ms"));
+
+      const indexes = migratedDb.prepare("PRAGMA index_list(sessions)").all();
+      assert.ok(indexes.some((idx) => idx.name === "idx_sessions_last_user_ms"));
+
+      assert.deepEqual(getMeta(migratedDb, "migration:sessions_last_user_at_ms_v1"), { completed: true });
+
+      const rows = migratedDb.prepare("SELECT id, last_user_at_ms FROM sessions ORDER BY id").all();
+      const byId = Object.fromEntries(rows.map((r) => [r.id, r.last_user_at_ms]));
+      assert.equal(byId["legacy-older"], t1);
+      assert.equal(byId["legacy-newer"], t3);
+      assert.equal(byId["legacy-no-user"], null);
+    } finally {
+      migratedDb.close();
+    }
+
+    // Verify recentUserConversations and buildRecentConversations match legacy ordering
+    const store = createStoreApi(cfg);
+    const recent = store.recentUserConversations({ limit: 20 });
+    assert.deepEqual(
+      recent.map((c) => ({ id: c.session_id, last_user_ms: c.last_user_ms })),
+      legacyExpected.map((r) => ({ id: r.id, last_user_ms: Number(r.last_user_ms) })),
+    );
+
+    const built = buildRecentConversations(cfg);
+    assert.equal(built.sessionCount, 2);
+    const lines = built.markdown.split("\n");
+    assert.match(lines[0], /Newer Topic.*First prompt in newer session \|\|\|\| Second prompt in newer session/);
+    assert.match(lines[1], /Older Topic.*Explain SQLite B-tree indexes/);
+
+    // Verify subsequent opens do not re-run the backfill once migration metadata is recorded
+    const rawCheck = new DatabaseSync(cfg.archiveDbPath);
+    rawCheck.prepare("UPDATE sessions SET last_user_at_ms = ? WHERE id = ?").run(999, "legacy-older");
+    rawCheck.close();
+
+    const reopened = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const sentinel = reopened.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("legacy-older");
+      assert.equal(sentinel.last_user_at_ms, 999);
+    } finally {
+      reopened.close();
+    }
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
