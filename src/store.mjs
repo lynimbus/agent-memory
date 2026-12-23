@@ -865,23 +865,54 @@ export function createStoreApi(cfg) {
           return withReadonlyDb(obeliskPath, (db) => {
             const session = db.prepare("SELECT id, source, title, project_path AS project, started_at AS created_at, ended_at AS updated_at, message_count FROM sessions WHERE id = ?").get(sessionId);
             if (!session) return null;
-            const allRows = db
-              .prepare("SELECT uuid AS id, role, text AS content, timestamp AS created_at FROM messages WHERE session_id = ? AND visibility = 'visible' AND is_meta = 0 AND text IS NOT NULL ORDER BY timestamp ASC")
-              .all(sessionId);
-            let slice = allRows;
+            const clampNonNegativeInt = (v) => {
+              const n = Number(v);
+              return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+            };
+            const safeLimit = clampNonNegativeInt(limit);
+            const safeOffset = clampNonNegativeInt(offset);
+            const safeBefore = clampNonNegativeInt(before);
+            const safeAfter = clampNonNegativeInt(after);
+            const visibleWhere = "session_id = ? AND visibility = 'visible' AND is_meta = 0 AND text IS NOT NULL";
+            let slice;
             if (messageId) {
-              const idx = allRows.findIndex((r) => r.id === messageId);
-              if (idx >= 0) {
-                slice = allRows.slice(Math.max(0, idx - before), idx + after + 1);
+              const anchor = db
+                .prepare(`SELECT rowid, uuid AS id, role, text AS content, timestamp AS created_at FROM messages WHERE ${visibleWhere} AND uuid = ? LIMIT 1`)
+                .get(sessionId, messageId);
+              if (anchor) {
+                const beforeRows = safeBefore > 0
+                  ? db
+                      .prepare(
+                        `SELECT uuid AS id, role, text AS content, timestamp AS created_at FROM messages WHERE ${visibleWhere} AND (timestamp < ? OR (timestamp = ? AND rowid < ?)) ORDER BY timestamp DESC, rowid DESC LIMIT ?`,
+                      )
+                      .all(sessionId, anchor.created_at, anchor.created_at, anchor.rowid, safeBefore)
+                      .reverse()
+                  : [];
+                const afterRows = safeAfter > 0
+                  ? db
+                      .prepare(
+                        `SELECT uuid AS id, role, text AS content, timestamp AS created_at FROM messages WHERE ${visibleWhere} AND (timestamp > ? OR (timestamp = ? AND rowid > ?)) ORDER BY timestamp ASC, rowid ASC LIMIT ?`,
+                      )
+                      .all(sessionId, anchor.created_at, anchor.created_at, anchor.rowid, safeAfter)
+                  : [];
+                slice = [...beforeRows, anchor, ...afterRows];
+              } else {
+                slice = db
+                  .prepare(`SELECT uuid AS id, role, text AS content, timestamp AS created_at FROM messages WHERE ${visibleWhere} ORDER BY timestamp ASC, rowid ASC`)
+                  .all(sessionId);
               }
+            } else if (safeLimit === 0) {
+              slice = [];
             } else {
-              slice = allRows.slice(offset, offset + limit);
+              slice = db
+                .prepare(`SELECT uuid AS id, role, text AS content, timestamp AS created_at FROM messages WHERE ${visibleWhere} ORDER BY timestamp ASC, rowid ASC LIMIT ? OFFSET ?`)
+                .all(sessionId, safeLimit, safeOffset);
             }
             return {
               session: { ...session, source: `obelisk:${session.source}` },
               messages: slice.map((r, i) => ({
                 id: r.id,
-                turn_index: i + offset,
+                turn_index: i + safeOffset,
                 source: `obelisk:${session.source}`,
                 role: r.role,
                 content: stripSystemWrappers(r.content),

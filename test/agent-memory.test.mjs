@@ -2239,3 +2239,125 @@ test("openArchiveDb migrates legacy database without last_user_at_ms, backfills 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Obelisk store.turns() pushes pagination and anchor windowing into SQLite with tied timestamps and visibility filters", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-turns-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT,
+        title TEXT,
+        project_path TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY,
+        session_id TEXT,
+        role TEXT,
+        text TEXT,
+        timestamp TEXT,
+        visibility TEXT,
+        is_meta INTEGER
+      );
+    `);
+
+    const t1 = "2026-12-20T00:00:01.000Z";
+    const t2 = "2026-12-20T00:00:02.000Z";
+    const t3 = "2026-12-20T00:00:03.000Z";
+    const t4 = "2026-12-20T00:00:04.000Z";
+
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("ob-s1", "pi", "Obelisk Turns Test", "/repo", t1, t4, 10);
+
+    const ins = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    // Visible messages (m1..m7) with tied timestamps at t2 (m2, m3, m4) and t3 (m5, m6),
+    // interleaved with hidden, meta, and NULL text rows that must be ignored.
+    ins.run("m1", "ob-s1", "user", "msg-1", t1, "visible", 0);
+    ins.run("hidden-1", "ob-s1", "assistant", "hidden-row", t2, "hidden", 0);
+    ins.run("m2", "ob-s1", "assistant", "msg-2 <system-reminder>drop</system-reminder>", t2, "visible", 0);
+    ins.run("meta-1", "ob-s1", "user", "meta-row", t2, "visible", 1);
+    ins.run("m3", "ob-s1", "user", "msg-3", t2, "visible", 0);
+    ins.run("null-1", "ob-s1", "assistant", null, t2, "visible", 0);
+    ins.run("m4", "ob-s1", "assistant", "msg-4", t2, "visible", 0);
+    ins.run("m5", "ob-s1", "user", "msg-5", t3, "visible", 0);
+    ins.run("m6", "ob-s1", "assistant", "msg-6", t3, "visible", 0);
+    ins.run("m7", "ob-s1", "user", "msg-7", t4, "visible", 0);
+    // Unrelated session row to verify session_id scoping
+    ins.run("other-1", "ob-other", "user", "other-session-msg", t2, "visible", 0);
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    const store = createStoreApi(cfg);
+
+    // 1. Paginated reads with limit and offset across tied timestamps
+    const page1 = store.turns("ob-s1", { limit: 3, offset: 0 });
+    assert.equal(page1.session.source, "obelisk:pi");
+    assert.deepEqual(page1.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+    assert.deepEqual(page1.messages.map((m) => m.turn_index), [0, 1, 2]);
+    assert.equal(page1.messages[1].content, "msg-2");
+    assert.equal(page1.messages[0].source, "obelisk:pi");
+
+    const page2 = store.turns("ob-s1", { limit: 3, offset: 3 });
+    assert.deepEqual(page2.messages.map((m) => m.id), ["m4", "m5", "m6"]);
+    assert.deepEqual(page2.messages.map((m) => m.turn_index), [3, 4, 5]);
+
+    const page3 = store.turns("ob-s1", { limit: 3, offset: 6 });
+    assert.deepEqual(page3.messages.map((m) => m.id), ["m7"]);
+    assert.deepEqual(page3.messages.map((m) => m.turn_index), [6]);
+
+    // 2. limit = 0 and negative limit/offset clamping
+    const emptyPage = store.turns("ob-s1", { limit: 0, offset: 2 });
+    assert.deepEqual(emptyPage.messages, []);
+
+    const negLimitPage = store.turns("ob-s1", { limit: -5, offset: -2 });
+    assert.deepEqual(negLimitPage.messages, []);
+
+    const negOffsetPage = store.turns("ob-s1", { limit: 2, offset: -3 });
+    assert.deepEqual(negOffsetPage.messages.map((m) => m.id), ["m1", "m2"]);
+    assert.deepEqual(negOffsetPage.messages.map((m) => m.turn_index), [0, 1]);
+
+    // 3. Anchor lookup on tied timestamp (m3) with before and after
+    const aroundM3 = store.turns("ob-s1", { messageId: "m3", before: 2, after: 2 });
+    assert.deepEqual(aroundM3.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5"]);
+    assert.deepEqual(aroundM3.messages.map((m) => m.turn_index), [0, 1, 2, 3, 4]);
+    assert.equal("rowid" in aroundM3.messages[2], false);
+
+    // 4. Anchor lookup with before = 0, after = 0, and negative bounds
+    const beforeZero = store.turns("ob-s1", { messageId: "m3", before: 0, after: 2 });
+    assert.deepEqual(beforeZero.messages.map((m) => m.id), ["m3", "m4", "m5"]);
+
+    const afterZero = store.turns("ob-s1", { messageId: "m3", before: 2, after: 0 });
+    assert.deepEqual(afterZero.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+
+    const bothZero = store.turns("ob-s1", { messageId: "m3", before: 0, after: 0 });
+    assert.deepEqual(bothZero.messages.map((m) => m.id), ["m3"]);
+
+    const negBounds = store.turns("ob-s1", { messageId: "m3", before: -2, after: -1 });
+    assert.deepEqual(negBounds.messages.map((m) => m.id), ["m3"]);
+
+    // 5. Missing messageId (and hidden/meta messageId) falls back to all visible rows
+    const missingAnchor = store.turns("ob-s1", { messageId: "does-not-exist", before: 1, after: 1 });
+    assert.deepEqual(missingAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+
+    const hiddenAnchor = store.turns("ob-s1", { messageId: "hidden-1", before: 1, after: 1 });
+    assert.deepEqual(hiddenAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+
+    const metaAnchor = store.turns("ob-s1", { messageId: "meta-1", before: 1, after: 1 });
+    assert.deepEqual(metaAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
