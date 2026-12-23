@@ -20,7 +20,7 @@ import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { buildLocalFtsSearchSql, buildObeliskFtsSearchSql, createStoreApi, getMeta, ingestBatch, openArchiveDb, setMeta, withArchiveDb } from "../src/store.mjs";
+import { SQL_LIMITS, buildLocalFtsSearchSql, buildObeliskFtsSearchSql, createStoreApi, getMeta, ingestBatch, openArchiveDb, setMeta, withArchiveDb, withReadonlyDb } from "../src/store.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
@@ -2640,6 +2640,232 @@ test("Obelisk FTS5 search handles visibility filtering, tie-break ordering, and 
       ["ob-codex-newer", "ob-codex-older"],
     );
     assert.equal(subSourceHits[0].source, "obelisk:codex");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("withReadonlyDb does not snapshot-copy on SQL query errors, but still falls back and cleans up on open/WAL errors", async () => {
+  const { root, cfg } = makeFixture();
+  const createdRoDirs = [];
+  let watcher = null;
+  try {
+    collectAll(cfg);
+
+    watcher = fs.watch(os.tmpdir(), (_event, filename) => {
+      if (typeof filename === "string" && filename.startsWith("agent-memory-ro-")) {
+        createdRoDirs.push(filename);
+      }
+    });
+
+    const store = createStoreApi(cfg);
+    assert.throws(() => store.sql("SELECT * FROM nonexistent_table_canary"), /no such table/i);
+
+    const mcpErr = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT * FROM nonexistent_table_canary" } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpErr.result.isError, true);
+    assert.match(mcpErr.result.content[0].text, /no such table/i);
+
+    // Allow any pending fs.watch events to flush
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(createdRoDirs, [], "Query errors must not create agent-memory-ro-* snapshot dirs");
+    watcher.close();
+    watcher = null;
+
+    // Verify genuine WAL open failure still triggers snapshot fallback and cleans up tmpDir
+    const roDir = path.join(root, "wal-ro-dir");
+    fs.mkdirSync(roDir, { recursive: true });
+    const walDbPath = path.join(roDir, "wal-test.sqlite");
+    const wdb = new DatabaseSync(walDbPath);
+    wdb.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO items VALUES (1, 'ok');");
+    // Force an uncheckpointed WAL frame by keeping WAL file present, then remove -shm and make dir read-only
+    wdb.close();
+    // Re-open with WAL mode and write a frame, or simulate by removing -shm if present and chmod 0555 dir
+    const wdb2 = new DatabaseSync(walDbPath);
+    wdb2.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO items VALUES (2, 'wal-only');");
+    // Copy the live -wal while open so an uncheckpointed WAL exists after close
+    const savedWal = fs.existsSync(`${walDbPath}-wal`) ? fs.readFileSync(`${walDbPath}-wal`) : null;
+    wdb2.close();
+    if (savedWal && savedWal.length > 0) {
+      fs.writeFileSync(`${walDbPath}-wal`, savedWal);
+    }
+    fs.rmSync(`${walDbPath}-shm`, { force: true });
+    fs.chmodSync(roDir, 0o555);
+    try {
+      let fallbackDir = null;
+      const rows = withReadonlyDb(
+        walDbPath,
+        (db) => db.prepare("SELECT COUNT(*) AS c FROM items").all(),
+        { onTempDir: (d) => { fallbackDir = d; } },
+      );
+      assert.ok(Number(rows[0].c) >= 1);
+      if (fallbackDir) {
+        assert.equal(fs.existsSync(fallbackDir), false, "Snapshot temp dir must be removed in finally");
+      }
+    } finally {
+      fs.chmodSync(roDir, 0o755);
+    }
+  } finally {
+    if (watcher) watcher.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_sql enforces query restrictions, row/byte caps, and allows valid read-only queries", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // Valid SELECT, non-recursive WITH, EXPLAIN, PRAGMA table_info, and trailing semicolon
+    for (const sql of [
+      "SELECT COUNT(*) AS c FROM messages;",
+      "WITH s AS (SELECT id FROM sessions) SELECT COUNT(*) AS c FROM s",
+      "EXPLAIN SELECT * FROM messages LIMIT 1",
+      "PRAGMA table_info(messages)",
+    ]) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_sql", arguments: { sql } } },
+        { cfg },
+      );
+      assert.notEqual(res.result.isError, true, `Expected valid query to succeed: ${sql}`);
+      assert.ok(res.result.structuredContent.count >= 1);
+    }
+
+    // Reject recursive CTEs (including proof query 1), multi-statement, oversized SQL, and blob generators
+    const rejectedQueries = [
+      "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 50000) SELECT n FROM c",
+      "WITH /* bypass */ RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 10) SELECT n FROM c",
+      "SELECT 1; SELECT 2",
+      `SELECT '${"a".repeat(SQL_LIMITS.maxSqlLength)}'`,
+      "SELECT zeroblob(10000000)",
+      "SELECT randomblob(10000000)",
+    ];
+    for (const sql of rejectedQueries) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_sql", arguments: { sql } } },
+        { cfg },
+      );
+      assert.equal(res.result.isError, true, `Expected query to be rejected: ${sql.slice(0, 60)}`);
+    }
+
+    // Seed extra rows to test row cap and byte cap truncation
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE bench (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+    const ins = db.prepare("INSERT INTO bench VALUES (?, ?)");
+    for (let i = 1; i <= 30; i += 1) {
+      ins.run(i, `row-payload-${i}-${"x".repeat(40)}`);
+    }
+    db.close();
+
+    const rowCapped = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT id, payload FROM bench ORDER BY id" } } },
+      { cfg, sqlOptions: { maxRows: 10 } },
+    );
+    assert.notEqual(rowCapped.result.isError, true);
+    assert.equal(rowCapped.result.structuredContent.count, 10);
+    assert.equal(rowCapped.result.structuredContent.truncated, true);
+    assert.equal(rowCapped.result.structuredContent.truncated_reason, "row_limit");
+
+    const byteCapped = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT id, payload FROM bench ORDER BY id" } } },
+      { cfg, sqlOptions: { maxBytes: 220 } },
+    );
+    assert.notEqual(byteCapped.result.isError, true);
+    assert.ok(byteCapped.result.structuredContent.count >= 1 && byteCapped.result.structuredContent.count < 30);
+    assert.equal(byteCapped.result.structuredContent.truncated, true);
+    assert.equal(byteCapped.result.structuredContent.truncated_reason, "byte_limit");
+
+    // Single row exceeding maxBytes returns a clear error
+    const singleOversized = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT id, payload FROM bench LIMIT 1" } } },
+      { cfg, sqlOptions: { maxBytes: 64 } },
+    );
+    assert.equal(singleOversized.result.isError, true);
+    assert.match(singleOversized.result.content[0].text, /maximum output size/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_sql runs off the main event loop and enforces worker timeout without blocking ping", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // Seed a table large enough that a 4-way cross-join takes well over 250ms
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE spin (id INTEGER PRIMARY KEY)");
+    const ins = db.prepare("INSERT INTO spin VALUES (?)");
+    for (let i = 1; i <= 120; i += 1) {
+      ins.run(i);
+    }
+    db.close();
+
+    const heavyPromise = handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { sql: "SELECT COUNT(*) AS total FROM spin a, spin b, spin c, spin d" },
+        },
+      },
+      { cfg, sqlOptions: { timeoutMs: 250 } },
+    );
+
+    const pingStart = Date.now();
+    const pingRes = await handleMcpMessage({ jsonrpc: "2.0", id: 5, method: "ping", params: {} }, { cfg });
+    const pingElapsedMs = Date.now() - pingStart;
+
+    assert.deepEqual(pingRes.result, {});
+    assert.ok(pingElapsedMs < 150, `Expected ping not to be blocked by SQL worker (took ${pingElapsedMs}ms)`);
+
+    const heavyRes = await heavyPromise;
+    assert.equal(heavyRes.result.isError, true);
+    assert.match(heavyRes.result.content[0].text, /timed out/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP tools enforce declared inputSchema bounds and reject invalid arguments", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const invalidCalls = [
+      { name: "memory_sessions", arguments: { limit: 101 } },
+      { name: "memory_sessions", arguments: { limit: 0 } },
+      { name: "memory_sessions", arguments: { limit: "10" } },
+      { name: "memory_sessions", arguments: { unknown_field: true } },
+      { name: "memory_turns", arguments: {} },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", limit: 101 } },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", before: 101 } },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", after: -1 } },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", offset: -1 } },
+      { name: "memory_search", arguments: { query: "test", limit: 21 } },
+      { name: "memory_search", arguments: { query: "test", mode: "bogus" } },
+      { name: "memory_sql", arguments: { sql: "SELECT 1", target: "remote" } },
+      { name: "memory_sql", arguments: { sql: "SELECT 1", params: "not-array" } },
+      { name: "memory_sql", arguments: { sql: "SELECT 1", params: new Array(SQL_LIMITS.maxParams + 1).fill(1) } },
+      { name: "memory_read", arguments: { extra: 1 } },
+    ];
+
+    for (let i = 0; i < invalidCalls.length; i += 1) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 100 + i, method: "tools/call", params: invalidCalls[i] },
+        { cfg },
+      );
+      assert.equal(res.result.isError, true, `Expected error for ${JSON.stringify(invalidCalls[i])}`);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
