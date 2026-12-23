@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { collectAll } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { getHeadCommit, getHistory, readCurrentMemory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
@@ -44,7 +45,34 @@ async function main() {
 
   switch (cmd) {
     case "archive": {
-      const res = await withLock(cfg.lockPath, () => collectAll(cfg, { full: Boolean(flags.full) }));
+      const res = await withLock(cfg.lockPath, () => {
+        const archive = collectAll(cfg, { full: Boolean(flags.full) });
+        const recent = flags["no-recent"] ? null : refreshRecentConversations(cfg);
+        const inject = flags["no-inject"] ? null : injectTargets(cfg);
+        return { archive, recent, inject };
+      });
+      out(res);
+      return;
+    }
+
+    case "recent": {
+      const res = await withLock(
+        cfg.lockPath,
+        () => {
+          const recent = refreshRecentConversations(cfg, {
+            dryRun: Boolean(flags["dry-run"]),
+            maxSessions: flags.limit ? Number(flags.limit) : cfg.recentConversations.maxSessions,
+            maxMsgChars: flags["max-chars"] ? Number(flags["max-chars"]) : cfg.recentConversations.maxMsgChars,
+            maxTotalChars: flags["max-total-chars"]
+              ? Number(flags["max-total-chars"])
+              : cfg.recentConversations.maxTotalChars,
+            filterNoise: flags["no-filter"] ? false : cfg.recentConversations.filterNoise,
+          });
+          const inject = flags["dry-run"] || flags["no-inject"] || recent.skipped ? null : injectTargets(cfg);
+          return { recent, inject };
+        },
+        { enabled: !flags["dry-run"] },
+      );
       out(res);
       return;
     }
@@ -57,8 +85,9 @@ async function main() {
             lookbackHours: flags.hours ? Number(flags.hours) : cfg.dreaming.lookbackHours,
             dryRun: Boolean(flags["dry-run"]),
           });
-          const injected = flags["dry-run"] || dreamed.skipped ? null : injectTargets(cfg);
-          return { dreamed, injected };
+          const recent = flags["dry-run"] ? null : refreshRecentConversations(cfg);
+          const injected = flags["dry-run"] || (dreamed.skipped && !recent?.changed) ? null : injectTargets(cfg);
+          return { dreamed, recent, injected };
         },
         { enabled: !flags["dry-run"] },
       );
@@ -71,14 +100,15 @@ async function main() {
         cfg.lockPath,
         async () => {
           const archive = collectAll(cfg, { full: Boolean(flags.full) });
+          const recent = flags["dry-run"] ? null : refreshRecentConversations(cfg);
           const dream = flags["archive-only"]
             ? null
             : await runDreaming(cfg, {
                 lookbackHours: flags.hours ? Number(flags.hours) : cfg.dreaming.lookbackHours,
                 dryRun: Boolean(flags["dry-run"]),
               });
-          const inject = flags["dry-run"] || flags["archive-only"] || dream?.skipped ? null : injectTargets(cfg);
-          return { archive, dream, inject };
+          const inject = flags["dry-run"] ? null : injectTargets(cfg);
+          return { archive, recent, dream, inject };
         },
         { enabled: !flags["dry-run"] },
       );
@@ -181,12 +211,15 @@ async function main() {
     case "status": {
       const store = createStoreApi(cfg);
       const cur = readCurrentMemory(cfg);
+      const recentMd = readRecentConversations(cfg);
       out({
         dataDir: cfg.dataDir,
         apiUrl: cfg.apiUrl,
         dreamingModel: cfg.dreaming.model,
         recommenderModel: cfg.recommender.model,
         l0MemoryChars: cur.memoryMd.length,
+        recentConversationsChars: recentMd.length,
+        recentConversationsLines: recentMd ? recentMd.split("\n").length : 0,
         l1IndexChars: cur.indexMd.length,
         gitHead: getHeadCommit(cfg.repoDir),
         recentCommits: getHistory(cfg.repoDir, { limit: 5 }),
@@ -197,7 +230,7 @@ async function main() {
 
     default:
       throw new Error(
-        `Unknown command: ${cmd}. Use: sync | archive | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback`,
+        `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback`,
       );
   }
 }

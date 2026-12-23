@@ -9,6 +9,7 @@ import { collectAll } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
+import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
@@ -331,6 +332,225 @@ test("recentMessages returns the newest limit messages in ascending chronologica
     for (let i = 1; i < combinedRecent.length; i += 1) {
       assert.ok(combinedRecent[i - 1].created_at_ms < combinedRecent[i].created_at_ms);
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Recent Conversations keeps user-only messages in reverse chronological order with |||| delimiter, truncation, deduplication, and noise filtering", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-recent-conv-"));
+  try {
+    const almaDir = path.join(root, "alma");
+    const piDir = path.join(root, "pi");
+    const agyDir = path.join(root, "agy");
+    const brainDir = path.join(agyDir, "brain");
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "shared-conv", ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "noise-title-conv", ".system_generated", "logs"), { recursive: true });
+
+    const almaDbPath = path.join(almaDir, "chat_threads.db");
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+    const insertThread = almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)");
+    const insertMsg = almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)");
+
+    // Older substantive thread with multiple user turns, low-info turn, assistant reply, and long turn
+    insertThread.run("t-car", "Skoda Slavia 保养咨询", "2026-12-20T08:00:00.000Z", "2026-12-20T08:15:00.000Z");
+    insertMsg.run(
+      "m1",
+      "t-car",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "我的车是 Skoda Slavia 1.5 TSI，平时在城市通勤" }] }),
+      "2026-12-20T08:00:00.000Z",
+    );
+    insertMsg.run(
+      "m2",
+      "t-car",
+      JSON.stringify({ role: "assistant", parts: [{ type: "text", text: "SECRET_ASSISTANT_REPLY_SHOULD_NOT_APPEAR" }] }),
+      "2026-12-20T08:01:00.000Z",
+    );
+    insertMsg.run(
+      "m3",
+      "t-car",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "好的" }] }),
+      "2026-12-20T08:02:00.000Z",
+    );
+    insertMsg.run(
+      "m4",
+      "t-car",
+      JSON.stringify({
+        role: "user",
+        parts: [{ type: "text", text: `能加 E20 汽油吗？${"很长的追问细节".repeat(40)}` }],
+      }),
+      "2026-12-20T08:10:00.000Z",
+    );
+
+    // Cron noise thread (must be excluded)
+    insertThread.run("t-cron", "⏰ Cron: Check in", "2026-12-22T09:00:00.000Z", "2026-12-22T09:01:00.000Z");
+    insertMsg.run(
+      "m-cron",
+      "t-cron",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "Check in on the user the way a close friend" }] }),
+      "2026-12-22T09:00:00.000Z",
+    );
+    almaDb.close();
+
+    // Newer Antigravity conversation (also duplicated in Obelisk)
+    fs.writeFileSync(
+      path.join(brainDir, "shared-conv", ".system_generated", "logs", "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-23T05:00:00.000Z",
+          content: "<USER_REQUEST>\n帮我查 Udaipur 游船时间表\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-23T05:01:00.000Z",
+          content: "ASSISTANT_BOAT_SCHEDULE_IGNORED",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "USER_INPUT",
+          created_at: "2026-12-23T05:02:00.000Z",
+          content: "Agent 1a14e66c-ed36-4b64-a2b3-1243114345db (subtask) finished. Server: srv_123 <agent-response>done</agent-response>",
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: "USER_INPUT",
+          created_at: "2026-12-23T05:05:00.000Z",
+          content: "City Palace 那个码头排队久吗 <paseo-message kind=\"agent-message\" />",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // Auto title-generator noise session (must be excluded)
+    fs.writeFileSync(
+      path.join(brainDir, "noise-title-conv", ".system_generated", "logs", "transcript.jsonl"),
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-12-23T06:00:00.000Z",
+        content: "Generate a title and a git branch name for a coding agent from the user prompt",
+      }) + "\n",
+    );
+
+    // Obelisk DB containing a duplicate of shared-conv plus a distinct Pi session
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "antigravity-cli:shared-conv",
+      "antigravity-cli",
+      "Duplicate obelisk copy",
+      null,
+      "2026-12-23T05:00:00.000Z",
+      "2026-12-23T05:05:00.000Z",
+      1,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-dup-1",
+      "antigravity-cli:shared-conv",
+      "user",
+      "OBELISK_DUPLICATE_SHOULD_BE_DEDUPED",
+      "2026-12-23T05:00:00.000Z",
+    );
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "pi-session-1",
+      "pi",
+      "umbriel 圆角 shader",
+      "/repo/umbriel",
+      "2026-12-21T10:00:00.000Z",
+      "2026-12-21T10:10:00.000Z",
+      2,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-pi-1",
+      "pi-session-1",
+      "user",
+      "检查 corner_alpha.frag 的 squircle patch 冲突",
+      "2026-12-21T10:00:00.000Z",
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-pi-2",
+      "pi-session-1",
+      "assistant",
+      "PI_ASSISTANT_IGNORED",
+      "2026-12-21T10:05:00.000Z",
+    );
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      recentConversations: {
+        enabled: true,
+        maxSessions: 40,
+        maxMsgChars: 80,
+        maxMsgsPerSession: 8,
+        maxTotalChars: 5000,
+        filterNoise: true,
+      },
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: true, brainDir },
+      },
+      targets: {
+        alma: { enable: true, dir: almaDir, memoryFile: path.join(almaDir, "MEMORY.md"), apiUrl: "http://127.0.0.1:1" },
+        pi: { enable: true, dir: piDir, agentsFile: path.join(piDir, "AGENTS.md") },
+        antigravity: { enable: true, geminiFile: path.join(agyDir, "GEMINI.md"), mcpConfigPath: path.join(agyDir, "mcp_config.json") },
+      },
+    });
+
+    collectAll(cfg);
+    const built = buildRecentConversations(cfg);
+    assert.equal(built.sessionCount, 3);
+
+    const lines = built.markdown.split("\n");
+    assert.equal(lines.length, 3);
+    // Reverse chronological order: 2026-12-23 (antigravity) -> 2026-12-21 (obelisk:pi) -> 2026-12-20 (alma)
+    assert.match(lines[0], /^-\s+\[2026-12-23 05:05 \| antigravity\]/);
+    assert.match(lines[0], /Udaipur 游船时间表 \|\|\|\| City Palace 那个码头排队久吗$/);
+    assert.doesNotMatch(lines[0], /paseo-message|finished\. Server:|ASSISTANT_BOAT|OBELISK_DUPLICATE/);
+
+    assert.match(lines[1], /^-\s+\[2026-12-21 10:00 \| obelisk:pi \| umbriel 圆角 shader\]/);
+    assert.doesNotMatch(lines[1], /PI_ASSISTANT_IGNORED/);
+
+    assert.match(lines[2], /^-\s+\[2026-12-20 08:10 \| alma \| Skoda Slavia 保养咨询\]/);
+    assert.match(lines[2], /Skoda Slavia 1\.5 TSI.* \|\|\|\| 能加 E20 汽油吗？.*…$/);
+    assert.doesNotMatch(lines[2], /SECRET_ASSISTANT_REPLY|好的/);
+    assert.doesNotMatch(built.markdown, /Check in on the user|Generate a title/);
+
+    // Persist RECENT.md, inject into targets even before first Dreaming, and verify MCP exposure
+    const refreshed = refreshRecentConversations(cfg);
+    assert.equal(refreshed.changed, true);
+    assert.equal(fs.existsSync(cfg.recentMdPath), true);
+
+    const inj = injectTargets(cfg);
+    assert.equal(inj.skipped, false);
+    const geminiMd = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
+    assert.match(geminiMd, /Recent Conversations/);
+    assert.match(geminiMd, /Skoda Slavia/);
+
+    const mcpRead = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    assert.match(mcpRead.result.structuredContent.recentMd, /Udaipur/);
+
+    const mcpRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memory://RECENT.md" } },
+      { cfg },
+    );
+    assert.match(mcpRes.result.contents[0].text, /Skoda Slavia/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

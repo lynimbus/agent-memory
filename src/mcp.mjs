@@ -9,6 +9,7 @@
 import readline from "node:readline";
 
 import { readCurrentMemory } from "./dreaming.mjs";
+import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi } from "./store.mjs";
 
@@ -77,13 +78,15 @@ export const MCP_TOOLS = [
   },
   {
     name: "memory_read",
-    description: "Read the current Dreaming-synthesized L0 MEMORY.md and L1 INDEX.md.",
+    description:
+      "Read the current Dreaming-synthesized L0 MEMORY.md, L0.5 RECENT.md (recent user-only conversations), and L1 INDEX.md.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
 ];
 
 export const MCP_RESOURCES = [
   { uri: "memory://MEMORY.md", name: "Unified L0 Memory", mimeType: "text/markdown" },
+  { uri: "memory://RECENT.md", name: "Recent Conversations (User Messages)", mimeType: "text/markdown" },
   { uri: "memory://INDEX.md", name: "Unified L1 Topic Index", mimeType: "text/markdown" },
 ];
 
@@ -125,6 +128,9 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch } = {}) {
         const { memoryMd, indexMd } = readCurrentMemory(cfg);
         if (uri === "memory://MEMORY.md") {
           return ok({ contents: [{ uri, mimeType: "text/markdown", text: memoryMd }] });
+        }
+        if (uri === "memory://RECENT.md") {
+          return ok({ contents: [{ uri, mimeType: "text/markdown", text: readRecentConversations(cfg) }] });
         }
         if (uri === "memory://INDEX.md") {
           return ok({ contents: [{ uri, mimeType: "text/markdown", text: indexMd }] });
@@ -169,7 +175,7 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch } = {}) {
             return ok(toolResult({ count: rows.length, rows }));
           }
           if (name === "memory_read") {
-            return ok(toolResult(readCurrentMemory(cfg)));
+            return ok(toolResult({ ...readCurrentMemory(cfg), recentMd: readRecentConversations(cfg) }));
           }
           return ok({ content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true });
         } catch (err) {

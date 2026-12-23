@@ -10,17 +10,24 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { readCurrentMemory } from "./dreaming.mjs";
+import { readRecentConversations } from "./recent.mjs";
 import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
 
 const USAGE_NOTE =
-  "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然参考，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。需要精确历史命令、报错或原话时，请查 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。";
+  "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然融入，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。`Recent Conversations` 仅含近期用户原话且长消息以 `…` 截断，切勿替截断处补全或猜测精确数字/细节；需要完整原文、命令或报错时，请调用 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。";
 
 export function buildSharedMemoryBlock(cfg) {
   const { memoryMd, indexMd } = readCurrentMemory(cfg);
-  if (!memoryMd && !indexMd) return "";
+  const recentMd = cfg.recentConversations?.enabled === false ? "" : readRecentConversations(cfg);
+  if (!memoryMd && !recentMd && !indexMd) return "";
 
   const parts = ["# Agent Memory (Unified L0/L1)", USAGE_NOTE];
   if (memoryMd) parts.push(memoryMd);
+  if (recentMd) {
+    parts.push(
+      `## 近期会话原文 (Recent Conversations · 仅用户消息，倒序，|||| 分隔)\n\n${recentMd}`,
+    );
+  }
   if (indexMd) parts.push(`## 近期历史目录 (L1 Index)\n\n${indexMd}`);
   return parts.join("\n\n");
 }
@@ -38,7 +45,7 @@ export function injectTargets(cfg) {
   const results = {};
 
   if (!shared) {
-    return { skipped: true, reason: "no synthesized MEMORY.md/INDEX.md yet", results };
+    return { skipped: true, reason: "no MEMORY.md, RECENT.md, or INDEX.md yet", results };
   }
 
   if (cfg.targets?.alma?.enable) {
