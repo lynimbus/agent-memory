@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at_ms INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
   updated_at_ms INTEGER NOT NULL,
-  message_count INTEGER NOT NULL DEFAULT 0
+  message_count INTEGER NOT NULL DEFAULT 0,
+  last_user_at_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_messages_created_ms ON messages(created_at_ms, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_user_ms ON sessions(last_user_at_ms DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_id UNINDEXED,
@@ -118,6 +120,25 @@ function tightenSqlitePermissions(archiveDbPath) {
   }
 }
 
+const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
+
+function backfillLastUserAtMs(db) {
+  const hasMessagesTable = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'")
+    .get();
+  if (hasMessagesTable) {
+    db.exec(`
+      UPDATE sessions
+      SET last_user_at_ms = (
+        SELECT MAX(m.created_at_ms)
+        FROM messages m
+        WHERE m.session_id = sessions.id AND m.role = 'user'
+      );
+    `);
+  }
+  setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+}
+
 export function openArchiveDb(archiveDbPath) {
   const dir = path.dirname(archiveDbPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -125,7 +146,56 @@ export function openArchiveDb(archiveDbPath) {
   const db = new DatabaseSync(archiveDbPath, { timeout: 5000 });
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+
+  const existingSessionCols = db.prepare("PRAGMA table_info(sessions)").all();
+  const isFreshDb = existingSessionCols.length === 0;
+  const hasLastUserCol = existingSessionCols.some((col) => col.name === "last_user_at_ms");
+
+  if (isFreshDb) {
+    db.exec(SCHEMA_SQL);
+    setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+    tightenSqlitePermissions(archiveDbPath);
+    return db;
+  }
+
+  if (!hasLastUserCol) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ingest_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
+      const cols = db.prepare("PRAGMA table_info(sessions)").all();
+      if (!cols.some((col) => col.name === "last_user_at_ms")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN last_user_at_ms INTEGER;");
+      }
+      if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
+        backfillLastUserAtMs(db);
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      try { db.exec("ROLLBACK;"); } catch {}
+      throw err;
+    }
+  }
+
   db.exec(SCHEMA_SQL);
+
+  if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
+        backfillLastUserAtMs(db);
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      try { db.exec("ROLLBACK;"); } catch {}
+      throw err;
+    }
+  }
+
   tightenSqlitePermissions(archiveDbPath);
   return db;
 }
@@ -189,10 +259,19 @@ export function ingestBatch(db, { sessions = [], messages = [] }) {
   const refreshCount = db.prepare(`
     UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) WHERE id = ?
   `);
+  const updateLastUserAt = db.prepare(`
+    UPDATE sessions
+    SET last_user_at_ms = CASE
+      WHEN last_user_at_ms IS NULL THEN ?
+      ELSE MAX(last_user_at_ms, ?)
+    END
+    WHERE id = ?
+  `);
 
   let sessionsUpserted = 0;
   let messagesInserted = 0;
   const touched = new Set();
+  const lastUserMsBySession = new Map();
   const turnMap = new Map();
   const titleMap = new Map();
 
@@ -237,12 +316,21 @@ export function ingestBatch(db, { sessions = [], messages = [] }) {
 
       insertMsg.run(m.id, m.session_id, turn, m.source, m.role, cleanContent, searchText, m.model ?? null, c.iso, c.ms);
       insertFts.run(m.id, m.session_id, m.source, m.role, titleSeg, cleanContent, searchText);
+      if (m.role === "user") {
+        const prev = lastUserMsBySession.get(m.session_id);
+        if (prev === undefined || c.ms > prev) {
+          lastUserMsBySession.set(m.session_id, c.ms);
+        }
+      }
       touched.add(m.session_id);
       messagesInserted += 1;
     }
 
     for (const sid of touched) {
       refreshCount.run(sid);
+    }
+    for (const [sid, ms] of lastUserMsBySession) {
+      updateLastUserAt.run(ms, ms, sid);
     }
     db.exec("COMMIT;");
   } catch (err) {
@@ -622,13 +710,11 @@ export function createStoreApi(cfg) {
         withArchiveDb(cfg.archiveDbPath, (db) => {
           const sessRows = db
             .prepare(
-              `SELECT s.id, s.source, s.title, s.project,
-                      MAX(m.created_at_ms) AS last_user_ms
-               FROM messages m
-               JOIN sessions s ON s.id = m.session_id
-               WHERE m.role = 'user'
-               GROUP BY m.session_id
-               ORDER BY last_user_ms DESC
+              `SELECT id, source, title, project,
+                      last_user_at_ms AS last_user_ms
+               FROM sessions
+               WHERE last_user_at_ms IS NOT NULL
+               ORDER BY last_user_at_ms DESC
                LIMIT ?`,
             )
             .all(fetchLimit);
