@@ -104,16 +104,19 @@ export function truncateText(text, maxChars = 1200) {
   return `${s.slice(0, Math.max(16, maxChars - 1)).trimEnd()}…`;
 }
 
+// Timestamps below 1e12 (~year 2001 in ms) are treated as Unix seconds rather than milliseconds.
+const UNIX_MS_THRESHOLD = 1e12;
+
 export function toIsoAndMs(raw, fallbackDate = new Date()) {
   if (typeof raw === "number" && Number.isFinite(raw)) {
-    const ms = raw < 1e12 ? raw * 1000 : raw;
+    const ms = raw < UNIX_MS_THRESHOLD ? raw * 1000 : raw;
     return { iso: new Date(ms).toISOString(), ms };
   }
   if (typeof raw === "string" && raw.trim()) {
     const s = raw.trim();
     if (/^\d+$/.test(s)) {
       const n = Number(s);
-      const ms = n < 1e12 ? n * 1000 : n;
+      const ms = n < UNIX_MS_THRESHOLD ? n * 1000 : n;
       return { iso: new Date(ms).toISOString(), ms };
     }
     const dt = new Date(s);
