@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
@@ -175,30 +176,10 @@ function formatTranscriptForDreaming(
   return sections.join("\n\n");
 }
 
-function parseJsonResponse(rawText) {
-  let text = String(rawText ?? "").trim();
-  if (text.startsWith("```")) {
-    const match = /^```(?:json)?\s*\n([\s\S]*?)\n```$/.exec(text);
-    if (match) text = match[1].trim();
-  }
-  const obj = JSON.parse(text);
-  if (typeof obj.memory_md !== "string" || typeof obj.index_md !== "string") {
-    throw new Error("Dreaming response must contain string fields memory_md and index_md");
-  }
-  return {
-    memory_md: obj.memory_md.trim(),
-    index_md: obj.index_md.trim(),
-    summary: sanitizeSingleLine(obj.summary || "dreaming synthesis"),
-  };
-}
-
 export async function callDreamingLlm(
   { memoryMd, indexMd, transcript, nowIso, maxMemoryChars, maxIndexChars },
   { apiUrl, apiKey, model, timeoutMs = 120_000, fetchImpl = fetch },
 ) {
-  const headers = { "Content-Type": "application/json" };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
   const userPrompt = [
     `当前时间（UTC）：${nowIso}`,
     `预算上限：memory_md ≤ ${maxMemoryChars} 字符；index_md ≤ ${maxIndexChars} 字符。`,
@@ -213,49 +194,28 @@ export async function callDreamingLlm(
     transcript,
   ].join("\n");
 
-  const payload = {
+  const obj = await callOpenAiJsonChat({
+    apiUrl,
+    apiKey,
     model,
     temperature: 0.2,
-    response_format: { type: "json_object" },
+    timeoutMs,
+    errorPrefix: "Dreaming API",
+    fetchImpl,
     messages: [
       { role: "system", content: DREAMING_SYSTEM_PROMPT },
       { role: "user", content: userPrompt },
     ],
-  };
-
-  let res = await fetchImpl(apiUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
   });
 
-  if (res.status === 400) {
-    const errText = await res.text();
-    if (errText.includes("response_format")) {
-      const retryPayload = { ...payload };
-      delete retryPayload.response_format;
-      res = await fetchImpl(apiUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(retryPayload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } else {
-      throw new Error(`Dreaming API HTTP 400: ${errText.slice(0, 300)}`);
-    }
+  if (typeof obj?.memory_md !== "string" || typeof obj?.index_md !== "string") {
+    throw new Error("Dreaming response must contain string fields memory_md and index_md");
   }
-
-  const rawBody = await res.text();
-  if (!res.ok) {
-    throw new Error(`Dreaming API HTTP ${res.status}: ${rawBody.slice(0, 300)}`);
-  }
-  const parsed = JSON.parse(rawBody);
-  const content = parsed?.choices?.[0]?.message?.content;
-  if (typeof content !== "string") {
-    throw new Error("Dreaming API returned empty message.content");
-  }
-  return parseJsonResponse(content);
+  return {
+    memory_md: obj.memory_md.trim(),
+    index_md: obj.index_md.trim(),
+    summary: sanitizeSingleLine(obj.summary || "dreaming synthesis"),
+  };
 }
 
 export async function runDreaming(

@@ -1,0 +1,112 @@
+/**
+ * CJK-aware FTS5 segmentation, query term extraction, and focused snippet helpers.
+ */
+
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
+const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9._/-]{1,63}/gi;
+
+const LOW_INFO_EXACT = new Set([
+  "hi", "hello", "hey", "ok", "okay", "yes", "no", "thanks", "thx", "ty", "good", "nice", "cool",
+  "继续", "好的", "好", "嗯", "嗯嗯", "谢谢", "收到", "明白", "可以", "行", "开始", "确认", "是的", "对",
+]);
+
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "have", "what", "when", "where", "how",
+  "why", "who", "are", "was", "were", "will", "would", "could", "should", "about", "into",
+  "can", "you", "your", "please", "help", "me", "my", "our", "we", "they", "it", "is", "be",
+  "的", "了", "吗", "呢", "吧", "啊", "帮我", "请问", "一下", "什么", "怎么", "这个", "那个",
+  "我们", "可以", "一下", "有没有", "现在", "今天", "刚才",
+]);
+
+function normalizeSingleLine(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Produce FTS5-friendly text: keeps original Latin/code tokens and expands CJK runs
+ * into overlapping 2-grams (plus original run) so SQLite unicode61 matches Chinese accurately.
+ */
+export function segmentForFts(text) {
+  const clean = String(text ?? "").trim();
+  if (!clean) return "";
+  const extra = [];
+  for (const m of clean.matchAll(CJK_RUN_RE)) {
+    const run = m[0];
+    if (run.length <= 2) {
+      extra.push(run);
+      continue;
+    }
+    for (let i = 0; i < run.length - 1; i += 1) {
+      extra.push(run.slice(i, i + 2));
+    }
+  }
+  return extra.length > 0 ? `${clean} ${extra.join(" ")}` : clean;
+}
+
+export function isLowInformationQuery(query) {
+  const clean = normalizeSingleLine(query).toLowerCase();
+  if (!clean) return true;
+  if (LOW_INFO_EXACT.has(clean)) return true;
+  if (clean.length <= 2 && !/[\p{Script=Han}]/u.test(clean)) return true;
+  return false;
+}
+
+/**
+ * Extract salient search terms (Latin identifiers + CJK runs/bigrams) for FTS5 & scoring.
+ */
+export function extractQueryTerms(query) {
+  const clean = normalizeSingleLine(query);
+  if (!clean) return [];
+  const terms = [];
+  const seen = new Set();
+  const add = (t) => {
+    const norm = t.toLowerCase().trim();
+    if (!norm || STOPWORDS.has(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    terms.push(norm);
+  };
+
+  for (const m of clean.matchAll(LATIN_TOKEN_RE)) {
+    add(m[0]);
+  }
+  for (const m of clean.matchAll(CJK_RUN_RE)) {
+    const run = m[0];
+    if (run.length <= 4) {
+      add(run);
+    }
+    if (run.length >= 2) {
+      for (let i = 0; i < run.length - 1 && terms.length < 24; i += 1) {
+        add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return terms.slice(0, 16);
+}
+
+export function buildSafeFtsQuery(query, { mode = "or" } = {}) {
+  const terms = extractQueryTerms(query);
+  if (terms.length === 0) return "";
+  const escaped = terms.map((t) => `"${t.replaceAll('"', '""')}"`);
+  return escaped.join(mode === "and" ? " AND " : " OR ");
+}
+
+export function extractFocusedSnippet(rawText, terms = [], maxChars = 240) {
+  const clean = normalizeSingleLine(rawText);
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+
+  const lower = clean.toLowerCase();
+  let bestPos = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term.toLowerCase());
+    if (idx >= 0 && (bestPos < 0 || idx < bestPos)) {
+      bestPos = idx;
+    }
+  }
+  if (bestPos < 0 || bestPos < Math.floor(maxChars * 0.35)) {
+    return `${clean.slice(0, maxChars - 1).trimEnd()}…`;
+  }
+  const start = Math.max(0, bestPos - Math.floor(maxChars * 0.3));
+  const end = Math.min(clean.length, start + maxChars - 2);
+  return `${start > 0 ? "…" : ""}${clean.slice(start, end).trim()}${end < clean.length ? "…" : ""}`;
+}

@@ -7,12 +7,16 @@ import test from "node:test";
 
 import { collectAll } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
-import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import { callDreamingLlm, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
+import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
+import * as textSearch from "../src/text-search.mjs";
+import * as utils from "../src/utils.mjs";
 import { stripSystemWrappers, upsertMarkerBlock } from "../src/utils.mjs";
 
 function makeFixture() {
@@ -559,4 +563,261 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
 test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", () => {
   assert.equal(stripSystemWrappers("hello <paseo-message kind=\"x\" /> world"), "hello  world");
   assert.equal(stripSystemWrappers("<system-reminder>noise</system-reminder>"), "");
+});
+
+test("stripJsonCodeFence strips optional json and bare markdown code fences", () => {
+  assert.equal(stripJsonCodeFence('  {"ok": true}  '), '{"ok": true}');
+  assert.equal(stripJsonCodeFence("```json\n{\"a\": 1}\n```"), '{"a": 1}');
+  assert.equal(stripJsonCodeFence("```\n{\"b\": 2}\n```"), '{"b": 2}');
+});
+
+test("callOpenAiJsonChat handles fenced JSON, HTTP 400 response_format fallback retry, non-response_format 400, and json()-only mocks", async () => {
+  // 1. Fenced JSON + headers + optional parameters
+  const seenRequests = [];
+  const parsed = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+    apiKey: "secret-key",
+    model: "test-model",
+    temperature: 0,
+    maxTokens: 600,
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async (url, init) => {
+      seenRequests.push({ url, init, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: "```json\n{\"selected\": [{\"idx\": 0}]}\n```" } }],
+          }),
+      };
+    },
+  });
+  assert.deepEqual(parsed, { selected: [{ idx: 0 }] });
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].init.headers.Authorization, "Bearer secret-key");
+  assert.equal(seenRequests[0].body.temperature, 0);
+  assert.equal(seenRequests[0].body.max_tokens, 600);
+  assert.deepEqual(seenRequests[0].body.response_format, { type: "json_object" });
+
+  // 2. HTTP 400 mentioning response_format retries once without response_format
+  const retryBodies = [];
+  let attempt = 0;
+  const retried = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+    model: "test-model",
+    messages: [{ role: "user", content: "hi" }],
+    errorPrefix: "Recommender",
+    fetchImpl: async (_url, init) => {
+      attempt += 1;
+      retryBodies.push(JSON.parse(init.body));
+      if (attempt === 1) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":"response_format is not supported by this model"}',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+      };
+    },
+  });
+  assert.deepEqual(retried, { ok: true });
+  assert.equal(retryBodies.length, 2);
+  assert.ok("response_format" in retryBodies[0]);
+  assert.equal("response_format" in retryBodies[1], false);
+
+  // 3. HTTP 400 NOT mentioning response_format throws immediately without retry
+  let nonRfAttempts = 0;
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+        model: "test-model",
+        messages: [{ role: "user", content: "hi" }],
+        errorPrefix: "Dreaming API",
+        fetchImpl: async () => {
+          nonRfAttempts += 1;
+          return {
+            ok: false,
+            status: 400,
+            text: async () => "invalid model parameter",
+          };
+        },
+      }),
+    /Dreaming API HTTP 400: invalid model parameter/,
+  );
+  assert.equal(nonRfAttempts, 1);
+
+  // 4. Compatible with mock fetchImpl implementing only json() (without text())
+  const jsonOnly = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+    model: "test-model",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: '{"fromJsonOnly": true}' } }] }),
+    }),
+  });
+  assert.deepEqual(jsonOnly, { fromJsonOnly: true });
+});
+
+test("callDreamingLlm and recommendContext preserve error prefixes, llm strict mode, and auto fallback", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // callDreamingLlm parses fenced JSON and preserves Dreaming API error prefix
+    const dreamOk = await callDreamingLlm(
+      {
+        memoryMd: "",
+        indexMd: "",
+        transcript: "user: test",
+        nowIso: "2026-12-23T00:00:00.000Z",
+        maxMemoryChars: 1000,
+        maxIndexChars: 1000,
+      },
+      {
+        apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+        model: "test-model",
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: "```json\n{\"memory_md\":\"# M\",\"index_md\":\"- I\",\"summary\":\"ok\"}\n```",
+                  },
+                },
+              ],
+            }),
+        }),
+      },
+    );
+    assert.equal(dreamOk.memory_md, "# M");
+    assert.equal(dreamOk.index_md, "- I");
+
+    await assert.rejects(
+      () =>
+        callDreamingLlm(
+          {
+            memoryMd: "",
+            indexMd: "",
+            transcript: "user: test",
+            nowIso: "2026-12-23T00:00:00.000Z",
+            maxMemoryChars: 1000,
+            maxIndexChars: 1000,
+          },
+          {
+            apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+            model: "test-model",
+            fetchImpl: async () => ({
+              ok: false,
+              status: 502,
+              text: async () => "bad gateway",
+            }),
+          },
+        ),
+      /Dreaming API HTTP 502: bad gateway/,
+    );
+
+    // recommendContext in mode="llm" succeeds with side-model and throws on failure
+    const llmRes = await recommendContext(cfg, {
+      prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
+      mode: "llm",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: '```json\n{"selected":[{"idx":0,"reason":"direct match","summary":"valgrind command"}]}\n```',
+              },
+            },
+          ],
+        }),
+      }),
+    });
+    assert.equal(llmRes.mode, "llm");
+    assert.equal(llmRes.fallback, false);
+    assert.equal(llmRes.memories.length, 1);
+    assert.match(llmRes.rendered, /valgrind command/);
+
+    await assert.rejects(
+      () =>
+        recommendContext(cfg, {
+          prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
+          mode: "llm",
+          fetchImpl: async () => ({
+            ok: false,
+            status: 503,
+            text: async () => "service unavailable",
+          }),
+        }),
+      /Recommender HTTP 503: service unavailable/,
+    );
+
+    // recommendContext in mode="auto" falls back with fallbackReason
+    const autoFb = await recommendContext(cfg, {
+      prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
+      mode: "auto",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: "not-json" } }] }),
+      }),
+    });
+    assert.equal(autoFb.mode, "heuristic");
+    assert.equal(autoFb.fallback, true);
+    assert.equal(typeof autoFb.fallbackReason, "string");
+    assert.ok(autoFb.fallbackReason.length > 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("src/utils.mjs preserves full compatibility re-exports for message-clean and text-search", () => {
+  const expectedExports = [
+    "MARKER_BEGIN",
+    "MARKER_END",
+    "atomicWriteText",
+    "withLock",
+    "sanitizeSingleLine",
+    "truncateText",
+    "toIsoAndMs",
+    "parseTimeBoundMs",
+    "canonicalSessionKey",
+    "isSyntheticUserMessage",
+    "isNoiseSession",
+    "stripSystemWrappers",
+    "segmentForFts",
+    "isLowInformationQuery",
+    "extractQueryTerms",
+    "buildSafeFtsQuery",
+    "upsertMarkerBlock",
+    "extractFocusedSnippet",
+    "makeTempDir",
+  ];
+  for (const name of expectedExports) {
+    assert.ok(name in utils, `src/utils.mjs should export ${name}`);
+  }
+
+  // Verify re-exported symbols reference the exact functions from split modules
+  assert.equal(utils.canonicalSessionKey, messageClean.canonicalSessionKey);
+  assert.equal(utils.isSyntheticUserMessage, messageClean.isSyntheticUserMessage);
+  assert.equal(utils.isNoiseSession, messageClean.isNoiseSession);
+  assert.equal(utils.stripSystemWrappers, messageClean.stripSystemWrappers);
+
+  assert.equal(utils.segmentForFts, textSearch.segmentForFts);
+  assert.equal(utils.isLowInformationQuery, textSearch.isLowInformationQuery);
+  assert.equal(utils.extractQueryTerms, textSearch.extractQueryTerms);
+  assert.equal(utils.buildSafeFtsQuery, textSearch.buildSafeFtsQuery);
+  assert.equal(utils.extractFocusedSnippet, textSearch.extractFocusedSnippet);
 });
