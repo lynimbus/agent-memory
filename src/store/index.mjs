@@ -17,7 +17,8 @@ import {
   queryObeliskRecentMessages,
   queryObeliskSessions,
   queryObeliskTurns,
-  queryObeliskUserConversations,
+  queryObeliskUserMessagesForSessions,
+  queryObeliskUserSessionMetadata,
   searchObeliskDb,
 } from "./obelisk.mjs";
 import {
@@ -31,7 +32,8 @@ import {
   queryLocalRecentMessages,
   queryLocalSessions,
   queryLocalTurns,
-  queryLocalUserConversations,
+  queryLocalUserMessagesForSessions,
+  queryLocalUserSessionMetadata,
   searchLocalDb,
   withArchiveDb,
 } from "./sqlite.mjs";
@@ -56,43 +58,103 @@ function dedupeSessionsPreferLocal(sessions, limit) {
   return deduped.slice(0, limit).map(({ updated_at_ms, ...rest }) => rest);
 }
 
-function groupUserMessagesBySession(msgRows) {
-  const msgsBySession = new Map();
+function appendLoadedUserMessages(result, msgRows, { useWindow, edgeTurnLimit, fromObelisk }) {
   for (const m of msgRows) {
+    let entry = result.get(m.session_id);
+    if (!entry) {
+      entry = { messages: [], headMessages: [], tailMessages: [], truncated: false };
+      result.set(m.session_id, entry);
+    }
+    if (useWindow && Number(m.rn_asc) + Number(m.rn_desc) - 1 > edgeTurnLimit * 2) {
+      entry.truncated = true;
+    }
     const clean = stripSystemWrappers(m.content);
     if (!clean) continue;
-    const entry = m.created_at_ms !== undefined
-      ? { content: clean, created_at: m.created_at, created_at_ms: Number(m.created_at_ms) }
-      : (() => {
+    const msg = fromObelisk
+      ? (() => {
           const ts = toIsoAndMs(m.created_at);
           return { content: clean, created_at: ts.iso, created_at_ms: ts.ms };
-        })();
-    let list = msgsBySession.get(m.session_id);
-    if (!list) {
-      list = [];
-      msgsBySession.set(m.session_id, list);
+        })()
+      : { content: clean, created_at: m.created_at, created_at_ms: Number(m.created_at_ms) };
+    entry.messages.push(msg);
+    if (useWindow) {
+      if (Number(m.rn_asc) <= edgeTurnLimit) entry.headMessages.push(msg);
+      if (Number(m.rn_desc) <= edgeTurnLimit) entry.tailMessages.push(msg);
     }
-    list.push(entry);
   }
-  return msgsBySession;
 }
 
-function collectUserConversations(targetMap, sessRows, msgRows) {
-  const msgsBySession = groupUserMessagesBySession(msgRows);
-  for (const s of sessRows) {
-    const messages = msgsBySession.get(s.id) || [];
-    if (messages.length === 0) continue;
-    const ts = toIsoAndMs(s.last_user_at || messages[messages.length - 1].created_at_ms);
-    targetMap.set(canonicalSessionKey(s.id), {
+function getRecentUserSessionMetadata({ archiveDbPath, obeliskPath }, { limit = 120 } = {}) {
+  const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
+  const byKey = new Map();
+
+  for (const s of queryLocalUserSessionMetadata(archiveDbPath, fetchLimit)) {
+    const lastMs = Number(s.last_user_ms || 0);
+    byKey.set(canonicalSessionKey(s.id), {
       session_id: s.id,
       source: s.source,
       title: sanitizeSingleLine(s.title || ""),
       project: s.project || null,
-      last_user_at: ts.iso,
-      last_user_ms: ts.ms,
-      messages,
+      last_user_at: new Date(lastMs).toISOString(),
+      last_user_ms: lastMs,
+      origin: "archive",
     });
   }
+
+  for (const s of queryObeliskUserSessionMetadata(obeliskPath, fetchLimit)) {
+    const key = canonicalSessionKey(s.id);
+    if (byKey.has(key)) continue;
+    const ts = toIsoAndMs(s.last_user_at);
+    byKey.set(key, {
+      session_id: s.id,
+      source: `obelisk:${s.source || "unknown"}`,
+      title: sanitizeSingleLine(s.title || ""),
+      project: s.project || null,
+      last_user_at: ts.iso,
+      last_user_ms: ts.ms,
+      origin: "obelisk",
+    });
+  }
+
+  return [...byKey.values()].sort((a, b) => b.last_user_ms - a.last_user_ms);
+}
+
+function loadUserMessagesForSessions({ archiveDbPath, obeliskPath }, sessionMetas = [], { edgeTurnLimit = null } = {}) {
+  const result = new Map();
+  if (!sessionMetas || sessionMetas.length === 0) return result;
+
+  const archiveIds = [];
+  const obeliskIds = [];
+  for (const meta of sessionMetas) {
+    const isObelisk = meta.origin === "obelisk" || String(meta.source || "").startsWith("obelisk:");
+    if (isObelisk) obeliskIds.push(meta.session_id);
+    else archiveIds.push(meta.session_id);
+  }
+
+  const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
+  if (archiveIds.length > 0) {
+    const rows = queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit });
+    appendLoadedUserMessages(result, rows, { useWindow, edgeTurnLimit, fromObelisk: false });
+  }
+  if (obeliskIds.length > 0) {
+    const rows = queryObeliskUserMessagesForSessions(obeliskPath, obeliskIds, { edgeTurnLimit });
+    appendLoadedUserMessages(result, rows, { useWindow, edgeTurnLimit, fromObelisk: true });
+  }
+  return result;
+}
+
+function getRecentUserConversations(ctx, { limit = 120 } = {}) {
+  const metas = getRecentUserSessionMetadata(ctx, { limit });
+  if (metas.length === 0) return [];
+  const msgsBySession = loadUserMessagesForSessions(ctx, metas);
+  const results = [];
+  for (const meta of metas) {
+    const messages = msgsBySession.get(meta.session_id)?.messages || [];
+    if (messages.length === 0) continue;
+    const { origin, ...publicMeta } = meta;
+    results.push({ ...publicMeta, messages });
+  }
+  return results;
 }
 
 function getOverview({ archiveDbPath, obeliskPath }) {
@@ -135,19 +197,6 @@ function getRecentMessages({ archiveDbPath, obeliskPath }, { sinceIso, limit = 4
   return [...localRows, ...obeliskRows]
     .sort((a, b) => a.created_at_ms - b.created_at_ms)
     .slice(-limit);
-}
-
-function getRecentUserConversations({ archiveDbPath, obeliskPath }, { limit = 120 } = {}) {
-  const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
-  const byKey = new Map();
-
-  const local = queryLocalUserConversations(archiveDbPath, fetchLimit);
-  collectUserConversations(byKey, local.sessions, local.messages);
-
-  const obelisk = queryObeliskUserConversations(obeliskPath, { fetchLimit, existingSessionKeys: byKey });
-  collectUserConversations(byKey, obelisk.sessions, obelisk.messages);
-
-  return [...byKey.values()].sort((a, b) => b.last_user_ms - a.last_user_ms);
 }
 
 function getTurns({ archiveDbPath, obeliskPath }, sessionId, opts = {}) {
@@ -211,6 +260,8 @@ export function createStoreApi(cfg) {
     sessions: (opts) => listSessions(ctx, opts),
     search: (opts) => searchArchive(ctx, opts),
     recentMessages: (opts) => getRecentMessages(ctx, opts),
+    recentUserSessionMetadata: (opts) => getRecentUserSessionMetadata(ctx, opts),
+    loadUserMessagesForSessions: (sessionMetas, opts) => loadUserMessagesForSessions(ctx, sessionMetas, opts),
     recentUserConversations: (opts) => getRecentUserConversations(ctx, opts),
     turns: (sessionId, opts) => getTurns(ctx, sessionId, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),

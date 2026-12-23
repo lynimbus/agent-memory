@@ -11,6 +11,7 @@
 
 import { isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
+import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   canonicalSessionKey,
@@ -106,9 +107,6 @@ async function callRecommenderLlm(
   { prompt, cwd, indexSnippet, manifest, maxSelected },
   { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch },
 ) {
-  const headers = { "Content-Type": "application/json" };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
   const userContent = [
     `当前提问：${sanitizeSingleLine(prompt)}`,
     cwd ? `当前目录：${cwd}` : "",
@@ -119,32 +117,21 @@ async function callRecommenderLlm(
     .filter(Boolean)
     .join("\n");
 
-  const res = await fetchImpl(apiUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      max_tokens: 600,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: RECOMMENDER_SYSTEM_PROMPT },
-        { role: "user", content: userContent },
-      ],
-    }),
-    signal: AbortSignal.timeout(timeoutMs),
+  const parsed = await callOpenAiJsonChat({
+    apiUrl,
+    apiKey,
+    model,
+    temperature: 0,
+    maxTokens: 600,
+    timeoutMs,
+    errorPrefix: "Recommender",
+    fetchImpl,
+    messages: [
+      { role: "system", content: RECOMMENDER_SYSTEM_PROMPT },
+      { role: "user", content: userContent },
+    ],
   });
 
-  if (!res.ok) {
-    throw new Error(`Recommender HTTP ${res.status}`);
-  }
-  const data = await res.json();
-  let text = String(data?.choices?.[0]?.message?.content ?? "").trim();
-  if (text.startsWith("```")) {
-    const m = /^```(?:json)?\s*\n([\s\S]*?)\n```$/.exec(text);
-    if (m) text = m[1].trim();
-  }
-  const parsed = JSON.parse(text);
   if (!Array.isArray(parsed?.selected)) {
     throw new Error("Recommender returned invalid selected array");
   }
@@ -182,34 +169,7 @@ export function renderRecalledBlock(memories) {
   return lines.join("\n");
 }
 
-export async function recommendContext(
-  cfg,
-  {
-    prompt = "",
-    cwd = null,
-    limit = cfg.recommender.maxSelected,
-    mode = cfg.recommender.mode,
-    timeoutMs = cfg.recommender.timeoutMs,
-    fetchImpl = fetch,
-  } = {},
-) {
-  const cleanPrompt = sanitizeSingleLine(prompt);
-  if (!isEnabled(cfg.recommender) || mode === "off" || isLowInformationQuery(cleanPrompt)) {
-    return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
-  }
-
-  const store = createStoreApi(cfg);
-  const rawHits = store.search({
-    query: cleanPrompt,
-    limit: cfg.recommender.maxCandidates,
-    includeObelisk: true,
-  });
-
-  if (rawHits.length === 0) {
-    return { memories: [], rendered: "", mode, fallback: false, candidateCount: 0 };
-  }
-
-  const terms = extractQueryTerms(cleanPrompt);
+function buildCandidateManifest(rawHits, terms, snippetChars) {
   const hitByIdx = [];
   const seenIds = new Set();
   const seenManifestSessions = new Set();
@@ -228,10 +188,25 @@ export async function recommendContext(
       date: String(h.created_at || "").slice(0, 10),
       title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
       role: h.role,
-      snippet: extractFocusedSnippet(h.content, terms, cfg.recommender.snippetChars),
+      snippet: extractFocusedSnippet(h.content, terms, snippetChars),
     });
   }
+  return { hitByIdx, manifest };
+}
 
+async function selectWithLlmOrFallback({
+  cfg,
+  rawHits,
+  hitByIdx,
+  manifest,
+  cleanPrompt,
+  terms,
+  cwd,
+  limit,
+  mode,
+  timeoutMs,
+  fetchImpl,
+}) {
   let selectedItems = null;
   let usedMode = mode;
   let fallback = false;
@@ -285,6 +260,37 @@ export async function recommendContext(
     selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
     usedMode = "heuristic";
   }
+
+  return { selectedItems, usedMode, fallback, fallbackReason };
+}
+
+export async function recommendContext(
+  cfg,
+  {
+    prompt = "",
+    cwd = null,
+    limit = cfg.recommender.maxSelected,
+    mode = cfg.recommender.mode,
+    timeoutMs = cfg.recommender.timeoutMs,
+    fetchImpl = fetch,
+  } = {},
+) {
+  const cleanPrompt = sanitizeSingleLine(prompt);
+  if (!isEnabled(cfg.recommender) || mode === "off" || isLowInformationQuery(cleanPrompt)) {
+    return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
+  }
+
+  const store = createStoreApi(cfg);
+  const rawHits = store.search({ query: cleanPrompt, limit: cfg.recommender.maxCandidates, includeObelisk: true });
+  if (rawHits.length === 0) {
+    return { memories: [], rendered: "", mode, fallback: false, candidateCount: 0 };
+  }
+
+  const terms = extractQueryTerms(cleanPrompt);
+  const { hitByIdx, manifest } = buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars);
+  const { selectedItems, usedMode, fallback, fallbackReason } = await selectWithLlmOrFallback({
+    cfg, rawHits, hitByIdx, manifest, cleanPrompt, terms, cwd, limit, mode, timeoutMs, fetchImpl,
+  });
 
   return {
     memories: selectedItems,

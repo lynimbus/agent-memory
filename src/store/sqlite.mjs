@@ -336,24 +336,57 @@ export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit }) {
   return withArchiveDb(archiveDbPath, (db) => db.prepare(sql).all(sinceMs, limit).reverse());
 }
 
-export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
-  if (!fs.existsSync(archiveDbPath)) return { sessions: [], messages: [] };
-  return withArchiveDb(archiveDbPath, (db) => {
-    const sessRows = db.prepare(
+export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit) {
+  if (!fs.existsSync(archiveDbPath)) return [];
+  return withArchiveDb(archiveDbPath, (db) =>
+    db.prepare(
       `SELECT id, source, title, project, last_user_at_ms AS last_user_ms
        FROM sessions WHERE last_user_at_ms IS NOT NULL ORDER BY last_user_at_ms DESC LIMIT ?`,
-    ).all(fetchLimit);
-    if (sessRows.length === 0) return { sessions: [], messages: [] };
-    const ph = sessRows.map(() => "?").join(", ");
-    const msgRows = db.prepare(
-      `SELECT session_id, content, created_at, created_at_ms FROM messages
-       WHERE role = 'user' AND session_id IN (${ph}) ORDER BY turn_index ASC, created_at_ms ASC`,
-    ).all(...sessRows.map((r) => r.id));
-    return {
-      sessions: sessRows.map((s) => ({ id: s.id, source: s.source, title: s.title, project: s.project, last_user_at: Number(s.last_user_ms) })),
-      messages: msgRows,
-    };
+    ).all(fetchLimit),
+  );
+}
+
+export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit = null } = {}) {
+  if (!archiveIds || archiveIds.length === 0 || !fs.existsSync(archiveDbPath)) return [];
+  const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
+  const placeholders = archiveIds.map(() => "?").join(", ");
+  return withArchiveDb(archiveDbPath, (db) => {
+    if (useWindow) {
+      return db.prepare(
+        `WITH ranked AS (
+           SELECT
+             session_id,
+             content,
+             created_at,
+             created_at_ms,
+             ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
+             ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, created_at_ms DESC, id DESC) AS rn_desc
+           FROM messages
+           WHERE role = 'user' AND session_id IN (${placeholders})
+         )
+         SELECT session_id, content, created_at, created_at_ms, rn_asc, rn_desc
+         FROM ranked
+         WHERE rn_asc <= ? OR rn_desc <= ?
+         ORDER BY session_id, rn_asc ASC`,
+      ).all(...archiveIds, edgeTurnLimit, edgeTurnLimit);
+    }
+    return db.prepare(
+      `SELECT session_id, content, created_at, created_at_ms
+       FROM messages
+       WHERE role = 'user' AND session_id IN (${placeholders})
+       ORDER BY turn_index ASC, created_at_ms ASC`,
+    ).all(...archiveIds);
   });
+}
+
+export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
+  const sessRows = queryLocalUserSessionMetadata(archiveDbPath, fetchLimit);
+  if (sessRows.length === 0) return { sessions: [], messages: [] };
+  const msgRows = queryLocalUserMessagesForSessions(archiveDbPath, sessRows.map((r) => r.id));
+  return {
+    sessions: sessRows.map((s) => ({ id: s.id, source: s.source, title: s.title, project: s.project, last_user_at: Number(s.last_user_ms) })),
+    messages: msgRows,
+  };
 }
 
 export function queryLocalTurns(archiveDbPath, sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {

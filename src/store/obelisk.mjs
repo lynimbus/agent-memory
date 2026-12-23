@@ -190,32 +190,67 @@ export function queryObeliskRecentMessages(obeliskDbPath, { sinceMs, limit, excl
   );
 }
 
-export function queryObeliskUserConversations(obeliskDbPath, { fetchLimit, existingSessionKeys }) {
+export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit) {
+  return withObeliskDb(
+    obeliskDbPath,
+    (db) =>
+      db.prepare(
+        `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
+         FROM messages m JOIN sessions s ON s.id = m.session_id
+         WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+         GROUP BY m.session_id ORDER BY last_user_at DESC LIMIT ?`,
+      ).all(fetchLimit),
+    { fallback: [] },
+  );
+}
+
+export function queryObeliskUserMessagesForSessions(obeliskDbPath, obeliskIds, { edgeTurnLimit = null } = {}) {
+  if (!obeliskIds || obeliskIds.length === 0) return [];
+  const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
+  const placeholders = obeliskIds.map(() => "?").join(", ");
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
-      const sessRows = db
-        .prepare(`SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
-                  FROM messages m JOIN sessions s ON s.id = m.session_id
-                  WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-                  GROUP BY m.session_id ORDER BY last_user_at DESC LIMIT ?`)
-        .all(fetchLimit);
-      const needed = sessRows.filter((s) => !existingSessionKeys.has(canonicalSessionKey(s.id)));
-      if (needed.length === 0) return { sessions: [], messages: [] };
-      const placeholders = needed.map(() => "?").join(", ");
-      const msgRows = db
-        .prepare(`SELECT m.session_id, m.text AS content, m.timestamp AS created_at
-                  FROM messages m
-                  WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER} AND m.session_id IN (${placeholders})
-                  ORDER BY m.timestamp ASC`)
-        .all(...needed.map((r) => r.id));
-      const sessions = needed.map((s) => ({
-        id: s.id, source: `obelisk:${s.source || "unknown"}`, title: s.title, project: s.project, last_user_at: s.last_user_at,
-      }));
-      return { sessions, messages: msgRows };
+      if (useWindow) {
+        return db.prepare(
+          `WITH ranked AS (
+             SELECT
+               m.session_id,
+               m.text AS content,
+               m.timestamp AS created_at,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp ASC, m.rowid ASC) AS rn_asc,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp DESC, m.rowid DESC) AS rn_desc
+             FROM messages m
+             WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+               AND m.session_id IN (${placeholders})
+           )
+           SELECT session_id, content, created_at, rn_asc, rn_desc
+           FROM ranked
+           WHERE rn_asc <= ? OR rn_desc <= ?
+           ORDER BY session_id, rn_asc ASC`,
+        ).all(...obeliskIds, edgeTurnLimit, edgeTurnLimit);
+      }
+      return db.prepare(
+        `SELECT m.session_id, m.text AS content, m.timestamp AS created_at
+         FROM messages m
+         WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+           AND m.session_id IN (${placeholders})
+         ORDER BY m.timestamp ASC`,
+      ).all(...obeliskIds);
     },
-    { fallback: { sessions: [], messages: [] } },
+    { fallback: [] },
   );
+}
+
+export function queryObeliskUserConversations(obeliskDbPath, { fetchLimit, existingSessionKeys }) {
+  const sessRows = queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit);
+  const needed = sessRows.filter((s) => !existingSessionKeys.has(canonicalSessionKey(s.id)));
+  if (needed.length === 0) return { sessions: [], messages: [] };
+  const msgRows = queryObeliskUserMessagesForSessions(obeliskDbPath, needed.map((r) => r.id));
+  const sessions = needed.map((s) => ({
+    id: s.id, source: `obelisk:${s.source || "unknown"}`, title: s.title, project: s.project, last_user_at: s.last_user_at,
+  }));
+  return { sessions, messages: msgRows };
 }
 
 function clampNonNegativeInt(value) {
