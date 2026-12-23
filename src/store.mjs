@@ -517,10 +517,11 @@ export function createStoreApi(cfg) {
                FROM messages m
                LEFT JOIN sessions s ON s.id = m.session_id
                WHERE m.created_at_ms >= ?
-               ORDER BY m.created_at_ms ASC
+               ORDER BY m.created_at_ms DESC
                LIMIT ?`,
             )
-            .all(sinceMs, limit);
+            .all(sinceMs, limit)
+            .reverse();
           all.push(...rows);
         });
       }
@@ -537,10 +538,11 @@ export function createStoreApi(cfg) {
                  WHERE m.visibility = 'visible' AND m.is_meta = 0
                    AND m.text IS NOT NULL AND m.text != ''
                    AND m.timestamp >= ?
-                 ORDER BY m.timestamp ASC
+                 ORDER BY m.timestamp DESC
                  LIMIT ?`,
               )
-              .all(new Date(sinceMs).toISOString(), limit);
+              .all(new Date(sinceMs).toISOString(), limit)
+              .reverse();
             for (const r of rows) {
               const ts = toIsoAndMs(r.created_at);
               const content = stripSystemWrappers(r.content);

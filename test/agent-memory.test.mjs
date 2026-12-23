@@ -235,3 +235,103 @@ test("canonicalSessionKey deduplicates agy and obelisk antigravity-cli IDs", () 
     canonicalSessionKey("antigravity-cli:ef0676a9-9dbf-4e96-a367-7992c507f7d3"),
   );
 });
+
+test("recentMessages returns the newest limit messages in ascending chronological order for both archive and obelisk", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-recent-"));
+  try {
+    const almaDir = path.join(root, "alma");
+    fs.mkdirSync(almaDir, { recursive: true });
+    const almaDbPath = path.join(almaDir, "chat_threads.db");
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const ts = (hours) => new Date(baseMs + hours * 3_600_000).toISOString();
+
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run("t1", "Rolling Window", ts(0), ts(60));
+    const insertAlma = almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)");
+    for (let i = 1; i <= 6; i += 1) {
+      insertAlma.run(
+        `a${i}`,
+        "t1",
+        JSON.stringify({ role: i % 2 === 1 ? "user" : "assistant", parts: [{ type: "text", text: `alma-msg-${i}` }] }),
+        ts(i * 10),
+      );
+    }
+    almaDb.close();
+
+    // Seed Obelisk SQLite DB with 6 messages interleaved slightly after Alma messages
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT,
+        title TEXT,
+        project_path TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY,
+        session_id TEXT,
+        role TEXT,
+        text TEXT,
+        timestamp TEXT,
+        visibility TEXT,
+        is_meta INTEGER
+      );
+    `);
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("ob-s1", "pi", "Obelisk Window", "/repo", ts(5), ts(65), 6);
+    const insertOb = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    for (let i = 1; i <= 6; i += 1) {
+      insertOb.run(`o${i}`, "ob-s1", i % 2 === 1 ? "user" : "assistant", `obelisk-msg-${i}`, ts(i * 10 + 5));
+    }
+    obDb.close();
+
+    const cfgArchiveOnly = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        obelisk: { enable: false, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    collectAll(cfgArchiveOnly);
+
+    const archiveStore = createStoreApi(cfgArchiveOnly);
+    const archiveRecent = archiveStore.recentMessages({ sinceIso: ts(0), limit: 3 });
+    assert.deepEqual(
+      archiveRecent.map((m) => m.content),
+      ["alma-msg-4", "alma-msg-5", "alma-msg-6"],
+    );
+    assert.ok(archiveRecent[0].created_at_ms < archiveRecent[1].created_at_ms);
+    assert.ok(archiveRecent[1].created_at_ms < archiveRecent[2].created_at_ms);
+
+    const cfgWithObelisk = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    const combinedStore = createStoreApi(cfgWithObelisk);
+    const combinedRecent = combinedStore.recentMessages({ sinceIso: ts(0), limit: 4 });
+    assert.deepEqual(
+      combinedRecent.map((m) => m.content),
+      ["alma-msg-5", "obelisk-msg-5", "alma-msg-6", "obelisk-msg-6"],
+    );
+    for (let i = 1; i < combinedRecent.length; i += 1) {
+      assert.ok(combinedRecent[i - 1].created_at_ms < combinedRecent[i].created_at_ms);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
