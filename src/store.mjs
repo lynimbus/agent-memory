@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   buildSafeFtsQuery,
+  canonicalSessionKey,
   makeTempDir,
   parseTimeBoundMs,
   sanitizeSingleLine,
@@ -488,7 +489,23 @@ export function createStoreApi(cfg) {
       }
 
       results.sort((a, b) => Number(b.updated_at_ms ?? 0) - Number(a.updated_at_ms ?? 0));
-      return results.slice(0, limit).map(({ updated_at_ms, ...rest }) => rest);
+      const deduped = [];
+      const seenKeys = new Map();
+      for (const item of results) {
+        const key = canonicalSessionKey(item.id);
+        const existingIdx = seenKeys.get(key);
+        if (existingIdx !== undefined) {
+          const existing = deduped[existingIdx];
+          // Prefer local archive over obelisk mirror when both exist.
+          if (String(existing.source).startsWith("obelisk:") && !String(item.source).startsWith("obelisk:")) {
+            deduped[existingIdx] = item;
+          }
+          continue;
+        }
+        seenKeys.set(key, deduped.length);
+        deduped.push(item);
+      }
+      return deduped.slice(0, limit).map(({ updated_at_ms, ...rest }) => rest);
     },
 
     search({ query = "", since = null, until = null, source = null, limit = 15, includeObelisk = true, rawFts = false } = {}) {
@@ -507,6 +524,7 @@ export function createStoreApi(cfg) {
     recentMessages({ sinceIso, limit = 400 } = {}) {
       const sinceMs = parseTimeBoundMs(sinceIso, { isEnd: false }) ?? (Date.now() - 72 * 3_600_000);
       const all = [];
+      const localSessionKeys = new Set();
 
       if (fs.existsSync(cfg.archiveDbPath)) {
         withArchiveDb(cfg.archiveDbPath, (db) => {
@@ -522,7 +540,10 @@ export function createStoreApi(cfg) {
             )
             .all(sinceMs, limit)
             .reverse();
-          all.push(...rows);
+          for (const r of rows) {
+            localSessionKeys.add(canonicalSessionKey(r.session_id));
+            all.push(r);
+          }
         });
       }
 
@@ -544,6 +565,7 @@ export function createStoreApi(cfg) {
               .all(new Date(sinceMs).toISOString(), limit)
               .reverse();
             for (const r of rows) {
+              if (localSessionKeys.has(canonicalSessionKey(r.session_id))) continue;
               const ts = toIsoAndMs(r.created_at);
               const content = stripSystemWrappers(r.content);
               if (!content) continue;
