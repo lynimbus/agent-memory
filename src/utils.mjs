@@ -8,9 +8,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { stripMemoryMarkers } from "./message-clean.mjs";
+
 export const MARKER_BEGIN = "<!-- agent-memory:begin -->";
 export const MARKER_END = "<!-- agent-memory:end -->";
 
+const MEMORY_MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
+const MEMORY_MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/gi;
 export function atomicWriteText(targetPath, content) {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
@@ -99,20 +103,28 @@ export function parseTimeBoundMs(raw, { isEnd = false } = {}) {
  * block into a markdown file without disturbing Magpie or user-authored sections.
  */
 export function upsertMarkerBlock(existingText, innerBody) {
-  const trimmedBody = String(innerBody ?? "").trim();
+  const trimmedBody = stripMemoryMarkers(innerBody).trim();
   const block = trimmedBody
     ? `${MARKER_BEGIN}\n${trimmedBody}\n${MARKER_END}`
     : "";
 
   const src = String(existingText ?? "");
-  const startIdx = src.indexOf(MARKER_BEGIN);
-  const endIdx = src.indexOf(MARKER_END);
-
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = src.slice(0, startIdx).trimEnd();
-    const after = src.slice(endIdx + MARKER_END.length).trimStart();
-    const parts = [before, block, after].filter(Boolean);
-    return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
+  const beginMatch = MEMORY_MARKER_BEGIN_RE.exec(src);
+  if (beginMatch) {
+    const startIdx = beginMatch.index;
+    const beginEnd = startIdx + beginMatch[0].length;
+    let lastEndMatch = null;
+    for (const m of src.matchAll(MEMORY_MARKER_END_RE)) {
+      if (m.index >= beginEnd) {
+        lastEndMatch = m;
+      }
+    }
+    if (lastEndMatch) {
+      const before = src.slice(0, startIdx).trimEnd();
+      const after = src.slice(lastEndMatch.index + lastEndMatch[0].length).trimStart();
+      const parts = [before, block, after].filter(Boolean);
+      return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
+    }
   }
 
   if (!block) {
@@ -130,6 +142,7 @@ export {
   canonicalSessionKey,
   isNoiseSession,
   isSyntheticUserMessage,
+  stripMemoryMarkers,
   stripSystemWrappers,
 } from "./message-clean.mjs";
 

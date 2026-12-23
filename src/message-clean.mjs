@@ -62,6 +62,24 @@ export function isNoiseSession({ title = "", firstUserMessage = "" } = {}) {
   return false;
 }
 
+const MEMORY_MARKER_RE = /<!--\s*agent-memory\s*:\s*(?:begin|end)\s*-->/gi;
+
+/**
+ * Strip all case-insensitive variants of `<!-- agent-memory:begin -->` and
+ * `<!-- agent-memory:end -->` (including arbitrary internal whitespace and
+ * nested marker payloads) from untrusted text.
+ */
+export function stripMemoryMarkers(raw) {
+  let text = String(raw ?? "");
+  if (!text) return "";
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(MEMORY_MARKER_RE, "");
+  } while (text !== prev);
+  return text;
+}
+
 /**
  * Strip injected memory/system metadata wrappers from raw user/assistant turns
  * so archived messages stay clean and don't recursively index memory blocks.
@@ -75,7 +93,7 @@ export function stripSystemWrappers(raw) {
     text = userReq[1];
   }
   text = text
-    .replace(/<!--\s*agent-memory:begin\s*-->[\s\S]*?<!--\s*agent-memory:end\s*-->/gi, "")
+    .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")
     .replace(/<recalled_memory>[\s\S]*?<\/recalled_memory>/gi, "")
     .replace(/<memory_blocks>[\s\S]*?<\/memory_blocks>/gi, "")
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
@@ -84,7 +102,6 @@ export function stripSystemWrappers(raw) {
     .replace(/<context_from_earlier_conversation>[\s\S]*?<\/context_from_earlier_conversation>/gi, "")
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
-    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "")
-    .trim();
-  return text;
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
+  return stripMemoryMarkers(text).trim();
 }
