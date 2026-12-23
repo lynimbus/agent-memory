@@ -178,7 +178,10 @@ export async function installTargetIntegrations(
 
   if (isEnabled(cfg.targets?.pi, false) && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    const raw = fs.readFileSync(piExtensionSrc, "utf8").replaceAll("__AGENT_MEMORY_CLI__", cliCommand);
+    const raw = fs
+      .readFileSync(piExtensionSrc, "utf8")
+      .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
+      .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand);
     const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
     if (prev !== raw) {
       const mode = existingFileMode(extDest);
