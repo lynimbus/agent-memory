@@ -172,6 +172,7 @@ export function isNoiseSession({ title = "", firstUserMessage = "" } = {}) {
 export function stripSystemWrappers(raw) {
   let text = String(raw ?? "");
   if (!text) return "";
+  if (!text.includes("<")) return text.trim();
   // Extract inner <USER_REQUEST> when present (Antigravity format).
   const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
   if (userReq) {

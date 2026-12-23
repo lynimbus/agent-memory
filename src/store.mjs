@@ -590,10 +590,10 @@ export function createStoreApi(cfg) {
     },
 
     /**
-     * Fetch recent cross-agent sessions containing ONLY user messages (assistant replies discarded),
-     * sorted in reverse chronological order (newest session first), deduplicated across archive + Obelisk.
+     * Fetch sorted, deduplicated session metadata (without loading messages) for
+     * sessions that have at least one user message, newest first.
      */
-    recentUserConversations({ limit = 120 } = {}) {
+    recentUserSessionMetadata({ limit = 120 } = {}) {
       const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
       const byKey = new Map();
 
@@ -612,39 +612,8 @@ export function createStoreApi(cfg) {
             )
             .all(fetchLimit);
 
-          if (sessRows.length === 0) return;
-
-          const placeholders = sessRows.map(() => "?").join(", ");
-          const ids = sessRows.map((r) => r.id);
-          const msgRows = db
-            .prepare(
-              `SELECT session_id, content, created_at, created_at_ms
-               FROM messages
-               WHERE role = 'user' AND session_id IN (${placeholders})
-               ORDER BY turn_index ASC, created_at_ms ASC`,
-            )
-            .all(...ids);
-
-          const msgsBySession = new Map();
-          for (const m of msgRows) {
-            const clean = stripSystemWrappers(m.content);
-            if (!clean) continue;
-            let list = msgsBySession.get(m.session_id);
-            if (!list) {
-              list = [];
-              msgsBySession.set(m.session_id, list);
-            }
-            list.push({
-              content: clean,
-              created_at: m.created_at,
-              created_at_ms: Number(m.created_at_ms),
-            });
-          }
-
           for (const s of sessRows) {
-            const messages = msgsBySession.get(s.id) || [];
-            if (messages.length === 0) continue;
-            const lastMs = Number(s.last_user_ms || messages[messages.length - 1].created_at_ms);
+            const lastMs = Number(s.last_user_ms || 0);
             const lastIso = new Date(lastMs).toISOString();
             byKey.set(canonicalSessionKey(s.id), {
               session_id: s.id,
@@ -653,7 +622,7 @@ export function createStoreApi(cfg) {
               project: s.project || null,
               last_user_at: lastIso,
               last_user_ms: lastMs,
-              messages,
+              origin: "archive",
             });
           }
         });
@@ -676,51 +645,18 @@ export function createStoreApi(cfg) {
               )
               .all(fetchLimit);
 
-            const needed = sessRows.filter((s) => !byKey.has(canonicalSessionKey(s.id)));
-            if (needed.length === 0) return;
-
-            const placeholders = needed.map(() => "?").join(", ");
-            const ids = needed.map((r) => r.id);
-            const msgRows = db
-              .prepare(
-                `SELECT session_id, text AS content, timestamp AS created_at
-                 FROM messages
-                 WHERE role = 'user' AND visibility = 'visible' AND is_meta = 0
-                   AND text IS NOT NULL AND text != ''
-                   AND session_id IN (${placeholders})
-                 ORDER BY timestamp ASC`,
-              )
-              .all(...ids);
-
-            const msgsBySession = new Map();
-            for (const m of msgRows) {
-              const clean = stripSystemWrappers(m.content);
-              if (!clean) continue;
-              const ts = toIsoAndMs(m.created_at);
-              let list = msgsBySession.get(m.session_id);
-              if (!list) {
-                list = [];
-                msgsBySession.set(m.session_id, list);
-              }
-              list.push({
-                content: clean,
-                created_at: ts.iso,
-                created_at_ms: ts.ms,
-              });
-            }
-
-            for (const s of needed) {
-              const messages = msgsBySession.get(s.id) || [];
-              if (messages.length === 0) continue;
-              const ts = toIsoAndMs(s.last_user_at || messages[messages.length - 1].created_at);
-              byKey.set(canonicalSessionKey(s.id), {
+            for (const s of sessRows) {
+              const key = canonicalSessionKey(s.id);
+              if (byKey.has(key)) continue;
+              const ts = toIsoAndMs(s.last_user_at);
+              byKey.set(key, {
                 session_id: s.id,
                 source: `obelisk:${s.source || "unknown"}`,
                 title: sanitizeSingleLine(s.title || ""),
                 project: s.project || null,
                 last_user_at: ts.iso,
                 last_user_ms: ts.ms,
-                messages,
+                origin: "obelisk",
               });
             }
           });
@@ -728,6 +664,175 @@ export function createStoreApi(cfg) {
       }
 
       return [...byKey.values()].sort((a, b) => b.last_user_ms - a.last_user_ms);
+    },
+
+    /**
+     * Load user messages for a batch of session metadata records.
+     * When edgeTurnLimit > 0, uses SQLite window functions to fetch only the first
+     * and last `edgeTurnLimit` user turns per session and reports whether middle
+     * turns were omitted (`truncated: true`).
+     */
+    loadUserMessagesForSessions(sessionMetas = [], { edgeTurnLimit = null } = {}) {
+      const result = new Map();
+      if (!sessionMetas || sessionMetas.length === 0) return result;
+
+      const archiveIds = [];
+      const obeliskIds = [];
+      for (const meta of sessionMetas) {
+        const isObelisk = meta.origin === "obelisk" || String(meta.source || "").startsWith("obelisk:");
+        if (isObelisk) {
+          obeliskIds.push(meta.session_id);
+        } else {
+          archiveIds.push(meta.session_id);
+        }
+      }
+
+      const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
+      const ensureEntry = (sid) => {
+        let entry = result.get(sid);
+        if (!entry) {
+          entry = { messages: [], headMessages: [], tailMessages: [], truncated: false };
+          result.set(sid, entry);
+        }
+        return entry;
+      };
+
+      if (archiveIds.length > 0 && fs.existsSync(cfg.archiveDbPath)) {
+        withArchiveDb(cfg.archiveDbPath, (db) => {
+          const placeholders = archiveIds.map(() => "?").join(", ");
+          const msgRows = useWindow
+            ? db
+                .prepare(
+                  `WITH ranked AS (
+                     SELECT
+                       session_id,
+                       content,
+                       created_at,
+                       created_at_ms,
+                       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
+                       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, created_at_ms DESC, id DESC) AS rn_desc
+                     FROM messages
+                     WHERE role = 'user' AND session_id IN (${placeholders})
+                   )
+                   SELECT session_id, content, created_at, created_at_ms, rn_asc, rn_desc
+                   FROM ranked
+                   WHERE rn_asc <= ? OR rn_desc <= ?
+                   ORDER BY session_id, rn_asc ASC`,
+                )
+                .all(...archiveIds, edgeTurnLimit, edgeTurnLimit)
+            : db
+                .prepare(
+                  `SELECT session_id, content, created_at, created_at_ms
+                   FROM messages
+                   WHERE role = 'user' AND session_id IN (${placeholders})
+                   ORDER BY turn_index ASC, created_at_ms ASC`,
+                )
+                .all(...archiveIds);
+
+          for (const m of msgRows) {
+            const entry = ensureEntry(m.session_id);
+            if (useWindow && Number(m.rn_asc) + Number(m.rn_desc) - 1 > edgeTurnLimit * 2) {
+              entry.truncated = true;
+            }
+            const raw = String(m.content ?? "");
+            const clean = raw.includes("<") ? stripSystemWrappers(raw) : raw.trim();
+            if (!clean) continue;
+            const msg = {
+              content: clean,
+              created_at: m.created_at,
+              created_at_ms: Number(m.created_at_ms),
+            };
+            entry.messages.push(msg);
+            if (useWindow) {
+              if (Number(m.rn_asc) <= edgeTurnLimit) entry.headMessages.push(msg);
+              if (Number(m.rn_desc) <= edgeTurnLimit) entry.tailMessages.push(msg);
+            }
+          }
+        });
+      }
+
+      if (obeliskIds.length > 0 && obeliskPath && fs.existsSync(obeliskPath)) {
+        try {
+          withReadonlyDb(obeliskPath, (db) => {
+            const placeholders = obeliskIds.map(() => "?").join(", ");
+            const msgRows = useWindow
+              ? db
+                  .prepare(
+                    `WITH ranked AS (
+                       SELECT
+                         session_id,
+                         text AS content,
+                         timestamp AS created_at,
+                         ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY timestamp ASC, rowid ASC) AS rn_asc,
+                         ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY timestamp DESC, rowid DESC) AS rn_desc
+                       FROM messages
+                       WHERE role = 'user' AND visibility = 'visible' AND is_meta = 0
+                         AND text IS NOT NULL AND text != ''
+                         AND session_id IN (${placeholders})
+                     )
+                     SELECT session_id, content, created_at, rn_asc, rn_desc
+                     FROM ranked
+                     WHERE rn_asc <= ? OR rn_desc <= ?
+                     ORDER BY session_id, rn_asc ASC`,
+                  )
+                  .all(...obeliskIds, edgeTurnLimit, edgeTurnLimit)
+              : db
+                  .prepare(
+                    `SELECT session_id, text AS content, timestamp AS created_at
+                     FROM messages
+                     WHERE role = 'user' AND visibility = 'visible' AND is_meta = 0
+                       AND text IS NOT NULL AND text != ''
+                       AND session_id IN (${placeholders})
+                     ORDER BY timestamp ASC`,
+                  )
+                  .all(...obeliskIds);
+
+            for (const m of msgRows) {
+              const entry = ensureEntry(m.session_id);
+              if (useWindow && Number(m.rn_asc) + Number(m.rn_desc) - 1 > edgeTurnLimit * 2) {
+                entry.truncated = true;
+              }
+              const clean = stripSystemWrappers(m.content);
+              if (!clean) continue;
+              const ts = toIsoAndMs(m.created_at);
+              const msg = {
+                content: clean,
+                created_at: ts.iso,
+                created_at_ms: ts.ms,
+              };
+              entry.messages.push(msg);
+              if (useWindow) {
+                if (Number(m.rn_asc) <= edgeTurnLimit) entry.headMessages.push(msg);
+                if (Number(m.rn_desc) <= edgeTurnLimit) entry.tailMessages.push(msg);
+              }
+            }
+          });
+        } catch {}
+      }
+
+      return result;
+    },
+
+    /**
+     * Fetch recent cross-agent sessions containing ONLY user messages (assistant replies discarded),
+     * sorted in reverse chronological order (newest session first), deduplicated across archive + Obelisk.
+     */
+    recentUserConversations({ limit = 120 } = {}) {
+      const metas = this.recentUserSessionMetadata({ limit });
+      if (metas.length === 0) return [];
+      const msgsBySession = this.loadUserMessagesForSessions(metas);
+      const results = [];
+      for (const meta of metas) {
+        const loaded = msgsBySession.get(meta.session_id);
+        const messages = loaded?.messages || [];
+        if (messages.length === 0) continue;
+        const { origin, ...publicMeta } = meta;
+        results.push({
+          ...publicMeta,
+          messages,
+        });
+      }
+      return results;
     },
 
     turns(sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {

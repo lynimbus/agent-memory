@@ -11,7 +11,7 @@ import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
-import { createStoreApi } from "../src/store.mjs";
+import { createStoreApi, openArchiveDb } from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import { stripSystemWrappers, upsertMarkerBlock } from "../src/utils.mjs";
 
@@ -559,4 +559,215 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
 test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", () => {
   assert.equal(stripSystemWrappers("hello <paseo-message kind=\"x\" /> world"), "hello  world");
   assert.equal(stripSystemWrappers("<system-reminder>noise</system-reminder>"), "");
+  // Fast path without '<' trims whitespace and preserves text unchanged
+  assert.equal(stripSystemWrappers("  plain user prompt without tags  "), "plain user prompt without tags");
+  assert.equal(stripSystemWrappers(""), "");
+  assert.equal(stripSystemWrappers(null), "");
+  // Non-wrapper '<' characters are preserved
+  assert.equal(stripSystemWrappers("  if (a < b && c > d) return true;  "), "if (a < b && c > d) return true;");
+  // <USER_REQUEST> extraction and agent-memory comment block stripping
+  assert.equal(
+    stripSystemWrappers("prefix <USER_REQUEST>\n  real prompt\n</USER_REQUEST> suffix"),
+    "real prompt",
+  );
+  assert.equal(
+    stripSystemWrappers("keep <!-- agent-memory:begin -->injected<!-- agent-memory:end --> this"),
+    "keep  this",
+  );
+});
+
+test("buildRecentConversations matches full-scan behavior across batching, deduplication, early stop limits, noisy-session fallback, and legacy archive wrappers", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lazy-recent-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    const db = openArchiveDb(archiveDbPath);
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertMsg = db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `);
+
+    const baseMs = Date.parse("2026-12-10T00:00:00.000Z");
+    const addArchiveSession = (sid, source, title, startMs, userTexts) => {
+      const endMs = startMs + userTexts.length * 1000;
+      insertSession.run(
+        sid,
+        source,
+        title,
+        "/repo/test",
+        new Date(startMs).toISOString(),
+        startMs,
+        new Date(endMs).toISOString(),
+        endMs,
+        userTexts.length,
+      );
+      for (let i = 0; i < userTexts.length; i += 1) {
+        const ms = startMs + i * 1000;
+        insertMsg.run(`${sid}-m${i}`, sid, i, source, "user", userTexts[i], userTexts[i], new Date(ms).toISOString(), ms);
+      }
+    };
+
+    // 1. Noisy-head truncated session (20 user turns, maxMsgsPerSession=4 -> edgeTurnLimit=8):
+    //    First 9 turns are low-info/synthetic so head window has 0 valid turns -> must trigger full-session fallback.
+    addArchiveSession("alma:noisy-head", "alma", "Noisy Head Session", baseMs + 30 * 3_600_000, [
+      ...Array.from({ length: 8 }, () => "ok"),
+      "[background update posted in this thread while idle]",
+      "TRUE_HEAD_ANCHOR_IN_MIDDLE",
+      "middle valid turn 1",
+      "middle valid turn 2",
+      ...Array.from({ length: 8 }, (_, i) => `tail valid turn ${i + 1}`),
+    ]);
+
+    // 2. Noisy-tail truncated session (20 user turns, maxMsgsPerSession=4 -> edgeTurnLimit=8):
+    //    Last 9 turns are low-info/duplicates so tail window has < 4 valid turns -> must trigger full-session fallback.
+    addArchiveSession("alma:noisy-tail", "alma", "Noisy Tail Session", baseMs + 29 * 3_600_000, [
+      "OPENING_ANCHOR_TURN",
+      ...Array.from({ length: 10 }, (_, i) => `valid turn ${i + 1}`),
+      ...Array.from({ length: 9 }, () => "好的"),
+    ]);
+
+    // 3. All-noise truncated session (20 user turns, all low-info) -> must fall back and be excluded cleanly.
+    addArchiveSession(
+      "alma:all-noise",
+      "alma",
+      "All Noise Session",
+      baseMs + 28 * 3_600_000,
+      Array.from({ length: 20 }, () => "ok"),
+    );
+
+    // 4. Legacy archive session with raw '<' wrapper still in DB -> must still be stripped on read.
+    addArchiveSession("agy:shared-uuid-1", "antigravity", "Legacy Wrapper Session", baseMs + 27 * 3_600_000, [
+      "<USER_REQUEST>\nlegacy archive prompt <paseo-message kind=\"a\" />\n</USER_REQUEST>",
+      "<system-reminder>should disappear completely</system-reminder>",
+      "follow up with |||| delimiter check",
+    ]);
+
+    // 5. Additional 20 archive sessions to span multiple 16-session batches.
+    for (let i = 0; i < 20; i += 1) {
+      addArchiveSession(
+        `alma:batch-${i}`,
+        "alma",
+        `Batch Session ${i}`,
+        baseMs + (20 - i) * 3_600_000,
+        [`opening topic for batch ${i}`, `second prompt for batch ${i}`, `third prompt for batch ${i}`],
+      );
+    }
+    db.close();
+
+    // Seed Obelisk DB with a duplicate of agy:shared-uuid-1 and distinct Obelisk sessions
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+
+    // Duplicate of agy:shared-uuid-1 (must be deduped in favor of archive)
+    const dupTs = new Date(baseMs + 27 * 3_600_000 + 5000).toISOString();
+    insertObSess.run("antigravity-cli:shared-uuid-1", "antigravity-cli", "Obelisk Dup", null, dupTs, dupTs, 1);
+    insertObMsg.run("ob-dup-msg", "antigravity-cli:shared-uuid-1", "user", "OBELISK_SHOULD_NOT_WIN", dupTs);
+
+    // Distinct Obelisk session interleaved between batch sessions
+    const obTs1 = new Date(baseMs + 26 * 3_600_000).toISOString();
+    insertObSess.run("pi:ob-1", "pi", "Obelisk Pi Session", "/repo/pi", obTs1, obTs1, 1);
+    insertObMsg.run("ob-1-m0", "pi:ob-1", "user", "obelisk distinct prompt <paseo-message kind=\"x\" />", obTs1);
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    // Verify noisy-head fallback, noisy-tail fallback, all-noise exclusion, legacy wrapper stripping, and deduplication
+    const fullBuilt = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 20_000,
+      filterNoise: true,
+    });
+    const lines = fullBuilt.markdown.split("\n");
+    assert.equal(fullBuilt.sessionCount, 24); // noisy-head, noisy-tail, shared-uuid-1, ob-1, plus 20 batch sessions (all-noise excluded)
+
+    // Line 0: noisy-head must anchor on TRUE_HEAD_ANCHOR_IN_MIDDLE + last 3 tail turns
+    assert.match(lines[0], /Noisy Head Session/);
+    assert.match(lines[0], /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/);
+
+    // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + last 3 valid middle turns
+    assert.match(lines[1], /Noisy Tail Session/);
+    assert.match(lines[1], /OPENING_ANCHOR_TURN \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/);
+
+    // Line 2: legacy archive session stripped & archive took precedence over Obelisk duplicate
+    assert.match(lines[2], /Legacy Wrapper Session/);
+    assert.match(lines[2], /legacy archive prompt \|\|\|\| follow up with \| delimiter check$/);
+    assert.doesNotMatch(fullBuilt.markdown, /OBELISK_SHOULD_NOT_WIN|should disappear completely|paseo-message/);
+
+    // Line 3: distinct Obelisk session included in proper chronological order
+    assert.match(lines[3], /obelisk:pi \| Obelisk Pi Session\] obelisk distinct prompt$/);
+
+    // Verify early stop on maxSessions (spans >16 sessions when maxSessions=18, stops at 5 when maxSessions=5)
+    const limitedSessions = buildRecentConversations(cfg, {
+      maxSessions: 5,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 20_000,
+      filterNoise: true,
+    });
+    assert.equal(limitedSessions.sessionCount, 5);
+    assert.equal(limitedSessions.markdown, lines.slice(0, 5).join("\n"));
+
+    const multiBatch = buildRecentConversations(cfg, {
+      maxSessions: 18,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 20_000,
+      filterNoise: true,
+    });
+    assert.equal(multiBatch.sessionCount, 18);
+    assert.equal(multiBatch.markdown, lines.slice(0, 18).join("\n"));
+
+    // Verify early stop on maxTotalChars
+    const charBudget = lines.slice(0, 3).join("\n").length + 5;
+    const limitedChars = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: charBudget,
+      filterNoise: true,
+    });
+    assert.equal(limitedChars.sessionCount, 3);
+    assert.equal(limitedChars.markdown, lines.slice(0, 3).join("\n"));
+
+    // Verify backward compatibility of store.recentUserConversations() shape and ordering
+    const store = createStoreApi(cfg);
+    const convs = store.recentUserConversations({ limit: 50 });
+    assert.equal(convs.length, 25); // includes all-noise since store doesn't filter low-info
+    assert.equal(convs[0].session_id, "alma:noisy-head");
+    assert.equal("origin" in convs[0], false);
+    assert.deepEqual(Object.keys(convs[0]).sort(), [
+      "last_user_at",
+      "last_user_ms",
+      "messages",
+      "project",
+      "session_id",
+      "source",
+      "title",
+    ]);
+    assert.equal(convs[0].messages.length, 20);
+    for (let i = 1; i < convs.length; i += 1) {
+      assert.ok(convs[i - 1].last_user_ms >= convs[i].last_user_ms);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
