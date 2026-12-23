@@ -1,0 +1,193 @@
+/**
+ * L0.5 Recent Conversations builder (inspired by ChatGPT Dreaming V3).
+ * Deterministically extracts ONLY user messages from the ~40 most recent
+ * cross-agent conversations (discarding verbose assistant replies), truncates
+ * long messages (~100 tokens / 220 chars), joins turns per session with `||||`,
+ * and orders sessions in reverse chronological order (newest first).
+ *
+ * Zero-LLM cost: refreshed automatically on every `archive` / `sync` run.
+ */
+
+import fs from "node:fs";
+
+import { createStoreApi } from "./store.mjs";
+import {
+  atomicWriteText,
+  isLowInformationQuery,
+  isNoiseSession,
+  isSyntheticUserMessage,
+  sanitizeSingleLine,
+  truncateText,
+} from "./utils.mjs";
+
+export const MESSAGE_DELIMITER = " |||| ";
+
+function normalizeForTitleCompare(text) {
+  return sanitizeSingleLine(text)
+    .replace(/[…\.]+$/g, "")
+    .toLowerCase();
+}
+
+function isRedundantTitle(title, firstMessage) {
+  const t = normalizeForTitleCompare(title);
+  if (!t || t === "(untitled)") return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) return true;
+  const m = normalizeForTitleCompare(firstMessage);
+  if (!m) return false;
+  if (t === m) return true;
+  if (t.length >= 6 && m.startsWith(t)) return true;
+  const prefix = t.slice(0, 24);
+  return prefix.length >= 10 && m.startsWith(prefix);
+}
+
+function formatTimestampUtc(iso) {
+  const s = String(iso || "");
+  if (s.length >= 16) return `${s.slice(0, 10)} ${s.slice(11, 16)}`;
+  return s.slice(0, 10) || "unknown";
+}
+
+function cleanUserTurn(text, maxMsgChars) {
+  const single = sanitizeSingleLine(text).replace(/\|{4,}/g, " | ");
+  if (!single) return "";
+  return truncateText(single, maxMsgChars);
+}
+
+function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
+  const cleaned = [];
+  for (const m of rawMessages) {
+    const line = sanitizeSingleLine(m.content).replace(/\|{4,}/g, " | ");
+    if (!line) continue;
+    if (filterNoise && isSyntheticUserMessage(line)) continue;
+    if (isLowInformationQuery(line)) continue;
+    // Drop consecutive exact duplicates (e.g. retried identical prompts).
+    if (cleaned.length > 0 && cleaned[cleaned.length - 1] === line) continue;
+    cleaned.push(line);
+  }
+  if (cleaned.length === 0) return [];
+
+  let chosen = cleaned;
+  if (cleaned.length > maxMsgsPerSession) {
+    // Keep the opening turn (topic anchor) plus the most recent turns.
+    chosen = [cleaned[0], ...cleaned.slice(-(maxMsgsPerSession - 1))];
+  }
+  return chosen.map((line) => cleanUserTurn(line, maxMsgChars)).filter(Boolean);
+}
+
+export function buildRecentConversations(
+  cfg,
+  {
+    maxSessions = cfg.recentConversations?.maxSessions ?? 40,
+    maxMsgChars = cfg.recentConversations?.maxMsgChars ?? 220,
+    maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 8,
+    maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 10_000,
+    filterNoise = cfg.recentConversations?.filterNoise ?? true,
+  } = {},
+) {
+  const store = createStoreApi(cfg);
+  const candidates = store.recentUserConversations({
+    limit: Math.max(maxSessions * 4, 120),
+  });
+
+  const entries = [];
+  const lines = [];
+  let totalChars = 0;
+
+  for (const conv of candidates) {
+    if (entries.length >= maxSessions) break;
+    const firstRaw = conv.messages[0]?.content || "";
+    if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
+      continue;
+    }
+
+    const userTurns = selectSessionUserMessages(conv.messages, {
+      maxMsgChars,
+      maxMsgsPerSession,
+      filterNoise,
+    });
+    if (userTurns.length === 0) continue;
+
+    const ts = formatTimestampUtc(conv.last_user_at);
+    const title = sanitizeSingleLine(conv.title || "");
+    const headerParts = [ts, conv.source];
+    if (!isRedundantTitle(title, userTurns[0] || "")) {
+      headerParts.push(truncateText(title, 48));
+    }
+    const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
+
+    const addedLen = line.length + (lines.length > 0 ? 1 : 0);
+    if (totalChars + addedLen > maxTotalChars && lines.length > 0) {
+      break;
+    }
+
+    lines.push(line);
+    totalChars += addedLen;
+    entries.push({
+      session_id: conv.session_id,
+      source: conv.source,
+      title,
+      last_user_at: conv.last_user_at,
+      turn_count: userTurns.length,
+    });
+  }
+
+  return {
+    markdown: lines.join("\n"),
+    sessionCount: entries.length,
+    totalChars: lines.join("\n").length,
+    entries,
+  };
+}
+
+export function readRecentConversations(cfg) {
+  if (!cfg.recentMdPath || !fs.existsSync(cfg.recentMdPath)) return "";
+  return fs.readFileSync(cfg.recentMdPath, "utf8").trim();
+}
+
+export function refreshRecentConversations(
+  cfg,
+  {
+    dryRun = false,
+    maxSessions = cfg.recentConversations?.maxSessions ?? 40,
+    maxMsgChars = cfg.recentConversations?.maxMsgChars ?? 220,
+    maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 8,
+    maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 10_000,
+    filterNoise = cfg.recentConversations?.filterNoise ?? true,
+  } = {},
+) {
+  if (cfg.recentConversations?.enabled === false) {
+    return { skipped: true, reason: "disabled", sessionCount: 0, totalChars: 0 };
+  }
+
+  const built = buildRecentConversations(cfg, {
+    maxSessions,
+    maxMsgChars,
+    maxMsgsPerSession,
+    maxTotalChars,
+    filterNoise,
+  });
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      skipped: false,
+      sessionCount: built.sessionCount,
+      totalChars: built.totalChars,
+      markdown: built.markdown,
+    };
+  }
+
+  const next = built.markdown ? `${built.markdown}\n` : "";
+  const prev = fs.existsSync(cfg.recentMdPath) ? fs.readFileSync(cfg.recentMdPath, "utf8") : null;
+  const changed = prev !== next;
+  if (changed) {
+    atomicWriteText(cfg.recentMdPath, next);
+  }
+
+  return {
+    skipped: false,
+    changed,
+    path: cfg.recentMdPath,
+    sessionCount: built.sessionCount,
+    totalChars: built.totalChars,
+  };
+}

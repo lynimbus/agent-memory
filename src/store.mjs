@@ -589,6 +589,147 @@ export function createStoreApi(cfg) {
       return all.slice(-limit);
     },
 
+    /**
+     * Fetch recent cross-agent sessions containing ONLY user messages (assistant replies discarded),
+     * sorted in reverse chronological order (newest session first), deduplicated across archive + Obelisk.
+     */
+    recentUserConversations({ limit = 120 } = {}) {
+      const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
+      const byKey = new Map();
+
+      if (fs.existsSync(cfg.archiveDbPath)) {
+        withArchiveDb(cfg.archiveDbPath, (db) => {
+          const sessRows = db
+            .prepare(
+              `SELECT s.id, s.source, s.title, s.project,
+                      MAX(m.created_at_ms) AS last_user_ms
+               FROM messages m
+               JOIN sessions s ON s.id = m.session_id
+               WHERE m.role = 'user'
+               GROUP BY m.session_id
+               ORDER BY last_user_ms DESC
+               LIMIT ?`,
+            )
+            .all(fetchLimit);
+
+          if (sessRows.length === 0) return;
+
+          const placeholders = sessRows.map(() => "?").join(", ");
+          const ids = sessRows.map((r) => r.id);
+          const msgRows = db
+            .prepare(
+              `SELECT session_id, content, created_at, created_at_ms
+               FROM messages
+               WHERE role = 'user' AND session_id IN (${placeholders})
+               ORDER BY turn_index ASC, created_at_ms ASC`,
+            )
+            .all(...ids);
+
+          const msgsBySession = new Map();
+          for (const m of msgRows) {
+            const clean = stripSystemWrappers(m.content);
+            if (!clean) continue;
+            let list = msgsBySession.get(m.session_id);
+            if (!list) {
+              list = [];
+              msgsBySession.set(m.session_id, list);
+            }
+            list.push({
+              content: clean,
+              created_at: m.created_at,
+              created_at_ms: Number(m.created_at_ms),
+            });
+          }
+
+          for (const s of sessRows) {
+            const messages = msgsBySession.get(s.id) || [];
+            if (messages.length === 0) continue;
+            const lastMs = Number(s.last_user_ms || messages[messages.length - 1].created_at_ms);
+            const lastIso = new Date(lastMs).toISOString();
+            byKey.set(canonicalSessionKey(s.id), {
+              session_id: s.id,
+              source: s.source,
+              title: sanitizeSingleLine(s.title || ""),
+              project: s.project || null,
+              last_user_at: lastIso,
+              last_user_ms: lastMs,
+              messages,
+            });
+          }
+        });
+      }
+
+      if (obeliskPath && fs.existsSync(obeliskPath)) {
+        try {
+          withReadonlyDb(obeliskPath, (db) => {
+            const sessRows = db
+              .prepare(
+                `SELECT s.id, s.source, s.title, s.project_path AS project,
+                        MAX(m.timestamp) AS last_user_at
+                 FROM messages m
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE m.role = 'user' AND m.visibility = 'visible' AND m.is_meta = 0
+                   AND m.text IS NOT NULL AND m.text != ''
+                 GROUP BY m.session_id
+                 ORDER BY last_user_at DESC
+                 LIMIT ?`,
+              )
+              .all(fetchLimit);
+
+            const needed = sessRows.filter((s) => !byKey.has(canonicalSessionKey(s.id)));
+            if (needed.length === 0) return;
+
+            const placeholders = needed.map(() => "?").join(", ");
+            const ids = needed.map((r) => r.id);
+            const msgRows = db
+              .prepare(
+                `SELECT session_id, text AS content, timestamp AS created_at
+                 FROM messages
+                 WHERE role = 'user' AND visibility = 'visible' AND is_meta = 0
+                   AND text IS NOT NULL AND text != ''
+                   AND session_id IN (${placeholders})
+                 ORDER BY timestamp ASC`,
+              )
+              .all(...ids);
+
+            const msgsBySession = new Map();
+            for (const m of msgRows) {
+              const clean = stripSystemWrappers(m.content);
+              if (!clean) continue;
+              const ts = toIsoAndMs(m.created_at);
+              let list = msgsBySession.get(m.session_id);
+              if (!list) {
+                list = [];
+                msgsBySession.set(m.session_id, list);
+              }
+              list.push({
+                content: clean,
+                created_at: ts.iso,
+                created_at_ms: ts.ms,
+              });
+            }
+
+            for (const s of needed) {
+              const messages = msgsBySession.get(s.id) || [];
+              if (messages.length === 0) continue;
+              const ts = toIsoAndMs(s.last_user_at || messages[messages.length - 1].created_at);
+              byKey.set(canonicalSessionKey(s.id), {
+                session_id: s.id,
+                source: `obelisk:${s.source || "unknown"}`,
+                title: sanitizeSingleLine(s.title || ""),
+                project: s.project || null,
+                last_user_at: ts.iso,
+                last_user_ms: ts.ms,
+                messages,
+              });
+            }
+          });
+        } catch {}
+      }
+
+      return [...byKey.values()].sort((a, b) => b.last_user_ms - a.last_user_ms);
+    },
+
     turns(sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {
       if (fs.existsSync(cfg.archiveDbPath)) {
         const local = withArchiveDb(cfg.archiveDbPath, (db) => {

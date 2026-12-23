@@ -29,6 +29,14 @@ export const DEFAULT_CONFIG = {
     maxMemoryChars: 2600,
     maxIndexChars: 1600,
   },
+  recentConversations: {
+    enabled: true,
+    maxSessions: 40,
+    maxMsgChars: 220,
+    maxMsgsPerSession: 8,
+    maxTotalChars: 10_000,
+    filterNoise: true,
+  },
   recommender: {
     enabled: true,
     mode: "auto", // auto | llm | heuristic | off
@@ -132,6 +140,7 @@ export function loadConfig(overrides = {}) {
     repoDir: path.join(dataDir, "memory"),
     memoryMdPath: path.join(dataDir, "memory", "MEMORY.md"),
     indexMdPath: path.join(dataDir, "memory", "INDEX.md"),
+    recentMdPath: path.join(dataDir, "RECENT.md"),
     statePath: path.join(dataDir, "state.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     sources: {
