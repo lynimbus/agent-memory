@@ -1815,7 +1815,7 @@ test("Pi extension pre-filters low-info prompts, reuses persistent MCP worker, a
     fs.writeFileSync(
       wrapperBin,
       [
-        "#!/usr/bin/env node",
+        `#!${process.execPath}`,
         'import fs from "node:fs";',
         `process.env.AGENT_MEMORY_CONFIG = ${JSON.stringify(configPath)};`,
         `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
@@ -1933,7 +1933,7 @@ test("Pi extension handles malformed stdout, timeout fallback, and respawns afte
     fs.writeFileSync(
       mockWorker,
       [
-        "#!/usr/bin/env node",
+        `#!${process.execPath}`,
         'import fs from "node:fs";',
         'import readline from "node:readline";',
         `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
