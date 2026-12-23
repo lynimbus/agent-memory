@@ -11,7 +11,7 @@ import readline from "node:readline";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
-import { createStoreApi } from "./store.mjs";
+import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = { name: "agent-memory", version: "0.1.0" };
@@ -54,8 +54,8 @@ export const MCP_TOOLS = [
       properties: {
         session_id: { type: "string" },
         message_id: { type: "string" },
-        before: { type: "integer", minimum: 0 },
-        after: { type: "integer", minimum: 0 },
+        before: { type: "integer", minimum: 0, maximum: 100 },
+        after: { type: "integer", minimum: 0, maximum: 100 },
         limit: { type: "integer", minimum: 1, maximum: 100 },
         offset: { type: "integer", minimum: 0 },
       },
@@ -64,13 +64,14 @@ export const MCP_TOOLS = [
   },
   {
     name: "memory_sql",
-    description: "Run a read-only SQL query (SELECT / WITH / EXPLAIN / PRAGMA table_info) against the L2 archive or Obelisk SQLite DB.",
+    description:
+      "Run a bounded read-only SQL query (SELECT / WITH / EXPLAIN / PRAGMA table_info; no recursive CTEs or multi-statement SQL) against the L2 archive or Obelisk SQLite DB.",
     inputSchema: {
       type: "object",
       required: ["sql"],
       properties: {
-        sql: { type: "string" },
-        params: { type: "array" },
+        sql: { type: "string", maxLength: SQL_LIMITS.maxSqlLength },
+        params: { type: "array", maxItems: SQL_LIMITS.maxParams },
         target: { type: "string", enum: ["local", "obelisk"] },
       },
       additionalProperties: false,
@@ -97,6 +98,56 @@ function toolResult(data) {
   };
 }
 
+function ensureArgsObject(rawArgs) {
+  if (rawArgs === undefined) return {};
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    throw new Error("Tool arguments must be an object");
+  }
+  return rawArgs;
+}
+
+function rejectUnknownKeys(args, allowedKeys) {
+  for (const key of Object.keys(args)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Unknown parameter '${key}'`);
+    }
+  }
+}
+
+function parseIntArg(value, name, { defaultValue, min, max } = {}) {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`Invalid parameter '${name}': expected integer`);
+  }
+  if (min !== undefined && value < min) {
+    throw new Error(`Invalid parameter '${name}': must be >= ${min}`);
+  }
+  if (max !== undefined && value > max) {
+    throw new Error(`Invalid parameter '${name}': must be <= ${max}`);
+  }
+  return value;
+}
+
+function parseStringArg(value, name, { required = false, defaultValue = null, enumValues = null, maxLength = null } = {}) {
+  if (value === undefined) {
+    if (required) throw new Error(`Missing required parameter '${name}'`);
+    return defaultValue;
+  }
+  if (typeof value !== "string") {
+    throw new Error(`Invalid parameter '${name}': expected string`);
+  }
+  if (required && !value.trim()) {
+    throw new Error(`Invalid parameter '${name}': must be a non-empty string`);
+  }
+  if (enumValues && !enumValues.includes(value)) {
+    throw new Error(`Invalid parameter '${name}': must be one of ${enumValues.join(", ")}`);
+  }
+  if (maxLength !== null && value.length > maxLength) {
+    throw new Error(`Invalid parameter '${name}': exceeds maximum length of ${maxLength}`);
+  }
+  return value;
+}
+
 const MCP_RESOURCE_READERS = Object.freeze({
   "memory://MEMORY.md": (cfg) => readCurrentMemory(cfg).memoryMd,
   "memory://RECENT.md": (cfg) => readRecentConversations(cfg),
@@ -112,41 +163,75 @@ function handleResourceRead(uri, cfg, { ok, fail }) {
 }
 
 function handleMemorySearch({ cfg, args, fetchImpl }) {
+  rejectUnknownKeys(args, new Set(["query", "cwd", "limit", "mode"]));
   return recommendContext(cfg, {
-    prompt: args.query ?? "",
-    cwd: args.cwd ?? null,
-    limit: args.limit ?? cfg.recommender.maxSelected,
-    mode: args.mode ?? cfg.recommender.mode,
+    prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
+    cwd: parseStringArg(args.cwd, "cwd", { defaultValue: null }),
+    limit: parseIntArg(args.limit, "limit", {
+      defaultValue: cfg.recommender.maxSelected,
+      min: 1,
+      max: 20,
+    }),
+    mode: parseStringArg(args.mode, "mode", {
+      defaultValue: cfg.recommender.mode,
+      enumValues: ["auto", "llm", "heuristic", "off"],
+    }),
     fetchImpl,
   });
 }
 
 function handleMemorySessions({ store, args }) {
+  rejectUnknownKeys(args, new Set(["source", "since", "limit"]));
   const sessions = store.sessions({
-    source: args.source ?? null,
-    since: args.since ?? null,
-    limit: args.limit ?? 25,
+    source: parseStringArg(args.source, "source", { defaultValue: null }),
+    since: parseStringArg(args.since, "since", { defaultValue: null }),
+    limit: parseIntArg(args.limit, "limit", { defaultValue: 25, min: 1, max: 100 }),
   });
   return { count: sessions.length, sessions };
 }
 
 function handleMemoryTurns({ store, args }) {
-  const data = store.turns(args.session_id, {
-    messageId: args.message_id ?? null,
-    before: args.before ?? 3,
-    after: args.after ?? 3,
-    limit: args.limit ?? 30,
-    offset: args.offset ?? 0,
+  rejectUnknownKeys(args, new Set(["session_id", "message_id", "before", "after", "limit", "offset"]));
+  const sessionId = parseStringArg(args.session_id, "session_id", { required: true });
+  const data = store.turns(sessionId, {
+    messageId: parseStringArg(args.message_id, "message_id", { defaultValue: null }),
+    before: parseIntArg(args.before, "before", { defaultValue: 3, min: 0, max: 100 }),
+    after: parseIntArg(args.after, "after", { defaultValue: 3, min: 0, max: 100 }),
+    limit: parseIntArg(args.limit, "limit", { defaultValue: 30, min: 1, max: 100 }),
+    offset: parseIntArg(args.offset, "offset", { defaultValue: 0, min: 0 }),
   });
-  return data ?? { found: false, session_id: args.session_id };
+  return data ?? { found: false, session_id: sessionId };
 }
 
-function handleMemorySql({ store, args }) {
-  const rows = store.sql(args.sql, args.params ?? [], { target: args.target ?? "local" });
-  return { count: rows.length, rows };
+async function handleMemorySql({ store, args, sqlOptions }) {
+  rejectUnknownKeys(args, new Set(["sql", "params", "target"]));
+  const sql = parseStringArg(args.sql, "sql", {
+    required: true,
+    maxLength: sqlOptions.maxSqlLength ?? SQL_LIMITS.maxSqlLength,
+  });
+  const params = args.params ?? [];
+  if (!Array.isArray(params)) {
+    throw new Error("Invalid parameter 'params': expected array");
+  }
+  const maxParams = sqlOptions.maxParams ?? SQL_LIMITS.maxParams;
+  if (params.length > maxParams) {
+    throw new Error(`Invalid parameter 'params': exceeds maximum length of ${maxParams}`);
+  }
+  const target = parseStringArg(args.target, "target", {
+    defaultValue: "local",
+    enumValues: ["local", "obelisk"],
+  });
+  const { rows, truncated, truncatedReason } = await store.sqlAsync(sql, params, {
+    ...sqlOptions,
+    target,
+  });
+  return truncated
+    ? { count: rows.length, truncated: true, truncated_reason: truncatedReason, rows }
+    : { count: rows.length, truncated: false, rows };
 }
 
-function handleMemoryRead({ cfg }) {
+function handleMemoryRead({ cfg, args }) {
+  rejectUnknownKeys(args, new Set());
   return { ...readCurrentMemory(cfg), recentMd: readRecentConversations(cfg) };
 }
 
@@ -158,7 +243,7 @@ const MCP_TOOL_HANDLERS = Object.freeze({
   memory_read: handleMemoryRead,
 });
 
-async function handleToolCall(params, { cfg, fetchImpl }) {
+async function handleToolCall(params, { cfg, fetchImpl, sqlOptions }) {
   const name = params?.name;
   const handler = Object.hasOwn(MCP_TOOL_HANDLERS, name) ? MCP_TOOL_HANDLERS[name] : null;
   if (!handler) {
@@ -166,14 +251,15 @@ async function handleToolCall(params, { cfg, fetchImpl }) {
   }
   try {
     const store = createStoreApi(cfg);
-    const data = await handler({ cfg, store, args: params?.arguments ?? {}, fetchImpl });
+    const args = ensureArgsObject(params?.arguments);
+    const data = await handler({ cfg, store, args, fetchImpl, sqlOptions });
     return toolResult(data);
   } catch (err) {
     return { content: [{ type: "text", text: `Error: ${err?.message || err}` }], isError: true };
   }
 }
 
-export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch } = {}) {
+export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions = {} } = {}) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
   }
@@ -202,7 +288,7 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch } = {}) {
       case "resources/read":
         return handleResourceRead(msg.params?.uri, cfg, { ok, fail });
       case "tools/call":
-        return ok(await handleToolCall(msg.params, { cfg, fetchImpl }));
+        return ok(await handleToolCall(msg.params, { cfg, fetchImpl, sqlOptions }));
       default:
         return fail(-32601, `Method not found: ${msg.method}`);
     }

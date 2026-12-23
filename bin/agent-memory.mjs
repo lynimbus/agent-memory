@@ -1,10 +1,19 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { collectAll } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
-import { getHeadCommit, getHistory, readCurrentMemory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import {
+  commitDreaming,
+  getHeadCommit,
+  getHistory,
+  prepareDreaming,
+  readCurrentMemory,
+  rollbackMemory,
+  synthesizeDreaming,
+} from "../src/dreaming.mjs";
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
@@ -51,73 +60,201 @@ function optBool(flags, key) {
   return Boolean(flags[key]);
 }
 
-function runWriteLocked(cfg, fn, { dryRun = false } = {}) {
-  return withLock(cfg.lockPath, fn, { enabled: !dryRun });
-}
-
-function handleArchive({ cfg, flags }) {
-  return runWriteLocked(cfg, () => {
-    const archive = collectAll(cfg, { full: optBool(flags, "full") });
-    const recent = optBool(flags, "no-recent") ? null : refreshRecentConversations(cfg);
-    const inject = optBool(flags, "no-inject") ? null : injectTargets(cfg);
+export async function runArchiveCommand(cfg, { full = false, noRecent = false, noInject = false } = {}) {
+  return await withLock(cfg.lockPath, () => {
+    const archive = collectAll(cfg, { full });
+    const recent = noRecent ? null : refreshRecentConversations(cfg);
+    const inject = noInject ? null : injectTargets(cfg);
     return { archive, recent, inject };
   });
 }
 
-function handleRecent({ cfg, flags }) {
-  const dryRun = optBool(flags, "dry-run");
-  return runWriteLocked(
-    cfg,
+export async function runRecentCommand(
+  cfg,
+  {
+    dryRun = false,
+    noInject = false,
+    maxSessions = cfg.recentConversations.maxSessions,
+    maxMsgChars = cfg.recentConversations.maxMsgChars,
+    maxTotalChars = cfg.recentConversations.maxTotalChars,
+    filterNoise = cfg.recentConversations.filterNoise,
+  } = {},
+) {
+  return await withLock(
+    cfg.lockPath,
     () => {
       const recent = refreshRecentConversations(cfg, {
         dryRun,
-        maxSessions: optNum(flags, "limit", cfg.recentConversations.maxSessions),
-        maxMsgChars: optNum(flags, "max-chars", cfg.recentConversations.maxMsgChars),
-        maxTotalChars: optNum(flags, "max-total-chars", cfg.recentConversations.maxTotalChars),
-        filterNoise: optBool(flags, "no-filter") ? false : cfg.recentConversations.filterNoise,
+        maxSessions,
+        maxMsgChars,
+        maxTotalChars,
+        filterNoise,
       });
-      const inject = dryRun || optBool(flags, "no-inject") || recent.skipped ? null : injectTargets(cfg);
+      const inject = dryRun || noInject || recent.skipped ? null : injectTargets(cfg);
       return { recent, inject };
     },
-    { dryRun },
+    { enabled: !dryRun },
   );
+}
+
+export async function runDreamCommand(
+  cfg,
+  {
+    lookbackHours = cfg.dreaming.lookbackHours,
+    dryRun = false,
+    now,
+    callApi,
+    fetchImpl,
+  } = {},
+) {
+  return await withLock(
+    cfg.dreamLockPath,
+    async () => {
+      const prepared = prepareDreaming(cfg, { lookbackHours, ...(now ? { now } : {}) });
+      if (prepared.skipped) {
+        if (dryRun) {
+          return { dreamed: prepared, recent: null, injected: null };
+        }
+        return await withLock(cfg.lockPath, () => {
+          const recent = refreshRecentConversations(cfg);
+          const injected = !recent?.changed ? null : injectTargets(cfg);
+          return { dreamed: prepared, recent, injected };
+        });
+      }
+
+      const synthesized = await synthesizeDreaming(cfg, prepared, {
+        ...(callApi ? { callApi } : {}),
+        ...(fetchImpl ? { fetchImpl } : {}),
+      });
+
+      if (dryRun) {
+        const dreamed = commitDreaming(cfg, prepared, synthesized, { dryRun: true });
+        return { dreamed, recent: null, injected: null };
+      }
+
+      return await withLock(cfg.lockPath, () => {
+        const dreamed = commitDreaming(cfg, prepared, synthesized, { dryRun: false });
+        const recent = refreshRecentConversations(cfg);
+        const injected = dreamed.skipped && !recent?.changed ? null : injectTargets(cfg);
+        return { dreamed, recent, injected };
+      });
+    },
+    { enabled: !dryRun },
+  );
+}
+
+export async function runSyncCommand(
+  cfg,
+  {
+    full = false,
+    archiveOnly = false,
+    lookbackHours = cfg.dreaming.lookbackHours,
+    dryRun = false,
+    now,
+    callApi,
+    fetchImpl,
+  } = {},
+) {
+  if (archiveOnly) {
+    return await withLock(
+      cfg.lockPath,
+      () => {
+        const archive = collectAll(cfg, { full });
+        const recent = dryRun ? null : refreshRecentConversations(cfg);
+        const inject = dryRun ? null : injectTargets(cfg);
+        return { archive, recent, dream: null, inject };
+      },
+      { enabled: !dryRun },
+    );
+  }
+
+  const { archive, recent } = await withLock(
+    cfg.lockPath,
+    () => {
+      const archiveRes = collectAll(cfg, { full });
+      const recentRes = dryRun ? null : refreshRecentConversations(cfg);
+      return { archive: archiveRes, recent: recentRes };
+    },
+    { enabled: !dryRun },
+  );
+
+  const { dream, inject } = await withLock(
+    cfg.dreamLockPath,
+    async () => {
+      const prepared = prepareDreaming(cfg, { lookbackHours, ...(now ? { now } : {}) });
+      if (prepared.skipped) {
+        if (dryRun) {
+          return { dream: prepared, inject: null };
+        }
+        const injectRes = await withLock(cfg.lockPath, () => injectTargets(cfg));
+        return { dream: prepared, inject: injectRes };
+      }
+
+      const synthesized = await synthesizeDreaming(cfg, prepared, {
+        ...(callApi ? { callApi } : {}),
+        ...(fetchImpl ? { fetchImpl } : {}),
+      });
+
+      if (dryRun) {
+        const dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: true });
+        return { dream: dreamRes, inject: null };
+      }
+
+      return await withLock(cfg.lockPath, () => {
+        const dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: false });
+        const injectRes = injectTargets(cfg);
+        return { dream: dreamRes, inject: injectRes };
+      });
+    },
+    { enabled: !dryRun },
+  );
+
+  return { archive, recent, dream, inject };
+}
+
+export async function runRollbackCommand(cfg, ref) {
+  const commitRef = String(ref || "");
+  if (!commitRef) throw new Error("commit ref is required");
+  return await withLock(cfg.lockPath, () => {
+    const git = rollbackMemory(cfg.repoDir, commitRef);
+    const injected = injectTargets(cfg);
+    return { git, injected };
+  });
+}
+
+function handleArchive({ cfg, flags }) {
+  return runArchiveCommand(cfg, {
+    full: optBool(flags, "full"),
+    noRecent: optBool(flags, "no-recent"),
+    noInject: optBool(flags, "no-inject"),
+  });
+}
+
+function handleRecent({ cfg, flags }) {
+  return runRecentCommand(cfg, {
+    dryRun: optBool(flags, "dry-run"),
+    noInject: optBool(flags, "no-inject"),
+    maxSessions: optNum(flags, "limit", cfg.recentConversations.maxSessions),
+    maxMsgChars: optNum(flags, "max-chars", cfg.recentConversations.maxMsgChars),
+    maxTotalChars: optNum(flags, "max-total-chars", cfg.recentConversations.maxTotalChars),
+    filterNoise: optBool(flags, "no-filter") ? false : cfg.recentConversations.filterNoise,
+  });
 }
 
 function handleDream({ cfg, flags }) {
-  const dryRun = optBool(flags, "dry-run");
-  return runWriteLocked(
-    cfg,
-    async () => {
-      const dreamed = await runDreaming(cfg, {
-        lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
-        dryRun,
-      });
-      const recent = dryRun ? null : refreshRecentConversations(cfg);
-      const injected = dryRun || (dreamed.skipped && !recent?.changed) ? null : injectTargets(cfg);
-      return { dreamed, recent, injected };
-    },
-    { dryRun },
-  );
+  return runDreamCommand(cfg, {
+    lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
+    dryRun: optBool(flags, "dry-run"),
+  });
 }
 
 function handleSync({ cfg, flags }) {
-  const dryRun = optBool(flags, "dry-run");
-  return runWriteLocked(
-    cfg,
-    async () => {
-      const archive = collectAll(cfg, { full: optBool(flags, "full") });
-      const recent = dryRun ? null : refreshRecentConversations(cfg);
-      const dream = optBool(flags, "archive-only")
-        ? null
-        : await runDreaming(cfg, {
-            lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
-            dryRun,
-          });
-      const inject = dryRun ? null : injectTargets(cfg);
-      return { archive, recent, dream, inject };
-    },
-    { dryRun },
-  );
+  return runSyncCommand(cfg, {
+    full: optBool(flags, "full"),
+    archiveOnly: optBool(flags, "archive-only"),
+    lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
+    dryRun: optBool(flags, "dry-run"),
+  });
 }
 
 function handleRecommend({ cfg, positional, flags }) {
@@ -187,11 +324,7 @@ function handleHistory({ cfg, flags }) {
 }
 
 function handleRollback({ cfg, positional, flags }) {
-  const ref = String(flags.commit || positional[0] || "");
-  if (!ref) throw new Error("commit ref is required");
-  const git = rollbackMemory(cfg.repoDir, ref);
-  const injected = injectTargets(cfg);
-  return { git, injected };
+  return runRollbackCommand(cfg, String(flags.commit || positional[0] || ""));
 }
 
 function handleStatus({ cfg }) {
@@ -243,7 +376,18 @@ async function main() {
   out(await handler({ cfg, positional, flags }));
 }
 
-main().catch((err) => {
-  process.stderr.write(`agent-memory: ${err?.message || err}\n`);
-  process.exit(1);
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  main().catch((err) => {
+    process.stderr.write(`agent-memory: ${err?.message || err}\n`);
+    process.exit(1);
+  });
+}

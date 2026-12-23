@@ -13,7 +13,7 @@ let
   configJson = builtins.toJSON {
     dataDir = cfg.dataDir;
     apiUrl = cfg.apiUrl;
-    apiKey = cfg.apiKey;
+    apiKeyFile = cfg.apiKeyFile;
     dreaming = {
       model = cfg.dreaming.model;
       lookbackHours = cfg.dreaming.lookbackHours;
@@ -74,6 +74,15 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "programs" "agent-memory" "apiKey" ] ''
+      Plaintext API keys must not be serialized into the world-readable /nix/store.
+      Use `programs.agent-memory.apiKeyFile` to load the key from a runtime file,
+      or `programs.agent-memory.environmentFile` to inject `AGENT_MEMORY_API_KEY`
+      into the systemd user services (e.g. via sops-nix or agenix).
+    '')
+  ];
+
   options.programs.agent-memory = {
     enable = lib.mkEnableOption "unified cross-agent memory (L2 SQLite + Dreaming v3 + Recommender)";
 
@@ -95,10 +104,16 @@ in
       description = "OpenAI-compatible chat completions endpoint (e.g. OpenAI, OpenRouter, Ollama, or a local gateway).";
     };
 
-    apiKey = lib.mkOption {
+    apiKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional bearer token for the chat completions endpoint (falls back to AGENT_MEMORY_API_KEY / OPENAI_API_KEY).";
+      description = "Optional runtime file path containing the bearer token for the chat completions endpoint (e.g. from sops-nix or agenix; falls back to AGENT_MEMORY_API_KEY / OPENAI_API_KEY).";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional systemd EnvironmentFile path (e.g. from sops-nix or agenix) injected into the agent-memory-archive and agent-memory-dream user services.";
     };
 
     archiveInterval = lib.mkOption {
@@ -302,7 +317,11 @@ in
       Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
       Service = {
         Type = "oneshot";
+        UMask = "0077";
         ExecStart = "${pkg}/bin/agent-memory archive";
+      }
+      // lib.optionalAttrs (cfg.environmentFile != null) {
+        EnvironmentFile = cfg.environmentFile;
       };
     };
 
@@ -319,7 +338,11 @@ in
       Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
       Service = {
         Type = "oneshot";
+        UMask = "0077";
         ExecStart = "${pkg}/bin/agent-memory sync";
+      }
+      // lib.optionalAttrs (cfg.environmentFile != null) {
+        EnvironmentFile = cfg.environmentFile;
       };
     };
 
