@@ -317,6 +317,7 @@ in
       Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
       Service = {
         Type = "oneshot";
+        UMask = "0077";
         ExecStart = "${pkg}/bin/agent-memory archive";
       }
       // lib.optionalAttrs (cfg.environmentFile != null) {
@@ -337,6 +338,7 @@ in
       Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
       Service = {
         Type = "oneshot";
+        UMask = "0077";
         ExecStart = "${pkg}/bin/agent-memory sync";
       }
       // lib.optionalAttrs (cfg.environmentFile != null) {

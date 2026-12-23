@@ -7,20 +7,22 @@ import test from "node:test";
 
 import { collectAll } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
-import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import { ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { createStoreApi } from "../src/store.mjs";
+import { createStoreApi, openArchiveDb } from "../src/store.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
   MARKER_END,
+  atomicWriteText,
   canonicalSessionKey,
   stripMemoryMarkers,
   stripSystemWrappers,
   upsertMarkerBlock,
+  withLock,
 } from "../src/utils.mjs";
 
 function makeFixture() {
@@ -1083,3 +1085,88 @@ test("recommender no longer re-exports canonicalSessionKey and STOPWORDS has no 
   const words = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   assert.equal(words.length, new Set(words).size, "STOPWORDS should not contain duplicate entries");
 });
+
+test(
+  "enforces owner-only permissions on dataDir, archive.sqlite, RECENT.md, memory repo, and lock file under umask 0022",
+  { skip: process.platform === "win32" },
+  async () => {
+    const prevUmask = process.umask(0o022);
+    const { root, cfg, piDir, agyDir } = makeFixture();
+    const perm = (p) => fs.statSync(p).mode & 0o777;
+    try {
+      // Lock file and state dir created under umask 0022 must be owner-only
+      let lockModeDuringHold = null;
+      await withLock(cfg.lockPath, () => {
+        lockModeDuringHold = perm(cfg.lockPath);
+        collectAll(cfg);
+        refreshRecentConversations(cfg);
+      });
+
+      assert.equal(lockModeDuringHold, 0o600);
+      assert.equal(perm(cfg.dataDir), 0o700);
+      assert.equal(perm(cfg.archiveDbPath), 0o600);
+      assert.equal(perm(cfg.recentMdPath), 0o600);
+
+      // Verify WAL/SHM companion files are also 0o600 while archive DB is open
+      const db = openArchiveDb(cfg.archiveDbPath);
+      try {
+        assert.equal(perm(cfg.archiveDbPath), 0o600);
+        for (const suffix of ["-wal", "-shm"]) {
+          const companion = `${cfg.archiveDbPath}${suffix}`;
+          if (fs.existsSync(companion)) {
+            assert.equal(perm(companion), 0o600, `${companion} should be 0600`);
+          }
+        }
+      } finally {
+        db.close();
+      }
+
+      // Dreaming creates memory repo (.git + repoDir = 0700) and MEMORY.md / INDEX.md (= 0600)
+      await runDreaming(cfg, {
+        callApi: async () => ({
+          memory_md: "## 画像与技术栈\n- Owner-only memory test",
+          index_md: "- [2026-12-23 | alma | alma:t1] test index",
+          summary: "permission test",
+        }),
+      });
+      assert.equal(perm(cfg.repoDir), 0o700);
+      assert.equal(perm(path.join(cfg.repoDir, ".git")), 0o700);
+      assert.equal(perm(cfg.memoryMdPath), 0o600);
+      assert.equal(perm(cfg.indexMdPath), 0o600);
+
+      // Existing external target files preserve their permissions when injected
+      const piAgentsPath = path.join(piDir, "AGENTS.md");
+      const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+      fs.chmodSync(piAgentsPath, 0o644);
+      fs.chmodSync(agyGeminiPath, 0o644);
+      injectTargets(cfg);
+      assert.equal(perm(piAgentsPath), 0o644);
+      assert.equal(perm(agyGeminiPath), 0o644);
+
+      // atomicWriteText respects explicit mode override
+      const customPath = path.join(root, "custom-mode.txt");
+      atomicWriteText(customPath, "hello\n", { mode: 0o640 });
+      assert.equal(perm(customPath), 0o640);
+
+      // Existing deployments with loose permissions get tightened on next run
+      fs.chmodSync(cfg.dataDir, 0o755);
+      fs.chmodSync(cfg.archiveDbPath, 0o644);
+      fs.chmodSync(cfg.recentMdPath, 0o644);
+      fs.chmodSync(cfg.repoDir, 0o755);
+      fs.chmodSync(path.join(cfg.repoDir, ".git"), 0o755);
+
+      collectAll(cfg);
+      refreshRecentConversations(cfg);
+      ensureMemoryRepo(cfg.repoDir);
+
+      assert.equal(perm(cfg.dataDir) & 0o077, 0);
+      assert.equal(perm(cfg.archiveDbPath) & 0o077, 0);
+      assert.equal(perm(cfg.recentMdPath) & 0o077, 0);
+      assert.equal(perm(cfg.repoDir) & 0o077, 0);
+      assert.equal(perm(path.join(cfg.repoDir, ".git")) & 0o077, 0);
+    } finally {
+      process.umask(prevUmask);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

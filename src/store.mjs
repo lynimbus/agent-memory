@@ -14,6 +14,7 @@ import {
   canonicalSessionKey,
   makeTempDir,
   parseTimeBoundMs,
+  safeChmodSync,
   sanitizeSingleLine,
   segmentForFts,
   stripSystemWrappers,
@@ -109,12 +110,23 @@ export function withReadonlyDb(dbPath, fn) {
   }
 }
 
+function tightenSqlitePermissions(archiveDbPath) {
+  for (const filePath of [archiveDbPath, `${archiveDbPath}-wal`, `${archiveDbPath}-shm`]) {
+    if (fs.existsSync(filePath)) {
+      safeChmodSync(filePath, 0o600);
+    }
+  }
+}
+
 export function openArchiveDb(archiveDbPath) {
-  fs.mkdirSync(path.dirname(archiveDbPath), { recursive: true });
+  const dir = path.dirname(archiveDbPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  safeChmodSync(dir, 0o700);
   const db = new DatabaseSync(archiveDbPath, { timeout: 5000 });
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA_SQL);
+  tightenSqlitePermissions(archiveDbPath);
   return db;
 }
 
@@ -124,6 +136,7 @@ export function withArchiveDb(archiveDbPath, fn) {
     return fn(db);
   } finally {
     db.close();
+    tightenSqlitePermissions(archiveDbPath);
   }
 }
 
