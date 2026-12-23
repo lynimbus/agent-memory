@@ -3,9 +3,10 @@
  * Instead of betting on the main LLM to remember to search memory, this module:
  *   1. Skips low-information / chit-chat prompts in <1ms.
  *   2. Over-fetches compact candidates from L2 (local archive + Obelisk FTS5).
- *   3. Asks a fast side-model (e.g. Magpie `deepseek-flash`, 2.5s budget) to pick 0..3
- *      genuinely useful background snippets — falling back cleanly to deterministic
- *      heuristic ranking on timeout or network error.
+ *   3. Asks a fast side-model (e.g. Magpie `deepseek-flash`, configurable timeout
+ *      budget, default 4500ms in `src/config.mjs`) to pick 0..3 genuinely useful
+ *      background snippets — falling back cleanly to deterministic heuristic
+ *      ranking on timeout or network error.
  */
 
 import { isEnabled } from "./config.mjs";
@@ -37,6 +38,16 @@ function candidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.id}`;
 }
 
+const HEURISTIC_TERM_DENOM_CAP = 4;
+const HEURISTIC_TERM_COVERAGE_WEIGHT = 0.72;
+const HEURISTIC_TITLE_HIT_BONUS = 0.12;
+const HEURISTIC_RANK_DECAY_BASE = 0.08;
+const HEURISTIC_RANK_DECAY_FLOOR = 0.02;
+const HEURISTIC_RANK_DECAY_SLOPE = 0.3;
+const HEURISTIC_RECENCY_WEIGHT = 0.06;
+const HEURISTIC_RECENCY_HALF_LIFE_DAYS = 30;
+const MS_PER_DAY = 86_400_000;
+
 function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now() } = {}) {
   const terms = extractQueryTerms(query);
   if (terms.length === 0) return [];
@@ -56,12 +67,15 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
     }
     if (matched === 0) continue;
 
-    const denom = Math.max(1, Math.min(terms.length, 4));
-    let score = Math.min(1, matched / denom) * 0.72;
-    if (titleHit) score += 0.12;
-    score += Math.max(0.02, 0.08 / (1 + i * 0.3));
-    const ageDays = Math.max(0, (nowMs - Number(h.created_at_ms || 0)) / 86_400_000);
-    score += 0.06 / (1 + ageDays / 30);
+    const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
+    let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
+    if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
+    score += Math.max(
+      HEURISTIC_RANK_DECAY_FLOOR,
+      HEURISTIC_RANK_DECAY_BASE / (1 + i * HEURISTIC_RANK_DECAY_SLOPE),
+    );
+    const ageDays = Math.max(0, (nowMs - Number(h.created_at_ms || 0)) / MS_PER_DAY);
+    score += HEURISTIC_RECENCY_WEIGHT / (1 + ageDays / HEURISTIC_RECENCY_HALF_LIFE_DAYS);
 
     const rounded = Math.round(Math.min(1, score) * 100) / 100;
     if (rounded < minScore) continue;

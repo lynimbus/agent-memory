@@ -4,23 +4,33 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
-import { collectAll } from "../src/collectors.mjs";
+import {
+  runArchiveCommand,
+  runDreamCommand,
+  runRecentCommand,
+  runRollbackCommand,
+  runSyncCommand,
+} from "../bin/agent-memory.mjs";
+import { collectAll, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
-import { getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import { ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { createStoreApi, openArchiveDb } from "../src/store.mjs";
+import { SQL_LIMITS, buildLocalFtsSearchSql, buildObeliskFtsSearchSql, createStoreApi, getMeta, ingestBatch, openArchiveDb, setMeta, withArchiveDb, withReadonlyDb } from "../src/store.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
   MARKER_END,
+  atomicWriteText,
   canonicalSessionKey,
   stripMemoryMarkers,
   stripSystemWrappers,
   upsertMarkerBlock,
+  withLock,
 } from "../src/utils.mjs";
 
 function makeFixture() {
@@ -218,10 +228,9 @@ test("Recommender uses side-model when available, falls back to heuristic on fai
     assert.equal(installed.almaMcp.changed, true);
     assert.equal(installed.antigravityMcp.changed, true);
     assert.equal(installed.piExtension.changed, true);
-    assert.match(
-      fs.readFileSync(path.join(piDir, "extensions", "agent-memory.ts"), "utf8"),
-      /\/nix\/store\/fake\/bin\/agent-memory/,
-    );
+    const installedPiExt = fs.readFileSync(path.join(piDir, "extensions", "agent-memory.ts"), "utf8");
+    assert.match(installedPiExt, /\/nix\/store\/fake\/bin\/agent-memory-mcp/);
+    assert.doesNotMatch(installedPiExt, /__AGENT_MEMORY_MCP__/);
     assert.ok(JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf8")).mcpServers["agent-memory"]);
     assert.ok(JSON.parse(fs.readFileSync(path.join(almaDir, "mcp.json"), "utf8")).mcpServers["agent-memory"]);
   } finally {
@@ -592,8 +601,8 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
 
     const db = openArchiveDb(archiveDbPath);
     const insertSession = db.prepare(`
-      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertMsg = db.prepare(`
       INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
@@ -603,6 +612,7 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
     const baseMs = Date.parse("2026-12-10T00:00:00.000Z");
     const addArchiveSession = (sid, source, title, startMs, userTexts) => {
       const endMs = startMs + userTexts.length * 1000;
+      const lastUserMs = userTexts.length > 0 ? startMs + (userTexts.length - 1) * 1000 : null;
       insertSession.run(
         sid,
         source,
@@ -613,6 +623,7 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
         new Date(endMs).toISOString(),
         endMs,
         userTexts.length,
+        lastUserMs,
       );
       for (let i = 0; i < userTexts.length; i += 1) {
         const ms = startMs + i * 1000;
@@ -1293,4 +1304,1782 @@ test("recommender no longer re-exports canonicalSessionKey and STOPWORDS has no 
   assert.ok(match, "STOPWORDS set should exist in src/utils.mjs");
   const words = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   assert.equal(words.length, new Set(words).size, "STOPWORDS should not contain duplicate entries");
+});
+
+test(
+  "enforces owner-only permissions on dataDir, archive.sqlite, RECENT.md, memory repo, and lock file under umask 0022",
+  { skip: process.platform === "win32" },
+  async () => {
+    const prevUmask = process.umask(0o022);
+    const { root, cfg, piDir, agyDir } = makeFixture();
+    const perm = (p) => fs.statSync(p).mode & 0o777;
+    try {
+      // Lock file and state dir created under umask 0022 must be owner-only
+      let lockModeDuringHold = null;
+      await withLock(cfg.lockPath, () => {
+        lockModeDuringHold = perm(cfg.lockPath);
+        collectAll(cfg);
+        refreshRecentConversations(cfg);
+      });
+
+      assert.equal(lockModeDuringHold, 0o600);
+      assert.equal(perm(cfg.dataDir), 0o700);
+      assert.equal(perm(cfg.archiveDbPath), 0o600);
+      assert.equal(perm(cfg.recentMdPath), 0o600);
+
+      // Verify WAL/SHM companion files are also 0o600 while archive DB is open
+      const db = openArchiveDb(cfg.archiveDbPath);
+      try {
+        assert.equal(perm(cfg.archiveDbPath), 0o600);
+        for (const suffix of ["-wal", "-shm"]) {
+          const companion = `${cfg.archiveDbPath}${suffix}`;
+          if (fs.existsSync(companion)) {
+            assert.equal(perm(companion), 0o600, `${companion} should be 0600`);
+          }
+        }
+      } finally {
+        db.close();
+      }
+
+      // Dreaming creates memory repo (.git + repoDir = 0700) and MEMORY.md / INDEX.md (= 0600)
+      await runDreaming(cfg, {
+        callApi: async () => ({
+          memory_md: "## 画像与技术栈\n- Owner-only memory test",
+          index_md: "- [2026-12-23 | alma | alma:t1] test index",
+          summary: "permission test",
+        }),
+      });
+      assert.equal(perm(cfg.repoDir), 0o700);
+      assert.equal(perm(path.join(cfg.repoDir, ".git")), 0o700);
+      assert.equal(perm(cfg.memoryMdPath), 0o600);
+      assert.equal(perm(cfg.indexMdPath), 0o600);
+
+      // Existing external target files preserve their permissions when injected
+      const piAgentsPath = path.join(piDir, "AGENTS.md");
+      const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+      fs.chmodSync(piAgentsPath, 0o644);
+      fs.chmodSync(agyGeminiPath, 0o644);
+      injectTargets(cfg);
+      assert.equal(perm(piAgentsPath), 0o644);
+      assert.equal(perm(agyGeminiPath), 0o644);
+
+      // atomicWriteText respects explicit mode override
+      const customPath = path.join(root, "custom-mode.txt");
+      atomicWriteText(customPath, "hello\n", { mode: 0o640 });
+      assert.equal(perm(customPath), 0o640);
+
+      // Existing deployments with loose permissions get tightened on next run
+      fs.chmodSync(cfg.dataDir, 0o755);
+      fs.chmodSync(cfg.archiveDbPath, 0o644);
+      fs.chmodSync(cfg.recentMdPath, 0o644);
+      fs.chmodSync(cfg.repoDir, 0o755);
+      fs.chmodSync(path.join(cfg.repoDir, ".git"), 0o755);
+
+      collectAll(cfg);
+      refreshRecentConversations(cfg);
+      ensureMemoryRepo(cfg.repoDir);
+
+      assert.equal(perm(cfg.dataDir) & 0o077, 0);
+      assert.equal(perm(cfg.archiveDbPath) & 0o077, 0);
+      assert.equal(perm(cfg.recentMdPath) & 0o077, 0);
+      assert.equal(perm(cfg.repoDir) & 0o077, 0);
+      assert.equal(perm(path.join(cfg.repoDir, ".git")) & 0o077, 0);
+    } finally {
+      process.umask(prevUmask);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("archive and recent succeed while dream and sync await a paused LLM request", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // 1. Pause callApi inside dream
+    const dreamStarted = deferred();
+    const dreamRelease = deferred();
+    const dreamPromise = runDreamCommand(cfg, {
+      callApi: async () => {
+        dreamStarted.resolve();
+        await dreamRelease.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- Dream concurrent v1",
+          index_md: "- [2026-12-23 | alma | alma:t1] dream concurrent v1",
+          summary: "dream concurrent v1",
+        };
+      },
+    });
+
+    await dreamStarted.promise;
+    assert.equal(fs.existsSync(cfg.dreamLockPath), true);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // archive and recent both acquire cfg.lockPath and succeed while dream awaits LLM
+    const archiveDuringDream = await runArchiveCommand(cfg);
+    assert.ok(archiveDuringDream.archive);
+    const recentDuringDream = await runRecentCommand(cfg);
+    assert.equal(recentDuringDream.recent.skipped, false);
+
+    dreamRelease.resolve();
+    const dreamRes = await dreamPromise;
+    assert.equal(dreamRes.dreamed.skipped, false);
+    assert.equal(dreamRes.dreamed.git.committed, true);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // 2. Pause callApi inside sync
+    const syncStarted = deferred();
+    const syncRelease = deferred();
+    const syncPromise = runSyncCommand(cfg, {
+      callApi: async () => {
+        syncStarted.resolve();
+        await syncRelease.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- Sync concurrent v2",
+          index_md: "- [2026-12-23 | alma | alma:t1] sync concurrent v2",
+          summary: "sync concurrent v2",
+        };
+      },
+    });
+
+    await syncStarted.promise;
+    assert.equal(fs.existsSync(cfg.dreamLockPath), true);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    const archiveDuringSync = await runArchiveCommand(cfg);
+    assert.ok(archiveDuringSync.archive);
+    const recentDuringSync = await runRecentCommand(cfg);
+    assert.equal(recentDuringSync.recent.skipped, false);
+
+    syncRelease.resolve();
+    const syncRes = await syncPromise;
+    assert.equal(syncRes.dream.skipped, false);
+    assert.equal(syncRes.dream.git.committed, true);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("second concurrent dream fails fast on dream.lock without sending a duplicate LLM request", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const started = deferred();
+    const release = deferred();
+    let apiCalls = 0;
+
+    const firstDream = runDreamCommand(cfg, {
+      callApi: async () => {
+        apiCalls += 1;
+        started.resolve();
+        await release.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- First dream",
+          index_md: "- [2026-12-23 | alma | alma:t1] first dream",
+          summary: "first dream",
+        };
+      },
+    });
+
+    await started.promise;
+
+    await assert.rejects(
+      () =>
+        runDreamCommand(cfg, {
+          callApi: async () => {
+            apiCalls += 1;
+            return { memory_md: "should not run", index_md: "", summary: "dup" };
+          },
+        }),
+      (err) => {
+        assert.match(err.message, /agent-memory lock is held/);
+        assert.ok(err.message.includes(cfg.dreamLockPath));
+        return true;
+      },
+    );
+
+    assert.equal(apiCalls, 1);
+
+    release.resolve();
+    const res = await firstDream;
+    assert.equal(res.dreamed.git.committed, true);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback during a paused LLM call prevents stale dreaming commit from overwriting restored MEMORY.md", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- Restored v1 baseline",
+        index_md: "- [2026-12-23 | alma | alma:t1] v1",
+        summary: "v1",
+      }),
+    });
+    const r2 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- Bad v2 memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] v2",
+        summary: "v2",
+      }),
+    });
+    assert.equal(r1.git.committed, true);
+    assert.equal(r2.git.committed, true);
+
+    const started = deferred();
+    const release = deferred();
+
+    const dreamPromise = runDreamCommand(cfg, {
+      callApi: async () => {
+        started.resolve();
+        await release.promise;
+        return {
+          memory_md: "## 画像与技术栈\n- Stale v3 synthesized from v2",
+          index_md: "- [2026-12-23 | alma | alma:t1] stale v3",
+          summary: "stale v3",
+        };
+      },
+    });
+
+    await started.promise;
+
+    // Concurrent rollback succeeds via cfg.lockPath while dream awaits LLM
+    const rolledBack = await runRollbackCommand(cfg, r1.git.head);
+    assert.equal(rolledBack.git.committed, true);
+    assert.match(fs.readFileSync(cfg.memoryMdPath, "utf8"), /Restored v1 baseline/);
+
+    // Release paused LLM response; dreaming commit must detect HEAD conflict and skip
+    release.resolve();
+    const dreamRes = await dreamPromise;
+    assert.equal(dreamRes.dreamed.skipped, true);
+    assert.equal(dreamRes.dreamed.conflict, true);
+    assert.match(dreamRes.dreamed.reason, /HEAD changed/i);
+    assert.equal(dreamRes.dreamed.baseHead, r2.git.head);
+    assert.equal(dreamRes.dreamed.currentHead, rolledBack.git.head);
+
+    // Restored MEMORY.md must remain intact
+    const currentMem = fs.readFileSync(cfg.memoryMdPath, "utf8");
+    assert.match(currentMem, /Restored v1 baseline/);
+    assert.doesNotMatch(currentMem, /Stale v3/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback acquires cfg.lockPath and dry-run skips both lockPath and dreamLockPath", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- v1",
+        index_md: "- [2026-12-23 | alma | alma:t1] v1",
+        summary: "v1",
+      }),
+    });
+
+    // Holding cfg.lockPath blocks rollback
+    await withLock(cfg.lockPath, async () => {
+      await assert.rejects(
+        () => runRollbackCommand(cfg, r1.git.head),
+        /agent-memory lock is held/,
+      );
+    });
+
+    // Holding BOTH cfg.lockPath and cfg.dreamLockPath still allows dream --dry-run and sync --dry-run
+    await withLock(cfg.dreamLockPath, async () => {
+      await withLock(cfg.lockPath, async () => {
+        const dryDream = await runDreamCommand(cfg, {
+          dryRun: true,
+          callApi: async () => ({
+            memory_md: "## 画像与技术栈\n- dry dream",
+            index_md: "- [2026-12-23 | alma | alma:t1] dry dream",
+            summary: "dry dream",
+          }),
+        });
+        assert.equal(dryDream.dreamed.dryRun, true);
+        assert.equal(dryDream.recent, null);
+        assert.equal(dryDream.injected, null);
+
+        const drySync = await runSyncCommand(cfg, {
+          dryRun: true,
+          callApi: async () => ({
+            memory_md: "## 画像与技术栈\n- dry sync",
+            index_md: "- [2026-12-23 | alma | alma:t1] dry sync",
+            summary: "dry sync",
+          }),
+        });
+        assert.equal(drySync.dream.dryRun, true);
+        assert.equal(drySync.recent, null);
+        assert.equal(drySync.inject, null);
+      });
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dream does not hold cfg.lockPath across a 500ms LLM delay", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    let lockSeenDuringLlm = false;
+    let commitPhaseMs = 0;
+
+    const res = await runDreamCommand(cfg, {
+      callApi: async () => {
+        await new Promise((r) => setTimeout(r, 250));
+        if (fs.existsSync(cfg.lockPath)) lockSeenDuringLlm = true;
+        await new Promise((r) => setTimeout(r, 250));
+        if (fs.existsSync(cfg.lockPath)) lockSeenDuringLlm = true;
+        commitPhaseMs = performance.now();
+        return {
+          memory_md: "## 画像与技术栈\n- Latency check",
+          index_md: "- [2026-12-23 | alma | alma:t1] latency check",
+          summary: "latency check",
+        };
+      },
+    });
+    const postLlmElapsedMs = performance.now() - commitPhaseMs;
+
+    assert.equal(res.dreamed.git.committed, true);
+    assert.equal(lockSeenDuringLlm, false);
+    // Lock was only acquired during the local commit/refresh/inject phase, well below the 500ms LLM delay
+    assert.ok(postLlmElapsedMs < 500, `expected post-LLM commit phase < 500ms, got ${postLlmElapsedMs.toFixed(1)}ms`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function makeAgyFixture(convIds = ["conv-1"]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-agy-"));
+  const brainDir = path.join(root, "brain");
+  const transcriptPaths = {};
+  for (const convId of convIds) {
+    const logDir = path.join(brainDir, convId, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    transcriptPaths[convId] = path.join(logDir, "transcript.jsonl");
+  }
+  const cfg = loadConfig({
+    dataDir: path.join(root, "state"),
+    sources: {
+      alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+      obelisk: { enable: false, dbPath: path.join(root, "missing-obelisk.db") },
+      antigravity: { enable: true, brainDir },
+    },
+  });
+  return { root, cfg, brainDir, transcriptPaths };
+}
+
+test("collectAntigravity incremental append tails from byte offset and preserves canonical title/created_at", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-inc"]);
+  try {
+    const fp = transcriptPaths["conv-inc"];
+    const t0 = "2026-12-20T10:00:00.000Z";
+    const t1 = "2026-12-20T10:01:00.000Z";
+    const initialLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: t0,
+        content: "<USER_REQUEST>\nCanonical NixOS ZFS Scrub Title\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: t1,
+        content: "Initial assistant reply.",
+      }),
+    ].join("\n") + "\n";
+    fs.writeFileSync(fp, initialLines);
+
+    const r1 = collectAntigravity(cfg);
+    assert.deepEqual(r1, {
+      skipped: false,
+      filesScanned: 1,
+      sessionsUpserted: 1,
+      messagesInserted: 2,
+    });
+
+    const stat1 = fs.statSync(fp);
+    const cursor1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cursor1["conv-inc"].offset, stat1.size);
+    assert.equal(cursor1["conv-inc"].size, stat1.size);
+    assert.equal(cursor1["conv-inc"].ino, stat1.ino);
+    assert.equal(cursor1["conv-inc"].firstTitle, "Canonical NixOS ZFS Scrub Title");
+    assert.equal(cursor1["conv-inc"].firstTs.iso, t0);
+
+    // Unchanged run skips completely
+    const rSkip = collectAntigravity(cfg);
+    assert.deepEqual(rSkip, {
+      skipped: false,
+      filesScanned: 0,
+      sessionsUpserted: 0,
+      messagesInserted: 0,
+    });
+
+    // Append 5 new events (with later timestamps)
+    const appended = [];
+    for (let i = 0; i < 5; i += 1) {
+      const step = 2 + i;
+      const ts = `2026-12-20T10:0${2 + i}:00.000Z`;
+      appended.push(
+        JSON.stringify(
+          i % 2 === 0
+            ? { step_index: step, type: "USER_INPUT", created_at: ts, content: `Follow-up question ${step}` }
+            : { step_index: step, type: "PLANNER_RESPONSE", created_at: ts, content: `Follow-up answer ${step}` },
+        ),
+      );
+    }
+    fs.appendFileSync(fp, appended.join("\n") + "\n");
+
+    const r2 = collectAntigravity(cfg);
+    assert.deepEqual(r2, {
+      skipped: false,
+      filesScanned: 1,
+      sessionsUpserted: 1,
+      messagesInserted: 5,
+    });
+
+    const stat2 = fs.statSync(fp);
+    const { session, cursor2, ftsHits } = withArchiveDb(cfg.archiveDbPath, (db) => {
+      const s = db.prepare("SELECT * FROM sessions WHERE id = ?").get("agy:conv-inc");
+      const c = getMeta(db, "cursor:antigravity");
+      const hits = db
+        .prepare("SELECT message_id, title FROM messages_fts WHERE messages_fts MATCH ?")
+        .all("Scrub");
+      return { session: s, cursor2: c, ftsHits: hits };
+    });
+
+    assert.equal(session.title, "Canonical NixOS ZFS Scrub Title");
+    assert.equal(session.created_at, t0);
+    assert.equal(session.updated_at, "2026-12-20T10:06:00.000Z");
+    assert.equal(Number(session.message_count), 7);
+    assert.equal(cursor2["conv-inc"].offset, stat2.size);
+    // All 7 messages (including the 5 incrementally appended ones) are indexed with the canonical session title
+    assert.equal(ftsHits.length, 7);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity falls back to byte 0 on truncation, inode replacement, legacy cursor, and full mode", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-fb"]);
+  try {
+    const fp = transcriptPaths["conv-fb"];
+    const line0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T11:00:00.000Z",
+      content: "Original prompt for fallback testing with extra padding so truncation shrinks file size",
+    });
+    const line1 = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T11:01:00.000Z",
+      content: "Original assistant response with extra padding so truncation shrinks file size",
+    });
+    fs.writeFileSync(fp, `${line0}\n${line1}\n`);
+    assert.equal(collectAntigravity(cfg).messagesInserted, 2);
+
+    // 1. Legacy cursor { size, mtimeMs } without offset/ino
+    const statInitial = fs.statSync(fp);
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      setMeta(db, "cursor:antigravity", {
+        "conv-fb": { size: statInitial.size, mtimeMs: statInitial.mtimeMs },
+      });
+    });
+    const rLegacy = collectAntigravity(cfg);
+    assert.equal(rLegacy.filesScanned, 1);
+    assert.equal(rLegacy.messagesInserted, 0);
+    const cLegacy = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cLegacy["conv-fb"].offset, statInitial.size);
+    assert.equal(cLegacy["conv-fb"].ino, statInitial.ino);
+
+    // 2. Truncation (smaller file with a new event at step 2)
+    const line2 = JSON.stringify({
+      step_index: 2,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T11:02:00.000Z",
+      content: "After truncation",
+    });
+    fs.writeFileSync(fp, `${line2}\n`);
+    const statTrunc = fs.statSync(fp);
+    assert.ok(statTrunc.size < statInitial.size);
+    const rTrunc = collectAntigravity(cfg);
+    assert.equal(rTrunc.filesScanned, 1);
+    assert.equal(rTrunc.messagesInserted, 1);
+    const cTrunc = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cTrunc["conv-fb"].offset, statTrunc.size);
+
+    // 3. Inode replacement via temp file + rename (larger file, new inode)
+    const line3 = JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T11:03:00.000Z",
+      content: "After inode replacement",
+    });
+    const tmpPath = `${fp}.tmp`;
+    fs.writeFileSync(tmpPath, `${line0}\n${line1}\n${line2}\n${line3}\n`);
+    fs.renameSync(tmpPath, fp);
+    const statIno = fs.statSync(fp);
+    assert.notEqual(statIno.ino, statTrunc.ino);
+    const rIno = collectAntigravity(cfg);
+    assert.equal(rIno.filesScanned, 1);
+    assert.equal(rIno.messagesInserted, 1);
+    const cIno = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cIno["conv-fb"].ino, statIno.ino);
+    assert.equal(cIno["conv-fb"].offset, statIno.size);
+
+    // 4. Full mode re-scans without duplicating existing message IDs
+    const rFull = collectAntigravity(cfg, { full: true });
+    assert.equal(rFull.filesScanned, 1);
+    assert.equal(rFull.messagesInserted, 0);
+
+    const store = createStoreApi(cfg);
+    const count = Number(store.sql("SELECT COUNT(*) AS c FROM messages")[0].c);
+    assert.equal(count, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity handles missing trailing newline and half-written multi-byte UTF-8 lines safely", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-partial"]);
+  try {
+    const fp = transcriptPaths["conv-partial"];
+
+    // 1. Single valid JSON line WITHOUT trailing newline
+    const line0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T12:00:00.000Z",
+      content: "无换行符首行",
+    });
+    fs.writeFileSync(fp, line0);
+    const r0 = collectAntigravity(cfg);
+    assert.equal(r0.messagesInserted, 1);
+    const c0 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(c0["conv-partial"].offset, Buffer.byteLength(line0, "utf8"));
+
+    // 2. Append newline + half-written JSON line split in the middle of a 3-byte UTF-8 CJK character
+    const line1Full = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T12:01:00.000Z",
+      content: "中文多字节字符测试：增量读取不能损坏UTF8",
+    });
+    const line1Buf = Buffer.from(`${line1Full}\n`, "utf8");
+    const cjkStart = line1Buf.indexOf(Buffer.from("中", "utf8"));
+    assert.ok(cjkStart > 0);
+    // Split right in the middle of the 3-byte UTF-8 sequence for "中" (after byte 1 of 3)
+    const partA = line1Buf.subarray(0, cjkStart + 1);
+    const partB = line1Buf.subarray(cjkStart + 1, cjkStart + 8);
+    const partC = line1Buf.subarray(cjkStart + 8);
+
+    fs.appendFileSync(fp, Buffer.concat([Buffer.from("\n"), partA]));
+    const rPartial1 = collectAntigravity(cfg);
+    assert.equal(rPartial1.filesScanned, 1);
+    assert.equal(rPartial1.messagesInserted, 0);
+    const cPartial1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    // Offset advanced only through the "\n" byte, leaving partA unconsumed
+    assert.equal(cPartial1["conv-partial"].offset, Buffer.byteLength(line0, "utf8") + 1);
+
+    // Append more partial bytes (still incomplete JSON, no newline)
+    fs.appendFileSync(fp, partB);
+    const rPartial2 = collectAntigravity(cfg);
+    assert.equal(rPartial2.filesScanned, 1);
+    assert.equal(rPartial2.messagesInserted, 0);
+    const cPartial2 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cPartial2["conv-partial"].offset, Buffer.byteLength(line0, "utf8") + 1);
+
+    // Append remaining bytes including trailing newline
+    fs.appendFileSync(fp, partC);
+    const rComplete = collectAntigravity(cfg);
+    assert.equal(rComplete.filesScanned, 1);
+    assert.equal(rComplete.messagesInserted, 1);
+    const cComplete = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cComplete["conv-partial"].offset, fs.statSync(fp).size);
+
+    const store = createStoreApi(cfg);
+    const rows = store.sql("SELECT content FROM messages WHERE id = ?", ["agy:conv-partial:1"]);
+    assert.equal(rows[0].content, "中文多字节字符测试：增量读取不能损坏UTF8");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity commits multiple transcripts in one transaction and preserves cursor on failure", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-a", "conv-b", "conv-c"]);
+  try {
+    const mkLine = (step, text, ts) =>
+      JSON.stringify({ step_index: step, type: "USER_INPUT", created_at: ts, content: text }) + "\n";
+
+    // Initial archive for all 3 transcripts
+    fs.writeFileSync(transcriptPaths["conv-a"], mkLine(0, "init A", "2026-12-20T13:00:00.000Z"));
+    fs.writeFileSync(transcriptPaths["conv-b"], mkLine(0, "init B", "2026-12-20T13:00:00.000Z"));
+    fs.writeFileSync(transcriptPaths["conv-c"], mkLine(0, "init C", "2026-12-20T13:00:00.000Z"));
+
+    const rInit = collectAntigravity(cfg);
+    assert.deepEqual(rInit, {
+      skipped: false,
+      filesScanned: 3,
+      sessionsUpserted: 3,
+      messagesInserted: 3,
+    });
+
+    const cursorBefore = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+
+    // Append a new message to all 3 transcripts
+    fs.appendFileSync(transcriptPaths["conv-a"], mkLine(1, "new A", "2026-12-20T13:05:00.000Z"));
+    fs.appendFileSync(transcriptPaths["conv-b"], mkLine(1, "new B", "2026-12-20T13:05:00.000Z"));
+    fs.appendFileSync(transcriptPaths["conv-c"], mkLine(1, "new C", "2026-12-20T13:05:00.000Z"));
+
+    // Inject a trigger that aborts on conv-c:1 so we verify single-transaction rollback across all 3 transcripts
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec(`
+        CREATE TRIGGER fail_on_conv_c
+        BEFORE INSERT ON messages
+        WHEN NEW.id = 'agy:conv-c:1'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated batch failure');
+        END;
+      `);
+    });
+
+    assert.throws(() => collectAntigravity(cfg), /simulated batch failure/);
+
+    // None of conv-a:1, conv-b:1, conv-c:1 should be committed, and cursor must be unchanged
+    const { msgCount, cursorAfterFail } = withArchiveDb(cfg.archiveDbPath, (db) => ({
+      msgCount: Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
+      cursorAfterFail: getMeta(db, "cursor:antigravity"),
+    }));
+    assert.equal(msgCount, 3);
+    assert.deepEqual(cursorAfterFail, cursorBefore);
+
+    // Drop trigger and retry: all 3 new messages commit cleanly
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec("DROP TRIGGER fail_on_conv_c;");
+    });
+    const rRetry = collectAntigravity(cfg);
+    assert.deepEqual(rRetry, {
+      skipped: false,
+      filesScanned: 3,
+      sessionsUpserted: 3,
+      messagesInserted: 3,
+    });
+    const finalCount = withArchiveDb(cfg.archiveDbPath, (db) =>
+      Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
+    );
+    assert.equal(finalCount, 6);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension pre-filters low-info prompts, reuses persistent MCP worker, and respawns after crash", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  const pidsFile = path.join(root, "worker-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    collectAll(cfg);
+
+    const configPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        recommender: { enabled: true, mode: "heuristic" },
+        sources: cfg.sources,
+      }),
+    );
+
+    const mcpEntryUrl = pathToFileURL(path.resolve("bin/agent-memory-mcp.mjs")).href;
+    const wrapperBin = path.join(root, "mock-agent-memory-mcp.mjs");
+    fs.writeFileSync(
+      wrapperBin,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        `process.env.AGENT_MEMORY_CONFIG = ${JSON.stringify(configPath)};`,
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        `await import(${JSON.stringify(mcpEntryUrl)});`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const installed = await installTargetIntegrations(cfg, {
+      mcpCommand: wrapperBin,
+      cliCommand: "/nix/store/fake/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(installed.piExtension.changed, true);
+
+    const extPath = path.join(piDir, "extensions", "agent-memory.ts");
+    const { default: agentMemoryExtension } = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`);
+
+    const handlers = new Map();
+    agentMemoryExtension({
+      on(eventName, handler) {
+        handlers.set(eventName, handler);
+      },
+    });
+    const beforeAgentStart = handlers.get("before_agent_start");
+    assert.equal(typeof beforeAgentStart, "function");
+
+    // 1. Low-information prompt skips locally without spawning the worker
+    const lowInfoSections = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "hi", systemPromptOptions: { sections: lowInfoSections } },
+      { cwd: root },
+    );
+    assert.equal("recalled_memory" in lowInfoSections, false);
+    assert.deepEqual(readPids(), []);
+
+    // 2. First substantive prompt lazily spawns the MCP worker and injects recalled_memory
+    const turn1Sections = {};
+    await beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "如何用 valgrind 复现 sing-box 内存泄漏？",
+        systemPromptOptions: { sections: turn1Sections },
+      },
+      { cwd: root },
+    );
+    assert.match(turn1Sections.recalled_memory ?? "", /valgrind/);
+    const pidsAfterTurn1 = readPids();
+    assert.equal(pidsAfterTurn1.length, 1);
+
+    // 3. Second substantive prompt reuses the same worker process
+    const turn2Sections = {};
+    await beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "Magpie 端口 3425 配置",
+        systemPromptOptions: { sections: turn2Sections },
+      },
+      { cwd: root },
+    );
+    assert.match(turn2Sections.recalled_memory ?? "", /3425/);
+    assert.deepEqual(readPids(), pidsAfterTurn1);
+
+    // 4. Chinese low-information prompt clears recalled_memory without spawning
+    const zhLowInfoSections = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "好的", systemPromptOptions: { sections: zhLowInfoSections } },
+      { cwd: root },
+    );
+    assert.equal("recalled_memory" in zhLowInfoSections, false);
+    assert.deepEqual(readPids(), pidsAfterTurn1);
+
+    // 5. Unexpected worker termination triggers automatic respawn on the next turn
+    process.kill(pidsAfterTurn1[0], "SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const turn3Sections = {};
+    await beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "valgrind sing-box 内存泄漏",
+        systemPromptOptions: { sections: turn3Sections },
+      },
+      { cwd: root },
+    );
+    assert.match(turn3Sections.recalled_memory ?? "", /valgrind/);
+    const pidsAfterRespawn = readPids();
+    assert.equal(pidsAfterRespawn.length, 2);
+    assert.notEqual(pidsAfterRespawn[1], pidsAfterRespawn[0]);
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension handles malformed stdout, timeout fallback, and respawns after stuck worker", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-edge-"));
+  const pidsFile = path.join(root, "edge-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "edge-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query;",
+        '  if (query === "HANG_ME") return;',
+        '  process.stdout.write("not valid json line\\n");',
+        '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 99999, result: {} }) + "\\n");',
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        '    result: { structuredContent: { rendered: "Recovered after noise" } },',
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?edge=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    const handlers = new Map();
+    agentMemoryExtension(
+      {
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 150 },
+    );
+    const beforeAgentStart = handlers.get("before_agent_start");
+
+    // 1. Ignores malformed stdout lines and unknown response IDs
+    const s1 = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "MALFORMED_THEN_OK", systemPromptOptions: { sections: s1 } },
+      { cwd: root },
+    );
+    assert.equal(s1.recalled_memory, "Recovered after noise");
+    assert.equal(readPids().length, 1);
+
+    // 2. Timeout clears recalled_memory and terminates the stuck worker
+    const s2 = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "HANG_ME", systemPromptOptions: { sections: s2 } },
+      { cwd: root },
+    );
+    assert.equal("recalled_memory" in s2, false);
+
+    // 3. Subsequent turn respawns a fresh worker and succeeds
+    const s3 = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "MALFORMED_THEN_OK", systemPromptOptions: { sections: s3 } },
+      { cwd: root },
+    );
+    assert.equal(s3.recalled_memory, "Recovered after noise");
+    const pids = readPids();
+    assert.equal(pids.length, 2);
+    assert.notEqual(pids[1], pids[0]);
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sessions.last_user_at_ms index, query plan, and ingestBatch monotonicity/idempotency", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-last-user-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+
+    // Fresh DB creates column, index, and migration marker without extra migration work
+    const db = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const cols = db.prepare("PRAGMA table_info(sessions)").all();
+      assert.ok(cols.some((c) => c.name === "last_user_at_ms"));
+
+      const indexes = db.prepare("PRAGMA index_list(sessions)").all();
+      assert.ok(indexes.some((idx) => idx.name === "idx_sessions_last_user_ms"));
+
+      assert.deepEqual(getMeta(db, "migration:sessions_last_user_at_ms_v1"), { completed: true });
+
+      const t1 = Date.parse("2026-12-20T08:00:00.000Z");
+      const t2 = Date.parse("2026-12-20T09:00:00.000Z");
+      const t3 = Date.parse("2026-12-20T10:00:00.000Z");
+      const t4 = Date.parse("2026-12-20T11:00:00.000Z");
+
+      // Session with only assistant/system messages keeps last_user_at_ms = NULL
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-assistant-only", source: "alma", title: "Assistant only", created_at_ms: t1, updated_at_ms: t2 },
+          { id: "s-user", source: "alma", title: "User session", created_at_ms: t1, updated_at_ms: t2 },
+        ],
+        messages: [
+          { id: "a1", session_id: "s-assistant-only", source: "alma", role: "assistant", content: "Hello", created_at_ms: t1 },
+          { id: "sys1", session_id: "s-assistant-only", source: "alma", role: "system", content: "System note", created_at_ms: t2 },
+          // Wrapper-only user message strips to empty and must not set last_user_at_ms
+          { id: "empty-u", session_id: "s-assistant-only", source: "alma", role: "user", content: "<system-reminder>ignore</system-reminder>", created_at_ms: t3 },
+          // Normal user + newer assistant message
+          { id: "u1", session_id: "s-user", source: "alma", role: "user", content: "First user question about SQLite", created_at_ms: t2 },
+          { id: "a2", session_id: "s-user", source: "alma", role: "assistant", content: "Assistant answer", created_at_ms: t3 },
+        ],
+      });
+
+      const assistantRow = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-assistant-only");
+      assert.equal(assistantRow.last_user_at_ms, null);
+
+      const userRow1 = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-user");
+      assert.equal(userRow1.last_user_at_ms, t2);
+
+      // Out-of-order older user message must not regress last_user_at_ms; duplicate id is idempotent
+      ingestBatch(db, {
+        sessions: [],
+        messages: [
+          { id: "u0-older", session_id: "s-user", source: "alma", role: "user", content: "Older backfilled user prompt", created_at_ms: t1 },
+          { id: "u1", session_id: "s-user", source: "alma", role: "user", content: "Duplicate message id", created_at_ms: t4 },
+        ],
+      });
+      const userRow2 = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-user");
+      assert.equal(userRow2.last_user_at_ms, t2);
+
+      // Newer user message advances last_user_at_ms
+      ingestBatch(db, {
+        sessions: [],
+        messages: [
+          { id: "u2-newer", session_id: "s-user", source: "alma", role: "user", content: "Follow-up user question", created_at_ms: t4 },
+        ],
+      });
+      const userRow3 = db.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("s-user");
+      assert.equal(userRow3.last_user_at_ms, t4);
+
+      // Verify EXPLAIN QUERY PLAN uses idx_sessions_last_user_ms with no messages scan and no temp B-tree
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT id, source, title, project,
+                  last_user_at_ms AS last_user_ms
+           FROM sessions
+           WHERE last_user_at_ms IS NOT NULL
+           ORDER BY last_user_at_ms DESC
+           LIMIT ?`,
+        )
+        .all(120);
+      const details = plan.map((row) => String(row.detail || "")).join(" | ");
+      assert.match(details, /idx_sessions_last_user_ms/);
+      assert.doesNotMatch(details, /\bmessages\b/i);
+      assert.doesNotMatch(details, /USE TEMP B-TREE FOR ORDER BY/i);
+    } finally {
+      db.close();
+    }
+
+    // Verify assistant-only session is excluded from recentUserConversations
+    const store = createStoreApi(cfg);
+    const recent = store.recentUserConversations({ limit: 20 });
+    assert.deepEqual(recent.map((c) => c.session_id), ["s-user"]);
+    assert.equal(recent[0].last_user_ms, Date.parse("2026-12-20T11:00:00.000Z"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb migrates legacy database without last_user_at_ms, backfills once, and preserves recentUserConversations parity", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-legacy-mig-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+    fs.mkdirSync(path.dirname(cfg.archiveDbPath), { recursive: true });
+
+    const t1 = Date.parse("2026-12-18T10:00:00.000Z");
+    const t2 = Date.parse("2026-12-19T12:00:00.000Z");
+    const t3 = Date.parse("2026-12-20T14:00:00.000Z");
+    const t4 = Date.parse("2026-12-21T16:00:00.000Z");
+
+    // Seed a legacy archive.sqlite without sessions.last_user_at_ms or idx_sessions_last_user_ms
+    const legacyDb = new DatabaseSync(cfg.archiveDbPath);
+    legacyDb.exec(`
+      CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        project TEXT,
+        created_at TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        search_text TEXT NOT NULL,
+        model TEXT,
+        created_at TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX idx_messages_session_turn ON messages(session_id, turn_index);
+      CREATE INDEX idx_messages_created_ms ON messages(created_at_ms, id);
+      CREATE INDEX idx_sessions_updated_ms ON sessions(updated_at_ms);
+    `);
+
+    const insertSession = legacyDb.prepare(
+      "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    const insertMsg = legacyDb.prepare(
+      "INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+
+    insertSession.run("legacy-older", "alma", "Older Topic", null, new Date(t1).toISOString(), t1, new Date(t4).toISOString(), t4, 2);
+    insertMsg.run("lm1", "legacy-older", 0, "alma", "user", "Explain SQLite B-tree indexes", "explain sqlite b-tree indexes", null, new Date(t1).toISOString(), t1);
+    insertMsg.run("lm2", "legacy-older", 1, "alma", "assistant", "Assistant reply much later", "assistant reply much later", null, new Date(t4).toISOString(), t4);
+
+    insertSession.run("legacy-newer", "alma", "Newer Topic", "/repo/app", new Date(t2).toISOString(), t2, new Date(t3).toISOString(), t3, 2);
+    insertMsg.run("lm3", "legacy-newer", 0, "alma", "user", "First prompt in newer session", "first prompt in newer session", null, new Date(t2).toISOString(), t2);
+    insertMsg.run("lm4", "legacy-newer", 1, "alma", "user", "Second prompt in newer session", "second prompt in newer session", null, new Date(t3).toISOString(), t3);
+
+    insertSession.run("legacy-no-user", "alma", "System Only", null, new Date(t4).toISOString(), t4, new Date(t4).toISOString(), t4, 1);
+    insertMsg.run("lm5", "legacy-no-user", 0, "alma", "assistant", "Background system message", "background system message", null, new Date(t4).toISOString(), t4);
+
+    // Compute baseline expected ordering using the legacy aggregate query before migration
+    const legacyExpected = legacyDb
+      .prepare(
+        `SELECT s.id, MAX(m.created_at_ms) AS last_user_ms
+         FROM messages m
+         JOIN sessions s ON s.id = m.session_id
+         WHERE m.role = 'user'
+         GROUP BY m.session_id
+         ORDER BY last_user_ms DESC`,
+      )
+      .all();
+    legacyDb.close();
+
+    // Opening via openArchiveDb migrates schema and backfills last_user_at_ms
+    const migratedDb = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const cols = migratedDb.prepare("PRAGMA table_info(sessions)").all();
+      assert.ok(cols.some((c) => c.name === "last_user_at_ms"));
+
+      const indexes = migratedDb.prepare("PRAGMA index_list(sessions)").all();
+      assert.ok(indexes.some((idx) => idx.name === "idx_sessions_last_user_ms"));
+
+      assert.deepEqual(getMeta(migratedDb, "migration:sessions_last_user_at_ms_v1"), { completed: true });
+
+      const rows = migratedDb.prepare("SELECT id, last_user_at_ms FROM sessions ORDER BY id").all();
+      const byId = Object.fromEntries(rows.map((r) => [r.id, r.last_user_at_ms]));
+      assert.equal(byId["legacy-older"], t1);
+      assert.equal(byId["legacy-newer"], t3);
+      assert.equal(byId["legacy-no-user"], null);
+    } finally {
+      migratedDb.close();
+    }
+
+    // Verify recentUserConversations and buildRecentConversations match legacy ordering
+    const store = createStoreApi(cfg);
+    const recent = store.recentUserConversations({ limit: 20 });
+    assert.deepEqual(
+      recent.map((c) => ({ id: c.session_id, last_user_ms: c.last_user_ms })),
+      legacyExpected.map((r) => ({ id: r.id, last_user_ms: Number(r.last_user_ms) })),
+    );
+
+    const built = buildRecentConversations(cfg);
+    assert.equal(built.sessionCount, 2);
+    const lines = built.markdown.split("\n");
+    assert.match(lines[0], /Newer Topic.*First prompt in newer session \|\|\|\| Second prompt in newer session/);
+    assert.match(lines[1], /Older Topic.*Explain SQLite B-tree indexes/);
+
+    // Verify subsequent opens do not re-run the backfill once migration metadata is recorded
+    const rawCheck = new DatabaseSync(cfg.archiveDbPath);
+    rawCheck.prepare("UPDATE sessions SET last_user_at_ms = ? WHERE id = ?").run(999, "legacy-older");
+    rawCheck.close();
+
+    const reopened = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const sentinel = reopened.prepare("SELECT last_user_at_ms FROM sessions WHERE id = ?").get("legacy-older");
+      assert.equal(sentinel.last_user_at_ms, 999);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Obelisk store.turns() pushes pagination and anchor windowing into SQLite with tied timestamps and visibility filters", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-turns-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT,
+        title TEXT,
+        project_path TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY,
+        session_id TEXT,
+        role TEXT,
+        text TEXT,
+        timestamp TEXT,
+        visibility TEXT,
+        is_meta INTEGER
+      );
+    `);
+
+    const t1 = "2026-12-20T00:00:01.000Z";
+    const t2 = "2026-12-20T00:00:02.000Z";
+    const t3 = "2026-12-20T00:00:03.000Z";
+    const t4 = "2026-12-20T00:00:04.000Z";
+
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("ob-s1", "pi", "Obelisk Turns Test", "/repo", t1, t4, 10);
+
+    const ins = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    // Visible messages (m1..m7) with tied timestamps at t2 (m2, m3, m4) and t3 (m5, m6),
+    // interleaved with hidden, meta, and NULL text rows that must be ignored.
+    ins.run("m1", "ob-s1", "user", "msg-1", t1, "visible", 0);
+    ins.run("hidden-1", "ob-s1", "assistant", "hidden-row", t2, "hidden", 0);
+    ins.run("m2", "ob-s1", "assistant", "msg-2 <system-reminder>drop</system-reminder>", t2, "visible", 0);
+    ins.run("meta-1", "ob-s1", "user", "meta-row", t2, "visible", 1);
+    ins.run("m3", "ob-s1", "user", "msg-3", t2, "visible", 0);
+    ins.run("null-1", "ob-s1", "assistant", null, t2, "visible", 0);
+    ins.run("m4", "ob-s1", "assistant", "msg-4", t2, "visible", 0);
+    ins.run("m5", "ob-s1", "user", "msg-5", t3, "visible", 0);
+    ins.run("m6", "ob-s1", "assistant", "msg-6", t3, "visible", 0);
+    ins.run("m7", "ob-s1", "user", "msg-7", t4, "visible", 0);
+    // Unrelated session row to verify session_id scoping
+    ins.run("other-1", "ob-other", "user", "other-session-msg", t2, "visible", 0);
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    const store = createStoreApi(cfg);
+
+    // 1. Paginated reads with limit and offset across tied timestamps
+    const page1 = store.turns("ob-s1", { limit: 3, offset: 0 });
+    assert.equal(page1.session.source, "obelisk:pi");
+    assert.deepEqual(page1.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+    assert.deepEqual(page1.messages.map((m) => m.turn_index), [0, 1, 2]);
+    assert.equal(page1.messages[1].content, "msg-2");
+    assert.equal(page1.messages[0].source, "obelisk:pi");
+
+    const page2 = store.turns("ob-s1", { limit: 3, offset: 3 });
+    assert.deepEqual(page2.messages.map((m) => m.id), ["m4", "m5", "m6"]);
+    assert.deepEqual(page2.messages.map((m) => m.turn_index), [3, 4, 5]);
+
+    const page3 = store.turns("ob-s1", { limit: 3, offset: 6 });
+    assert.deepEqual(page3.messages.map((m) => m.id), ["m7"]);
+    assert.deepEqual(page3.messages.map((m) => m.turn_index), [6]);
+
+    // 2. limit = 0 and negative limit/offset clamping
+    const emptyPage = store.turns("ob-s1", { limit: 0, offset: 2 });
+    assert.deepEqual(emptyPage.messages, []);
+
+    const negLimitPage = store.turns("ob-s1", { limit: -5, offset: -2 });
+    assert.deepEqual(negLimitPage.messages, []);
+
+    const negOffsetPage = store.turns("ob-s1", { limit: 2, offset: -3 });
+    assert.deepEqual(negOffsetPage.messages.map((m) => m.id), ["m1", "m2"]);
+    assert.deepEqual(negOffsetPage.messages.map((m) => m.turn_index), [0, 1]);
+
+    // 3. Anchor lookup on tied timestamp (m3) with before and after
+    const aroundM3 = store.turns("ob-s1", { messageId: "m3", before: 2, after: 2 });
+    assert.deepEqual(aroundM3.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5"]);
+    assert.deepEqual(aroundM3.messages.map((m) => m.turn_index), [0, 1, 2, 3, 4]);
+    assert.equal("rowid" in aroundM3.messages[2], false);
+
+    // 4. Anchor lookup with before = 0, after = 0, and negative bounds
+    const beforeZero = store.turns("ob-s1", { messageId: "m3", before: 0, after: 2 });
+    assert.deepEqual(beforeZero.messages.map((m) => m.id), ["m3", "m4", "m5"]);
+
+    const afterZero = store.turns("ob-s1", { messageId: "m3", before: 2, after: 0 });
+    assert.deepEqual(afterZero.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+
+    const bothZero = store.turns("ob-s1", { messageId: "m3", before: 0, after: 0 });
+    assert.deepEqual(bothZero.messages.map((m) => m.id), ["m3"]);
+
+    const negBounds = store.turns("ob-s1", { messageId: "m3", before: -2, after: -1 });
+    assert.deepEqual(negBounds.messages.map((m) => m.id), ["m3"]);
+
+    // 5. Missing messageId (and hidden/meta messageId) falls back to all visible rows
+    const missingAnchor = store.turns("ob-s1", { messageId: "does-not-exist", before: 1, after: 1 });
+    assert.deepEqual(missingAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+
+    const hiddenAnchor = store.turns("ob-s1", { messageId: "hidden-1", before: 1, after: 1 });
+    assert.deepEqual(hiddenAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+
+    const metaAnchor = store.turns("ob-s1", { messageId: "meta-1", before: 1, after: 1 });
+    assert.deepEqual(metaAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function createObeliskFixtureDb(dbPath) {
+  const obDb = new DatabaseSync(dbPath);
+  obDb.exec(`
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY,
+      source TEXT,
+      title TEXT,
+      project_path TEXT,
+      started_at TEXT,
+      ended_at TEXT,
+      message_count INTEGER
+    );
+    CREATE TABLE messages (
+      uuid TEXT PRIMARY KEY,
+      session_id TEXT,
+      role TEXT,
+      text TEXT,
+      timestamp TEXT,
+      visibility TEXT,
+      is_meta INTEGER
+    );
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+      text,
+      content = 'messages',
+      content_rowid = 'rowid',
+      tokenize = 'unicode61'
+    );
+  `);
+  return obDb;
+}
+
+test("Two-stage FTS5 CTE query plans avoid full-match join before LIMIT for local and Obelisk DBs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-plan-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "state") });
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const localSql = buildLocalFtsSearchSql();
+      assert.match(localSql, /WITH\s+hits\s+AS\s*\(/i);
+
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${localSql}`).all('"valgrind"', 14, 14);
+      const topLevel = plan.filter((row) => Number(row.parent) === 0).map((row) => String(row.detail));
+      const coroutineIdx = topLevel.findIndex((d) => /CO-ROUTINE\s+hits/i.test(d));
+      const scanHitsIdx = topLevel.findIndex((d) => /SCAN\s+hits/i.test(d));
+      const searchMsgIdx = topLevel.findIndex((d) => /SEARCH\s+m\b/i.test(d));
+
+      assert.ok(coroutineIdx >= 0, `expected CO-ROUTINE hits in local plan: ${JSON.stringify(plan)}`);
+      assert.ok(scanHitsIdx > coroutineIdx, `expected SCAN hits after CO-ROUTINE hits: ${JSON.stringify(plan)}`);
+      assert.ok(searchMsgIdx > scanHitsIdx, `expected messages join after SCAN hits: ${JSON.stringify(plan)}`);
+      assert.equal(
+        topLevel.some((d) => /^USE TEMP B-TREE FOR ORDER BY$/i.test(d)),
+        false,
+        `expected no full-match temp B-tree sort at outer level: ${JSON.stringify(plan)}`,
+      );
+    });
+
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const obSql = buildObeliskFtsSearchSql([
+        "m.visibility = 'visible'",
+        "m.is_meta = 0",
+        "m.text IS NOT NULL",
+        "m.text != ''",
+      ]);
+      assert.match(obSql, /WITH\s+hits\s+AS\s*\(/i);
+
+      const plan = obDb.prepare(`EXPLAIN QUERY PLAN ${obSql}`).all('"valgrind"', 56, 14);
+      const topLevel = plan.filter((row) => Number(row.parent) === 0).map((row) => String(row.detail));
+      const coroutineIdx = topLevel.findIndex((d) => /CO-ROUTINE\s+hits/i.test(d));
+      const scanHitsIdx = topLevel.findIndex((d) => /SCAN\s+hits/i.test(d));
+      const searchMsgIdx = topLevel.findIndex((d) => /SEARCH\s+m\b/i.test(d));
+
+      assert.ok(coroutineIdx >= 0, `expected CO-ROUTINE hits in Obelisk plan: ${JSON.stringify(plan)}`);
+      assert.ok(scanHitsIdx > coroutineIdx, `expected SCAN hits after CO-ROUTINE hits: ${JSON.stringify(plan)}`);
+      assert.ok(searchMsgIdx > scanHitsIdx, `expected messages join after SCAN hits: ${JSON.stringify(plan)}`);
+      assert.equal(
+        topLevel.some((d) => /^USE TEMP B-TREE FOR ORDER BY$/i.test(d)),
+        false,
+        `expected no full-match temp B-tree sort at outer level: ${JSON.stringify(plan)}`,
+      );
+    } finally {
+      obDb.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Local FTS5 search preserves top-K tie-break ordering and falls back accurately for since/until/source filters", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-local-fts-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const sessions = [
+      { id: "s-alma", source: "alma", title: "Alma session", created_at_ms: baseMs, updated_at_ms: baseMs },
+      { id: "s-agy", source: "antigravity", title: "Antigravity session", created_at_ms: baseMs, updated_at_ms: baseMs },
+    ];
+    const messages = [];
+
+    // 25 high-ranking Alma messages outside the target time window (exceeds candidateLimit = 2 * 10 = 20)
+    for (let i = 0; i < 25; i += 1) {
+      messages.push({
+        id: `alma-high-${i}`,
+        session_id: "s-alma",
+        source: "alma",
+        role: "user",
+        content: "hyperion hyperion hyperion hyperion diagnostics",
+        created_at_ms: baseMs + i * 60_000,
+      });
+    }
+
+    // 2 lower-ranking Antigravity messages inside a later time window with identical content (tie-break test)
+    const winStartMs = Date.parse("2026-12-10T10:00:00.000Z");
+    messages.push({
+      id: "agy-older",
+      session_id: "s-agy",
+      source: "antigravity",
+      role: "user",
+      content: "hyperion note with extra filler words to lower bm25 score",
+      created_at_ms: winStartMs,
+    });
+    messages.push({
+      id: "agy-newer",
+      session_id: "s-agy",
+      source: "antigravity",
+      role: "user",
+      content: "hyperion note with extra filler words to lower bm25 score",
+      created_at_ms: winStartMs + 3_600_000,
+    });
+
+    // 3 equal-rank unfiltered tie-break messages with a distinct token
+    for (let i = 0; i < 3; i += 1) {
+      messages.push({
+        id: `tie-${i}`,
+        session_id: "s-alma",
+        source: "alma",
+        role: "user",
+        content: "zephyrus exact match",
+        created_at_ms: baseMs + (i + 1) * 1_000,
+      });
+    }
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const store = createStoreApi(cfg);
+
+    // Unfiltered top-K tie-break: equal BM25 ranks ordered by created_at_ms DESC
+    const tieHits = store.search({ query: "zephyrus", limit: 3, includeObelisk: false });
+    assert.deepEqual(
+      tieHits.map((h) => h.id),
+      ["tie-2", "tie-1", "tie-0"],
+    );
+
+    // Filtered by source where top 25 global hits are from another source -> fallback must find both
+    const sourceHits = store.search({
+      query: "hyperion",
+      source: "antigravity",
+      limit: 2,
+      includeObelisk: false,
+    });
+    assert.deepEqual(
+      sourceHits.map((h) => h.id),
+      ["agy-newer", "agy-older"],
+    );
+
+    // Filtered by since/until window where top 25 global hits fall outside window -> fallback must find both
+    const windowHits = store.search({
+      query: "hyperion",
+      since: "2026-12-10T00:00:00.000Z",
+      until: "2026-12-10T23:59:59.999Z",
+      limit: 2,
+      includeObelisk: false,
+    });
+    assert.deepEqual(
+      windowHits.map((h) => h.id),
+      ["agy-newer", "agy-older"],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Obelisk FTS5 search handles visibility filtering, tie-break ordering, and filtered fallback accurately", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-fts-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    const insertSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertFts = obDb.prepare("INSERT INTO messages_fts (rowid, text) VALUES (?, ?)");
+
+    obDb.exec("BEGIN IMMEDIATE;");
+    insertSess.run("ob-pi", "pi", "Pi session", "/repo/pi", "2026-12-01T00:00:00.000Z", "2026-12-15T00:00:00.000Z", 50);
+    insertSess.run("ob-codex", "codex", "Codex session", "/repo/codex", "2026-12-10T00:00:00.000Z", "2026-12-15T00:00:00.000Z", 10);
+
+    let rowid = 1;
+    const addObMsg = (uuid, sessionId, text, timestamp, { visibility = "visible", isMeta = 0, ftsText = text } = {}) => {
+      insertMsg.run(uuid, sessionId, "user", text, timestamp, visibility, isMeta);
+      insertFts.run(rowid, ftsText);
+      rowid += 1;
+    };
+
+    // 15 hidden/meta/empty high-ranking rows (exceeds unfiltered over-fetch = 2 * 4 = 8 for limit = 2)
+    for (let i = 0; i < 15; i += 1) {
+      const visibility = i % 3 === 0 ? "hidden" : "visible";
+      const isMeta = i % 3 === 1 ? 1 : 0;
+      const text = i % 3 === 2 ? "" : "solaris solaris solaris solaris hidden";
+      addObMsg(
+        `ob-invisible-${i}`,
+        "ob-pi",
+        text,
+        `2026-12-01T00:${String(i).padStart(2, "0")}:00.000Z`,
+        { visibility, isMeta, ftsText: "solaris solaris solaris solaris hidden" },
+      );
+    }
+
+    // 2 visible rows with lower BM25 rank and equal score (tests visibility fallback + timestamp DESC tie-break)
+    addObMsg("ob-vis-older", "ob-pi", "solaris visible note with extra words", "2026-12-02T10:00:00.000Z");
+    addObMsg("ob-vis-newer", "ob-pi", "solaris visible note with extra words", "2026-12-02T12:00:00.000Z");
+
+    // 25 high-ranking visible pi rows outside codex subSource & time window (exceeds filtered over-fetch = 2 * 10 = 20)
+    for (let i = 0; i < 25; i += 1) {
+      addObMsg(
+        `ob-pi-high-${i}`,
+        "ob-pi",
+        "quasar quasar quasar quasar diagnostics",
+        `2026-12-03T00:${String(i).padStart(2, "0")}:00.000Z`,
+      );
+    }
+
+    // 2 lower-ranking visible codex rows inside later time window
+    addObMsg("ob-codex-older", "ob-codex", "quasar codex note with extra filler words", "2026-12-12T08:00:00.000Z");
+    addObMsg("ob-codex-newer", "ob-codex", "quasar codex note with extra filler words", "2026-12-12T09:00:00.000Z");
+    obDb.exec("COMMIT;");
+
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false },
+      },
+    });
+    const store = createStoreApi(cfg);
+
+    // Unfiltered Obelisk search must skip all 15 hidden/meta/empty hits and fall back to return both visible hits
+    const visHits = store.search({ query: "solaris", source: "obelisk", limit: 2, includeObelisk: true });
+    assert.deepEqual(
+      visHits.map((h) => h.id),
+      ["ob-vis-newer", "ob-vis-older"],
+    );
+
+    // Filtered by obelisk:<subSource> + since/until -> fallback must return both codex hits in timestamp DESC order
+    const subSourceHits = store.search({
+      query: "quasar",
+      source: "obelisk:codex",
+      since: "2026-12-12T00:00:00.000Z",
+      until: "2026-12-12",
+      limit: 2,
+      includeObelisk: true,
+    });
+    assert.deepEqual(
+      subSourceHits.map((h) => h.id),
+      ["ob-codex-newer", "ob-codex-older"],
+    );
+    assert.equal(subSourceHits[0].source, "obelisk:codex");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("withReadonlyDb does not snapshot-copy on SQL query errors, but still falls back and cleans up on open/WAL errors", async () => {
+  const { root, cfg } = makeFixture();
+  const createdRoDirs = [];
+  let watcher = null;
+  try {
+    collectAll(cfg);
+
+    watcher = fs.watch(os.tmpdir(), (_event, filename) => {
+      if (typeof filename === "string" && filename.startsWith("agent-memory-ro-")) {
+        createdRoDirs.push(filename);
+      }
+    });
+
+    const store = createStoreApi(cfg);
+    assert.throws(() => store.sql("SELECT * FROM nonexistent_table_canary"), /no such table/i);
+
+    const mcpErr = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT * FROM nonexistent_table_canary" } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpErr.result.isError, true);
+    assert.match(mcpErr.result.content[0].text, /no such table/i);
+
+    // Allow any pending fs.watch events to flush
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(createdRoDirs, [], "Query errors must not create agent-memory-ro-* snapshot dirs");
+    watcher.close();
+    watcher = null;
+
+    // Verify genuine WAL open failure still triggers snapshot fallback and cleans up tmpDir
+    const roDir = path.join(root, "wal-ro-dir");
+    fs.mkdirSync(roDir, { recursive: true });
+    const walDbPath = path.join(roDir, "wal-test.sqlite");
+    const wdb = new DatabaseSync(walDbPath);
+    wdb.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO items VALUES (1, 'ok');");
+    // Force an uncheckpointed WAL frame by keeping WAL file present, then remove -shm and make dir read-only
+    wdb.close();
+    // Re-open with WAL mode and write a frame, or simulate by removing -shm if present and chmod 0555 dir
+    const wdb2 = new DatabaseSync(walDbPath);
+    wdb2.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO items VALUES (2, 'wal-only');");
+    // Copy the live -wal while open so an uncheckpointed WAL exists after close
+    const savedWal = fs.existsSync(`${walDbPath}-wal`) ? fs.readFileSync(`${walDbPath}-wal`) : null;
+    wdb2.close();
+    if (savedWal && savedWal.length > 0) {
+      fs.writeFileSync(`${walDbPath}-wal`, savedWal);
+    }
+    fs.rmSync(`${walDbPath}-shm`, { force: true });
+    fs.chmodSync(roDir, 0o555);
+    try {
+      let fallbackDir = null;
+      const rows = withReadonlyDb(
+        walDbPath,
+        (db) => db.prepare("SELECT COUNT(*) AS c FROM items").all(),
+        { onTempDir: (d) => { fallbackDir = d; } },
+      );
+      assert.ok(Number(rows[0].c) >= 1);
+      if (fallbackDir) {
+        assert.equal(fs.existsSync(fallbackDir), false, "Snapshot temp dir must be removed in finally");
+      }
+    } finally {
+      fs.chmodSync(roDir, 0o755);
+    }
+  } finally {
+    if (watcher) watcher.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_sql enforces query restrictions, row/byte caps, and allows valid read-only queries", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // Valid SELECT, non-recursive WITH, EXPLAIN, PRAGMA table_info, and trailing semicolon
+    for (const sql of [
+      "SELECT COUNT(*) AS c FROM messages;",
+      "WITH s AS (SELECT id FROM sessions) SELECT COUNT(*) AS c FROM s",
+      "EXPLAIN SELECT * FROM messages LIMIT 1",
+      "PRAGMA table_info(messages)",
+    ]) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_sql", arguments: { sql } } },
+        { cfg },
+      );
+      assert.notEqual(res.result.isError, true, `Expected valid query to succeed: ${sql}`);
+      assert.ok(res.result.structuredContent.count >= 1);
+    }
+
+    // Reject recursive CTEs (including proof query 1), multi-statement, oversized SQL, and blob generators
+    const rejectedQueries = [
+      "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 50000) SELECT n FROM c",
+      "WITH /* bypass */ RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 10) SELECT n FROM c",
+      "SELECT 1; SELECT 2",
+      `SELECT '${"a".repeat(SQL_LIMITS.maxSqlLength)}'`,
+      "SELECT zeroblob(10000000)",
+      "SELECT randomblob(10000000)",
+    ];
+    for (const sql of rejectedQueries) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_sql", arguments: { sql } } },
+        { cfg },
+      );
+      assert.equal(res.result.isError, true, `Expected query to be rejected: ${sql.slice(0, 60)}`);
+    }
+
+    // Seed extra rows to test row cap and byte cap truncation
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE bench (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+    const ins = db.prepare("INSERT INTO bench VALUES (?, ?)");
+    for (let i = 1; i <= 30; i += 1) {
+      ins.run(i, `row-payload-${i}-${"x".repeat(40)}`);
+    }
+    db.close();
+
+    const rowCapped = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT id, payload FROM bench ORDER BY id" } } },
+      { cfg, sqlOptions: { maxRows: 10 } },
+    );
+    assert.notEqual(rowCapped.result.isError, true);
+    assert.equal(rowCapped.result.structuredContent.count, 10);
+    assert.equal(rowCapped.result.structuredContent.truncated, true);
+    assert.equal(rowCapped.result.structuredContent.truncated_reason, "row_limit");
+
+    const byteCapped = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT id, payload FROM bench ORDER BY id" } } },
+      { cfg, sqlOptions: { maxBytes: 220 } },
+    );
+    assert.notEqual(byteCapped.result.isError, true);
+    assert.ok(byteCapped.result.structuredContent.count >= 1 && byteCapped.result.structuredContent.count < 30);
+    assert.equal(byteCapped.result.structuredContent.truncated, true);
+    assert.equal(byteCapped.result.structuredContent.truncated_reason, "byte_limit");
+
+    // Single row exceeding maxBytes returns a clear error
+    const singleOversized = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT id, payload FROM bench LIMIT 1" } } },
+      { cfg, sqlOptions: { maxBytes: 64 } },
+    );
+    assert.equal(singleOversized.result.isError, true);
+    assert.match(singleOversized.result.content[0].text, /maximum output size/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_sql runs off the main event loop and enforces worker timeout without blocking ping", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // Seed a table large enough that a 4-way cross-join takes well over 250ms
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE spin (id INTEGER PRIMARY KEY)");
+    const ins = db.prepare("INSERT INTO spin VALUES (?)");
+    for (let i = 1; i <= 120; i += 1) {
+      ins.run(i);
+    }
+    db.close();
+
+    const heavyPromise = handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { sql: "SELECT COUNT(*) AS total FROM spin a, spin b, spin c, spin d" },
+        },
+      },
+      { cfg, sqlOptions: { timeoutMs: 250 } },
+    );
+
+    const pingStart = Date.now();
+    const pingRes = await handleMcpMessage({ jsonrpc: "2.0", id: 5, method: "ping", params: {} }, { cfg });
+    const pingElapsedMs = Date.now() - pingStart;
+
+    assert.deepEqual(pingRes.result, {});
+    assert.ok(pingElapsedMs < 150, `Expected ping not to be blocked by SQL worker (took ${pingElapsedMs}ms)`);
+
+    const heavyRes = await heavyPromise;
+    assert.equal(heavyRes.result.isError, true);
+    assert.match(heavyRes.result.content[0].text, /timed out/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP tools enforce declared inputSchema bounds and reject invalid arguments", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const invalidCalls = [
+      { name: "memory_sessions", arguments: { limit: 101 } },
+      { name: "memory_sessions", arguments: { limit: 0 } },
+      { name: "memory_sessions", arguments: { limit: "10" } },
+      { name: "memory_sessions", arguments: { unknown_field: true } },
+      { name: "memory_turns", arguments: {} },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", limit: 101 } },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", before: 101 } },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", after: -1 } },
+      { name: "memory_turns", arguments: { session_id: "alma:t1", offset: -1 } },
+      { name: "memory_search", arguments: { query: "test", limit: 21 } },
+      { name: "memory_search", arguments: { query: "test", mode: "bogus" } },
+      { name: "memory_sql", arguments: { sql: "SELECT 1", target: "remote" } },
+      { name: "memory_sql", arguments: { sql: "SELECT 1", params: "not-array" } },
+      { name: "memory_sql", arguments: { sql: "SELECT 1", params: new Array(SQL_LIMITS.maxParams + 1).fill(1) } },
+      { name: "memory_read", arguments: { extra: 1 } },
+    ];
+
+    for (let i = 0; i < invalidCalls.length; i += 1) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 100 + i, method: "tools/call", params: invalidCalls[i] },
+        { cfg },
+      );
+      assert.equal(res.result.isError, true, `Expected error for ${JSON.stringify(invalidCalls[i])}`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -17,6 +17,7 @@ import {
   isLowInformationQuery,
   isNoiseSession,
   isSyntheticUserMessage,
+  safeChmodSync,
   sanitizeSingleLine,
   truncateText,
 } from "./utils.mjs";
@@ -36,7 +37,9 @@ function isRedundantTitle(title, firstMessage) {
   const m = normalizeForTitleCompare(firstMessage);
   if (!m) return false;
   if (t === m) return true;
+  // Require >= 6 chars to avoid false-positive prefix matches on very short titles.
   if (t.length >= 6 && m.startsWith(t)) return true;
+  // Match client auto-titles truncated from the opening sentence (24-char prefix, min 10 chars).
   const prefix = t.slice(0, 24);
   return prefix.length >= 10 && m.startsWith(prefix);
 }
@@ -230,6 +233,8 @@ export function refreshRecentConversations(
   const changed = prev !== next;
   if (changed) {
     atomicWriteText(cfg.recentMdPath, next);
+  } else if (fs.existsSync(cfg.recentMdPath)) {
+    safeChmodSync(cfg.recentMdPath, 0o600);
   }
 
   return {
