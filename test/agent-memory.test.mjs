@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
   runArchiveCommand,
@@ -227,10 +228,9 @@ test("Recommender uses side-model when available, falls back to heuristic on fai
     assert.equal(installed.almaMcp.changed, true);
     assert.equal(installed.antigravityMcp.changed, true);
     assert.equal(installed.piExtension.changed, true);
-    assert.match(
-      fs.readFileSync(path.join(piDir, "extensions", "agent-memory.ts"), "utf8"),
-      /\/nix\/store\/fake\/bin\/agent-memory/,
-    );
+    const installedPiExt = fs.readFileSync(path.join(piDir, "extensions", "agent-memory.ts"), "utf8");
+    assert.match(installedPiExt, /\/nix\/store\/fake\/bin\/agent-memory-mcp/);
+    assert.doesNotMatch(installedPiExt, /__AGENT_MEMORY_MCP__/);
     assert.ok(JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf8")).mcpServers["agent-memory"]);
     assert.ok(JSON.parse(fs.readFileSync(path.join(almaDir, "mcp.json"), "utf8")).mcpServers["agent-memory"]);
   } finally {
@@ -1780,6 +1780,227 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
     );
     assert.equal(finalCount, 6);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension pre-filters low-info prompts, reuses persistent MCP worker, and respawns after crash", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  const pidsFile = path.join(root, "worker-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    collectAll(cfg);
+
+    const configPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        recommender: { enabled: true, mode: "heuristic" },
+        sources: cfg.sources,
+      }),
+    );
+
+    const mcpEntryUrl = pathToFileURL(path.resolve("bin/agent-memory-mcp.mjs")).href;
+    const wrapperBin = path.join(root, "mock-agent-memory-mcp.mjs");
+    fs.writeFileSync(
+      wrapperBin,
+      [
+        "#!/usr/bin/env node",
+        'import fs from "node:fs";',
+        `process.env.AGENT_MEMORY_CONFIG = ${JSON.stringify(configPath)};`,
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        `await import(${JSON.stringify(mcpEntryUrl)});`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const installed = await installTargetIntegrations(cfg, {
+      mcpCommand: wrapperBin,
+      cliCommand: "/nix/store/fake/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(installed.piExtension.changed, true);
+
+    const extPath = path.join(piDir, "extensions", "agent-memory.ts");
+    const { default: agentMemoryExtension } = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`);
+
+    const handlers = new Map();
+    agentMemoryExtension({
+      on(eventName, handler) {
+        handlers.set(eventName, handler);
+      },
+    });
+    const beforeAgentStart = handlers.get("before_agent_start");
+    assert.equal(typeof beforeAgentStart, "function");
+
+    // 1. Low-information prompt skips locally without spawning the worker
+    const lowInfoSections = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "hi", systemPromptOptions: { sections: lowInfoSections } },
+      { cwd: root },
+    );
+    assert.equal("recalled_memory" in lowInfoSections, false);
+    assert.deepEqual(readPids(), []);
+
+    // 2. First substantive prompt lazily spawns the MCP worker and injects recalled_memory
+    const turn1Sections = {};
+    await beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "如何用 valgrind 复现 sing-box 内存泄漏？",
+        systemPromptOptions: { sections: turn1Sections },
+      },
+      { cwd: root },
+    );
+    assert.match(turn1Sections.recalled_memory ?? "", /valgrind/);
+    const pidsAfterTurn1 = readPids();
+    assert.equal(pidsAfterTurn1.length, 1);
+
+    // 3. Second substantive prompt reuses the same worker process
+    const turn2Sections = {};
+    await beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "Magpie 端口 3425 配置",
+        systemPromptOptions: { sections: turn2Sections },
+      },
+      { cwd: root },
+    );
+    assert.match(turn2Sections.recalled_memory ?? "", /3425/);
+    assert.deepEqual(readPids(), pidsAfterTurn1);
+
+    // 4. Chinese low-information prompt clears recalled_memory without spawning
+    const zhLowInfoSections = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "好的", systemPromptOptions: { sections: zhLowInfoSections } },
+      { cwd: root },
+    );
+    assert.equal("recalled_memory" in zhLowInfoSections, false);
+    assert.deepEqual(readPids(), pidsAfterTurn1);
+
+    // 5. Unexpected worker termination triggers automatic respawn on the next turn
+    process.kill(pidsAfterTurn1[0], "SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const turn3Sections = {};
+    await beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "valgrind sing-box 内存泄漏",
+        systemPromptOptions: { sections: turn3Sections },
+      },
+      { cwd: root },
+    );
+    assert.match(turn3Sections.recalled_memory ?? "", /valgrind/);
+    const pidsAfterRespawn = readPids();
+    assert.equal(pidsAfterRespawn.length, 2);
+    assert.notEqual(pidsAfterRespawn[1], pidsAfterRespawn[0]);
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension handles malformed stdout, timeout fallback, and respawns after stuck worker", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-edge-"));
+  const pidsFile = path.join(root, "edge-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "edge-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        "#!/usr/bin/env node",
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query;",
+        '  if (query === "HANG_ME") return;',
+        '  process.stdout.write("not valid json line\\n");',
+        '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 99999, result: {} }) + "\\n");',
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        '    result: { structuredContent: { rendered: "Recovered after noise" } },',
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?edge=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    const handlers = new Map();
+    agentMemoryExtension(
+      {
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 150 },
+    );
+    const beforeAgentStart = handlers.get("before_agent_start");
+
+    // 1. Ignores malformed stdout lines and unknown response IDs
+    const s1 = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "MALFORMED_THEN_OK", systemPromptOptions: { sections: s1 } },
+      { cwd: root },
+    );
+    assert.equal(s1.recalled_memory, "Recovered after noise");
+    assert.equal(readPids().length, 1);
+
+    // 2. Timeout clears recalled_memory and terminates the stuck worker
+    const s2 = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "HANG_ME", systemPromptOptions: { sections: s2 } },
+      { cwd: root },
+    );
+    assert.equal("recalled_memory" in s2, false);
+
+    // 3. Subsequent turn respawns a fresh worker and succeeds
+    const s3 = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "MALFORMED_THEN_OK", systemPromptOptions: { sections: s3 } },
+      { cwd: root },
+    );
+    assert.equal(s3.recalled_memory, "Recovered after noise");
+    const pids = readPids();
+    assert.equal(pids.length, 2);
+    assert.notEqual(pids[1], pids[0]);
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
