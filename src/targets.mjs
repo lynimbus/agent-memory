@@ -33,11 +33,21 @@ export function buildSharedMemoryBlock(cfg) {
   return parts.join("\n\n");
 }
 
+function existingFileMode(filePath) {
+  if (process.platform === "win32" || !fs.existsSync(filePath)) return undefined;
+  try {
+    return fs.statSync(filePath).mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
 function syncMarkerFile(filePath, innerBody) {
   const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
   const next = upsertMarkerBlock(prev, innerBody);
   if (next === prev) return { path: filePath, changed: false };
-  atomicWriteText(filePath, next);
+  const mode = existingFileMode(filePath);
+  atomicWriteText(filePath, next, mode !== undefined ? { mode } : undefined);
   return { path: filePath, changed: true };
 }
 
@@ -97,7 +107,8 @@ function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [] } = {}) {
   }
   servers[serverName] = entry;
   doc.mcpServers = servers;
-  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`);
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
   return { path: jsonPath, changed: true };
 }
 
@@ -170,7 +181,8 @@ export async function installTargetIntegrations(
     const raw = fs.readFileSync(piExtensionSrc, "utf8").replaceAll("__AGENT_MEMORY_CLI__", cliCommand);
     const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
     if (prev !== raw) {
-      atomicWriteText(extDest, raw);
+      const mode = existingFileMode(extDest);
+      atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
       out.piExtension = { path: extDest, changed: true };
     } else {
       out.piExtension = { path: extDest, changed: false };

@@ -30,20 +30,44 @@ const STOPWORDS = new Set([
   "我们", "可以", "有没有", "现在", "今天", "刚才",
 ]);
 
-export function atomicWriteText(targetPath, content) {
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+export function safeChmodSync(targetPath, mode) {
+  if (process.platform === "win32" || mode === null || mode === undefined) return;
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch (err) {
+    if (
+      err?.code === "ENOENT" ||
+      err?.code === "ENOSYS" ||
+      err?.code === "EOPNOTSUPP" ||
+      err?.code === "EINVAL" ||
+      err?.code === "EPERM"
+    ) {
+      return;
+    }
+    throw err;
+  }
+}
+
+export function atomicWriteText(targetPath, content, { mode = 0o600, dirMode = 0o700 } = {}) {
+  const mkdirOpts = dirMode !== null && dirMode !== undefined ? { recursive: true, mode: dirMode } : { recursive: true };
+  fs.mkdirSync(path.dirname(targetPath), mkdirOpts);
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, content, "utf8");
+  const writeOpts = mode !== null && mode !== undefined ? { encoding: "utf8", mode } : "utf8";
+  fs.writeFileSync(tmpPath, content, writeOpts);
+  safeChmodSync(tmpPath, mode);
   fs.renameSync(tmpPath, targetPath);
 }
 
 export async function withLock(lockPath, fn, { enabled = true, staleMs = 15 * 60_000 } = {}) {
   if (!enabled) return await fn();
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const lockDir = path.dirname(lockPath);
+  fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  safeChmodSync(lockDir, 0o700);
   let fd = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      fd = fs.openSync(lockPath, "wx");
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      safeChmodSync(lockPath, 0o600);
       fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
       break;
     } catch (err) {

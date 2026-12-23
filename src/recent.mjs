@@ -17,6 +17,7 @@ import {
   isLowInformationQuery,
   isNoiseSession,
   isSyntheticUserMessage,
+  safeChmodSync,
   sanitizeSingleLine,
   truncateText,
 } from "./utils.mjs";
@@ -182,6 +183,8 @@ export function refreshRecentConversations(
   const changed = prev !== next;
   if (changed) {
     atomicWriteText(cfg.recentMdPath, next);
+  } else if (fs.existsSync(cfg.recentMdPath)) {
+    safeChmodSync(cfg.recentMdPath, 0o600);
   }
 
   return {

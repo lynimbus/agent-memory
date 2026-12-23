@@ -16,6 +16,7 @@ import {
   atomicWriteText,
   isNoiseSession,
   isSyntheticUserMessage,
+  safeChmodSync,
   sanitizeSingleLine,
   truncateText,
 } from "./utils.mjs";
@@ -55,12 +56,15 @@ function runGit(repoDir, args) {
 }
 
 export function ensureMemoryRepo(repoDir) {
-  fs.mkdirSync(repoDir, { recursive: true });
-  if (!fs.existsSync(path.join(repoDir, ".git"))) {
+  fs.mkdirSync(repoDir, { recursive: true, mode: 0o700 });
+  safeChmodSync(repoDir, 0o700);
+  const gitDir = path.join(repoDir, ".git");
+  if (!fs.existsSync(gitDir)) {
     runGit(repoDir, ["init", "-q"]);
     runGit(repoDir, ["config", "user.name", "agent-memory"]);
     runGit(repoDir, ["config", "user.email", "agent-memory@local"]);
   }
+  safeChmodSync(gitDir, 0o700);
 }
 
 export function commitMemoryRepo(repoDir, message) {
@@ -100,6 +104,8 @@ export function getHistory(repoDir, { limit = 15 } = {}) {
 export function rollbackMemory(repoDir, commitRef) {
   ensureMemoryRepo(repoDir);
   runGit(repoDir, ["checkout", commitRef, "--", "MEMORY.md", "INDEX.md"]);
+  safeChmodSync(path.join(repoDir, "MEMORY.md"), 0o600);
+  safeChmodSync(path.join(repoDir, "INDEX.md"), 0o600);
   return commitMemoryRepo(repoDir, `memory(rollback): restore to ${commitRef}`);
 }
 
