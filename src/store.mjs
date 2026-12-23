@@ -4,9 +4,11 @@
  * and federates read-only queries with Obelisk's SQLite DB (Pi / Claude / Codex).
  */
 
+import { fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 import { isEnabled } from "./config.mjs";
 import {
@@ -71,26 +73,189 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 `;
 
-export function withReadonlyDb(dbPath, fn) {
+export const SQL_LIMITS = Object.freeze({
+  maxSqlLength: 4096,
+  maxParams: 64,
+  maxRows: 500,
+  maxBytes: 256 * 1024,
+  timeoutMs: 2000,
+});
+
+function stripSqlCommentsAndLiterals(sql) {
+  let out = "";
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    // Line comment: -- ... \n
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < n && sql[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    // Block comment: /* ... */
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      if (i < n) i += 2;
+      out += " ";
+      continue;
+    }
+    // Single-quoted string literal: '...' (with '' escapes)
+    if (ch === "'") {
+      i += 1;
+      while (i < n) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += "''";
+      continue;
+    }
+    // Double-quoted identifier: "..." (with "" escapes)
+    if (ch === '"') {
+      i += 1;
+      while (i < n) {
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += '""';
+      continue;
+    }
+    // Backtick-quoted identifier: `...`
+    if (ch === "`") {
+      i += 1;
+      while (i < n) {
+        if (sql[i] === "`" && sql[i + 1] === "`") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "`") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += "``";
+      continue;
+    }
+    // Bracket-quoted identifier: [...]
+    if (ch === "[") {
+      i += 1;
+      while (i < n && sql[i] !== "]") i += 1;
+      if (i < n) i += 1;
+      out += "[]";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function validateReadonlySql(
+  statement,
+  params = [],
+  { maxSqlLength = SQL_LIMITS.maxSqlLength, maxParams = SQL_LIMITS.maxParams } = {},
+) {
+  if (typeof statement !== "string") {
+    throw new Error("SQL statement must be a string");
+  }
+  const clean = statement.trim();
+  if (!clean) {
+    throw new Error("SQL statement must not be empty");
+  }
+  if (clean.length > maxSqlLength) {
+    throw new Error(`SQL statement exceeds maximum length of ${maxSqlLength} characters`);
+  }
+
+  const structural = stripSqlCommentsAndLiterals(clean).trim();
+  const body = structural.replace(/;\s*$/, "").trim();
+  if (body.includes(";")) {
+    throw new Error("Multi-statement SQL is not allowed");
+  }
+  if (!/^(SELECT|WITH|EXPLAIN|PRAGMA\s+table_info)\b/i.test(body)) {
+    throw new Error("Only read-only SQL (SELECT / WITH / EXPLAIN / PRAGMA table_info) is allowed");
+  }
+  if (/\bWITH\s+RECURSIVE\b/i.test(body)) {
+    throw new Error("Recursive CTEs (WITH RECURSIVE) are not allowed");
+  }
+  if (/\b(?:zeroblob|randomblob)\s*\(/i.test(body)) {
+    throw new Error("Unbounded blob generators (zeroblob / randomblob) are not allowed");
+  }
+
+  if (!Array.isArray(params)) {
+    throw new Error("SQL params must be an array");
+  }
+  if (params.length > maxParams) {
+    throw new Error(`SQL params exceed maximum count of ${maxParams}`);
+  }
+  for (let i = 0; i < params.length; i += 1) {
+    const p = params[i];
+    if (p === null || typeof p === "boolean") continue;
+    if (typeof p === "number") {
+      if (!Number.isFinite(p)) {
+        throw new Error(`Invalid SQL param at index ${i}: non-finite number`);
+      }
+      continue;
+    }
+    if (typeof p === "string") {
+      if (p.length > maxSqlLength) {
+        throw new Error(`SQL param at index ${i} exceeds maximum length of ${maxSqlLength} characters`);
+      }
+      continue;
+    }
+    if (p instanceof Uint8Array) {
+      if (p.byteLength > maxSqlLength) {
+        throw new Error(`SQL param at index ${i} exceeds maximum size of ${maxSqlLength} bytes`);
+      }
+      continue;
+    }
+    throw new Error(`Invalid SQL param at index ${i}: unsupported type ${typeof p}`);
+  }
+
+  return clean;
+}
+
+export function withReadonlyDb(dbPath, fn, { onTempDir = null } = {}) {
   if (!dbPath || !fs.existsSync(dbPath)) {
     throw new Error(`SQLite database not found: ${dbPath}`);
   }
   const resolved = fs.realpathSync(dbPath);
   let db = null;
+  let tmpDir = null;
+
+  // Phase 1: Open and probe database (snapshot fallback only on open/probe failure).
   try {
     db = new DatabaseSync(resolved, { readOnly: true, timeout: 5000 });
     db.exec("PRAGMA query_only = ON;");
     db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
-    return fn(db);
   } catch (directErr) {
     if (db) {
       try { db.close(); } catch {}
       db = null;
     }
     // Snapshot fallback when WAL recovery requires write access.
-    const tmpDir = makeTempDir("agent-memory-ro-");
+    tmpDir = makeTempDir("agent-memory-ro-");
+    if (typeof onTempDir === "function") {
+      onTempDir(tmpDir);
+    }
     const tmpDb = path.join(tmpDir, path.basename(resolved));
-    let snap = null;
     try {
       fs.copyFileSync(resolved, tmpDb);
       for (const suffix of ["-wal", "-shm"]) {
@@ -98,17 +263,30 @@ export function withReadonlyDb(dbPath, fn) {
           fs.copyFileSync(`${resolved}${suffix}`, `${tmpDb}${suffix}`);
         }
       }
-      snap = new DatabaseSync(tmpDb, { readOnly: true, timeout: 5000 });
-      snap.exec("PRAGMA query_only = ON;");
-      return fn(snap);
+      db = new DatabaseSync(tmpDb, { readOnly: true, timeout: 5000 });
+      db.exec("PRAGMA query_only = ON;");
+      db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
     } catch {
+      if (db) {
+        try { db.close(); } catch {}
+        db = null;
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      tmpDir = null;
       throw directErr;
-    } finally {
-      if (snap) try { snap.close(); } catch {}
+    }
+  }
+
+  // Phase 2: Execute callback outside the open/probe catch so query errors propagate directly.
+  try {
+    return fn(db);
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+    if (tmpDir) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  } finally {
-    if (db) try { db.close(); } catch {}
   }
 }
 
@@ -137,6 +315,121 @@ function backfillLastUserAtMs(db) {
     `);
   }
   setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+}
+
+export function executeReadonlySql(
+  dbPath,
+  statement,
+  params = [],
+  {
+    maxSqlLength = SQL_LIMITS.maxSqlLength,
+    maxParams = SQL_LIMITS.maxParams,
+    maxRows = SQL_LIMITS.maxRows,
+    maxBytes = SQL_LIMITS.maxBytes,
+    onTempDir = null,
+  } = {},
+) {
+  const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
+  const rowCap = Math.max(1, Math.floor(Number(maxRows) || SQL_LIMITS.maxRows));
+  const byteCap = Math.max(64, Math.floor(Number(maxBytes) || SQL_LIMITS.maxBytes));
+
+  return withReadonlyDb(
+    dbPath,
+    (db) => {
+      const stmt = db.prepare(clean);
+      const rows = [];
+      let totalBytes = 2; // "[]"
+      let truncated = false;
+      let truncatedReason = null;
+
+      for (const row of stmt.iterate(...params)) {
+        if (rows.length >= rowCap) {
+          truncated = true;
+          truncatedReason = "row_limit";
+          break;
+        }
+        const plainRow = { ...row };
+        const rowBytes = Buffer.byteLength(JSON.stringify(plainRow), "utf8");
+        const separatorBytes = rows.length > 0 ? 1 : 0;
+        if (totalBytes + separatorBytes + rowBytes > byteCap) {
+          if (rows.length === 0) {
+            throw new Error(`SQL query result exceeds maximum output size (${byteCap} bytes)`);
+          }
+          truncated = true;
+          truncatedReason = "byte_limit";
+          break;
+        }
+        rows.push(plainRow);
+        totalBytes += separatorBytes + rowBytes;
+      }
+
+      return { rows, truncated, truncatedReason };
+    },
+    { onTempDir },
+  );
+}
+
+const SQL_WORKER_PATH = fileURLToPath(new URL("./sql-worker.mjs", import.meta.url));
+
+function runSqlInWorker({ dbPath, statement, params, maxRows, maxBytes, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let workerTmpDir = null;
+    const child = fork(SQL_WORKER_PATH, [], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+
+    const cleanupTmpDir = () => {
+      if (workerTmpDir) {
+        try {
+          fs.rmSync(workerTmpDir, { recursive: true, force: true });
+        } catch {}
+        workerTmpDir = null;
+      }
+    };
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+
+    const timer = setTimeout(() => {
+      finish(reject, new Error(`SQL query timed out after ${timeoutMs}ms`));
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      cleanupTmpDir();
+    }, timeoutMs);
+
+    child.on("message", (msg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "tmpDir") {
+        workerTmpDir = msg.path;
+        return;
+      }
+      if (msg.type === "result") {
+        finish(resolve, msg.result);
+      } else if (msg.type === "error") {
+        finish(reject, new Error(msg.message || "SQL query failed"));
+      }
+    });
+
+    child.on("error", (err) => {
+      cleanupTmpDir();
+      finish(reject, err);
+    });
+
+    child.on("exit", (code, signal) => {
+      cleanupTmpDir();
+      if (!settled) {
+        finish(reject, new Error(`SQL worker exited unexpectedly (code=${code}, signal=${signal})`));
+      }
+    });
+
+    child.send({ dbPath, statement, params, maxRows, maxBytes });
+  });
 }
 
 export function openArchiveDb(archiveDbPath) {
@@ -986,13 +1279,53 @@ export function createStoreApi(cfg) {
       return null;
     },
 
-    sql(statement, params = [], { target = "local" } = {}) {
-      const clean = String(statement ?? "").trim();
-      if (!/^(SELECT|WITH|EXPLAIN|PRAGMA\s+table_info)/i.test(clean)) {
-        throw new Error("Only read-only SQL (SELECT / WITH / EXPLAIN / PRAGMA table_info) is allowed");
-      }
+    sql(
+      statement,
+      params = [],
+      {
+        target = "local",
+        maxRows = SQL_LIMITS.maxRows,
+        maxBytes = SQL_LIMITS.maxBytes,
+        maxSqlLength = SQL_LIMITS.maxSqlLength,
+        maxParams = SQL_LIMITS.maxParams,
+      } = {},
+    ) {
       const dbPath = target === "obelisk" ? obeliskPath : cfg.archiveDbPath;
-      return withReadonlyDb(dbPath, (db) => db.prepare(clean).all(...params));
+      const { rows } = executeReadonlySql(dbPath, statement, params, {
+        maxRows,
+        maxBytes,
+        maxSqlLength,
+        maxParams,
+      });
+      return rows;
+    },
+
+    async sqlAsync(
+      statement,
+      params = [],
+      {
+        target = "local",
+        maxRows = SQL_LIMITS.maxRows,
+        maxBytes = SQL_LIMITS.maxBytes,
+        maxSqlLength = SQL_LIMITS.maxSqlLength,
+        maxParams = SQL_LIMITS.maxParams,
+        timeoutMs = SQL_LIMITS.timeoutMs,
+      } = {},
+    ) {
+      const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
+      const dbPath = target === "obelisk" ? obeliskPath : cfg.archiveDbPath;
+      if (!dbPath || !fs.existsSync(dbPath)) {
+        throw new Error(`SQLite database not found: ${dbPath}`);
+      }
+      const effectiveTimeoutMs = Math.max(50, Math.floor(Number(timeoutMs) || SQL_LIMITS.timeoutMs));
+      return await runSqlInWorker({
+        dbPath,
+        statement: clean,
+        params,
+        maxRows,
+        maxBytes,
+        timeoutMs: effectiveTimeoutMs,
+      });
     },
   };
 }
