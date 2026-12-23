@@ -341,10 +341,58 @@ export function ingestBatch(db, { sessions = [], messages = [] }) {
   return { sessionsUpserted, messagesInserted };
 }
 
+export function buildLocalFtsSearchSql(whereClauses = []) {
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  return `WITH hits AS (
+           SELECT message_id, bm25(messages_fts) AS rank
+           FROM messages_fts
+           WHERE messages_fts MATCH ?
+           ORDER BY rank
+           LIMIT ?
+         )
+         SELECT m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+                s.title AS session_title, s.project, hits.rank
+         FROM hits
+         JOIN messages m ON m.id = hits.message_id
+         LEFT JOIN sessions s ON s.id = m.session_id
+         ${whereSql}
+         ORDER BY hits.rank ASC, m.created_at_ms DESC
+         LIMIT ?`;
+}
+
+export function buildObeliskFtsSearchSql(whereClauses = []) {
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  return `WITH hits AS (
+           SELECT rowid, bm25(messages_fts) AS rank
+           FROM messages_fts
+           WHERE messages_fts MATCH ?
+           ORDER BY rank
+           LIMIT ?
+         )
+         SELECT m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at,
+                s.title AS session_title, s.project_path AS project, s.source AS ob_source,
+                hits.rank
+         FROM hits
+         JOIN messages m ON m.rowid = hits.rowid
+         LEFT JOIN sessions s ON s.id = m.session_id
+         ${whereSql}
+         ORDER BY hits.rank ASC, m.timestamp DESC
+         LIMIT ?`;
+}
+
+function ftsReachedCandidateCap(db, ftsExpr, candidateLimit) {
+  return Boolean(
+    db
+      .prepare("SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1 OFFSET ?")
+      .get(ftsExpr, Math.max(0, candidateLimit - 1)),
+  );
+}
+
 function searchLocalDb(db, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
   const untilMs = parseTimeBoundMs(until, { isEnd: true });
   const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
 
   const where = [];
   const params = [];
@@ -363,20 +411,26 @@ function searchLocalDb(db, { query = "", since = null, until = null, source = nu
 
   let rows;
   if (ftsExpr) {
-    where.unshift("messages_fts MATCH ?");
-    params.unshift(ftsExpr);
+    const hasFilters = where.length > 0;
+    const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
     rows = db
-      .prepare(
-        `SELECT m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms,
-                s.title AS session_title, s.project, bm25(messages_fts) AS rank
-         FROM messages_fts
-         JOIN messages m ON m.id = messages_fts.message_id
-         LEFT JOIN sessions s ON s.id = m.session_id
-         WHERE ${where.join(" AND ")}
-         ORDER BY rank ASC, m.created_at_ms DESC
-         LIMIT ?`,
-      )
-      .all(...params, Math.max(1, Math.min(100, Number(limit) || 15)));
+      .prepare(buildLocalFtsSearchSql(where))
+      .all(ftsExpr, candidateLimit, ...params, safeLimit);
+
+    if (hasFilters && rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+      rows = db
+        .prepare(
+          `SELECT m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+                  s.title AS session_title, s.project, bm25(messages_fts) AS rank
+           FROM messages_fts
+           JOIN messages m ON m.id = messages_fts.message_id
+           LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE messages_fts MATCH ? AND ${where.join(" AND ")}
+           ORDER BY rank ASC, m.created_at_ms DESC
+           LIMIT ?`,
+        )
+        .all(ftsExpr, ...params, safeLimit);
+    }
   } else {
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     rows = db
@@ -389,7 +443,7 @@ function searchLocalDb(db, { query = "", since = null, until = null, source = nu
          ORDER BY m.created_at_ms DESC
          LIMIT ?`,
       )
-      .all(...params, Math.max(1, Math.min(100, Number(limit) || 15)));
+      .all(...params, safeLimit);
   }
 
   return rows.map((r) => ({
@@ -413,11 +467,13 @@ function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null
 
   const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
   const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
 
   try {
     return withReadonlyDb(obeliskDbPath, (db) => {
       const where = ["m.visibility = 'visible'", "m.is_meta = 0", "m.text IS NOT NULL", "m.text != ''"];
       const params = [];
+      const hasUserFilters = Boolean(since || until || subSource);
       if (since) {
         where.push("m.timestamp >= ?");
         params.push(since);
@@ -433,21 +489,26 @@ function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null
 
       let rows;
       if (ftsExpr) {
-        where.unshift("messages_fts MATCH ?");
-        params.unshift(ftsExpr);
+        const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
         rows = db
-          .prepare(
-            `SELECT m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at,
-                    s.title AS session_title, s.project_path AS project, s.source AS ob_source,
-                    bm25(messages_fts) AS rank
-             FROM messages_fts
-             JOIN messages m ON m.rowid = messages_fts.rowid
-             LEFT JOIN sessions s ON s.id = m.session_id
-             WHERE ${where.join(" AND ")}
-             ORDER BY rank ASC, m.timestamp DESC
-             LIMIT ?`,
-          )
-          .all(...params, Math.max(1, Math.min(100, Number(limit) || 15)));
+          .prepare(buildObeliskFtsSearchSql(where))
+          .all(ftsExpr, candidateLimit, ...params, safeLimit);
+
+        if (rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+          rows = db
+            .prepare(
+              `SELECT m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at,
+                      s.title AS session_title, s.project_path AS project, s.source AS ob_source,
+                      bm25(messages_fts) AS rank
+               FROM messages_fts
+               JOIN messages m ON m.rowid = messages_fts.rowid
+               LEFT JOIN sessions s ON s.id = m.session_id
+               WHERE messages_fts MATCH ? AND ${where.join(" AND ")}
+               ORDER BY rank ASC, m.timestamp DESC
+               LIMIT ?`,
+            )
+            .all(ftsExpr, ...params, safeLimit);
+        }
       } else {
         rows = db
           .prepare(
@@ -460,7 +521,7 @@ function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null
              ORDER BY m.timestamp DESC
              LIMIT ?`,
           )
-          .all(...params, Math.max(1, Math.min(100, Number(limit) || 15)));
+          .all(...params, safeLimit);
       }
 
       return rows.map((r) => {
