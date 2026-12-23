@@ -10,6 +10,10 @@ import path from "node:path";
 export const MARKER_BEGIN = "<!-- agent-memory:begin -->";
 export const MARKER_END = "<!-- agent-memory:end -->";
 
+const MEMORY_MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
+const MEMORY_MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/gi;
+const MEMORY_MARKER_RE = /<!--\s*agent-memory\s*:\s*(?:begin|end)\s*-->/gi;
+
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
 const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9._/-]{1,63}/gi;
 
@@ -166,6 +170,22 @@ export function isNoiseSession({ title = "", firstUserMessage = "" } = {}) {
 }
 
 /**
+ * Strip all case-insensitive variants of `<!-- agent-memory:begin -->` and
+ * `<!-- agent-memory:end -->` (including arbitrary internal whitespace and
+ * nested marker payloads) from untrusted text.
+ */
+export function stripMemoryMarkers(raw) {
+  let text = String(raw ?? "");
+  if (!text) return "";
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(MEMORY_MARKER_RE, "");
+  } while (text !== prev);
+  return text;
+}
+
+/**
  * Strip injected memory/system metadata wrappers from raw user/assistant turns
  * so archived messages stay clean and don't recursively index memory blocks.
  */
@@ -178,7 +198,7 @@ export function stripSystemWrappers(raw) {
     text = userReq[1];
   }
   text = text
-    .replace(/<!--\s*agent-memory:begin\s*-->[\s\S]*?<!--\s*agent-memory:end\s*-->/gi, "")
+    .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")
     .replace(/<recalled_memory>[\s\S]*?<\/recalled_memory>/gi, "")
     .replace(/<memory_blocks>[\s\S]*?<\/memory_blocks>/gi, "")
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
@@ -187,9 +207,8 @@ export function stripSystemWrappers(raw) {
     .replace(/<context_from_earlier_conversation>[\s\S]*?<\/context_from_earlier_conversation>/gi, "")
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
-    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "")
-    .trim();
-  return text;
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
+  return stripMemoryMarkers(text).trim();
 }
 
 /**
@@ -265,20 +284,28 @@ export function buildSafeFtsQuery(query, { mode = "or" } = {}) {
  * block into a markdown file without disturbing Magpie or user-authored sections.
  */
 export function upsertMarkerBlock(existingText, innerBody) {
-  const trimmedBody = String(innerBody ?? "").trim();
+  const trimmedBody = stripMemoryMarkers(innerBody).trim();
   const block = trimmedBody
     ? `${MARKER_BEGIN}\n${trimmedBody}\n${MARKER_END}`
     : "";
 
   const src = String(existingText ?? "");
-  const startIdx = src.indexOf(MARKER_BEGIN);
-  const endIdx = src.indexOf(MARKER_END);
-
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = src.slice(0, startIdx).trimEnd();
-    const after = src.slice(endIdx + MARKER_END.length).trimStart();
-    const parts = [before, block, after].filter(Boolean);
-    return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
+  const beginMatch = MEMORY_MARKER_BEGIN_RE.exec(src);
+  if (beginMatch) {
+    const startIdx = beginMatch.index;
+    const beginEnd = startIdx + beginMatch[0].length;
+    let lastEndMatch = null;
+    for (const m of src.matchAll(MEMORY_MARKER_END_RE)) {
+      if (m.index >= beginEnd) {
+        lastEndMatch = m;
+      }
+    }
+    if (lastEndMatch) {
+      const before = src.slice(0, startIdx).trimEnd();
+      const after = src.slice(lastEndMatch.index + lastEndMatch[0].length).trimStart();
+      const parts = [before, block, after].filter(Boolean);
+      return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
+    }
   }
 
   if (!block) {
