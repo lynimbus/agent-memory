@@ -1,7 +1,8 @@
 /**
  * Target synchronization:
- *   1. Injects shared L0 (MEMORY.md) + L1 (INDEX.md) into Alma, Pi, and Antigravity
- *      using safe marker blocks that never disturb Magpie or user-authored rules.
+ *   1. Injects shared L0 (MEMORY.md) + L0.5 (RECENT.md) + L1 (INDEX.md) into Alma,
+ *      Pi, and Antigravity using safe marker blocks that never disturb Magpie or
+ *      user-authored rules.
  *   2. Registers the unified `agent-memory` MCP server in Alma and Antigravity.
  *   3. Installs the Pi side-model Recommender extension.
  */
