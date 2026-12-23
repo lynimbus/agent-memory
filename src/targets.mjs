@@ -1,7 +1,8 @@
 /**
  * Target synchronization:
- *   1. Injects shared L0 (MEMORY.md) + L1 (INDEX.md) into Alma, Pi, and Antigravity
- *      using safe marker blocks that never disturb Magpie or user-authored rules.
+ *   1. Injects shared L0 (MEMORY.md) + L0.5 (RECENT.md) + L1 (INDEX.md) into Alma,
+ *      Pi, and Antigravity using safe marker blocks that never disturb Magpie or
+ *      user-authored rules.
  *   2. Registers the unified `agent-memory` MCP server in Alma and Antigravity.
  *   3. Installs the Pi side-model Recommender extension.
  */
@@ -9,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
@@ -18,7 +20,7 @@ const USAGE_NOTE =
 
 export function buildSharedMemoryBlock(cfg) {
   const { memoryMd, indexMd } = readCurrentMemory(cfg);
-  const recentMd = cfg.recentConversations?.enabled === false ? "" : readRecentConversations(cfg);
+  const recentMd = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
   if (!memoryMd && !recentMd && !indexMd) return "";
 
   const parts = ["# Agent Memory (Unified L0/L1)", USAGE_NOTE];
@@ -32,11 +34,21 @@ export function buildSharedMemoryBlock(cfg) {
   return parts.join("\n\n");
 }
 
+function existingFileMode(filePath) {
+  if (process.platform === "win32" || !fs.existsSync(filePath)) return undefined;
+  try {
+    return fs.statSync(filePath).mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
 function syncMarkerFile(filePath, innerBody) {
   const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
   const next = upsertMarkerBlock(prev, innerBody);
   if (next === prev) return { path: filePath, changed: false };
-  atomicWriteText(filePath, next);
+  const mode = existingFileMode(filePath);
+  atomicWriteText(filePath, next, mode !== undefined ? { mode } : undefined);
   return { path: filePath, changed: true };
 }
 
@@ -48,7 +60,7 @@ export function injectTargets(cfg) {
     return { skipped: true, reason: "no MEMORY.md, RECENT.md, or INDEX.md yet", results };
   }
 
-  if (cfg.targets?.alma?.enable) {
+  if (isEnabled(cfg.targets?.alma, false)) {
     const target = cfg.targets.alma.memoryFile;
     const prev = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
     const next = `${shared}\n`;
@@ -60,11 +72,11 @@ export function injectTargets(cfg) {
     }
   }
 
-  if (cfg.targets?.pi?.enable) {
+  if (isEnabled(cfg.targets?.pi, false)) {
     results.pi = syncMarkerFile(cfg.targets.pi.agentsFile, shared);
   }
 
-  if (cfg.targets?.antigravity?.enable) {
+  if (isEnabled(cfg.targets?.antigravity, false)) {
     results.antigravity = syncMarkerFile(cfg.targets.antigravity.geminiFile, shared);
   }
 
@@ -96,7 +108,8 @@ function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [] } = {}) {
   }
   servers[serverName] = entry;
   doc.mcpServers = servers;
-  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`);
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
   return { path: jsonPath, changed: true };
 }
 
@@ -152,24 +165,28 @@ export async function installTargetIntegrations(
   const out = {};
   const mcpEntry = { command: mcpCommand, args: [] };
 
-  if (cfg.targets?.alma?.enable) {
+  if (isEnabled(cfg.targets?.alma, false)) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
     out.almaMcp = upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys: ["alma-memory"] });
     out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl });
   }
 
-  if (cfg.targets?.antigravity?.enable) {
+  if (isEnabled(cfg.targets?.antigravity, false)) {
     const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
     out.antigravityMcp = upsertMcpJson(cfg.targets.antigravity.mcpConfigPath, serverName, mcpEntry);
   }
 
-  if (cfg.targets?.pi?.enable && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
+  if (isEnabled(cfg.targets?.pi, false) && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    const raw = fs.readFileSync(piExtensionSrc, "utf8").replaceAll("__AGENT_MEMORY_CLI__", cliCommand);
+    const raw = fs
+      .readFileSync(piExtensionSrc, "utf8")
+      .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
+      .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand);
     const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
     if (prev !== raw) {
-      atomicWriteText(extDest, raw);
+      const mode = existingFileMode(extDest);
+      atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
       out.piExtension = { path: extDest, changed: true };
     } else {
       out.piExtension = { path: extDest, changed: false };

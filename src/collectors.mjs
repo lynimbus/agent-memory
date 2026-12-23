@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isEnabled } from "./config.mjs";
 import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
 import { sanitizeSingleLine, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
@@ -47,7 +48,7 @@ function extractAlmaMessage(rawJson) {
 }
 
 export function collectAlma(cfg, { full = false } = {}) {
-  if (!cfg.sources?.alma?.enable) return { skipped: true, reason: "disabled" };
+  if (!isEnabled(cfg.sources?.alma, false)) return { skipped: true, reason: "disabled" };
   const dbPath = cfg.sources.alma.dbPath;
   if (!dbPath || !fs.existsSync(dbPath)) return { skipped: true, reason: `not found: ${dbPath}` };
 
@@ -174,16 +175,34 @@ function parseAntigravityEvent(obj, convId) {
   return null;
 }
 
+function readRangeSync(filePath, startOffset, length) {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let totalRead = 0;
+    while (totalRead < length) {
+      const n = fs.readSync(fd, buf, totalRead, length - totalRead, startOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    return totalRead === length ? buf : buf.subarray(0, totalRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function collectAntigravity(cfg, { full = false } = {}) {
-  if (!cfg.sources?.antigravity?.enable) return { skipped: true, reason: "disabled" };
+  if (!isEnabled(cfg.sources?.antigravity, false)) return { skipped: true, reason: "disabled" };
   const brainDir = cfg.sources.antigravity.brainDir;
   if (!brainDir || !fs.existsSync(brainDir)) return { skipped: true, reason: `not found: ${brainDir}` };
 
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
     const fileStates = full ? {} : (getMeta(archiveDb, "cursor:antigravity") || {});
+    const nextFileStates = { ...fileStates };
     const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-    let totalSessions = 0;
-    let totalMessages = 0;
+    const pendingSessions = [];
+    const pendingMessages = [];
     let filesScanned = 0;
 
     for (const ent of entries) {
@@ -200,38 +219,95 @@ export function collectAntigravity(cfg, { full = false } = {}) {
       }
 
       const prev = fileStates[convId];
-      if (!full && prev && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs) {
+      const hasValidPrevOffset =
+        !full &&
+        prev &&
+        typeof prev.offset === "number" &&
+        Number.isFinite(prev.offset) &&
+        prev.offset >= 0;
+
+      if (
+        hasValidPrevOffset &&
+        prev.ino === stat.ino &&
+        prev.size === stat.size &&
+        prev.mtimeMs === stat.mtimeMs
+      ) {
+        continue;
+      }
+
+      const canResume = hasValidPrevOffset && prev.ino === stat.ino && stat.size >= prev.offset;
+      const startOffset = canResume ? prev.offset : 0;
+      const bytesToRead = stat.size - startOffset;
+
+      let chunk;
+      try {
+        chunk = readRangeSync(transcriptPath, startOffset, bytesToRead);
+      } catch {
         continue;
       }
 
       filesScanned += 1;
-      const raw = fs.readFileSync(transcriptPath, "utf8");
-      const lines = raw.split(/\r?\n/);
-      const messages = [];
-      let firstTitle = "";
-      let firstTs = null;
-      let lastTs = null;
 
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let obj;
-        try {
-          obj = JSON.parse(line);
-        } catch {
-          continue;
-        }
+      const messages = [];
+      let firstTitle =
+        canResume && startOffset > 0 && typeof prev.firstTitle === "string" ? prev.firstTitle : "";
+      let firstTs =
+        canResume &&
+        startOffset > 0 &&
+        prev.firstTs &&
+        typeof prev.firstTs.iso === "string" &&
+        typeof prev.firstTs.ms === "number"
+          ? prev.firstTs
+          : null;
+      let lastTs = null;
+      let nextOffset = startOffset;
+
+      const pushParsedObj = (obj) => {
+        if (!obj || typeof obj !== "object") return;
         const msg = parseAntigravityEvent(obj, convId);
-        if (!msg) continue;
+        if (!msg) return;
         if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
         lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
         if (!firstTitle && msg.role === "user") {
           firstTitle = sanitizeSingleLine(msg.content).slice(0, 90);
         }
         messages.push(msg);
+      };
+
+      if (chunk.length > 0) {
+        const lastNewlineIdx = chunk.lastIndexOf(0x0a);
+        if (lastNewlineIdx !== -1) {
+          const completeText = chunk.subarray(0, lastNewlineIdx + 1).toString("utf8");
+          nextOffset = startOffset + lastNewlineIdx + 1;
+          const lines = completeText.split(/\r?\n/);
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            let obj;
+            try {
+              obj = JSON.parse(line);
+            } catch {
+              continue;
+            }
+            pushParsedObj(obj);
+          }
+        } else {
+          const trimmed = chunk.toString("utf8").trim();
+          if (trimmed) {
+            try {
+              const obj = JSON.parse(trimmed);
+              if (obj && typeof obj === "object") {
+                pushParsedObj(obj);
+                nextOffset = startOffset + chunk.length;
+              }
+            } catch {
+              // Incomplete trailing JSON line; leave offset unadvanced until more bytes arrive.
+            }
+          }
+        }
       }
 
       if (messages.length > 0) {
-        const session = {
+        pendingSessions.push({
           id: `agy:${convId}`,
           source: "antigravity",
           title: firstTitle || convId,
@@ -240,17 +316,37 @@ export function collectAntigravity(cfg, { full = false } = {}) {
           created_at_ms: firstTs.ms,
           updated_at: lastTs.iso,
           updated_at_ms: lastTs.ms,
-        };
-        const res = ingestBatch(archiveDb, { sessions: [session], messages });
-        totalSessions += res.sessionsUpserted;
-        totalMessages += res.messagesInserted;
+        });
+        for (const msg of messages) {
+          pendingMessages.push(msg);
+        }
       }
 
-      fileStates[convId] = { size: stat.size, mtimeMs: stat.mtimeMs };
+      nextFileStates[convId] = {
+        offset: nextOffset,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ino: stat.ino,
+        firstTitle,
+        firstTs,
+      };
     }
 
-    setMeta(archiveDb, "cursor:antigravity", fileStates);
-    return { skipped: false, filesScanned, sessionsUpserted: totalSessions, messagesInserted: totalMessages };
+    const stats =
+      pendingSessions.length > 0 || pendingMessages.length > 0
+        ? ingestBatch(archiveDb, { sessions: pendingSessions, messages: pendingMessages })
+        : { sessionsUpserted: 0, messagesInserted: 0 };
+
+    if (full || filesScanned > 0) {
+      setMeta(archiveDb, "cursor:antigravity", nextFileStates);
+    }
+
+    return {
+      skipped: false,
+      filesScanned,
+      sessionsUpserted: stats.sessionsUpserted,
+      messagesInserted: stats.messagesInserted,
+    };
   });
 }
 

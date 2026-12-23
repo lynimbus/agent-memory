@@ -17,6 +17,7 @@ import {
   atomicWriteText,
   isNoiseSession,
   isSyntheticUserMessage,
+  safeChmodSync,
   sanitizeSingleLine,
   truncateText,
 } from "./utils.mjs";
@@ -56,12 +57,15 @@ function runGit(repoDir, args) {
 }
 
 export function ensureMemoryRepo(repoDir) {
-  fs.mkdirSync(repoDir, { recursive: true });
-  if (!fs.existsSync(path.join(repoDir, ".git"))) {
+  fs.mkdirSync(repoDir, { recursive: true, mode: 0o700 });
+  safeChmodSync(repoDir, 0o700);
+  const gitDir = path.join(repoDir, ".git");
+  if (!fs.existsSync(gitDir)) {
     runGit(repoDir, ["init", "-q"]);
     runGit(repoDir, ["config", "user.name", "agent-memory"]);
     runGit(repoDir, ["config", "user.email", "agent-memory@local"]);
   }
+  safeChmodSync(gitDir, 0o700);
 }
 
 export function commitMemoryRepo(repoDir, message) {
@@ -101,6 +105,8 @@ export function getHistory(repoDir, { limit = 15 } = {}) {
 export function rollbackMemory(repoDir, commitRef) {
   ensureMemoryRepo(repoDir);
   runGit(repoDir, ["checkout", commitRef, "--", "MEMORY.md", "INDEX.md"]);
+  safeChmodSync(path.join(repoDir, "MEMORY.md"), 0o600);
+  safeChmodSync(path.join(repoDir, "INDEX.md"), 0o600);
   return commitMemoryRepo(repoDir, `memory(rollback): restore to ${commitRef}`);
 }
 
@@ -218,9 +224,9 @@ export async function callDreamingLlm(
   };
 }
 
-export async function runDreaming(
+export function prepareDreaming(
   cfg,
-  { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now = new Date(), callApi = callDreamingLlm, fetchImpl = fetch } = {},
+  { lookbackHours = cfg.dreaming.lookbackHours, now = new Date() } = {},
 ) {
   const store = createStoreApi(cfg);
   const sinceIso = new Date(now.getTime() - Math.max(1, lookbackHours) * 3_600_000).toISOString();
@@ -238,14 +244,32 @@ export async function runDreaming(
   if (!transcript) {
     return { skipped: true, reason: "no substantive user conversations in lookback window", messageCount: recent.length };
   }
-  const current = readCurrentMemory(cfg);
 
-  const result = await callApi(
+  const current = readCurrentMemory(cfg);
+  const baseHead = getHeadCommit(cfg.repoDir);
+
+  return {
+    skipped: false,
+    messageCount: recent.length,
+    baseHead,
+    nowIso: now.toISOString(),
+    memoryMd: current.memoryMd,
+    indexMd: current.indexMd,
+    transcript,
+  };
+}
+
+export async function synthesizeDreaming(
+  cfg,
+  prepared,
+  { callApi = callDreamingLlm, fetchImpl = fetch } = {},
+) {
+  return await callApi(
     {
-      memoryMd: current.memoryMd,
-      indexMd: current.indexMd,
-      transcript,
-      nowIso: now.toISOString(),
+      memoryMd: prepared.memoryMd,
+      indexMd: prepared.indexMd,
+      transcript: prepared.transcript,
+      nowIso: prepared.nowIso,
       maxMemoryChars: cfg.dreaming.maxMemoryChars,
       maxIndexChars: cfg.dreaming.maxIndexChars,
     },
@@ -257,16 +281,31 @@ export async function runDreaming(
       fetchImpl,
     },
   );
+}
 
+export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   if (dryRun) {
     return {
       dryRun: true,
-      messageCount: recent.length,
+      messageCount: prepared.messageCount,
       summary: result.summary,
       memoryChars: result.memory_md.length,
       indexChars: result.index_md.length,
       memory_md: result.memory_md,
       index_md: result.index_md,
+    };
+  }
+
+  const currentHead = getHeadCommit(cfg.repoDir);
+  if (currentHead !== prepared.baseHead) {
+    return {
+      skipped: true,
+      conflict: true,
+      reason: "memory repository HEAD changed during dreaming synthesis",
+      baseHead: prepared.baseHead,
+      currentHead,
+      messageCount: prepared.messageCount,
+      summary: result.summary,
     };
   }
 
@@ -277,10 +316,23 @@ export async function runDreaming(
 
   return {
     skipped: false,
-    messageCount: recent.length,
+    messageCount: prepared.messageCount,
     summary: result.summary,
     memoryChars: result.memory_md.length,
     indexChars: result.index_md.length,
     git,
   };
+}
+
+export async function runDreaming(
+  cfg,
+  { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now = new Date(), callApi = callDreamingLlm, fetchImpl = fetch } = {},
+) {
+  const prepared = prepareDreaming(cfg, { lookbackHours, now });
+  if (prepared.skipped) {
+    return prepared;
+  }
+
+  const result = await synthesizeDreaming(cfg, prepared, { callApi, fetchImpl });
+  return commitDreaming(cfg, prepared, result, { dryRun });
 }
