@@ -25,6 +25,7 @@ export const DEFAULT_CONFIG = {
     lookbackHours: 72,
     maxInputChars: 32_000,
     maxMsgChars: 1200,
+    maxAssistantChars: 450,
     maxMemoryChars: 2600,
     maxIndexChars: 1600,
   },

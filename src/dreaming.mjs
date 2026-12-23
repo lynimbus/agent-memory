@@ -12,10 +12,16 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { createStoreApi } from "./store.mjs";
-import { atomicWriteText, sanitizeSingleLine, truncateText } from "./utils.mjs";
+import {
+  atomicWriteText,
+  isNoiseSession,
+  isSyntheticUserMessage,
+  sanitizeSingleLine,
+  truncateText,
+} from "./utils.mjs";
 
 const DREAMING_SYSTEM_PROMPT = `你是个人跨 Agent 长期记忆的离线「Dreaming」合成器（融合 ChatGPT Dreaming v3 与三层记忆架构）。
-所有原始对话和工具调用都已无损保存在 L2 SQLite 数据库中，随时可按需检索。
+所有原始对话和工具调用都已无损保存在 L2 SQLite 数据库中，同时最近约 40 个会话的纯用户消息（Recent Conversations）会由系统单独直通给模型。
 你的任务不是记流水账，而是在后台像睡眠巩固一样，将「现有记忆」与「近期跨 Agent 新增对话」整体重合成两份极简、无矛盾、有时间意识的 Markdown：
 
 1. \`memory_md\`（L0 常驻画像，总字数严格不超过要求上限）：
@@ -23,15 +29,15 @@ const DREAMING_SYSTEM_PROMPT = `你是个人跨 Agent 长期记忆的离线「Dr
    - \`## 画像与技术栈\`：长期稳定的身份、环境、主力工具与核心仓库
    - \`## 稳定偏好\`：沟通风格、工程原则、常用习惯（新偏好直接替代旧偏好）
    - \`## 当前活跃项目与决策\`：仍在推进的项目、架构方案与有效约束（已完结或被推翻的直接删改，绝不堆叠矛盾）
-   - \`## 近 72 小时动态\`：当前主线与卡点（过时事项自动转为已完成或移除；注意核对当前日期更新时态）
+   - \`## 近 72 小时动态\`：当前主线、关键变更与卡点（过时事项自动转为已完成或移除；注意核对当前日期更新时态）
 
 2. \`index_md\`（L1 原始记忆目录，总字数严格不超过要求上限）：
-   充当 L2 原始日志的「目录」：按主题/项目列出近期（含历史仍重要的）关键讨论与踩坑，每条一行：
+   充当 L2 原始日志的「跨周期目录」（重点沉淀可能滑出近期 40 会话窗口、仍值得回溯的重要主题与踩坑），每条一行：
    \`- [YYYY-MM-DD | source | session_id] 主题与关键结论/可查细节（如某命令、某报错、某设计取舍）\`
    让 Agent 一眼知道「历史上有过什么、去哪条 session 查原文」。
 
 规则：
-- 严格忠实于现有记忆与对话事实，严禁编造。
+- 严格忠实于现有记忆与对话事实，严禁编造或替截断片段补全数字/细节。
 - 主动消解矛盾、合并重复、修正过时时态（例如过去计划的日期已过则改为已完成或移除）。
 - 如果新增对话完全没有值得更新的信息，保持现有内容不变即可。
 - 必须输出严格合法的 JSON（不要输出 JSON 以外的文字）：
@@ -103,7 +109,31 @@ export function readCurrentMemory(cfg) {
   return { memoryMd, indexMd };
 }
 
-function formatTranscriptForDreaming(messages, { maxInputChars = 32_000, maxMsgChars = 1200 } = {}) {
+function compactAssistantContent(content, maxChars) {
+  const lines = String(content ?? "").split(/\r?\n/);
+  const textLines = [];
+  const tools = [];
+  for (const line of lines) {
+    const m = /^\[tool:([^\]]+)\]/.exec(line.trim());
+    if (m) {
+      tools.push(m[1]);
+    } else if (line.trim()) {
+      textLines.push(line);
+    }
+  }
+  const parts = [];
+  if (textLines.length > 0) parts.push(textLines.join("\n"));
+  if (tools.length > 0) {
+    const uniq = [...new Set(tools)].slice(0, 6);
+    parts.push(`[tools: ${uniq.join(", ")}${tools.length > uniq.length ? ` (total ${tools.length})` : ""}]`);
+  }
+  return truncateText(parts.join("\n"), maxChars);
+}
+
+function formatTranscriptForDreaming(
+  messages,
+  { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = 450 } = {},
+) {
   const bySession = new Map();
   for (const m of messages) {
     let arr = bySession.get(m.session_id);
@@ -118,12 +148,25 @@ function formatTranscriptForDreaming(messages, { maxInputChars = 32_000, maxMsgC
   let total = 0;
   for (const [sid, list] of bySession.entries()) {
     const first = list[0];
+    const firstUser = list.find((m) => m.role === "user" && !isSyntheticUserMessage(m.content));
+    if (!firstUser) continue;
+    if (isNoiseSession({ title: first.session_title, firstUserMessage: firstUser.content })) {
+      continue;
+    }
+
     const header = `### [${first.source} | ${sid}] ${first.session_title || "(untitled)"}`;
     const lines = [header];
     for (const m of list) {
+      if (m.role === "user" && isSyntheticUserMessage(m.content)) continue;
       const date = String(m.created_at || "").slice(0, 16).replace("T", " ");
-      lines.push(`[${date}] ${m.role}: ${truncateText(m.content, maxMsgChars)}`);
+      const body =
+        m.role === "user"
+          ? truncateText(m.content, maxMsgChars)
+          : compactAssistantContent(m.content, Math.min(maxMsgChars, maxAssistantChars));
+      if (!body) continue;
+      lines.push(`[${date}] ${m.role}: ${body}`);
     }
+    if (lines.length <= 1) continue;
     const block = lines.join("\n");
     if (total + block.length > maxInputChars && sections.length > 0) break;
     sections.push(block);
@@ -230,7 +273,11 @@ export async function runDreaming(
   const transcript = formatTranscriptForDreaming(recent, {
     maxInputChars: cfg.dreaming.maxInputChars,
     maxMsgChars: cfg.dreaming.maxMsgChars,
+    maxAssistantChars: cfg.dreaming.maxAssistantChars ?? 450,
   });
+  if (!transcript) {
+    return { skipped: true, reason: "no substantive user conversations in lookback window", messageCount: recent.length };
+  }
   const current = readCurrentMemory(cfg);
 
   const result = await callApi(
