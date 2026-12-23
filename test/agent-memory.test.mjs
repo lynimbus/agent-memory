@@ -12,7 +12,7 @@ import { handleMcpMessage } from "../src/mcp.mjs";
 import { canonicalSessionKey, recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
 import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
-import { upsertMarkerBlock } from "../src/utils.mjs";
+import { stripSystemWrappers, upsertMarkerBlock } from "../src/utils.mjs";
 
 function makeFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-test-"));
@@ -334,4 +334,9 @@ test("recentMessages returns the newest limit messages in ascending chronologica
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", () => {
+  assert.equal(stripSystemWrappers("hello <paseo-message kind=\"x\" /> world"), "hello  world");
+  assert.equal(stripSystemWrappers("<system-reminder>noise</system-reminder>"), "");
 });

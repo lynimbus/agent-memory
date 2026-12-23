@@ -11,11 +11,14 @@
 import { readCurrentMemory } from "./dreaming.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
+  canonicalSessionKey,
   extractFocusedSnippet,
   extractQueryTerms,
   isLowInformationQuery,
   sanitizeSingleLine,
 } from "./utils.mjs";
+
+export { canonicalSessionKey };
 
 const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-model Recommender）。
 给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~3 条记录。
@@ -33,18 +36,6 @@ const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-mode
 
 function candidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.id}`;
-}
-
-export function canonicalSessionKey(sessionId) {
-  const s = String(sessionId ?? "").trim();
-  const colonIdx = s.indexOf(":");
-  if (colonIdx > 0) {
-    const prefix = s.slice(0, colonIdx);
-    if (["agy", "antigravity", "antigravity-cli", "alma", "pi", "claude", "codex"].includes(prefix)) {
-      return s.slice(colonIdx + 1);
-    }
-  }
-  return s;
 }
 
 function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now() } = {}) {
