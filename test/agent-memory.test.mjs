@@ -12,14 +12,14 @@ import {
   runRollbackCommand,
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
-import { collectAll } from "../src/collectors.mjs";
+import { collectAll, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
 import { ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { createStoreApi, openArchiveDb } from "../src/store.mjs";
+import { createStoreApi, getMeta, openArchiveDb, setMeta, withArchiveDb } from "../src/store.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import {
   MARKER_BEGIN,
@@ -1453,6 +1453,332 @@ test("dream does not hold cfg.lockPath across a 500ms LLM delay", async () => {
     assert.equal(lockSeenDuringLlm, false);
     // Lock was only acquired during the local commit/refresh/inject phase, well below the 500ms LLM delay
     assert.ok(postLlmElapsedMs < 500, `expected post-LLM commit phase < 500ms, got ${postLlmElapsedMs.toFixed(1)}ms`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function makeAgyFixture(convIds = ["conv-1"]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-agy-"));
+  const brainDir = path.join(root, "brain");
+  const transcriptPaths = {};
+  for (const convId of convIds) {
+    const logDir = path.join(brainDir, convId, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    transcriptPaths[convId] = path.join(logDir, "transcript.jsonl");
+  }
+  const cfg = loadConfig({
+    dataDir: path.join(root, "state"),
+    sources: {
+      alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+      obelisk: { enable: false, dbPath: path.join(root, "missing-obelisk.db") },
+      antigravity: { enable: true, brainDir },
+    },
+  });
+  return { root, cfg, brainDir, transcriptPaths };
+}
+
+test("collectAntigravity incremental append tails from byte offset and preserves canonical title/created_at", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-inc"]);
+  try {
+    const fp = transcriptPaths["conv-inc"];
+    const t0 = "2026-12-20T10:00:00.000Z";
+    const t1 = "2026-12-20T10:01:00.000Z";
+    const initialLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: t0,
+        content: "<USER_REQUEST>\nCanonical NixOS ZFS Scrub Title\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: t1,
+        content: "Initial assistant reply.",
+      }),
+    ].join("\n") + "\n";
+    fs.writeFileSync(fp, initialLines);
+
+    const r1 = collectAntigravity(cfg);
+    assert.deepEqual(r1, {
+      skipped: false,
+      filesScanned: 1,
+      sessionsUpserted: 1,
+      messagesInserted: 2,
+    });
+
+    const stat1 = fs.statSync(fp);
+    const cursor1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cursor1["conv-inc"].offset, stat1.size);
+    assert.equal(cursor1["conv-inc"].size, stat1.size);
+    assert.equal(cursor1["conv-inc"].ino, stat1.ino);
+    assert.equal(cursor1["conv-inc"].firstTitle, "Canonical NixOS ZFS Scrub Title");
+    assert.equal(cursor1["conv-inc"].firstTs.iso, t0);
+
+    // Unchanged run skips completely
+    const rSkip = collectAntigravity(cfg);
+    assert.deepEqual(rSkip, {
+      skipped: false,
+      filesScanned: 0,
+      sessionsUpserted: 0,
+      messagesInserted: 0,
+    });
+
+    // Append 5 new events (with later timestamps)
+    const appended = [];
+    for (let i = 0; i < 5; i += 1) {
+      const step = 2 + i;
+      const ts = `2026-12-20T10:0${2 + i}:00.000Z`;
+      appended.push(
+        JSON.stringify(
+          i % 2 === 0
+            ? { step_index: step, type: "USER_INPUT", created_at: ts, content: `Follow-up question ${step}` }
+            : { step_index: step, type: "PLANNER_RESPONSE", created_at: ts, content: `Follow-up answer ${step}` },
+        ),
+      );
+    }
+    fs.appendFileSync(fp, appended.join("\n") + "\n");
+
+    const r2 = collectAntigravity(cfg);
+    assert.deepEqual(r2, {
+      skipped: false,
+      filesScanned: 1,
+      sessionsUpserted: 1,
+      messagesInserted: 5,
+    });
+
+    const stat2 = fs.statSync(fp);
+    const { session, cursor2, ftsHits } = withArchiveDb(cfg.archiveDbPath, (db) => {
+      const s = db.prepare("SELECT * FROM sessions WHERE id = ?").get("agy:conv-inc");
+      const c = getMeta(db, "cursor:antigravity");
+      const hits = db
+        .prepare("SELECT message_id, title FROM messages_fts WHERE messages_fts MATCH ?")
+        .all("Scrub");
+      return { session: s, cursor2: c, ftsHits: hits };
+    });
+
+    assert.equal(session.title, "Canonical NixOS ZFS Scrub Title");
+    assert.equal(session.created_at, t0);
+    assert.equal(session.updated_at, "2026-12-20T10:06:00.000Z");
+    assert.equal(Number(session.message_count), 7);
+    assert.equal(cursor2["conv-inc"].offset, stat2.size);
+    // All 7 messages (including the 5 incrementally appended ones) are indexed with the canonical session title
+    assert.equal(ftsHits.length, 7);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity falls back to byte 0 on truncation, inode replacement, legacy cursor, and full mode", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-fb"]);
+  try {
+    const fp = transcriptPaths["conv-fb"];
+    const line0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T11:00:00.000Z",
+      content: "Original prompt for fallback testing with extra padding so truncation shrinks file size",
+    });
+    const line1 = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T11:01:00.000Z",
+      content: "Original assistant response with extra padding so truncation shrinks file size",
+    });
+    fs.writeFileSync(fp, `${line0}\n${line1}\n`);
+    assert.equal(collectAntigravity(cfg).messagesInserted, 2);
+
+    // 1. Legacy cursor { size, mtimeMs } without offset/ino
+    const statInitial = fs.statSync(fp);
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      setMeta(db, "cursor:antigravity", {
+        "conv-fb": { size: statInitial.size, mtimeMs: statInitial.mtimeMs },
+      });
+    });
+    const rLegacy = collectAntigravity(cfg);
+    assert.equal(rLegacy.filesScanned, 1);
+    assert.equal(rLegacy.messagesInserted, 0);
+    const cLegacy = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cLegacy["conv-fb"].offset, statInitial.size);
+    assert.equal(cLegacy["conv-fb"].ino, statInitial.ino);
+
+    // 2. Truncation (smaller file with a new event at step 2)
+    const line2 = JSON.stringify({
+      step_index: 2,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T11:02:00.000Z",
+      content: "After truncation",
+    });
+    fs.writeFileSync(fp, `${line2}\n`);
+    const statTrunc = fs.statSync(fp);
+    assert.ok(statTrunc.size < statInitial.size);
+    const rTrunc = collectAntigravity(cfg);
+    assert.equal(rTrunc.filesScanned, 1);
+    assert.equal(rTrunc.messagesInserted, 1);
+    const cTrunc = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cTrunc["conv-fb"].offset, statTrunc.size);
+
+    // 3. Inode replacement via temp file + rename (larger file, new inode)
+    const line3 = JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T11:03:00.000Z",
+      content: "After inode replacement",
+    });
+    const tmpPath = `${fp}.tmp`;
+    fs.writeFileSync(tmpPath, `${line0}\n${line1}\n${line2}\n${line3}\n`);
+    fs.renameSync(tmpPath, fp);
+    const statIno = fs.statSync(fp);
+    assert.notEqual(statIno.ino, statTrunc.ino);
+    const rIno = collectAntigravity(cfg);
+    assert.equal(rIno.filesScanned, 1);
+    assert.equal(rIno.messagesInserted, 1);
+    const cIno = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cIno["conv-fb"].ino, statIno.ino);
+    assert.equal(cIno["conv-fb"].offset, statIno.size);
+
+    // 4. Full mode re-scans without duplicating existing message IDs
+    const rFull = collectAntigravity(cfg, { full: true });
+    assert.equal(rFull.filesScanned, 1);
+    assert.equal(rFull.messagesInserted, 0);
+
+    const store = createStoreApi(cfg);
+    const count = Number(store.sql("SELECT COUNT(*) AS c FROM messages")[0].c);
+    assert.equal(count, 4);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity handles missing trailing newline and half-written multi-byte UTF-8 lines safely", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-partial"]);
+  try {
+    const fp = transcriptPaths["conv-partial"];
+
+    // 1. Single valid JSON line WITHOUT trailing newline
+    const line0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T12:00:00.000Z",
+      content: "无换行符首行",
+    });
+    fs.writeFileSync(fp, line0);
+    const r0 = collectAntigravity(cfg);
+    assert.equal(r0.messagesInserted, 1);
+    const c0 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(c0["conv-partial"].offset, Buffer.byteLength(line0, "utf8"));
+
+    // 2. Append newline + half-written JSON line split in the middle of a 3-byte UTF-8 CJK character
+    const line1Full = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T12:01:00.000Z",
+      content: "中文多字节字符测试：增量读取不能损坏UTF8",
+    });
+    const line1Buf = Buffer.from(`${line1Full}\n`, "utf8");
+    const cjkStart = line1Buf.indexOf(Buffer.from("中", "utf8"));
+    assert.ok(cjkStart > 0);
+    // Split right in the middle of the 3-byte UTF-8 sequence for "中" (after byte 1 of 3)
+    const partA = line1Buf.subarray(0, cjkStart + 1);
+    const partB = line1Buf.subarray(cjkStart + 1, cjkStart + 8);
+    const partC = line1Buf.subarray(cjkStart + 8);
+
+    fs.appendFileSync(fp, Buffer.concat([Buffer.from("\n"), partA]));
+    const rPartial1 = collectAntigravity(cfg);
+    assert.equal(rPartial1.filesScanned, 1);
+    assert.equal(rPartial1.messagesInserted, 0);
+    const cPartial1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    // Offset advanced only through the "\n" byte, leaving partA unconsumed
+    assert.equal(cPartial1["conv-partial"].offset, Buffer.byteLength(line0, "utf8") + 1);
+
+    // Append more partial bytes (still incomplete JSON, no newline)
+    fs.appendFileSync(fp, partB);
+    const rPartial2 = collectAntigravity(cfg);
+    assert.equal(rPartial2.filesScanned, 1);
+    assert.equal(rPartial2.messagesInserted, 0);
+    const cPartial2 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cPartial2["conv-partial"].offset, Buffer.byteLength(line0, "utf8") + 1);
+
+    // Append remaining bytes including trailing newline
+    fs.appendFileSync(fp, partC);
+    const rComplete = collectAntigravity(cfg);
+    assert.equal(rComplete.filesScanned, 1);
+    assert.equal(rComplete.messagesInserted, 1);
+    const cComplete = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cComplete["conv-partial"].offset, fs.statSync(fp).size);
+
+    const store = createStoreApi(cfg);
+    const rows = store.sql("SELECT content FROM messages WHERE id = ?", ["agy:conv-partial:1"]);
+    assert.equal(rows[0].content, "中文多字节字符测试：增量读取不能损坏UTF8");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity commits multiple transcripts in one transaction and preserves cursor on failure", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-a", "conv-b", "conv-c"]);
+  try {
+    const mkLine = (step, text, ts) =>
+      JSON.stringify({ step_index: step, type: "USER_INPUT", created_at: ts, content: text }) + "\n";
+
+    // Initial archive for all 3 transcripts
+    fs.writeFileSync(transcriptPaths["conv-a"], mkLine(0, "init A", "2026-12-20T13:00:00.000Z"));
+    fs.writeFileSync(transcriptPaths["conv-b"], mkLine(0, "init B", "2026-12-20T13:00:00.000Z"));
+    fs.writeFileSync(transcriptPaths["conv-c"], mkLine(0, "init C", "2026-12-20T13:00:00.000Z"));
+
+    const rInit = collectAntigravity(cfg);
+    assert.deepEqual(rInit, {
+      skipped: false,
+      filesScanned: 3,
+      sessionsUpserted: 3,
+      messagesInserted: 3,
+    });
+
+    const cursorBefore = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+
+    // Append a new message to all 3 transcripts
+    fs.appendFileSync(transcriptPaths["conv-a"], mkLine(1, "new A", "2026-12-20T13:05:00.000Z"));
+    fs.appendFileSync(transcriptPaths["conv-b"], mkLine(1, "new B", "2026-12-20T13:05:00.000Z"));
+    fs.appendFileSync(transcriptPaths["conv-c"], mkLine(1, "new C", "2026-12-20T13:05:00.000Z"));
+
+    // Inject a trigger that aborts on conv-c:1 so we verify single-transaction rollback across all 3 transcripts
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec(`
+        CREATE TRIGGER fail_on_conv_c
+        BEFORE INSERT ON messages
+        WHEN NEW.id = 'agy:conv-c:1'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated batch failure');
+        END;
+      `);
+    });
+
+    assert.throws(() => collectAntigravity(cfg), /simulated batch failure/);
+
+    // None of conv-a:1, conv-b:1, conv-c:1 should be committed, and cursor must be unchanged
+    const { msgCount, cursorAfterFail } = withArchiveDb(cfg.archiveDbPath, (db) => ({
+      msgCount: Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
+      cursorAfterFail: getMeta(db, "cursor:antigravity"),
+    }));
+    assert.equal(msgCount, 3);
+    assert.deepEqual(cursorAfterFail, cursorBefore);
+
+    // Drop trigger and retry: all 3 new messages commit cleanly
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec("DROP TRIGGER fail_on_conv_c;");
+    });
+    const rRetry = collectAntigravity(cfg);
+    assert.deepEqual(rRetry, {
+      skipped: false,
+      filesScanned: 3,
+      sessionsUpserted: 3,
+      messagesInserted: 3,
+    });
+    const finalCount = withArchiveDb(cfg.archiveDbPath, (db) =>
+      Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
+    );
+    assert.equal(finalCount, 6);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
