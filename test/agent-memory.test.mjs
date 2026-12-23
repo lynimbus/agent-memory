@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +18,14 @@ import { collectAll, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
 import { callDreamingLlm, ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
 import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
-import { handleMcpMessage } from "../src/mcp.mjs";
+import {
+  MCP_PROTOCOL_VERSION,
+  MCP_RESOURCES,
+  MCP_TOOLS,
+  SERVER_INFO,
+  handleMcpMessage,
+  startMcpStdioServer,
+} from "../src/mcp.mjs";
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
@@ -580,6 +588,373 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
 test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", () => {
   assert.equal(stripSystemWrappers("hello <paseo-message kind=\"x\" /> world"), "hello  world");
   assert.equal(stripSystemWrappers("<system-reminder>noise</system-reminder>"), "");
+  // Fast path without '<' trims whitespace and preserves text unchanged
+  assert.equal(stripSystemWrappers("  plain user prompt without tags  "), "plain user prompt without tags");
+  assert.equal(stripSystemWrappers(""), "");
+  assert.equal(stripSystemWrappers(null), "");
+  // Non-wrapper '<' characters are preserved
+  assert.equal(stripSystemWrappers("  if (a < b && c > d) return true;  "), "if (a < b && c > d) return true;");
+  // <USER_REQUEST> extraction and agent-memory comment block stripping
+  assert.equal(
+    stripSystemWrappers("prefix <USER_REQUEST>\n  real prompt\n</USER_REQUEST> suffix"),
+    "real prompt",
+  );
+  assert.equal(
+    stripSystemWrappers("keep <!-- agent-memory:begin -->injected<!-- agent-memory:end --> this"),
+    "keep  this",
+  );
+});
+
+test("buildRecentConversations matches full-scan behavior across batching, deduplication, early stop limits, noisy-session fallback, and legacy archive wrappers", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lazy-recent-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    const db = openArchiveDb(archiveDbPath);
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertMsg = db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `);
+
+    const baseMs = Date.parse("2026-12-10T00:00:00.000Z");
+    const addArchiveSession = (sid, source, title, startMs, userTexts) => {
+      const endMs = startMs + userTexts.length * 1000;
+      const lastUserMs = userTexts.length > 0 ? startMs + (userTexts.length - 1) * 1000 : null;
+      insertSession.run(
+        sid,
+        source,
+        title,
+        "/repo/test",
+        new Date(startMs).toISOString(),
+        startMs,
+        new Date(endMs).toISOString(),
+        endMs,
+        userTexts.length,
+        lastUserMs,
+      );
+      for (let i = 0; i < userTexts.length; i += 1) {
+        const ms = startMs + i * 1000;
+        insertMsg.run(`${sid}-m${i}`, sid, i, source, "user", userTexts[i], userTexts[i], new Date(ms).toISOString(), ms);
+      }
+    };
+
+    // 1. Noisy-head truncated session (20 user turns, maxMsgsPerSession=4 -> edgeTurnLimit=8):
+    //    First 9 turns are low-info/synthetic so head window has 0 valid turns -> must trigger full-session fallback.
+    addArchiveSession("alma:noisy-head", "alma", "Noisy Head Session", baseMs + 30 * 3_600_000, [
+      ...Array.from({ length: 8 }, () => "ok"),
+      "[background update posted in this thread while idle]",
+      "TRUE_HEAD_ANCHOR_IN_MIDDLE",
+      "middle valid turn 1",
+      "middle valid turn 2",
+      ...Array.from({ length: 8 }, (_, i) => `tail valid turn ${i + 1}`),
+    ]);
+
+    // 2. Noisy-tail truncated session (20 user turns, maxMsgsPerSession=4 -> edgeTurnLimit=8):
+    //    Last 9 turns are low-info/duplicates so tail window has < 4 valid turns -> must trigger full-session fallback.
+    addArchiveSession("alma:noisy-tail", "alma", "Noisy Tail Session", baseMs + 29 * 3_600_000, [
+      "OPENING_ANCHOR_TURN",
+      ...Array.from({ length: 10 }, (_, i) => `valid turn ${i + 1}`),
+      ...Array.from({ length: 9 }, () => "好的"),
+    ]);
+
+    // 3. All-noise truncated session (20 user turns, all low-info) -> must fall back and be excluded cleanly.
+    addArchiveSession(
+      "alma:all-noise",
+      "alma",
+      "All Noise Session",
+      baseMs + 28 * 3_600_000,
+      Array.from({ length: 20 }, () => "ok"),
+    );
+
+    // 4. Legacy archive session with raw '<' wrapper still in DB -> must still be stripped on read.
+    addArchiveSession("agy:shared-uuid-1", "antigravity", "Legacy Wrapper Session", baseMs + 27 * 3_600_000, [
+      "<USER_REQUEST>\nlegacy archive prompt <paseo-message kind=\"a\" />\n</USER_REQUEST>",
+      "<system-reminder>should disappear completely</system-reminder>",
+      "follow up with |||| delimiter check",
+    ]);
+
+    // 5. Additional 20 archive sessions to span multiple 16-session batches.
+    for (let i = 0; i < 20; i += 1) {
+      addArchiveSession(
+        `alma:batch-${i}`,
+        "alma",
+        `Batch Session ${i}`,
+        baseMs + (20 - i) * 3_600_000,
+        [`opening topic for batch ${i}`, `second prompt for batch ${i}`, `third prompt for batch ${i}`],
+      );
+    }
+    db.close();
+
+    // Seed Obelisk DB with a duplicate of agy:shared-uuid-1 and distinct Obelisk sessions
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+
+    // Duplicate of agy:shared-uuid-1 (must be deduped in favor of archive)
+    const dupTs = new Date(baseMs + 27 * 3_600_000 + 5000).toISOString();
+    insertObSess.run("antigravity-cli:shared-uuid-1", "antigravity-cli", "Obelisk Dup", null, dupTs, dupTs, 1);
+    insertObMsg.run("ob-dup-msg", "antigravity-cli:shared-uuid-1", "user", "OBELISK_SHOULD_NOT_WIN", dupTs);
+
+    // Distinct Obelisk session interleaved between batch sessions
+    const obTs1 = new Date(baseMs + 26 * 3_600_000).toISOString();
+    insertObSess.run("pi:ob-1", "pi", "Obelisk Pi Session", "/repo/pi", obTs1, obTs1, 1);
+    insertObMsg.run("ob-1-m0", "pi:ob-1", "user", "obelisk distinct prompt <paseo-message kind=\"x\" />", obTs1);
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    // Verify noisy-head fallback, noisy-tail fallback, all-noise exclusion, legacy wrapper stripping, and deduplication
+    const fullBuilt = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 20_000,
+      filterNoise: true,
+    });
+    const lines = fullBuilt.markdown.split("\n");
+    assert.equal(fullBuilt.sessionCount, 24); // noisy-head, noisy-tail, shared-uuid-1, ob-1, plus 20 batch sessions (all-noise excluded)
+
+    // Line 0: noisy-head must anchor on TRUE_HEAD_ANCHOR_IN_MIDDLE + last 3 tail turns
+    assert.match(lines[0], /Noisy Head Session/);
+    assert.match(lines[0], /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/);
+
+    // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + last 3 valid middle turns
+    assert.match(lines[1], /Noisy Tail Session/);
+    assert.match(lines[1], /OPENING_ANCHOR_TURN \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/);
+
+    // Line 2: legacy archive session stripped & archive took precedence over Obelisk duplicate
+    assert.match(lines[2], /Legacy Wrapper Session/);
+    assert.match(lines[2], /legacy archive prompt \|\|\|\| follow up with \| delimiter check$/);
+    assert.doesNotMatch(fullBuilt.markdown, /OBELISK_SHOULD_NOT_WIN|should disappear completely|paseo-message/);
+
+    // Line 3: distinct Obelisk session included in proper chronological order
+    assert.match(lines[3], /obelisk:pi \| Obelisk Pi Session\] obelisk distinct prompt$/);
+
+    // Verify early stop on maxSessions (spans >16 sessions when maxSessions=18, stops at 5 when maxSessions=5)
+    const limitedSessions = buildRecentConversations(cfg, {
+      maxSessions: 5,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 20_000,
+      filterNoise: true,
+    });
+    assert.equal(limitedSessions.sessionCount, 5);
+    assert.equal(limitedSessions.markdown, lines.slice(0, 5).join("\n"));
+
+    const multiBatch = buildRecentConversations(cfg, {
+      maxSessions: 18,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 20_000,
+      filterNoise: true,
+    });
+    assert.equal(multiBatch.sessionCount, 18);
+    assert.equal(multiBatch.markdown, lines.slice(0, 18).join("\n"));
+
+    // Verify early stop on maxTotalChars
+    const charBudget = lines.slice(0, 3).join("\n").length + 5;
+    const limitedChars = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: charBudget,
+      filterNoise: true,
+    });
+    assert.equal(limitedChars.sessionCount, 3);
+    assert.equal(limitedChars.markdown, lines.slice(0, 3).join("\n"));
+
+    // Verify backward compatibility of store.recentUserConversations() shape and ordering
+    const store = createStoreApi(cfg);
+    const convs = store.recentUserConversations({ limit: 50 });
+    assert.equal(convs.length, 25); // includes all-noise since store doesn't filter low-info
+    assert.equal(convs[0].session_id, "alma:noisy-head");
+    assert.equal("origin" in convs[0], false);
+    assert.deepEqual(Object.keys(convs[0]).sort(), [
+      "last_user_at",
+      "last_user_ms",
+      "messages",
+      "project",
+      "session_id",
+      "source",
+      "title",
+    ]);
+    assert.equal(convs[0].messages.length, 20);
+    for (let i = 1; i < convs.length; i += 1) {
+      assert.ok(convs[i - 1].last_user_ms >= convs[i].last_user_ms);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP handleMcpMessage dispatches all 5 tools, 3 resources, notifications, and error contracts", async () => {
+  assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
+  assert.equal(SERVER_INFO.name, "agent-memory");
+  assert.equal(MCP_TOOLS.length, 5);
+  assert.equal(MCP_RESOURCES.length, 3);
+  assert.equal(typeof startMcpStdioServer, "function");
+
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Memory\n- NixOS",
+        index_md: "- [2026-12-23 | alma | alma:t1] valgrind",
+        summary: "seed",
+      }),
+    });
+    refreshRecentConversations(cfg);
+
+    // Invalid request (-32600)
+    const invalid = await handleMcpMessage({ jsonrpc: "1.0", id: 9 }, { cfg });
+    assert.equal(invalid.error.code, -32600);
+
+    // Unknown method (-32601)
+    const unknownMethod = await handleMcpMessage({ jsonrpc: "2.0", id: 10, method: "nope/method" }, { cfg });
+    assert.equal(unknownMethod.error.code, -32601);
+
+    // Notification returns null silently
+    const notif = await handleMcpMessage({ jsonrpc: "2.0", method: "ping" }, { cfg });
+    assert.equal(notif, null);
+
+    // All 3 resources + unknown resource (-32602)
+    for (const [uri, pattern] of [
+      ["memory://MEMORY.md", /NixOS/],
+      ["memory://RECENT.md", /valgrind|Magpie/],
+      ["memory://INDEX.md", /valgrind/],
+    ]) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 11, method: "resources/read", params: { uri } },
+        { cfg },
+      );
+      assert.equal(res.result.contents[0].uri, uri);
+      assert.equal(res.result.contents[0].mimeType, "text/markdown");
+      assert.match(res.result.contents[0].text, pattern);
+    }
+    const badRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 12, method: "resources/read", params: { uri: "memory://MISSING.md" } },
+      { cfg },
+    );
+    assert.equal(badRes.error.code, -32602);
+    assert.match(badRes.error.message, /Unknown resource URI: memory:\/\/MISSING\.md/);
+
+    // All 5 tools
+    const searchRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "memory_search", arguments: { query: "valgrind", mode: "heuristic" } } },
+      { cfg },
+    );
+    assert.ok(Array.isArray(searchRes.result.structuredContent.memories));
+
+    const sessionsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "memory_sessions", arguments: { limit: 10 } } },
+      { cfg },
+    );
+    assert.equal(sessionsRes.result.structuredContent.count, 2);
+    const firstSessionId = sessionsRes.result.structuredContent.sessions[0].id;
+
+    const turnsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: firstSessionId } } },
+      { cfg },
+    );
+    assert.ok(turnsRes.result.structuredContent.messages.length >= 1);
+
+    const missingTurnsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "nonexistent" } } },
+      { cfg },
+    );
+    assert.deepEqual(missingTurnsRes.result.structuredContent, { found: false, session_id: "nonexistent" });
+
+    const sqlRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 24, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT COUNT(*) AS c FROM messages" } } },
+      { cfg },
+    );
+    assert.equal(sqlRes.result.structuredContent.count, 1);
+    assert.equal(Number(sqlRes.result.structuredContent.rows[0].c), 4);
+
+    const readRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 25, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    assert.match(readRes.result.structuredContent.memoryMd, /NixOS/);
+    assert.match(readRes.result.structuredContent.indexMd, /valgrind/);
+    assert.match(readRes.result.structuredContent.recentMd, /valgrind|Magpie/);
+
+    // Unknown tool & runtime error return isError: true
+    const unknownTool = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 26, method: "tools/call", params: { name: "memory_nope", arguments: {} } },
+      { cfg },
+    );
+    assert.equal(unknownTool.result.isError, true);
+    assert.match(unknownTool.result.content[0].text, /Unknown tool: memory_nope/);
+
+    const errTool = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 27, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "DELETE FROM messages" } } },
+      { cfg },
+    );
+    assert.equal(errTool.result.isError, true);
+    assert.match(errTool.result.content[0].text, /Error: .*read-only/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command error contract", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const stdout = execFileSync(process.execPath, [cliPath, "status", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.dataDir, cfg.dataDir);
+    assert.equal(typeof parsed.l0MemoryChars, "number");
+    assert.equal(typeof parsed.l2, "object");
+
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [cliPath, "nonexistent-cmd", "--config", cfgPath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      failed = true;
+      assert.equal(err.status, 1);
+      assert.match(
+        err.stderr,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| status \| history \| rollback\n$/,
+      );
+    }
+    assert.equal(failed, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("stripJsonCodeFence strips optional json and bare markdown code fences", () => {

@@ -50,16 +50,12 @@ function formatTimestampUtc(iso) {
   return s.slice(0, 10) || "unknown";
 }
 
-function cleanUserTurn(text, maxMsgChars) {
-  const single = sanitizeSingleLine(text).replace(/\|{4,}/g, " | ");
-  if (!single) return "";
-  return truncateText(single, maxMsgChars);
-}
+const SESSION_BATCH_SIZE = 16;
 
-function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
+function cleanUserMessages(rawMessages, { filterNoise }) {
   const cleaned = [];
   for (const m of rawMessages) {
-    const line = sanitizeSingleLine(m.content).replace(/\|{4,}/g, " | ");
+    const line = sanitizeSingleLine(m.content).replace(/\s*\|{4,}\s*/g, " | ").trim();
     if (!line) continue;
     if (filterNoise && isSyntheticUserMessage(line)) continue;
     if (isLowInformationQuery(line)) continue;
@@ -67,6 +63,11 @@ function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession
     if (cleaned.length > 0 && cleaned[cleaned.length - 1] === line) continue;
     cleaned.push(line);
   }
+  return cleaned;
+}
+
+function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
+  const cleaned = cleanUserMessages(rawMessages, { filterNoise });
   if (cleaned.length === 0) return [];
 
   let chosen = cleaned;
@@ -74,7 +75,7 @@ function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession
     // Keep the opening turn (topic anchor) plus the most recent turns.
     chosen = [cleaned[0], ...cleaned.slice(-(maxMsgsPerSession - 1))];
   }
-  return chosen.map((line) => cleanUserTurn(line, maxMsgChars)).filter(Boolean);
+  return chosen.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
 }
 
 export function buildRecentConversations(
@@ -88,56 +89,103 @@ export function buildRecentConversations(
   } = {},
 ) {
   const store = createStoreApi(cfg);
-  const candidates = store.recentUserConversations({
+  const allMetas = store.recentUserSessionMetadata({
     limit: Math.max(maxSessions * 4, 120),
   });
+  const metas = filterNoise
+    ? allMetas.filter((meta) => !isNoiseSession({ title: meta.title, firstUserMessage: "" }))
+    : allMetas;
+  const edgeTurnLimit = Math.max(1, maxMsgsPerSession * 2);
 
   const entries = [];
   const lines = [];
   let totalChars = 0;
+  let reachedLimit = false;
 
-  for (const conv of candidates) {
-    if (entries.length >= maxSessions) break;
-    const firstRaw = conv.messages[0]?.content || "";
-    if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
-      continue;
+  for (let offset = 0; offset < metas.length && !reachedLimit; offset += SESSION_BATCH_SIZE) {
+    const batch = metas.slice(offset, offset + SESSION_BATCH_SIZE);
+    const loadedBatch = store.loadUserMessagesForSessions(batch, { edgeTurnLimit });
+
+    for (const conv of batch) {
+      if (entries.length >= maxSessions) {
+        reachedLimit = true;
+        break;
+      }
+
+      let loaded = loadedBatch.get(conv.session_id);
+      if (!loaded || (!loaded.truncated && loaded.messages.length === 0)) {
+        continue;
+      }
+
+      let userTurns = null;
+      if (loaded.truncated) {
+        const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
+        const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
+        if (
+          maxMsgsPerSession >= 2 &&
+          loaded.headMessages.length > 0 &&
+          headCleaned.length >= 1 &&
+          tailCleaned.length >= maxMsgsPerSession
+        ) {
+          const firstRaw = loaded.headMessages[0].content;
+          if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
+            continue;
+          }
+          const chosen = [headCleaned[0], ...tailCleaned.slice(-(maxMsgsPerSession - 1))];
+          userTurns = chosen.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
+        } else {
+          // Fall back to full session query when windowed filtering leaves too few turns.
+          const fullBatch = store.loadUserMessagesForSessions([conv]);
+          loaded = fullBatch.get(conv.session_id);
+          if (!loaded || loaded.messages.length === 0) continue;
+        }
+      }
+
+      if (userTurns === null) {
+        const firstRaw = loaded.messages[0]?.content || "";
+        if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
+          continue;
+        }
+        userTurns = selectSessionUserMessages(loaded.messages, {
+          maxMsgChars,
+          maxMsgsPerSession,
+          filterNoise,
+        });
+      }
+
+      if (userTurns.length === 0) continue;
+
+      const ts = formatTimestampUtc(conv.last_user_at);
+      const title = sanitizeSingleLine(conv.title || "");
+      const headerParts = [ts, conv.source];
+      if (!isRedundantTitle(title, userTurns[0] || "")) {
+        headerParts.push(truncateText(title, 48));
+      }
+      const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
+
+      const addedLen = line.length + (lines.length > 0 ? 1 : 0);
+      if (totalChars + addedLen > maxTotalChars && lines.length > 0) {
+        reachedLimit = true;
+        break;
+      }
+
+      lines.push(line);
+      totalChars += addedLen;
+      entries.push({
+        session_id: conv.session_id,
+        source: conv.source,
+        title,
+        last_user_at: conv.last_user_at,
+        turn_count: userTurns.length,
+      });
     }
-
-    const userTurns = selectSessionUserMessages(conv.messages, {
-      maxMsgChars,
-      maxMsgsPerSession,
-      filterNoise,
-    });
-    if (userTurns.length === 0) continue;
-
-    const ts = formatTimestampUtc(conv.last_user_at);
-    const title = sanitizeSingleLine(conv.title || "");
-    const headerParts = [ts, conv.source];
-    if (!isRedundantTitle(title, userTurns[0] || "")) {
-      headerParts.push(truncateText(title, 48));
-    }
-    const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
-
-    const addedLen = line.length + (lines.length > 0 ? 1 : 0);
-    if (totalChars + addedLen > maxTotalChars && lines.length > 0) {
-      break;
-    }
-
-    lines.push(line);
-    totalChars += addedLen;
-    entries.push({
-      session_id: conv.session_id,
-      source: conv.source,
-      title,
-      last_user_at: conv.last_user_at,
-      turn_count: userTurns.length,
-    });
   }
 
+  const markdown = lines.join("\n");
   return {
-    markdown: lines.join("\n"),
+    markdown,
     sessionCount: entries.length,
-    totalChars: lines.join("\n").length,
+    totalChars: markdown.length,
     entries,
   };
 }
