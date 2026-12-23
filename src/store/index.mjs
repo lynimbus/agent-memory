@@ -4,6 +4,7 @@
 
 import fs from "node:fs";
 
+import { isEnabled } from "../config.mjs";
 import {
   canonicalSessionKey,
   parseTimeBoundMs,
@@ -20,6 +21,12 @@ import {
   searchObeliskDb,
 } from "./obelisk.mjs";
 import {
+  SQL_LIMITS,
+  executeReadonlySql,
+  runSqlInWorker,
+  validateReadonlySql,
+} from "./sql.mjs";
+import {
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessions,
@@ -27,10 +34,7 @@ import {
   queryLocalUserConversations,
   searchLocalDb,
   withArchiveDb,
-  withReadonlyDb,
 } from "./sqlite.mjs";
-
-const READONLY_SQL_RE = /^(SELECT|WITH|EXPLAIN|PRAGMA\s+table_info)/i;
 
 function dedupeSessionsPreferLocal(sessions, limit) {
   const sorted = [...sessions].sort((a, b) => Number(b.updated_at_ms ?? 0) - Number(a.updated_at_ms ?? 0));
@@ -152,17 +156,54 @@ function getTurns({ archiveDbPath, obeliskPath }, sessionId, opts = {}) {
   return queryObeliskTurns(obeliskPath, sessionId, opts);
 }
 
-function runReadonlySql({ archiveDbPath, obeliskPath }, statement, params = [], { target = "local" } = {}) {
-  const clean = String(statement ?? "").trim();
-  if (!READONLY_SQL_RE.test(clean)) {
-    throw new Error("Only read-only SQL (SELECT / WITH / EXPLAIN / PRAGMA table_info) is allowed");
-  }
+function runReadonlySql(
+  { archiveDbPath, obeliskPath },
+  statement,
+  params = [],
+  {
+    target = "local",
+    maxRows = SQL_LIMITS.maxRows,
+    maxBytes = SQL_LIMITS.maxBytes,
+    maxSqlLength = SQL_LIMITS.maxSqlLength,
+    maxParams = SQL_LIMITS.maxParams,
+  } = {},
+) {
   const dbPath = target === "obelisk" ? obeliskPath : archiveDbPath;
-  return withReadonlyDb(dbPath, (db) => db.prepare(clean).all(...params));
+  const { rows } = executeReadonlySql(dbPath, statement, params, { maxRows, maxBytes, maxSqlLength, maxParams });
+  return rows;
 }
 
+async function runReadonlySqlAsync(
+  { archiveDbPath, obeliskPath },
+  statement,
+  params = [],
+  {
+    target = "local",
+    maxRows = SQL_LIMITS.maxRows,
+    maxBytes = SQL_LIMITS.maxBytes,
+    maxSqlLength = SQL_LIMITS.maxSqlLength,
+    maxParams = SQL_LIMITS.maxParams,
+    timeoutMs = SQL_LIMITS.timeoutMs,
+  } = {},
+) {
+  const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
+  const dbPath = target === "obelisk" ? obeliskPath : archiveDbPath;
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    throw new Error(`SQLite database not found: ${dbPath}`);
+  }
+  const effectiveTimeoutMs = Math.max(50, Math.floor(Number(timeoutMs) || SQL_LIMITS.timeoutMs));
+  return await runSqlInWorker({ dbPath, statement: clean, params, maxRows, maxBytes, timeoutMs: effectiveTimeoutMs });
+}
+
+/**
+ * Create the L2 store query API.
+ * Naming boundary: aggregated summary objects (`overview()` -> `sessionCount`, `messageCount`,
+ * `earliestAt`, `latestAt`, `bySource`) and config objects use `camelCase`; underlying SQLite/MCP
+ * row records (`sessions()`, `search()`, `recentMessages()`, `recentUserConversations()`, `turns()`)
+ * preserve `snake_case` columns (`session_id`, `created_at_ms`, `last_user_ms`, `message_count`, etc.).
+ */
 export function createStoreApi(cfg) {
-  const obeliskPath = cfg.sources?.obelisk?.enable ? cfg.sources.obelisk.dbPath : null;
+  const obeliskPath = isEnabled(cfg.sources?.obelisk, false) ? cfg.sources.obelisk.dbPath : null;
   const ctx = { archiveDbPath: cfg.archiveDbPath, obeliskPath };
 
   return {
@@ -173,5 +214,6 @@ export function createStoreApi(cfg) {
     recentUserConversations: (opts) => getRecentUserConversations(ctx, opts),
     turns: (sessionId, opts) => getTurns(ctx, sessionId, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),
+    sqlAsync: (statement, params, opts) => runReadonlySqlAsync(ctx, statement, params, opts),
   };
 }

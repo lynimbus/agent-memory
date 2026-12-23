@@ -1,9 +1,13 @@
 /**
- * L2 Lossless Archive Store facade.
- * Re-exports local SQLite archive primitives and federated store API.
+ * L2 Lossless Archive Store (SQLite + FTS5 via Node 22+ built-in node:sqlite).
+ * Thin facade preserving all store exports across sqlite, obelisk, sql, and index submodules.
  */
 
+export { createStoreApi } from "./store/index.mjs";
+export { buildObeliskFtsSearchSql } from "./store/obelisk.mjs";
+export { SQL_LIMITS, executeReadonlySql, validateReadonlySql } from "./store/sql.mjs";
 export {
+  buildLocalFtsSearchSql,
   getMeta,
   ingestBatch,
   openArchiveDb,
@@ -11,4 +15,3 @@ export {
   withArchiveDb,
   withReadonlyDb,
 } from "./store/sqlite.mjs";
-export { createStoreApi } from "./store/index.mjs";

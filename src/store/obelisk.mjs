@@ -12,16 +12,20 @@ import {
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
-import { withReadonlyDb } from "./sqlite.mjs";
+import { ftsReachedCandidateCap, withReadonlyDb } from "./sqlite.mjs";
 
 export const OBELISK_VISIBLE_MESSAGE_FILTER =
   "m.visibility = 'visible' AND m.is_meta = 0 AND m.text IS NOT NULL AND m.text != ''";
+
+const OBELISK_SEARCH_COLS =
+  "m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at, s.title AS session_title, s.project_path AS project, s.source AS ob_source";
 
 export function withObeliskDb(obeliskDbPath, fn, { fallback = null, onError = null } = {}) {
   if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) return fallback;
   try {
     return withReadonlyDb(obeliskDbPath, fn);
   } catch (err) {
+    // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
     return onError ? onError(err) : fallback;
   }
 }
@@ -53,6 +57,24 @@ function normalizeObeliskMessage(row) {
     session_title: sanitizeSingleLine(row.session_title || "(untitled)"),
     project: row.project || null,
   };
+}
+
+export function buildObeliskFtsSearchSql(whereClauses = []) {
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  return `WITH hits AS (
+           SELECT rowid, bm25(messages_fts) AS rank
+           FROM messages_fts
+           WHERE messages_fts MATCH ?
+           ORDER BY rank
+           LIMIT ?
+         )
+         SELECT ${OBELISK_SEARCH_COLS}, hits.rank
+         FROM hits
+         JOIN messages m ON m.rowid = hits.rowid
+         LEFT JOIN sessions s ON s.id = m.session_id
+         ${whereSql}
+         ORDER BY hits.rank ASC, m.timestamp DESC
+         LIMIT ?`;
 }
 
 export function queryObeliskOverview(obeliskDbPath) {
@@ -105,18 +127,9 @@ export function queryObeliskSessions(obeliskDbPath, { source = null, since = nul
 function buildObeliskSearchWhere({ since, until, subSource }) {
   const where = [OBELISK_VISIBLE_MESSAGE_FILTER];
   const params = [];
-  if (since) {
-    where.push("m.timestamp >= ?");
-    params.push(since);
-  }
-  if (until) {
-    where.push("m.timestamp <= ?");
-    params.push(until.length === 10 ? `${until}T23:59:59.999Z` : until);
-  }
-  if (subSource) {
-    where.push("s.source = ?");
-    params.push(subSource);
-  }
+  if (since) { where.push("m.timestamp >= ?"); params.push(since); }
+  if (until) { where.push("m.timestamp <= ?"); params.push(until.length === 10 ? `${until}T23:59:59.999Z` : until); }
+  if (subSource) { where.push("s.source = ?"); params.push(subSource); }
   return { where, params };
 }
 
@@ -124,34 +137,31 @@ export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until
   if (source && !source.startsWith("obelisk")) return [];
   const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
   const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
-  const capped = Math.max(1, Math.min(100, Number(limit) || 15));
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const hasUserFilters = Boolean(since || until || subSource);
 
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
       const { where, params } = buildObeliskSearchWhere({ since, until, subSource });
-      let sql;
+      let rows;
       if (ftsExpr) {
-        where.unshift("messages_fts MATCH ?");
-        params.unshift(ftsExpr);
-        sql = `SELECT m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at,
-                      s.title AS session_title, s.project_path AS project, s.source AS ob_source,
-                      bm25(messages_fts) AS rank
-               FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
-               LEFT JOIN sessions s ON s.id = m.session_id WHERE ${where.join(" AND ")}
-               ORDER BY rank ASC, m.timestamp DESC LIMIT ?`;
+        const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
+        rows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+        if (rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+          rows = db.prepare(
+            `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
+             FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
+             WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
+          ).all(ftsExpr, ...params, safeLimit);
+        }
       } else {
-        sql = `SELECT m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at,
-                      s.title AS session_title, s.project_path AS project, s.source AS ob_source,
-                      0 AS rank
-               FROM messages m LEFT JOIN sessions s ON s.id = m.session_id WHERE ${where.join(" AND ")}
-               ORDER BY m.timestamp DESC LIMIT ?`;
+        rows = db.prepare(
+          `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE ${where.join(" AND ")} ORDER BY m.timestamp DESC LIMIT ?`,
+        ).all(...params, safeLimit);
       }
-      return db.prepare(sql).all(...params, capped).map((r) => ({
-        ...normalizeObeliskMessage(r),
-        turn_index: 0,
-        rank: Number(r.rank ?? 0),
-      }));
+      return rows.map((r) => ({ ...normalizeObeliskMessage(r), turn_index: 0, rank: Number(r.rank ?? 0) }));
     },
     { fallback: [] },
   );
@@ -162,8 +172,7 @@ export function queryObeliskRecentMessages(obeliskDbPath, { sinceMs, limit, excl
     obeliskDbPath,
     (db) => {
       const rows = db
-        .prepare(`SELECT m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at,
-                         s.title AS session_title, s.project_path AS project, s.source AS ob_source
+        .prepare(`SELECT ${OBELISK_SEARCH_COLS}
                   FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
                   WHERE ${OBELISK_VISIBLE_MESSAGE_FILTER} AND m.timestamp >= ?
                   ORDER BY m.timestamp DESC LIMIT ?`)
@@ -201,16 +210,36 @@ export function queryObeliskUserConversations(obeliskDbPath, { fetchLimit, exist
                   ORDER BY m.timestamp ASC`)
         .all(...needed.map((r) => r.id));
       const sessions = needed.map((s) => ({
-        id: s.id,
-        source: `obelisk:${s.source || "unknown"}`,
-        title: s.title,
-        project: s.project,
-        last_user_at: s.last_user_at,
+        id: s.id, source: `obelisk:${s.source || "unknown"}`, title: s.title, project: s.project, last_user_at: s.last_user_at,
       }));
       return { sessions, messages: msgRows };
     },
     { fallback: { sessions: [], messages: [] } },
   );
+}
+
+function clampNonNegativeInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter) {
+  const where = `m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER}`;
+  const cols = "m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at";
+  const anchor = db.prepare(`SELECT m.rowid, ${cols} FROM messages m WHERE ${where} AND m.uuid = ? LIMIT 1`).get(sessionId, messageId);
+  if (!anchor) {
+    return db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} ORDER BY m.timestamp ASC, m.rowid ASC`).all(sessionId);
+  }
+  const beforeRows = safeBefore > 0
+    ? db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} AND (m.timestamp < ? OR (m.timestamp = ? AND m.rowid < ?)) ORDER BY m.timestamp DESC, m.rowid DESC LIMIT ?`)
+        .all(sessionId, anchor.created_at, anchor.created_at, anchor.rowid, safeBefore)
+        .reverse()
+    : [];
+  const afterRows = safeAfter > 0
+    ? db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} AND (m.timestamp > ? OR (m.timestamp = ? AND m.rowid > ?)) ORDER BY m.timestamp ASC, m.rowid ASC LIMIT ?`)
+        .all(sessionId, anchor.created_at, anchor.created_at, anchor.rowid, safeAfter)
+    : [];
+  return [...beforeRows, anchor, ...afterRows];
 }
 
 export function queryObeliskTurns(obeliskDbPath, sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {
@@ -221,26 +250,27 @@ export function queryObeliskTurns(obeliskDbPath, sessionId, { messageId = null, 
         .prepare("SELECT id, source, title, project_path AS project, started_at AS created_at, ended_at AS updated_at, message_count FROM sessions WHERE id = ?")
         .get(sessionId);
       if (!session) return null;
-      const allRows = db
-        .prepare(`SELECT m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at
-                  FROM messages m
-                  WHERE m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-                  ORDER BY m.timestamp ASC`)
-        .all(sessionId);
-      const idx = messageId ? allRows.findIndex((r) => r.id === messageId) : -1;
-      const slice = messageId
-        ? (idx >= 0 ? allRows.slice(Math.max(0, idx - before), idx + after + 1) : allRows)
-        : allRows.slice(offset, offset + limit);
+      const safeLimit = clampNonNegativeInt(limit);
+      const safeOffset = clampNonNegativeInt(offset);
+      const safeBefore = clampNonNegativeInt(before);
+      const safeAfter = clampNonNegativeInt(after);
+      let slice;
+      if (messageId) {
+        slice = queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter);
+      } else if (safeLimit === 0) {
+        slice = [];
+      } else {
+        slice = db
+          .prepare(`SELECT m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at FROM messages m WHERE m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER} ORDER BY m.timestamp ASC, m.rowid ASC LIMIT ? OFFSET ?`)
+          .all(sessionId, safeLimit, safeOffset);
+      }
       const source = `obelisk:${session.source}`;
       return {
         session: { ...session, source },
+        // Obelisk messages table has no persisted turn_index column; synthesize from slice position.
         messages: slice.map((r, i) => ({
-          id: r.id,
-          turn_index: i + offset,
-          source,
-          role: r.role,
-          content: stripSystemWrappers(r.content),
-          created_at: r.created_at,
+          id: r.id, turn_index: i + safeOffset, source, role: r.role,
+          content: stripSystemWrappers(r.content), created_at: r.created_at,
         })),
       };
     },

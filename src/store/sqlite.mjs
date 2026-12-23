@@ -7,8 +7,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
-  buildSafeFtsQuery, makeTempDir, parseTimeBoundMs, sanitizeSingleLine,
-  segmentForFts, stripSystemWrappers, toIsoAndMs,
+  buildSafeFtsQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
+  sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
 
 const SCHEMA_SQL = `
@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
   created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
-  updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, message_count INTEGER NOT NULL DEFAULT 0
+  updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+  message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
@@ -27,63 +28,121 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_messages_created_ms ON messages(created_at_ms, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_user_ms ON sessions(last_user_at_ms DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_id UNINDEXED, session_id UNINDEXED, source UNINDEXED, role UNINDEXED,
   title, content, search_text, tokenize = 'unicode61'
 );`;
 
-function openSnapshotFallback(resolved, directErr, fn) {
+const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
+
+function openSnapshotDb(resolved, directErr, onTempDir) {
   const tmpDir = makeTempDir("agent-memory-ro-");
+  if (typeof onTempDir === "function") onTempDir(tmpDir);
   const tmpDb = path.join(tmpDir, path.basename(resolved));
-  let snap = null;
+  let db = null;
   try {
     fs.copyFileSync(resolved, tmpDb);
     for (const suffix of ["-wal", "-shm"]) {
       if (fs.existsSync(`${resolved}${suffix}`)) fs.copyFileSync(`${resolved}${suffix}`, `${tmpDb}${suffix}`);
     }
-    snap = new DatabaseSync(tmpDb, { readOnly: true, timeout: 5000 });
-    snap.exec("PRAGMA query_only = ON;");
-    return fn(snap);
+    db = new DatabaseSync(tmpDb, { readOnly: true, timeout: 5000 });
+    db.exec("PRAGMA query_only = ON;");
+    db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    return { db, tmpDir };
   } catch {
-    throw directErr;
-  } finally {
-    if (snap) try { snap.close(); } catch {}
+    if (db) try { db.close(); } catch {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw directErr;
   }
 }
 
-export function withReadonlyDb(dbPath, fn) {
+export function withReadonlyDb(dbPath, fn, { onTempDir = null } = {}) {
   if (!dbPath || !fs.existsSync(dbPath)) throw new Error(`SQLite database not found: ${dbPath}`);
   const resolved = fs.realpathSync(dbPath);
   let db = null;
+  let tmpDir = null;
+
+  // Phase 1: Open and probe database (snapshot fallback only on open/probe failure).
   try {
     db = new DatabaseSync(resolved, { readOnly: true, timeout: 5000 });
     db.exec("PRAGMA query_only = ON;");
     db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
-    return fn(db);
   } catch (directErr) {
-    if (db) {
-      try { db.close(); } catch {}
-      db = null;
-    }
-    return openSnapshotFallback(resolved, directErr, fn);
+    if (db) { try { db.close(); } catch {} db = null; }
+    ({ db, tmpDir } = openSnapshotDb(resolved, directErr, onTempDir));
+  }
+
+  // Phase 2: Execute callback outside the open/probe catch so query errors propagate directly.
+  try {
+    return fn(db);
   } finally {
     if (db) try { db.close(); } catch {}
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function tightenSqlitePermissions(archiveDbPath) {
+  for (const filePath of [archiveDbPath, `${archiveDbPath}-wal`, `${archiveDbPath}-shm`]) {
+    if (fs.existsSync(filePath)) safeChmodSync(filePath, 0o600);
+  }
+}
+
+function backfillLastUserAtMs(db) {
+  const hasMessages = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get();
+  if (hasMessages) {
+    db.exec(`UPDATE sessions SET last_user_at_ms = (
+      SELECT MAX(m.created_at_ms) FROM messages m WHERE m.session_id = sessions.id AND m.role = 'user'
+    );`);
+  }
+  setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+}
+
+function runImmediateTx(db, fn) {
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    fn();
+    db.exec("COMMIT;");
+  } catch (err) {
+    try { db.exec("ROLLBACK;"); } catch {}
+    throw err;
   }
 }
 
 export function openArchiveDb(archiveDbPath) {
-  fs.mkdirSync(path.dirname(archiveDbPath), { recursive: true });
+  const dir = path.dirname(archiveDbPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  safeChmodSync(dir, 0o700);
   const db = new DatabaseSync(archiveDbPath, { timeout: 5000 });
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+
+  const existingCols = db.prepare("PRAGMA table_info(sessions)").all();
+  if (existingCols.length === 0) {
+    db.exec(SCHEMA_SQL);
+    setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+    tightenSqlitePermissions(archiveDbPath);
+    return db;
+  }
+  if (!existingCols.some((col) => col.name === "last_user_at_ms")) {
+    runImmediateTx(db, () => {
+      db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+      const cols = db.prepare("PRAGMA table_info(sessions)").all();
+      if (!cols.some((col) => col.name === "last_user_at_ms")) db.exec("ALTER TABLE sessions ADD COLUMN last_user_at_ms INTEGER;");
+      if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db);
+    });
+  }
   db.exec(SCHEMA_SQL);
+  if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
+    runImmediateTx(db, () => { if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db); });
+  }
+  tightenSqlitePermissions(archiveDbPath);
   return db;
 }
 
 export function withArchiveDb(archiveDbPath, fn) {
   const db = openArchiveDb(archiveDbPath);
-  try { return fn(db); } finally { db.close(); }
+  try { return fn(db); } finally { db.close(); tightenSqlitePermissions(archiveDbPath); }
 }
 
 export function getMeta(db, key) {
@@ -111,16 +170,15 @@ function prepareIngestStatements(db) {
     insertMsg: db.prepare("INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
     insertFts: db.prepare("INSERT INTO messages_fts (message_id, session_id, source, role, title, content, search_text) VALUES (?, ?, ?, ?, ?, ?, ?)"),
     refreshCount: db.prepare("UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) WHERE id = ?"),
+    updateLastUserAt: db.prepare(`UPDATE sessions SET last_user_at_ms = CASE
+      WHEN last_user_at_ms IS NULL THEN ? ELSE MAX(last_user_at_ms, ?) END WHERE id = ?`),
   };
 }
 
 function ensureMessageSession(m, stmts, state) {
   if (state.titleMap.has(m.session_id)) return;
   const row = stmts.getTitle.get(m.session_id);
-  if (row) {
-    state.titleMap.set(m.session_id, sanitizeSingleLine(row.title || ""));
-    return;
-  }
+  if (row) { state.titleMap.set(m.session_id, sanitizeSingleLine(row.title || "")); return; }
   const c = toIsoAndMs(m.created_at_ms ?? m.created_at);
   const title = sanitizeSingleLine(m.session_title || "");
   stmts.upsertSession.run(m.session_id, m.source, title, m.project ?? null, c.iso, c.ms, c.iso, c.ms);
@@ -143,6 +201,10 @@ function ingestMessage(m, stmts, state) {
 
   stmts.insertMsg.run(m.id, m.session_id, nextTurn, m.source, m.role, cleanContent, searchText, m.model ?? null, c.iso, c.ms);
   stmts.insertFts.run(m.id, m.session_id, m.source, m.role, titleSeg, cleanContent, searchText);
+  if (m.role === "user") {
+    const prev = state.lastUserMsBySession.get(m.session_id);
+    if (prev === undefined || c.ms > prev) state.lastUserMsBySession.set(m.session_id, c.ms);
+  }
   state.touched.add(m.session_id);
   state.messagesInserted += 1;
 }
@@ -151,10 +213,12 @@ function ingestMessage(m, stmts, state) {
 export function ingestBatch(db, { sessions = [], messages = [] }) {
   if (sessions.length === 0 && messages.length === 0) return { sessionsUpserted: 0, messagesInserted: 0 };
   const stmts = prepareIngestStatements(db);
-  const state = { sessionsUpserted: 0, messagesInserted: 0, touched: new Set(), turnMap: new Map(), titleMap: new Map() };
+  const state = {
+    sessionsUpserted: 0, messagesInserted: 0, touched: new Set(),
+    lastUserMsBySession: new Map(), turnMap: new Map(), titleMap: new Map(),
+  };
 
-  db.exec("BEGIN IMMEDIATE;");
-  try {
+  runImmediateTx(db, () => {
     for (const s of sessions) {
       const c = toIsoAndMs(s.created_at_ms ?? s.created_at);
       const u = toIsoAndMs(s.updated_at_ms ?? s.updated_at ?? c.ms);
@@ -165,12 +229,30 @@ export function ingestBatch(db, { sessions = [], messages = [] }) {
     }
     for (const m of messages) ingestMessage(m, stmts, state);
     for (const sid of state.touched) stmts.refreshCount.run(sid);
-    db.exec("COMMIT;");
-  } catch (err) {
-    try { db.exec("ROLLBACK;"); } catch {}
-    throw err;
-  }
+    for (const [sid, ms] of state.lastUserMsBySession) stmts.updateLastUserAt.run(ms, ms, sid);
+  });
   return { sessionsUpserted: state.sessionsUpserted, messagesInserted: state.messagesInserted };
+}
+
+const LOCAL_SEARCH_COLS =
+  "m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms, s.title AS session_title, s.project";
+
+export function buildLocalFtsSearchSql(whereClauses = []) {
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  return `WITH hits AS (
+           SELECT message_id, bm25(messages_fts) AS rank FROM messages_fts
+           WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?
+         )
+         SELECT ${LOCAL_SEARCH_COLS}, hits.rank
+         FROM hits JOIN messages m ON m.id = hits.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         ${whereSql} ORDER BY hits.rank ASC, m.created_at_ms DESC LIMIT ?`;
+}
+
+export function ftsReachedCandidateCap(db, ftsExpr, candidateLimit) {
+  return Boolean(
+    db.prepare("SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1 OFFSET ?")
+      .get(ftsExpr, Math.max(0, candidateLimit - 1)),
+  );
 }
 
 function buildLocalSearchWhere({ since, until, source }) {
@@ -184,27 +266,30 @@ function buildLocalSearchWhere({ since, until, source }) {
   return { where, params };
 }
 
-const LOCAL_SEARCH_COLS =
-  "m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms, s.title AS session_title, s.project";
-
 export function searchLocalDb(db, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
   const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
   const { where, params } = buildLocalSearchWhere({ since, until, source });
-  const capped = Math.max(1, Math.min(100, Number(limit) || 15));
-  let sql;
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  let rows;
   if (ftsExpr) {
-    where.unshift("messages_fts MATCH ?");
-    params.unshift(ftsExpr);
-    sql = `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
-           FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id
-           LEFT JOIN sessions s ON s.id = m.session_id WHERE ${where.join(" AND ")}
-           ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`;
+    const hasFilters = where.length > 0;
+    const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
+    rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+    if (hasFilters && rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+      rows = db.prepare(
+        `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
+         FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
+      ).all(ftsExpr, ...params, safeLimit);
+    }
   } else {
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    sql = `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
-           ORDER BY m.created_at_ms DESC LIMIT ?`;
+    rows = db.prepare(
+      `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
+       ORDER BY m.created_at_ms DESC LIMIT ?`,
+    ).all(...params, safeLimit);
   }
-  return db.prepare(sql).all(...params, capped).map((r) => ({
+  return rows.map((r) => ({
     id: r.id, session_id: r.session_id, session_title: r.session_title || "(untitled)",
     project: r.project || null, turn_index: Number(r.turn_index), source: r.source, role: r.role,
     content: r.content, created_at: r.created_at, created_at_ms: Number(r.created_at_ms), rank: Number(r.rank ?? 0),
@@ -236,8 +321,9 @@ export function queryLocalSessions(archiveDbPath, { source = null, since = null,
     const sinceMs = parseTimeBoundMs(since, { isEnd: false });
     if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const sql = `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC LIMIT ?`;
-    return db.prepare(sql).all(...params, limit);
+    return db.prepare(
+      `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC LIMIT ?`,
+    ).all(...params, limit);
   });
 }
 
@@ -254,9 +340,8 @@ export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
   if (!fs.existsSync(archiveDbPath)) return { sessions: [], messages: [] };
   return withArchiveDb(archiveDbPath, (db) => {
     const sessRows = db.prepare(
-      `SELECT s.id, s.source, s.title, s.project, MAX(m.created_at_ms) AS last_user_ms
-       FROM messages m JOIN sessions s ON s.id = m.session_id
-       WHERE m.role = 'user' GROUP BY m.session_id ORDER BY last_user_ms DESC LIMIT ?`,
+      `SELECT id, source, title, project, last_user_at_ms AS last_user_ms
+       FROM sessions WHERE last_user_at_ms IS NOT NULL ORDER BY last_user_at_ms DESC LIMIT ?`,
     ).all(fetchLimit);
     if (sessRows.length === 0) return { sessions: [], messages: [] };
     const ph = sessRows.map(() => "?").join(", ");
