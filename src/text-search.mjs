@@ -3,7 +3,10 @@
  */
 
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
-const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9._/-]{1,63}/gi;
+const LATIN_TOKEN_RE = /(?:[@$][a-z0-9_][a-z0-9._/+#-]{0,62}|[a-z0-9][a-z0-9._/+#-]{1,63})/gi;
+const SYMBOL_TOKEN_RE = /[+#@$]/;
+const TRAILING_TOKEN_PUNCT_RE = /[._/-]+$/;
+const STOPWORD_REMAINDER_PUNCT_RE = /[\s,.;:!?'"()[\]{}，。！？、；：（）【】《》]+/g;
 
 const LOW_INFO_EXACT = new Set([
   "hi", "hello", "hey", "ok", "okay", "yes", "no", "thanks", "thx", "ty", "good", "nice", "cool",
@@ -20,6 +23,22 @@ const STOPWORDS = new Set([
 
 function normalizeSingleLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeLatinToken(token) {
+  return token.replace(TRAILING_TOKEN_PUNCT_RE, "").toLowerCase().trim();
+}
+
+export function escapeSqlLike(value) {
+  return String(value ?? "").replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export function hasSymbolToken(term) {
+  return SYMBOL_TOKEN_RE.test(String(term ?? ""));
+}
+
+export function hasSymbolBearingTerms(terms) {
+  return Array.isArray(terms) && terms.some((t) => hasSymbolToken(t));
 }
 
 /**
@@ -47,12 +66,11 @@ export function isLowInformationQuery(query) {
   const clean = normalizeSingleLine(query).toLowerCase();
   if (!clean) return true;
   if (LOW_INFO_EXACT.has(clean)) return true;
-  if (clean.length <= 2 && !/[\p{Script=Han}]/u.test(clean)) return true;
   return false;
 }
 
 /**
- * Extract salient search terms (Latin identifiers + CJK runs/bigrams) for FTS5 & scoring.
+ * Extract salient search terms (Latin identifiers, symbol-bearing tokens + CJK runs/bigrams) for FTS5 & scoring.
  */
 export function extractQueryTerms(query, { includeCjkBigrams = true } = {}) {
   const clean = normalizeSingleLine(query);
@@ -67,7 +85,10 @@ export function extractQueryTerms(query, { includeCjkBigrams = true } = {}) {
   };
 
   for (const m of clean.matchAll(LATIN_TOKEN_RE)) {
-    add(m[0]);
+    const norm = normalizeLatinToken(m[0]);
+    if (norm.length >= 2) {
+      add(norm);
+    }
   }
   for (const m of clean.matchAll(CJK_RUN_RE)) {
     const run = m[0];
@@ -85,6 +106,37 @@ export function extractQueryTerms(query, { includeCjkBigrams = true } = {}) {
     }
   }
   return terms.slice(0, 16);
+}
+
+/**
+ * Returns true when a non-empty query consists exclusively of stopwords (and basic punctuation)
+ * with no surviving search terms or technical symbols.
+ */
+export function isStopwordOnlyQuery(query) {
+  const clean = normalizeSingleLine(query);
+  if (!clean) return false;
+  if (extractQueryTerms(clean).length > 0) return false;
+
+  let sawRawToken = false;
+  for (const m of clean.matchAll(LATIN_TOKEN_RE)) {
+    const norm = normalizeLatinToken(m[0]);
+    if (norm.length >= 2) {
+      sawRawToken = true;
+      if (!STOPWORDS.has(norm)) return false;
+    }
+  }
+  for (const m of clean.matchAll(CJK_RUN_RE)) {
+    const run = m[0];
+    sawRawToken = true;
+    if (!STOPWORDS.has(run)) return false;
+  }
+  if (!sawRawToken) return false;
+
+  const remainder = clean
+    .replace(LATIN_TOKEN_RE, " ")
+    .replace(CJK_RUN_RE, " ")
+    .replace(STOPWORD_REMAINDER_PUNCT_RE, "");
+  return remainder.length === 0;
 }
 
 export function formatFtsTerms(terms, mode = "or") {

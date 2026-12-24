@@ -175,9 +175,13 @@ export {
 
 export {
   buildSafeFtsQuery,
+  escapeSqlLike,
   extractFocusedSnippet,
   extractQueryTerms,
   formatFtsTerms,
+  hasSymbolBearingTerms,
+  hasSymbolToken,
   isLowInformationQuery,
+  isStopwordOnlyQuery,
   segmentForFts,
 } from "./text-search.mjs";
