@@ -862,6 +862,305 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
   }
 });
 
+test("buildRecentConversations batches full-history fallback queries per 16-session batch across archive and Obelisk", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-batch-fallback-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    const db = openArchiveDb(archiveDbPath);
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertMsg = db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `);
+
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+
+    const baseMs = Date.parse("2026-12-15T00:00:00.000Z");
+    const addArchiveSession = (sid, source, title, startMs, userTexts) => {
+      const endMs = startMs + userTexts.length * 1000;
+      const lastUserMs = userTexts.length > 0 ? startMs + (userTexts.length - 1) * 1000 : null;
+      insertSession.run(
+        sid,
+        source,
+        title,
+        "/repo/fallback",
+        new Date(startMs).toISOString(),
+        startMs,
+        new Date(endMs).toISOString(),
+        endMs,
+        userTexts.length,
+        lastUserMs,
+      );
+      for (let i = 0; i < userTexts.length; i += 1) {
+        const ms = startMs + i * 1000;
+        insertMsg.run(`${sid}-m${i}`, sid, i, source, "user", userTexts[i], userTexts[i], new Date(ms).toISOString(), ms);
+      }
+    };
+
+    const addObeliskSession = (sid, source, title, startMs, userTexts) => {
+      const endMs = startMs + userTexts.length * 1000;
+      insertObSess.run(
+        sid,
+        source,
+        title,
+        "/repo/obelisk-fallback",
+        new Date(startMs).toISOString(),
+        new Date(endMs).toISOString(),
+        userTexts.length,
+      );
+      for (let i = 0; i < userTexts.length; i += 1) {
+        const ms = startMs + i * 1000;
+        insertObMsg.run(`${sid}-m${i}`, sid, "user", userTexts[i], new Date(ms).toISOString());
+      }
+    };
+
+    const makeNoisyHeadTurns = (label) => [
+      ...Array.from({ length: 8 }, () => "ok"),
+      "[background update posted in this thread while idle]",
+      `${label}_ANCHOR`,
+      `${label}_mid_1`,
+      `${label}_mid_2`,
+      ...Array.from({ length: 8 }, (_, i) => `${label}_tail_${i + 1}`),
+    ];
+    const makeNoisyTailTurns = (label) => [
+      `${label}_OPEN`,
+      ...Array.from({ length: 10 }, (_, i) => `${label}_valid_${i + 1}`),
+      ...Array.from({ length: 9 }, () => "好的"),
+    ];
+    const makeCleanTruncatedTurns = (label) =>
+      Array.from({ length: 20 }, (_, i) => `${label}_clean_turn_${i + 1}`);
+
+    // Batch 1 (16 sessions, newest first: hours 40 down to 25):
+    // 5 fallback sessions (3 archive + 2 Obelisk) + 2 clean truncated + 9 short sessions.
+    addArchiveSession("alma:b1-nh-1", "alma", "B1 Archive Noisy Head", baseMs + 40 * 3_600_000, makeNoisyHeadTurns("B1_ARCH_NH"));
+    addObeliskSession("pi:b1-nt-1", "pi", "B1 Obelisk Noisy Tail", baseMs + 39 * 3_600_000, makeNoisyTailTurns("B1_OB_NT"));
+    addArchiveSession("alma:b1-clean-trunc", "alma", "B1 Clean Truncated", baseMs + 38 * 3_600_000, makeCleanTruncatedTurns("B1_ARCH_CLEAN"));
+    addArchiveSession("alma:b1-nt-2", "alma", "B1 Archive Noisy Tail", baseMs + 37 * 3_600_000, makeNoisyTailTurns("B1_ARCH_NT"));
+    addObeliskSession("pi:b1-nh-2", "pi", "B1 Obelisk Noisy Head", baseMs + 36 * 3_600_000, makeNoisyHeadTurns("B1_OB_NH"));
+    addArchiveSession("alma:b1-all-noise", "alma", "B1 All Noise", baseMs + 35 * 3_600_000, Array.from({ length: 20 }, () => "ok"));
+    addObeliskSession("pi:b1-ob-clean-trunc", "pi", "B1 Obelisk Clean Truncated", baseMs + 34 * 3_600_000, makeCleanTruncatedTurns("B1_OB_CLEAN"));
+    for (let i = 0; i < 9; i += 1) {
+      addArchiveSession(`alma:b1-short-${i}`, "alma", `B1 Short ${i}`, baseMs + (33 - i) * 3_600_000, [
+        `b1 short ${i} prompt 1`,
+        `b1 short ${i} prompt 2`,
+      ]);
+    }
+
+    // Batch 2 (6 sessions, hours 24 down to 19):
+    // 3 fallback sessions (2 archive + 1 Obelisk) + 3 short sessions.
+    addArchiveSession("alma:b2-nh-1", "alma", "B2 Archive Noisy Head", baseMs + 24 * 3_600_000, makeNoisyHeadTurns("B2_ARCH_NH"));
+    addObeliskSession("pi:b2-nt-1", "pi", "B2 Obelisk Noisy Tail", baseMs + 23 * 3_600_000, makeNoisyTailTurns("B2_OB_NT"));
+    addArchiveSession("alma:b2-nt-2", "alma", "B2 Archive Noisy Tail", baseMs + 22 * 3_600_000, makeNoisyTailTurns("B2_ARCH_NT"));
+    for (let i = 0; i < 3; i += 1) {
+      addArchiveSession(`alma:b2-short-${i}`, "alma", `B2 Short ${i}`, baseMs + (21 - i) * 3_600_000, [
+        `b2 short ${i} prompt 1`,
+      ]);
+    }
+
+    db.close();
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    const createSpyStore = (baseCfg) => {
+      const base = createStoreApi(baseCfg);
+      const calls = [];
+      const store = {
+        ...base,
+        loadUserMessagesForSessions(sessionMetas, opts) {
+          calls.push({
+            ids: sessionMetas.map((m) => m.session_id),
+            edgeTurnLimit: opts?.edgeTurnLimit ?? null,
+          });
+          return base.loadUserMessagesForSessions(sessionMetas, opts);
+        },
+      };
+      return { store, calls };
+    };
+
+    // 1. Full 2-batch run: 2 windowed calls + 2 batched fallback calls (1 per 16-session batch).
+    const fullSpy = createSpyStore(cfg);
+    const fullBuilt = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 30_000,
+      filterNoise: true,
+      store: fullSpy.store,
+    });
+    const defaultBuilt = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 30_000,
+      filterNoise: true,
+    });
+    assert.deepEqual(fullBuilt, defaultBuilt);
+    assert.equal(fullBuilt.sessionCount, 21); // 22 sessions minus 1 all-noise
+
+    const windowedCalls = fullSpy.calls.filter((c) => c.edgeTurnLimit !== null);
+    const fallbackCalls = fullSpy.calls.filter((c) => c.edgeTurnLimit === null);
+    assert.equal(windowedCalls.length, 2);
+    assert.equal(fallbackCalls.length, 2);
+    assert.deepEqual(fallbackCalls[0].ids, [
+      "alma:b1-nh-1",
+      "pi:b1-nt-1",
+      "alma:b1-nt-2",
+      "pi:b1-nh-2",
+      "alma:b1-all-noise",
+    ]);
+    assert.deepEqual(fallbackCalls[1].ids, ["alma:b2-nh-1", "pi:b2-nt-1", "alma:b2-nt-2"]);
+
+    const fullLines = fullBuilt.markdown.split("\n");
+    assert.match(fullLines[0], /B1_ARCH_NH_ANCHOR \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_ARCH_NH_tail_6/);
+    assert.match(fullLines[1], /B1_OB_NT_OPEN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_OB_NT_valid_8/);
+    assert.match(fullLines[2], /B1_ARCH_CLEAN_clean_turn_1 \|\|\|\| \[\.\.\.\] \|\|\|\| B1_ARCH_CLEAN_clean_turn_18/);
+    assert.match(fullLines[3], /B1_ARCH_NT_OPEN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_ARCH_NT_valid_8/);
+    assert.match(fullLines[4], /B1_OB_NH_ANCHOR \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_OB_NH_tail_6/);
+    assert.match(fullLines[5], /B1_OB_CLEAN_clean_turn_1 \|\|\|\| \[\.\.\.\] \|\|\|\| B1_OB_CLEAN_clean_turn_18/);
+
+    // 2. Early-stop parity on maxSessions (mid-batch 1 and mid-batch 2)
+    const cap5Spy = createSpyStore(cfg);
+    const cap5 = buildRecentConversations(cfg, {
+      maxSessions: 5,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 30_000,
+      filterNoise: true,
+      store: cap5Spy.store,
+    });
+    assert.equal(cap5.sessionCount, 5);
+    assert.equal(cap5.markdown, fullLines.slice(0, 5).join("\n"));
+    assert.equal(cap5.totalChars, cap5.markdown.length);
+    assert.deepEqual(cap5.entries, fullBuilt.entries.slice(0, 5));
+    assert.equal(cap5Spy.calls.filter((c) => c.edgeTurnLimit !== null).length, 1);
+    assert.equal(cap5Spy.calls.filter((c) => c.edgeTurnLimit === null).length, 1);
+
+    const cap18Spy = createSpyStore(cfg);
+    const cap18 = buildRecentConversations(cfg, {
+      maxSessions: 18,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 30_000,
+      filterNoise: true,
+      store: cap18Spy.store,
+    });
+    assert.equal(cap18.sessionCount, 18);
+    assert.equal(cap18.markdown, fullLines.slice(0, 18).join("\n"));
+    assert.equal(cap18.totalChars, cap18.markdown.length);
+    assert.deepEqual(cap18.entries, fullBuilt.entries.slice(0, 18));
+    assert.equal(cap18Spy.calls.filter((c) => c.edgeTurnLimit === null).length, 2);
+
+    // 3. Early-stop parity on maxTotalChars
+    const charBudget = fullLines.slice(0, 4).join("\n").length + 3;
+    const charsSpy = createSpyStore(cfg);
+    const charsBuilt = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: charBudget,
+      filterNoise: true,
+      store: charsSpy.store,
+    });
+    assert.equal(charsBuilt.sessionCount, 4);
+    assert.equal(charsBuilt.markdown, fullLines.slice(0, 4).join("\n"));
+    assert.equal(charsBuilt.totalChars, charsBuilt.markdown.length);
+    assert.deepEqual(charsBuilt.entries, fullBuilt.entries.slice(0, 4));
+    assert.equal(charsSpy.calls.filter((c) => c.edgeTurnLimit !== null).length, 1);
+    assert.equal(charsSpy.calls.filter((c) => c.edgeTurnLimit === null).length, 1);
+
+    // 4. maxMsgsPerSession < 2 batches ALL truncated sessions (including clean truncated) per batch
+    const singleMsgSpy = createSpyStore(cfg);
+    const singleMsgBuilt = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 1,
+      maxTotalChars: 30_000,
+      filterNoise: true,
+      store: singleMsgSpy.store,
+    });
+    const singleMsgFallbacks = singleMsgSpy.calls.filter((c) => c.edgeTurnLimit === null);
+    assert.equal(singleMsgFallbacks.length, 2);
+    assert.deepEqual(singleMsgFallbacks[0].ids, [
+      "alma:b1-nh-1",
+      "pi:b1-nt-1",
+      "alma:b1-clean-trunc",
+      "alma:b1-nt-2",
+      "pi:b1-nh-2",
+      "alma:b1-all-noise",
+      "pi:b1-ob-clean-trunc",
+    ]);
+    assert.deepEqual(singleMsgFallbacks[1].ids, ["alma:b2-nh-1", "pi:b2-nt-1", "alma:b2-nt-2"]);
+    assert.equal(singleMsgBuilt.sessionCount, 21);
+    for (const entry of singleMsgBuilt.entries) {
+      assert.equal(entry.turn_count, 1);
+    }
+
+    // 5. Zero fallback calls when a batch has no fallback sessions (including clean truncated sessions)
+    const cleanRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-no-fallback-"));
+    try {
+      const cleanDbPath = path.join(cleanRoot, "state", "archive.sqlite");
+      const cleanDb = openArchiveDb(cleanDbPath);
+      const insS = cleanDb.prepare(`
+        INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const insM = cleanDb.prepare(`
+        INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      `);
+      for (let i = 0; i < 4; i += 1) {
+        const sid = `alma:clean-${i}`;
+        const startMs = baseMs + (10 - i) * 3_600_000;
+        const turns = i < 2 ? makeCleanTruncatedTurns(`CLEAN_${i}`) : [`short prompt ${i}`];
+        const endMs = startMs + turns.length * 1000;
+        insS.run(sid, "alma", `Clean ${i}`, "/repo/clean", new Date(startMs).toISOString(), startMs, new Date(endMs).toISOString(), endMs, turns.length, endMs - 1000);
+        turns.forEach((txt, idx) => {
+          const ms = startMs + idx * 1000;
+          insM.run(`${sid}-m${idx}`, sid, idx, "alma", "user", txt, txt, new Date(ms).toISOString(), ms);
+        });
+      }
+      cleanDb.close();
+
+      const cleanCfg = loadConfig({
+        dataDir: path.join(cleanRoot, "state"),
+        sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+      });
+      const cleanSpy = createSpyStore(cleanCfg);
+      const cleanBuilt = buildRecentConversations(cleanCfg, {
+        maxSessions: 10,
+        maxMsgsPerSession: 4,
+        store: cleanSpy.store,
+      });
+      assert.equal(cleanBuilt.sessionCount, 4);
+      assert.equal(cleanSpy.calls.filter((c) => c.edgeTurnLimit !== null).length, 1);
+      assert.equal(cleanSpy.calls.filter((c) => c.edgeTurnLimit === null).length, 0);
+    } finally {
+      fs.rmSync(cleanRoot, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("MCP handleMcpMessage dispatches all 8 tools, 4 resources, notifications, and error contracts", async () => {
   assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
   assert.equal(SERVER_INFO.name, "agent-memory");
