@@ -1,11 +1,115 @@
 # agent-memory
 
-Unified cross-agent memory for **Alma**, **Pi**, and **Antigravity** (plus read-only **Obelisk** federation):
+Shared long-term memory and searchable conversation history for **Alma**, **Pi**, and **Antigravity** (with optional read-only **Obelisk** federation).
 
-- **L2 (Lossless SQLite + FTS5)**: Zero-LLM incremental archiving of raw conversations and tool calls (`archive.sqlite` + read-only Obelisk).
-- **L0.5 (Recent Conversations)**: Zero-LLM reverse-chronological window of the ~40 most recent cross-agent sessions (user messages only, assistant replies discarded, long messages truncated to ~100 tokens, `||||`-separated), refreshed on every `archive` run.
-- **L0/L1 (Offline Dreaming v3)**: Periodic holistic synthesis into Git-versioned `MEMORY.md` (evolving profile/decisions/72h state) and `INDEX.md` (topic/session directory).
-- **L1 Recommender**: Fast side-model context injector (with automatic heuristic fallback) wired into Pi (`before_agent_start`), Alma (MCP `autoRetrieve`), and Antigravity (`GEMINI.md` + MCP).
+`agent-memory` keeps your AI coding agents in sync by:
+
+- **Archiving conversations locally** into a searchable SQLite + FTS5 database (`archive.sqlite`) with zero LLM calls.
+- **Keeping a rolling recent-context window** (`RECENT.md`) of your latest user prompts across agents, refreshed on every `archive` run.
+- **Synthesizing evolving long-term memory** into Git-versioned `MEMORY.md` and `INDEX.md` files (with full commit history and `rollback`).
+- **Injecting relevant context automatically** via MCP (`agent-memory-mcp`), agent instruction files, and a fast side-model recommender with heuristic fallback.
+
+## Prerequisites
+
+- **Node.js 24+** (uses built-in `node:sqlite`)
+- **Git** (used to version `MEMORY.md` and `INDEX.md` history)
+
+## Installation
+
+### Option 1: Nix / Home Manager (Linux & macOS)
+
+Add this flake to your Home Manager configuration. On Linux (`x86_64-linux`, `aarch64-linux`), the module sets up `systemd.user` timers; on macOS (`aarch64-darwin`), it sets up native `launchd.agents`.
+
+```nix
+programs.agent-memory = {
+  enable = true;
+  apiUrl = "https://api.openai.com/v1/chat/completions"; # or OpenRouter, Ollama, LiteLLM, etc.
+  apiKeyFile = "/run/secrets/openai-api-key"; # recommended cross-platform secret file
+  dreaming.model = "gpt-4o-mini";
+  recommender.model = "gpt-4o-mini";
+};
+```
+
+> **macOS note:** Never put plaintext API keys in your Nix config (which would copy them into `/nix/store`). Use `apiKeyFile` on both Linux and macOS — `environmentFile` is Linux `systemd`-only.
+
+### Option 2: Non-Nix (local checkout)
+
+Clone the repository and run the CLI directly with Node 24+:
+
+```bash
+git clone https://github.com/lynimbus/agent-memory.git
+cd agent-memory
+
+# Optional: run without SQLite ExperimentalWarning noise
+alias agent-memory='node --disable-warning=ExperimentalWarning /path/to/agent-memory/bin/agent-memory.mjs'
+```
+
+## API Key Setup
+
+Local archiving (`archive`), recent-window refreshes (`recent`), and keyword search (`search`) require **no API key**.
+
+To enable LLM-powered memory synthesis (`dream` / `sync`) and LLM context recommendations, configure an OpenAI-compatible endpoint (`apiUrl`) and provide a key using one of these methods (recommended first):
+
+1. **`apiKeyFile` (recommended, cross-platform):** Store your key in a `chmod 600` file (or via `sops-nix` / `agenix`) and point `~/.config/agent-memory/config.json` (or `programs.agent-memory.apiKeyFile`) to it:
+
+   ```bash
+   mkdir -p ~/.config/agent-memory
+   printf '%s\n' "sk-..." > ~/.config/agent-memory/api-key
+   chmod 600 ~/.config/agent-memory/api-key
+   ```
+
+   ```json
+   {
+     "apiUrl": "https://api.openai.com/v1/chat/completions",
+     "apiKeyFile": "~/.config/agent-memory/api-key",
+     "dreaming": { "model": "gpt-4o-mini" },
+     "recommender": { "model": "gpt-4o-mini" }
+   }
+   ```
+
+2. **Environment variables:** Export `AGENT_MEMORY_API_KEY` (or `AGENT_MEMORY_API_KEY_FILE`, or fallback `OPENAI_API_KEY`). On Linux Home Manager, you can also pass a `systemd` `environmentFile`.
+
+## First-Run Workflow
+
+1. **Connect installed agents:**
+
+   ```bash
+   agent-memory install-targets
+   ```
+
+   By default, each target uses `"auto"` mode: `agent-memory` only configures agents whose base directory already exists (`~/.config/alma`, `~/.pi/agent`, `~/.gemini`) and skips uninstalled agents cleanly without creating unused directories.
+
+   To pre-create target configs before installing an agent, pass `--force`:
+
+   ```bash
+   agent-memory install-targets --force
+   ```
+
+2. **Archive existing conversations (zero LLM calls):**
+
+   ```bash
+   agent-memory archive
+   ```
+
+3. **Synthesize long-term memory and inject into detected agents:**
+
+   ```bash
+   agent-memory sync
+   ```
+
+4. **Check readiness and detected targets:**
+
+   ```bash
+   agent-memory status
+   ```
+
+## Target Auto-Detection Modes
+
+Each target under `targets.{alma,pi,antigravity}.enable` (in `config.json` or Home Manager) accepts:
+
+- `"auto"` *(default)* — install and inject only when the agent's base directory exists.
+- `true` — always create and manage target files even if the agent directory does not exist yet.
+- `false` — disable this target completely (also respected by `--force`).
 
 ## CLI Commands
 
@@ -42,8 +146,8 @@ agent-memory forget <id_or_query> [--id ID] [--query TEXT] [--category NAME] [--
 ### Target Integration
 
 ```bash
-agent-memory inject [--dry-run]             # Inject marker blocks into enabled target markdown files
-agent-memory install-targets [--mcp-cmd CMD] [--cli-cmd CMD] [--pi-ext PATH] [--remove-legacy-alma-memory] [--dry-run]
+agent-memory inject [--force] [--dry-run]   # Inject marker blocks into detected/enabled target markdown files
+agent-memory install-targets [--mcp-cmd CMD] [--cli-cmd CMD] [--pi-ext PATH] [--remove-legacy-alma-memory] [--force] [--dry-run]
 agent-memory uninstall-targets [--dry-run]  # Remove marker blocks, MCP entries, and Pi extension
 ```
 
@@ -100,16 +204,3 @@ Precedence: CLI `--config` / explicit overrides > `AGENT_MEMORY_*` env vars > `c
 | `AGENT_MEMORY_REC_MODEL` | Override `recommender.model` |
 | `AGENT_MEMORY_EXCLUDED_PROJECTS` | Comma-separated project paths or glob patterns to exclude |
 | `XDG_CONFIG_HOME` / `XDG_STATE_HOME` | XDG base directories used when explicit config/data paths are unset |
-
-## Home Manager Example
-
-Any OpenAI-compatible endpoint works (OpenAI, OpenRouter, Ollama, LiteLLM, Magpie, etc.):
-
-```nix
-programs.agent-memory = {
-  enable = true;
-  apiUrl = "https://api.openai.com/v1/chat/completions"; # or local gateway
-  dreaming.model = "gpt-4o-mini";
-  recommender.model = "gpt-4o-mini";
-};
-```

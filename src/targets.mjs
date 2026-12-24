@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { isEnabled } from "./config.mjs";
+import { getTargetMode, isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
 import { readRecentConversations } from "./recent.mjs";
@@ -76,21 +76,63 @@ function runTargetStep(filePath, fn) {
   }
 }
 
+function dirExists(dirPath) {
+  if (!dirPath) return false;
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveTargetBaseDir(name, targetCfg) {
+  if (!targetCfg || typeof targetCfg !== "object") return null;
+  if (targetCfg.dir) return targetCfg.dir;
+  if (name === "alma" && targetCfg.memoryFile) return path.dirname(targetCfg.memoryFile);
+  if (name === "pi" && targetCfg.agentsFile) return path.dirname(targetCfg.agentsFile);
+  if (name === "antigravity") {
+    if (targetCfg.geminiFile) return path.dirname(targetCfg.geminiFile);
+    if (targetCfg.mcpConfigPath) {
+      const parent = path.dirname(targetCfg.mcpConfigPath);
+      return path.basename(parent) === "config" ? path.dirname(parent) : parent;
+    }
+  }
+  return null;
+}
+
+function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
+  const mode = getTargetMode(targetCfg, false);
+  if (mode === false) return { disabled: true, skip: true, reason: "disabled", baseDir: null };
+  const baseDir = resolveTargetBaseDir(name, targetCfg);
+  if (mode === "auto" && !force && !dirExists(baseDir)) {
+    return {
+      disabled: false,
+      skip: true,
+      baseDir,
+      reason: `agent directory not found (${baseDir}); pass --force or set targets.${name}.enable = true to create`,
+    };
+  }
+  return { disabled: false, skip: false, baseDir, reason: null };
+}
+
 function enabledMarkerTargets(cfg) {
   const list = [];
   if (isEnabled(cfg.targets?.alma, false) && cfg.targets?.alma?.memoryFile) {
-    list.push(["alma", cfg.targets.alma.memoryFile]);
+    list.push(["alma", cfg.targets.alma.memoryFile, cfg.targets.alma]);
   }
   if (isEnabled(cfg.targets?.pi, false) && cfg.targets?.pi?.agentsFile) {
-    list.push(["pi", cfg.targets.pi.agentsFile]);
+    list.push(["pi", cfg.targets.pi.agentsFile, cfg.targets.pi]);
   }
   if (isEnabled(cfg.targets?.antigravity, false) && cfg.targets?.antigravity?.geminiFile) {
-    list.push(["antigravity", cfg.targets.antigravity.geminiFile]);
+    list.push(["antigravity", cfg.targets.antigravity.geminiFile, cfg.targets.antigravity]);
   }
   return list;
 }
 
-export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false, memoryOverride = null } = {}) {
+export function injectTargets(
+  cfg,
+  { clearIfEmpty = true, dryRun = false, memoryOverride = null, force = false } = {},
+) {
   const shared = buildSharedMemoryBlock(cfg, { memoryOverride });
   const results = {};
   const targets = enabledMarkerTargets(cfg);
@@ -117,7 +159,18 @@ export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false, memory
     };
   }
 
-  for (const [name, targetPath] of targets) {
+  for (const [name, targetPath, targetCfg] of targets) {
+    const check = shouldSkipMissingTarget(name, targetCfg, { force });
+    if (check.skip) {
+      results[name] = {
+        path: targetPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      continue;
+    }
     results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, shared, { dryRun }));
   }
 
@@ -375,6 +428,7 @@ export async function installTargetIntegrations(
     piExtensionSrc = null,
     fetchImpl = fetch,
     dryRun = false,
+    force = false,
     removeLegacyAlmaMemory = false,
   } = {},
 ) {
@@ -384,38 +438,76 @@ export async function installTargetIntegrations(
 
   if (isEnabled(cfg.targets?.alma, false)) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
-    const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
-    out.almaMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys, dryRun }));
-    out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
+    const check = shouldSkipMissingTarget("alma", cfg.targets.alma, { force });
+    if (check.skip) {
+      out.almaMcp = {
+        path: mcpPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      out.almaSettings = {
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
+      const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
+      out.almaMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys, dryRun }));
+      out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
+    }
   }
 
   if (isEnabled(cfg.targets?.antigravity, false)) {
     const mcpPath = cfg.targets.antigravity.mcpConfigPath;
-    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-    out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    const check = shouldSkipMissingTarget("antigravity", cfg.targets.antigravity, { force });
+    if (check.skip) {
+      out.antigravityMcp = {
+        path: mcpPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
+      out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    }
   }
 
   if (isEnabled(cfg.targets?.pi, false) && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
-    out.piExtension = runTargetStep(extDest, () => {
-      const raw = fs
-        .readFileSync(piExtensionSrc, "utf8")
-        .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
-        .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
-        .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
-      const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
-      if (prev === raw) {
-        return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
-      }
-      if (dryRun) {
-        return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
-      }
-      const mode = existingFileMode(extDest);
-      atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
-      return { path: extDest, changed: true };
-    });
+    const check = shouldSkipMissingTarget("pi", cfg.targets.pi, { force });
+    if (check.skip) {
+      out.piExtension = {
+        path: extDest,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
+      out.piExtension = runTargetStep(extDest, () => {
+        const raw = fs
+          .readFileSync(piExtensionSrc, "utf8")
+          .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
+          .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
+          .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
+        const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
+        if (prev === raw) {
+          return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+        }
+        if (dryRun) {
+          return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
+        }
+        const mode = existingFileMode(extDest);
+        atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
+        return { path: extDest, changed: true };
+      });
+    }
   }
 
   return out;

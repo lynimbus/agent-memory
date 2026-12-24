@@ -519,6 +519,12 @@ export const COMMAND_REGISTRY = Object.freeze([
     positionals: [],
     flags: [
       {
+        name: "force",
+        type: "boolean",
+        default: false,
+        description: "Create target files even for auto-mode agents whose base directory does not exist yet",
+      },
+      {
         name: "dry-run",
         type: "boolean",
         default: false,
@@ -559,6 +565,12 @@ export const COMMAND_REGISTRY = Object.freeze([
         type: "boolean",
         default: false,
         description: "Remove legacy alma-memory MCP entry from Alma mcp.json",
+      },
+      {
+        name: "force",
+        type: "boolean",
+        default: false,
+        description: "Pre-create target configs even for auto-mode agents whose base directory does not exist yet",
       },
       {
         name: "dry-run",
