@@ -17,6 +17,7 @@ import {
 import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
+import { shutdownReadWorker } from "./store/read-worker.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = { name: "agent-memory", version: "0.1.0" };
@@ -296,7 +297,7 @@ function handleResourceRead(uri, cfg, { ok, fail }) {
   return ok({ contents: [{ uri, mimeType: "text/markdown", text: reader(cfg) }] });
 }
 
-function handleMemorySearch({ cfg, args, fetchImpl }) {
+function handleMemorySearch({ cfg, store, args, fetchImpl }) {
   rejectUnknownKeys(args, new Set(["query", "cwd", "project", "limit", "mode"]));
   return recommendContext(cfg, {
     prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
@@ -313,12 +314,14 @@ function handleMemorySearch({ cfg, args, fetchImpl }) {
     }),
     fetchImpl,
     explicit: true,
+    store,
+    useReadWorker: true,
   });
 }
 
-function handleMemorySessions({ store, args }) {
+async function handleMemorySessions({ store, args }) {
   rejectUnknownKeys(args, new Set(["source", "since", "project", "limit"]));
-  const sessions = store.sessions({
+  const sessions = await store.sessionsAsync({
     source: parseStringArg(args.source, "source", { defaultValue: null }),
     since: parseStringArg(args.since, "since", { defaultValue: null }),
     project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
@@ -327,10 +330,10 @@ function handleMemorySessions({ store, args }) {
   return { count: sessions.length, sessions };
 }
 
-function handleMemoryTurns({ store, args }) {
+async function handleMemoryTurns({ store, args }) {
   rejectUnknownKeys(args, new Set(["session_id", "message_id", "before", "after", "limit", "offset"]));
   const sessionId = parseStringArg(args.session_id, "session_id", { required: true });
-  const data = store.turns(sessionId, {
+  const data = await store.turnsAsync(sessionId, {
     messageId: parseStringArg(args.message_id, "message_id", { defaultValue: null }),
     before: parseIntArg(args.before, "before", { defaultValue: 3, min: 0, max: 100 }),
     after: parseIntArg(args.after, "after", { defaultValue: 3, min: 0, max: 100 }),
@@ -484,6 +487,20 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions
 
 export function startMcpStdioServer(cfg) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let inFlightMessages = 0;
+  let stdinClosed = false;
+
+  const maybeShutdownWorker = () => {
+    if (stdinClosed && inFlightMessages === 0) {
+      void shutdownReadWorker();
+    }
+  };
+
+  rl.on("close", () => {
+    stdinClosed = true;
+    maybeShutdownWorker();
+  });
+
   rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -496,9 +513,15 @@ export function startMcpStdioServer(cfg) {
       );
       return;
     }
-    const resp = await handleMcpMessage(parsed, { cfg });
-    if (resp) {
-      process.stdout.write(`${JSON.stringify(resp)}\n`);
+    inFlightMessages += 1;
+    try {
+      const resp = await handleMcpMessage(parsed, { cfg });
+      if (resp) {
+        process.stdout.write(`${JSON.stringify(resp)}\n`);
+      }
+    } finally {
+      inFlightMessages -= 1;
+      maybeShutdownWorker();
     }
   });
 }

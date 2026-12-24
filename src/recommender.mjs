@@ -236,9 +236,9 @@ function buildCandidateManifest(rawHits, terms, snippetChars) {
   return { hitByIdx, manifest };
 }
 
-function retrieveCandidates(store, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap }) {
+async function retrieveCandidates(searchFn, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap }) {
   if (cleanProject) {
-    return store.search({
+    return await searchFn({
       query: cleanPrompt,
       project: cleanProject,
       limit: candidateCap,
@@ -246,10 +246,10 @@ function retrieveCandidates(store, { cleanPrompt, cleanProject, cleanCwd, safeLi
     });
   }
   if (!cleanCwd) {
-    return store.search({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+    return await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
   }
 
-  const projectHits = store.search({
+  const projectHits = await searchFn({
     query: cleanPrompt,
     project: cleanCwd,
     allowAncestor: true,
@@ -261,7 +261,7 @@ function retrieveCandidates(store, { cleanPrompt, cleanProject, cleanCwd, safeLi
     return projectHits;
   }
 
-  const globalHits = store.search({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+  const globalHits = await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
   if (projectHits.length === 0) return globalHits;
 
   const merged = [...projectHits];
@@ -363,6 +363,8 @@ export async function recommendContext(
     timeoutMs = cfg.recommender.timeoutMs,
     fetchImpl = fetch,
     explicit = false,
+    store = null,
+    useReadWorker = false,
   } = {},
 ) {
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
@@ -394,8 +396,18 @@ export async function recommendContext(
   const baseCandidates = Math.max(1, Math.trunc(Number(cfg.recommender.maxCandidates) || 14));
   const candidateCap = Math.min(MAX_CANDIDATE_CAP, Math.max(baseCandidates, safeLimit * 2));
 
-  const store = createStoreApi(cfg);
-  const rawHits = retrieveCandidates(store, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap });
+  const resolvedStore = store || createStoreApi(cfg);
+  const searchFn =
+    useReadWorker && typeof resolvedStore.searchAsync === "function"
+      ? (opts) => resolvedStore.searchAsync(opts)
+      : (opts) => resolvedStore.search(opts);
+  const rawHits = await retrieveCandidates(searchFn, {
+    cleanPrompt,
+    cleanProject,
+    cleanCwd,
+    safeLimit,
+    candidateCap,
+  });
   if (rawHits.length === 0) {
     return {
       memories: [],
