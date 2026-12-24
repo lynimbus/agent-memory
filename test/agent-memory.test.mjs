@@ -79,6 +79,7 @@ import { queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs"
 import { queryLocalSessions, saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
 import {
   buildSharedMemoryBlock,
+  derivePiExtensionTimeoutMs,
   injectTargets,
   installTargetIntegrations,
   uninstallTargetIntegrations,
@@ -7191,6 +7192,94 @@ test("Collectors extract and normalize project metadata from Alma and Antigravit
   }
 });
 
+test("Pi extension captures bounded stderr ring buffer and surfaces excerpts in diagnostics", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-stderr-"));
+  try {
+    const crashingWorker = path.join(root, "crash-worker.mjs");
+    fs.writeFileSync(
+      crashingWorker,
+      [
+        `#!${process.execPath}`,
+        'for (let i = 0; i < 40; i += 1) {',
+        '  process.stderr.write(`OLD_STDERR_LINE_${String(i).padStart(2, "0")} ${"x".repeat(200)}\\n`);',
+        "}",
+        'process.stderr.write("LATEST_STDERR_BOOM_99: database locked\\n");',
+        "process.exit(1);",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?stderr=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    const handlers = new Map();
+    const commands = new Map();
+    const statuses = [];
+    const notifications = [];
+    const ui = {
+      setStatus(key, text) {
+        statuses.push({ key, text });
+      },
+      notify(message, level) {
+        notifications.push({ message, level });
+      },
+    };
+
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      {
+        mcpBin: crashingWorker,
+        timeoutMs: 1000,
+        failureThreshold: 2,
+        baseCooldownMs: 30_000,
+        stderrMaxBytes: 1024,
+        stderrMaxLines: 10,
+      },
+    );
+
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const cmd = commands.get("memory-recall");
+    assert.equal(typeof beforeAgentStart, "function");
+    assert.equal(typeof cmd?.handler, "function");
+
+    // Trigger 2 consecutive crashes so circuit breaker opens with stderr excerpt
+    const s1 = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "check stderr capture one", systemPromptOptions: { sections: s1 } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in s1, false);
+
+    const s2 = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "check stderr capture two", systemPromptOptions: { sections: s2 } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in s2, false);
+
+    const warnings = notifications.filter((n) => n.level === "warning");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0].message, /LATEST_STDERR_BOOM_99: database locked/);
+    assert.doesNotMatch(warnings[0].message, /OLD_STDERR_LINE_00/);
+
+    const statusOut = cmd.handler("status", { ui });
+    assert.match(statusOut, /Memory recall status: cooldown/);
+    assert.match(statusOut, /Stderr excerpt:.*LATEST_STDERR_BOOM_99: database locked/);
+    assert.doesNotMatch(statusOut, /OLD_STDERR_LINE_00/);
+    assert.equal(statuses.at(-1)?.text, "memory: cooldown");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Local, Obelisk, explicit, and federated stores filter by exact path, child path, trailing slashes, unambiguous basename, and preserve FTS5 candidate-cap fallback", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-proj-filter-"));
   try {
@@ -7331,6 +7420,453 @@ test("Local, Obelisk, explicit, and federated stores filter by exact path, child
     assert.equal(matchesProjectFilter(os.homedir(), path.join(os.homedir(), "repos", "alpha"), { allowAncestor: true }), false);
     assert.equal(matchesProjectFilter("/", "/repos/alpha", { allowAncestor: true }), false);
     assert.equal(matchesProjectFilter(null, "alpha"), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension detects fatal config errors (unreplaced placeholder and ENOENT) and permanently opens circuit until reset", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-fatal-"));
+  try {
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?fatal=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    // 1. Unreplaced __AGENT_MEMORY_MCP__ placeholder
+    const placeholderHandlers = new Map();
+    const placeholderCommands = new Map();
+    const placeholderWarnings = [];
+    const placeholderStatuses = [];
+    const placeholderUi = {
+      setStatus(_key, text) {
+        placeholderStatuses.push(text);
+      },
+      notify(message, level) {
+        if (level === "warning") placeholderWarnings.push(message);
+      },
+    };
+    agentMemoryExtension({
+      ui: placeholderUi,
+      on(eventName, handler) {
+        placeholderHandlers.set(eventName, handler);
+      },
+      registerCommand(name, def) {
+        placeholderCommands.set(name, def);
+      },
+    });
+    const placeholderBefore = placeholderHandlers.get("before_agent_start");
+    const placeholderCmd = placeholderCommands.get("memory-recall");
+
+    const p1 = { recalled_memory: "stale" };
+    await placeholderBefore(
+      { messageType: "user", prompt: "how does recall work", systemPromptOptions: { sections: p1 } },
+      { cwd: root, ui: placeholderUi },
+    );
+    assert.equal("recalled_memory" in p1, false);
+    assert.equal(placeholderWarnings.length, 1);
+    assert.match(placeholderWarnings[0], /placeholder/i);
+    assert.equal(placeholderStatuses.at(-1), "memory: error");
+
+    // Subsequent turns skip immediately with no duplicate warnings
+    await placeholderBefore(
+      { messageType: "user", prompt: "second turn after fatal", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui: placeholderUi },
+    );
+    assert.equal(placeholderWarnings.length, 1);
+    const placeholderStatus = placeholderCmd.handler("status", { ui: placeholderUi });
+    assert.match(placeholderStatus, /Memory recall status: fatal/);
+    assert.match(placeholderStatus, /Circuit breaker: open \(fatal\)/);
+
+    // 2. Missing executable (ENOENT)
+    const missingBin = path.join(root, "does-not-exist-agent-memory-mcp");
+    const enoentHandlers = new Map();
+    const enoentCommands = new Map();
+    const enoentWarnings = [];
+    const enoentStatuses = [];
+    const enoentUi = {
+      setStatus(_key, text) {
+        enoentStatuses.push(text);
+      },
+      notify(message, level) {
+        if (level === "warning") enoentWarnings.push(message);
+      },
+    };
+    agentMemoryExtension(
+      {
+        ui: enoentUi,
+        on(eventName, handler) {
+          enoentHandlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          enoentCommands.set(name, def);
+        },
+      },
+      { mcpBin: missingBin, timeoutMs: 500 },
+    );
+    const enoentBefore = enoentHandlers.get("before_agent_start");
+    const enoentCmd = enoentCommands.get("memory-recall");
+
+    await enoentBefore(
+      { messageType: "user", prompt: "missing binary turn one", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui: enoentUi },
+    );
+    assert.equal(enoentWarnings.length, 1);
+    assert.match(enoentWarnings[0], /ENOENT/);
+    assert.equal(enoentStatuses.at(-1), "memory: error");
+
+    // Subsequent turn does not warn again and stays permanently open
+    await enoentBefore(
+      { messageType: "user", prompt: "missing binary turn two", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui: enoentUi },
+    );
+    assert.equal(enoentWarnings.length, 1);
+    assert.match(enoentCmd.handler("status", { ui: enoentUi }), /Memory recall status: fatal/);
+
+    // Manual reset clears fatal state so next turn attempts retry and warns once for the new streak
+    const resetMsg = enoentCmd.handler("reset", { ui: enoentUi });
+    assert.match(resetMsg, /reset/i);
+    assert.match(enoentCmd.handler("status", { ui: enoentUi }), /Memory recall status: idle/);
+
+    await enoentBefore(
+      { messageType: "user", prompt: "missing binary turn after reset", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui: enoentUi },
+    );
+    assert.equal(enoentWarnings.length, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension circuit breaker applies exponential cooldown after 2 timeouts and supports /memory-recall toggle and reset", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-cb-"));
+  const pidsFile = path.join(root, "cb-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "cb-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query;",
+        '  if (query === "HANG_ME") return;',
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        "    result: {",
+        "      structuredContent: {",
+        '        rendered: "Recovered snippet",',
+        '        memories: [{ id: "m1", content: "Recovered snippet" }],',
+        '        mode: "llm",',
+        "        fallback: false,",
+        "        candidateCount: 4,",
+        "      },",
+        "    },",
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?cb=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    let fakeNow = 1_000_000;
+    const handlers = new Map();
+    const commands = new Map();
+    const warnings = [];
+    const statuses = [];
+    const ui = {
+      setStatus(_key, text) {
+        statuses.push(text);
+      },
+      notify(message, level) {
+        if (level === "warning") warnings.push(message);
+      },
+    };
+
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      {
+        mcpBin: mockWorker,
+        timeoutMs: 400,
+        failureThreshold: 2,
+        baseCooldownMs: 10_000,
+        maxCooldownMs: 40_000,
+        now: () => fakeNow,
+      },
+    );
+
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const cmd = commands.get("memory-recall");
+
+    // 1st timeout: kills worker, breaker remains closed
+    await beforeAgentStart(
+      { messageType: "user", prompt: "HANG_ME", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui },
+    );
+    assert.equal(readPids().length, 1);
+    assert.equal(warnings.length, 0);
+
+    // 2nd consecutive timeout: opens circuit for 10s with 1 warning
+    await beforeAgentStart(
+      { messageType: "user", prompt: "HANG_ME", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui },
+    );
+    assert.equal(readPids().length, 2);
+    assert.equal(warnings.length, 1);
+    assert.equal(statuses.at(-1), "memory: cooldown");
+
+    // During cooldown (5s elapsed): returns immediately without spawning a worker
+    fakeNow += 5_000;
+    const sCooldown = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "OK_QUERY", systemPromptOptions: { sections: sCooldown } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sCooldown, false);
+    assert.equal(readPids().length, 2);
+    assert.equal(warnings.length, 1);
+
+    // After 10s cooldown expires: half-open probe fails -> exponential cooldown doubles to 20s, no duplicate warning
+    fakeNow += 5_001;
+    await beforeAgentStart(
+      { messageType: "user", prompt: "HANG_ME", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui },
+    );
+    assert.equal(readPids().length, 3);
+    assert.equal(warnings.length, 1);
+
+    // 15s into the 20s cooldown: still in cooldown, no spawn
+    fakeNow += 15_000;
+    await beforeAgentStart(
+      { messageType: "user", prompt: "OK_QUERY", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui },
+    );
+    assert.equal(readPids().length, 3);
+
+    // Manual reset via /memory-recall retry clears cooldown and allows immediate recovery
+    cmd.handler("retry", { ui });
+    const sRecovered = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "OK_QUERY", systemPromptOptions: { sections: sRecovered } },
+      { cwd: root, ui },
+    );
+    assert.equal(sRecovered.recalled_memory, "Recovered snippet");
+    assert.equal(readPids().length, 4);
+    assert.equal(statuses.at(-1), "memory: ok (1)");
+
+    // Toggle recall off -> skips recall and deletes stale recalled_memory
+    const offMsg = cmd.handler("toggle", { ui });
+    assert.match(offMsg, /paused/i);
+    assert.equal(statuses.at(-1), "memory: paused");
+
+    const sPaused = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "OK_QUERY", systemPromptOptions: { sections: sPaused } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sPaused, false);
+
+    // Toggle back on -> resumes recall
+    const onMsg = cmd.handler("toggle", { ui });
+    assert.match(onMsg, /enabled/i);
+    const sResumed = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "OK_QUERY", systemPromptOptions: { sections: sResumed } },
+      { cwd: root, ui },
+    );
+    assert.equal(sResumed.recalled_memory, "Recovered snippet");
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension retains recommender fallback metadata and stays compatible with minimal pi.on-only hosts", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-fallback-"));
+  const pidsFile = path.join(root, "fb-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "fb-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        "    result: {",
+        "      structuredContent: {",
+        '        rendered: "- [alma | 2026-12-20 | fallback] heuristic match",',
+        '        memories: [{ id: "h1", content: "heuristic match" }, { id: "h2", content: "second match" }],',
+        '        mode: "heuristic",',
+        "        fallback: true,",
+        '        fallbackReason: "Recommender HTTP 503",',
+        "        candidateCount: 9,",
+        "      },",
+        "    },",
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?fb=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    // 1. Full Pi host with UI hooks and slash command
+    const handlers = new Map();
+    const commands = new Map();
+    const statuses = [];
+    const ui = {
+      setStatus(_key, text) {
+        statuses.push(text);
+      },
+      notify() {},
+    };
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2000 },
+    );
+
+    const sections = {};
+    await handlers.get("before_agent_start")(
+      { messageType: "user", prompt: "show fallback recall metadata", systemPromptOptions: { sections } },
+      { cwd: root, ui },
+    );
+    assert.equal(sections.recalled_memory, "- [alma | 2026-12-20 | fallback] heuristic match");
+    assert.equal(statuses.at(-1), "memory: fallback (2)");
+
+    const report = commands.get("memory-recall").handler("status", { ui });
+    assert.match(report, /Memory recall status: degraded/);
+    assert.match(report, /mode=heuristic, fallback=true, candidates=9, recalled=2/);
+    assert.match(report, /Fallback reason: Recommender HTTP 503/);
+
+    // 2. Minimal Pi host exposing only pi.on (no registerCommand, no ui)
+    const minimalHandlers = new Map();
+    agentMemoryExtension(
+      {
+        on(eventName, handler) {
+          minimalHandlers.set(eventName, handler);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2000 },
+    );
+    const minSections = {};
+    await minimalHandlers.get("before_agent_start")(
+      { messageType: "user", prompt: "minimal host fallback query", systemPromptOptions: { sections: minSections } },
+      { cwd: root },
+    );
+    assert.equal(minSections.recalled_memory, "- [alma | 2026-12-20 | fallback] heuristic match");
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installTargetIntegrations propagates recommender.timeoutMs with >= 2500ms headroom to Pi extension", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  try {
+    // Unit-check timeout derivation helper
+    assert.equal(derivePiExtensionTimeoutMs(cfg), 7000);
+    assert.equal(derivePiExtensionTimeoutMs({ recommender: { timeoutMs: 8000 } }), 10500);
+    assert.equal(derivePiExtensionTimeoutMs({ recommender: { timeoutMs: 0 } }), 7000);
+    assert.equal(derivePiExtensionTimeoutMs({}), 7000);
+
+    // Install with custom recommender.timeoutMs = 8000 -> extension timeout = 10500ms
+    const cfgCustom = {
+      ...cfg,
+      recommender: { ...cfg.recommender, timeoutMs: 8000 },
+    };
+    const installed = await installTargetIntegrations(cfgCustom, {
+      mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
+      cliCommand: "/nix/store/fake/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(installed.piExtension.changed, true);
+
+    const extPath = path.join(piDir, "extensions", "agent-memory.ts");
+    const extContent = fs.readFileSync(extPath, "utf8");
+    assert.doesNotMatch(extContent, /__AGENT_MEMORY_MCP__/);
+    assert.doesNotMatch(extContent, /__AGENT_MEMORY_PI_TIMEOUT_MS__/);
+    assert.match(extContent, /Number\("10500"\)/);
+
+    const { default: installedExt } = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`);
+    const commands = new Map();
+    installedExt({
+      on() {},
+      registerCommand(name, def) {
+        commands.set(name, def);
+      },
+    });
+    const statusText = commands.get("memory-recall").handler("status");
+    assert.match(statusText, /Timeout: 10500ms/);
+
+    // Updating recommender.timeoutMs updates the installed Pi extension
+    const cfgUpdated = {
+      ...cfg,
+      recommender: { ...cfg.recommender, timeoutMs: 6000 },
+    };
+    const reinstalled = await installTargetIntegrations(cfgUpdated, {
+      mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
+      cliCommand: "/nix/store/fake/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(reinstalled.piExtension.changed, true);
+    assert.match(fs.readFileSync(extPath, "utf8"), /Number\("8500"\)/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
