@@ -59,6 +59,11 @@ import {
   withArchiveDb,
   withReadonlyDb,
 } from "../src/store.mjs";
+import {
+  getSqlWorkerPid,
+  setSqlWorkerIdleTimeoutMs,
+  shutdownSqlWorker,
+} from "../src/store/sql.mjs";
 import { searchObeliskDb } from "../src/store/obelisk.mjs";
 import { searchLocalDb } from "../src/store/sqlite.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
@@ -4938,6 +4943,179 @@ test("rollbackMemory validates commitRef with git rev-parse --verify and returns
         return true;
       },
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== "ESRCH";
+  }
+}
+
+async function waitForCondition(predicate, timeoutMs = 2000, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return predicate();
+}
+
+test("SQL worker reuses one persistent PID across sequential and concurrent queries until idle expiry", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    shutdownSqlWorker();
+    const store = createStoreApi(cfg);
+
+    const first = await store.sqlAsync("SELECT COUNT(*) AS c FROM sessions");
+    assert.ok(Number(first.rows[0].c) >= 1);
+    const pid1 = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pid1) && pid1 > 0, "Expected persistent SQL worker PID after first query");
+
+    const second = await store.sqlAsync("SELECT COUNT(*) AS c FROM messages");
+    assert.ok(Number(second.rows[0].c) >= 1);
+    assert.equal(getSqlWorkerPid(), pid1, "Consecutive queries must reuse the same worker PID");
+
+    // Normal SQL errors should reject the caller without killing the healthy worker
+    await assert.rejects(
+      () => store.sqlAsync("SELECT * FROM nonexistent_table_for_worker_test"),
+      /no such table/i,
+    );
+    assert.equal(getSqlWorkerPid(), pid1, "SQL errors must keep the persistent worker alive");
+
+    // Concurrent calls are serialized through FIFO queue with matching request IDs
+    const concurrent = await Promise.all([
+      store.sqlAsync("SELECT ? AS tag", ["q1"]),
+      store.sqlAsync("SELECT ? AS tag", ["q2"]),
+      store.sqlAsync("SELECT ? AS tag", ["q3"]),
+      store.sqlAsync("SELECT ? AS tag", ["q4"]),
+    ]);
+    assert.deepEqual(
+      concurrent.map((r) => r.rows[0].tag),
+      ["q1", "q2", "q3", "q4"],
+    );
+    assert.equal(getSqlWorkerPid(), pid1, "Concurrent queued queries must reuse the same worker PID");
+
+    // Idle expiry terminates the worker cleanly and next query spawns a fresh PID
+    setSqlWorkerIdleTimeoutMs(100);
+    const expired = await waitForCondition(() => getSqlWorkerPid() === null && !isProcessAlive(pid1), 2000);
+    assert.equal(expired, true, "Idle SQL worker should exit after idle timeout");
+
+    const afterIdle = await store.sqlAsync("SELECT 1 AS ok");
+    assert.equal(Number(afterIdle.rows[0].ok), 1);
+    const pid2 = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pid2) && pid2 > 0);
+    assert.notEqual(pid2, pid1, "Query after idle expiry must spawn a new worker PID");
+  } finally {
+    setSqlWorkerIdleTimeoutMs(30_000);
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL worker recovers from timeout on a newly spawned PID and cleans up snapshot temp dirs", async () => {
+  const { root, cfg } = makeFixture();
+  const roDir = path.join(root, "ro-timeout-db");
+  fs.mkdirSync(roDir, { recursive: true });
+  const roDbPath = path.join(roDir, "spin.sqlite");
+
+  try {
+    collectAll(cfg);
+    shutdownSqlWorker();
+
+    // Seed a WAL database with a spin table and an uncheckpointed WAL inside a 0555 dir
+    // so withReadonlyDb uses snapshot fallback (creating an agent-memory-ro-* temp dir).
+    const wdb = new DatabaseSync(roDbPath);
+    wdb.exec("PRAGMA journal_mode = WAL; CREATE TABLE spin (id INTEGER PRIMARY KEY);");
+    const ins = wdb.prepare("INSERT INTO spin VALUES (?)");
+    for (let i = 1; i <= 120; i += 1) {
+      ins.run(i);
+    }
+    wdb.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO spin VALUES (121);");
+    const savedWal = fs.existsSync(`${roDbPath}-wal`) ? fs.readFileSync(`${roDbPath}-wal`) : null;
+    wdb.close();
+    if (savedWal && savedWal.length > 0) {
+      fs.writeFileSync(`${roDbPath}-wal`, savedWal);
+    }
+    fs.rmSync(`${roDbPath}-shm`, { force: true });
+    fs.chmodSync(roDir, 0o555);
+
+    const store = createStoreApi({ ...cfg, archiveDbPath: roDbPath });
+
+    const beforeDirs = new Set(
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("agent-memory-ro-")),
+    );
+
+    const warm = await store.sqlAsync("SELECT COUNT(*) AS c FROM spin");
+    assert.ok(Number(warm.rows[0].c) >= 120);
+    const pidBefore = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pidBefore) && pidBefore > 0);
+
+    // Trigger a timeout while queuing a follow-up query behind it
+    const heavyPromise = store.sqlAsync(
+      "SELECT COUNT(*) AS total FROM spin a, spin b, spin c, spin d",
+      [],
+      { timeoutMs: 200 },
+    );
+    const followupPromise = store.sqlAsync("SELECT COUNT(*) AS c FROM spin");
+
+    await assert.rejects(() => heavyPromise, /timed out/i);
+
+    const followup = await followupPromise;
+    assert.ok(Number(followup.rows[0].c) >= 120);
+    const pidAfter = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pidAfter) && pidAfter > 0);
+    assert.notEqual(pidAfter, pidBefore, "Query after timeout must run on a newly spawned worker PID");
+
+    const oldExited = await waitForCondition(() => !isProcessAlive(pidBefore), 2000);
+    assert.equal(oldExited, true, "Timed-out worker process must be terminated via SIGKILL");
+
+    const leakedDirs = fs
+      .readdirSync(os.tmpdir())
+      .filter((name) => name.startsWith("agent-memory-ro-") && !beforeDirs.has(name));
+    assert.deepEqual(leakedDirs, [], "No leftover agent-memory-ro- temp directories should remain after timeout");
+  } finally {
+    fs.chmodSync(roDir, 0o755);
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL worker allows parent process to exit cleanly without hanging or leaving orphaned worker", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const storeUrl = pathToFileURL(path.resolve("src/store.mjs")).href;
+    const sqlUrl = pathToFileURL(path.resolve("src/store/sql.mjs")).href;
+    const script = `
+      import { createStoreApi } from ${JSON.stringify(storeUrl)};
+      import { getSqlWorkerPid } from ${JSON.stringify(sqlUrl)};
+      const store = createStoreApi({ archiveDbPath: ${JSON.stringify(cfg.archiveDbPath)}, sources: {} });
+      const res = await store.sqlAsync("SELECT COUNT(*) AS c FROM sessions");
+      const workerPid = getSqlWorkerPid();
+      process.stdout.write(JSON.stringify({ count: Number(res.rows[0].c), workerPid }));
+    `;
+
+    const startedAt = Date.now();
+    const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    const parsed = JSON.parse(stdout.trim());
+    assert.ok(parsed.count >= 1);
+    assert.ok(Number.isInteger(parsed.workerPid) && parsed.workerPid > 0);
+    assert.ok(elapsedMs < 5000, `Parent process should exit promptly without waiting on idle worker (took ${elapsedMs}ms)`);
+
+    const workerExited = await waitForCondition(() => !isProcessAlive(parsed.workerPid), 2000);
+    assert.equal(workerExited, true, `Idle SQL worker (pid=${parsed.workerPid}) must exit when parent exits`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

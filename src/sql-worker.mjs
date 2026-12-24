@@ -1,23 +1,43 @@
 /**
- * Short-lived isolated worker process for bounded read-only SQLite execution so
- * MCP queries cannot block the main Node.js event loop and can be forcibly
- * terminated (SIGKILL) on timeout even during native C++ sqlite3_step loops.
+ * Persistent isolated IPC worker process for bounded read-only SQLite execution so
+ * MCP queries cannot block the main Node.js event loop, can be forcibly terminated
+ * (SIGKILL) on timeout even during native C++ sqlite3_step loops, and avoid per-call
+ * child process startup overhead.
  */
 
-import { executeReadonlySql } from "./store.mjs";
+import { executeReadonlySql } from "./store/sql.mjs";
 
-process.once("message", (payload) => {
-  const { dbPath, statement, params, maxRows, maxBytes } = payload || {};
+function sendSafe(msg) {
+  if (!process.connected || typeof process.send !== "function") return;
+  try {
+    process.send(msg);
+  } catch {
+    // Parent disconnected while replying; exit cleanly via disconnect handler.
+  }
+}
+
+process.on("disconnect", () => {
+  process.exit(0);
+});
+
+process.on("message", (payload) => {
+  if (!payload || typeof payload !== "object") return;
+  if (payload.type === "shutdown") {
+    process.exit(0);
+    return;
+  }
+
+  const { id, dbPath, statement, params, maxRows, maxBytes } = payload;
   try {
     const result = executeReadonlySql(dbPath, statement, params, {
       maxRows,
       maxBytes,
       onTempDir(dir) {
-        process.send?.({ type: "tmpDir", path: dir });
+        sendSafe({ type: "tmpDir", id, path: dir });
       },
     });
-    process.send?.({ type: "result", result }, () => process.exit(0));
+    sendSafe({ type: "result", id, result });
   } catch (err) {
-    process.send?.({ type: "error", message: err?.message || String(err) }, () => process.exit(0));
+    sendSafe({ type: "error", id, message: err?.message || String(err) });
   }
 });
