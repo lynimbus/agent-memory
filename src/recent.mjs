@@ -97,9 +97,9 @@ export function buildRecentConversations(
     maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 8,
     maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 10_000,
     filterNoise = cfg.recentConversations?.filterNoise ?? true,
+    store = createStoreApi(cfg),
   } = {},
 ) {
-  const store = createStoreApi(cfg);
   const allMetas = store.recentUserSessionMetadata({
     limit: Math.max(maxSessions * 4, 120),
   });
@@ -113,23 +113,23 @@ export function buildRecentConversations(
   let totalChars = 0;
   let reachedLimit = false;
 
-  for (let offset = 0; offset < metas.length && !reachedLimit; offset += SESSION_BATCH_SIZE) {
+  for (
+    let offset = 0;
+    offset < metas.length && !reachedLimit && entries.length < maxSessions;
+    offset += SESSION_BATCH_SIZE
+  ) {
     const batch = metas.slice(offset, offset + SESSION_BATCH_SIZE);
     const loadedBatch = store.loadUserMessagesForSessions(batch, { edgeTurnLimit });
 
+    // Pass 1: classify each session in the batch and collect sessions needing full-history fallback.
+    const prepared = [];
+    const fallbackConvs = [];
     for (const conv of batch) {
-      if (entries.length >= maxSessions) {
-        reachedLimit = true;
-        break;
-      }
-
-      let loaded = loadedBatch.get(conv.session_id);
+      const loaded = loadedBatch.get(conv.session_id);
       if (!loaded || (!loaded.truncated && loaded.messages.length === 0)) {
         continue;
       }
 
-      let userTurns = null;
-      let turnCount = 0;
       if (loaded.truncated) {
         const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
         const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
@@ -148,17 +148,40 @@ export function buildRecentConversations(
             .slice(-(maxMsgsPerSession - 1))
             .map((line) => truncateText(line, maxMsgChars))
             .filter(Boolean);
-          userTurns = [head, "[...]", ...tail].filter(Boolean);
-          turnCount = (head ? 1 : 0) + tail.length;
+          const userTurns = [head, "[...]", ...tail].filter(Boolean);
+          const turnCount = (head ? 1 : 0) + tail.length;
+          prepared.push({ conv, mode: "windowed", userTurns, turnCount });
         } else {
-          // Fall back to full session query when windowed filtering leaves too few turns.
-          const fullBatch = store.loadUserMessagesForSessions([conv]);
-          loaded = fullBatch.get(conv.session_id);
-          if (!loaded || loaded.messages.length === 0) continue;
+          // Defer full-history query so all fallback sessions in this batch load in one call.
+          fallbackConvs.push(conv);
+          prepared.push({ conv, mode: "fallback" });
         }
+      } else {
+        prepared.push({ conv, mode: "full", loaded });
+      }
+    }
+
+    const fullBatch =
+      fallbackConvs.length > 0 ? store.loadUserMessagesForSessions(fallbackConvs) : null;
+
+    // Pass 2: emit formatted lines in original batch order while enforcing stop limits.
+    for (const item of prepared) {
+      if (entries.length >= maxSessions) {
+        reachedLimit = true;
+        break;
       }
 
-      if (userTurns === null) {
+      const { conv } = item;
+      let userTurns = null;
+      let turnCount = 0;
+
+      if (item.mode === "windowed") {
+        userTurns = item.userTurns;
+        turnCount = item.turnCount;
+      } else {
+        const loaded = item.mode === "fallback" ? fullBatch.get(conv.session_id) : item.loaded;
+        if (!loaded || loaded.messages.length === 0) continue;
+
         const firstRaw = loaded.messages[0]?.content || "";
         if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
           continue;
