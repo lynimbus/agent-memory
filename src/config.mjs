@@ -282,6 +282,24 @@ export const DEFAULT_CONFIG = {
   },
 };
 
+export function resolveXdgBaseDir(envValue, fallbackRelParts) {
+  if (typeof envValue === "string" && envValue.trim()) {
+    const expanded = expandHome(envValue.trim());
+    if (path.isAbsolute(expanded)) {
+      return path.join(expanded, "agent-memory");
+    }
+  }
+  return path.join(os.homedir(), ...fallbackRelParts, "agent-memory");
+}
+
+export function getDefaultConfigDir() {
+  return resolveXdgBaseDir(process.env.XDG_CONFIG_HOME, [".config"]);
+}
+
+export function getDefaultDataDir() {
+  return resolveXdgBaseDir(process.env.XDG_STATE_HOME, [".local", "state"]);
+}
+
 function deepMerge(base, patch) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) return base;
   const out = { ...base };
@@ -296,30 +314,127 @@ function deepMerge(base, patch) {
   return out;
 }
 
-function readApiKeyFile(filePath) {
-  if (!filePath || typeof filePath !== "string") return null;
+function collectUnknownConfigKeys(obj, schema, prefix, warnings, configPath) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return;
+  const hasToggle = Object.hasOwn(schema, "enable") || Object.hasOwn(schema, "enabled");
+  for (const [k, v] of Object.entries(obj)) {
+    const fullKey = prefix ? `${prefix}.${k}` : k;
+    const isKnown = Object.hasOwn(schema, k) || (hasToggle && (k === "enable" || k === "enabled"));
+    if (!isKnown) {
+      warnings.push({
+        code: "unknown_config_key",
+        path: fullKey,
+        message: `Unknown config key "${fullKey}" in ${configPath}`,
+      });
+      continue;
+    }
+    const schemaVal = schema[k];
+    if (
+      v &&
+      typeof v === "object" &&
+      !Array.isArray(v) &&
+      schemaVal &&
+      typeof schemaVal === "object" &&
+      !Array.isArray(schemaVal)
+    ) {
+      collectUnknownConfigKeys(v, schemaVal, fullKey, warnings, configPath);
+    }
+  }
+}
+
+function readApiKeyFileDetailed(filePath) {
+  if (!filePath || typeof filePath !== "string") {
+    return { value: null, warning: null };
+  }
   try {
-    if (!fs.existsSync(filePath)) return null;
     const value = fs.readFileSync(filePath, "utf8").trim();
-    return value || null;
-  } catch {
-    return null;
+    if (!value) {
+      return {
+        value: null,
+        warning: {
+          code: "api_key_file_empty",
+          path: filePath,
+          message: `apiKeyFile is empty: ${filePath}`,
+        },
+      };
+    }
+    return { value, warning: null };
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return {
+        value: null,
+        warning: {
+          code: "api_key_file_missing",
+          path: filePath,
+          message: `apiKeyFile not found: ${filePath}`,
+        },
+      };
+    }
+    const reason = err?.code || err?.message || "read error";
+    return {
+      value: null,
+      warning: {
+        code: "api_key_file_unreadable",
+        path: filePath,
+        message: `apiKeyFile could not be read (${filePath}): ${reason}`,
+      },
+    };
   }
 }
 
 export function loadConfig(overrides = {}) {
+  const { strictConfig = false, ...restOverrides } = overrides || {};
+
+  const defaultConfigDir = getDefaultConfigDir();
+  const defaultDataDir = getDefaultDataDir();
+
+  const explicitOverrideConfigPath =
+    typeof restOverrides.configPath === "string" ? restOverrides.configPath.trim() : "";
+  const envConfigPath =
+    typeof process.env.AGENT_MEMORY_CONFIG === "string" ? process.env.AGENT_MEMORY_CONFIG.trim() : "";
+
   const configPath = expandHome(
-    overrides.configPath ||
-      process.env.AGENT_MEMORY_CONFIG ||
-      path.join(DEFAULT_CONFIG.configDir, "config.json"),
+    explicitOverrideConfigPath ||
+      envConfigPath ||
+      path.join(defaultConfigDir, "config.json"),
   );
 
+  const requireConfigFile = Boolean(strictConfig || (!explicitOverrideConfigPath && envConfigPath));
+
   let fileCfg = {};
+  let configLoaded = false;
+  const configWarnings = [];
+
   if (configPath && fs.existsSync(configPath)) {
-    fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    let raw;
+    try {
+      raw = fs.readFileSync(configPath, "utf8");
+    } catch (err) {
+      throw new Error(`Failed to read config file ${configPath}: ${err?.message || err}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Invalid JSON in config file ${configPath}: ${err?.message || err}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Invalid config file ${configPath}: expected a JSON object`);
+    }
+    fileCfg = parsed;
+    configLoaded = true;
+    collectUnknownConfigKeys(fileCfg, DEFAULT_CONFIG, "", configWarnings, configPath);
+  } else if (requireConfigFile) {
+    throw new Error(`Config file not found: ${configPath}`);
   }
 
-  let cfg = deepMerge(DEFAULT_CONFIG, fileCfg);
+  const baseDefaults = {
+    ...DEFAULT_CONFIG,
+    configDir: defaultConfigDir,
+    dataDir: defaultDataDir,
+  };
+  let cfg = deepMerge(baseDefaults, fileCfg);
 
   const envOverrides = {};
   if (process.env.AGENT_MEMORY_DATA_DIR) envOverrides.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
@@ -341,35 +456,79 @@ export function loadConfig(overrides = {}) {
   }
 
   cfg = deepMerge(cfg, envOverrides);
-  cfg = deepMerge(cfg, overrides);
+  cfg = deepMerge(cfg, restOverrides);
 
   const rawApiKeyFile =
-    overrides.apiKeyFile ||
+    restOverrides.apiKeyFile ||
     process.env.AGENT_MEMORY_API_KEY_FILE ||
     fileCfg.apiKeyFile ||
     null;
   const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
   cfg.apiKeyFile = apiKeyFile;
 
-  if (overrides.apiKey) {
-    cfg.apiKey = overrides.apiKey;
-  } else if (overrides.apiKeyFile) {
-    cfg.apiKey =
-      readApiKeyFile(expandHome(overrides.apiKeyFile)) ||
-      process.env.AGENT_MEMORY_API_KEY ||
-      fileCfg.apiKey ||
-      process.env.OPENAI_API_KEY ||
-      null;
+  let apiKeySource = null;
+
+  if (restOverrides.apiKey) {
+    cfg.apiKey = restOverrides.apiKey;
+    apiKeySource = "override";
+  } else if (restOverrides.apiKeyFile) {
+    const fileRes = readApiKeyFileDetailed(expandHome(restOverrides.apiKeyFile));
+    if (fileRes.warning) configWarnings.push(fileRes.warning);
+    if (fileRes.value) {
+      cfg.apiKey = fileRes.value;
+      apiKeySource = "override:apiKeyFile";
+    } else if (process.env.AGENT_MEMORY_API_KEY) {
+      cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
+      apiKeySource = "env:AGENT_MEMORY_API_KEY";
+    } else if (fileCfg.apiKey) {
+      cfg.apiKey = fileCfg.apiKey;
+      apiKeySource = "config:apiKey";
+    } else if (process.env.OPENAI_API_KEY) {
+      cfg.apiKey = process.env.OPENAI_API_KEY;
+      apiKeySource = "env:OPENAI_API_KEY";
+    } else {
+      cfg.apiKey = null;
+      apiKeySource = null;
+    }
   } else if (process.env.AGENT_MEMORY_API_KEY) {
     cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
+    apiKeySource = "env:AGENT_MEMORY_API_KEY";
   } else if (process.env.AGENT_MEMORY_API_KEY_FILE) {
-    cfg.apiKey =
-      readApiKeyFile(expandHome(process.env.AGENT_MEMORY_API_KEY_FILE)) ||
-      fileCfg.apiKey ||
-      process.env.OPENAI_API_KEY ||
-      null;
-  } else if (!fileCfg.apiKey) {
-    cfg.apiKey = readApiKeyFile(apiKeyFile) || process.env.OPENAI_API_KEY || null;
+    const fileRes = readApiKeyFileDetailed(expandHome(process.env.AGENT_MEMORY_API_KEY_FILE));
+    if (fileRes.warning) configWarnings.push(fileRes.warning);
+    if (fileRes.value) {
+      cfg.apiKey = fileRes.value;
+      apiKeySource = "env:AGENT_MEMORY_API_KEY_FILE";
+    } else if (fileCfg.apiKey) {
+      cfg.apiKey = fileCfg.apiKey;
+      apiKeySource = "config:apiKey";
+    } else if (process.env.OPENAI_API_KEY) {
+      cfg.apiKey = process.env.OPENAI_API_KEY;
+      apiKeySource = "env:OPENAI_API_KEY";
+    } else {
+      cfg.apiKey = null;
+      apiKeySource = null;
+    }
+  } else if (fileCfg.apiKey) {
+    cfg.apiKey = fileCfg.apiKey;
+    apiKeySource = "config:apiKey";
+  } else {
+    let fromFile = null;
+    if (apiKeyFile) {
+      const fileRes = readApiKeyFileDetailed(apiKeyFile);
+      if (fileRes.warning) configWarnings.push(fileRes.warning);
+      fromFile = fileRes.value;
+    }
+    if (fromFile) {
+      cfg.apiKey = fromFile;
+      apiKeySource = "config:apiKeyFile";
+    } else if (process.env.OPENAI_API_KEY) {
+      cfg.apiKey = process.env.OPENAI_API_KEY;
+      apiKeySource = "env:OPENAI_API_KEY";
+    } else {
+      cfg.apiKey = null;
+      apiKeySource = null;
+    }
   }
 
   const dataDir = expandHome(cfg.dataDir);
@@ -378,6 +537,9 @@ export function loadConfig(overrides = {}) {
   return {
     ...cfg,
     configPath,
+    configLoaded,
+    configWarnings,
+    apiKeySource,
     configDir,
     dataDir,
     archiveDbPath: path.join(dataDir, "archive.sqlite"),

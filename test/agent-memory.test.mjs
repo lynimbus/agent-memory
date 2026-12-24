@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -10424,4 +10424,371 @@ test("scoreHeuristic defers snippet extraction to selected items, avoids unneces
   });
   assert.equal(viaQuery.length, 1);
   assert.deepEqual(viaPrecomputed, viaQuery);
+});
+
+test("loadConfig resolves default configDir, configPath, and dataDir from XDG_CONFIG_HOME and XDG_STATE_HOME", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-xdg-"));
+  const savedEnv = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+    AGENT_MEMORY_CONFIG: process.env.AGENT_MEMORY_CONFIG,
+    AGENT_MEMORY_DATA_DIR: process.env.AGENT_MEMORY_DATA_DIR,
+  };
+  const restoreEnv = () => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+
+  try {
+    const fakeHome = path.join(root, "home");
+    const xdgConfig = path.join(root, "custom-config");
+    const xdgState = path.join(root, "custom-state");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(path.join(xdgConfig, "agent-memory"), { recursive: true });
+    fs.mkdirSync(xdgState, { recursive: true });
+
+    process.env.HOME = fakeHome;
+    delete process.env.AGENT_MEMORY_CONFIG;
+    delete process.env.AGENT_MEMORY_DATA_DIR;
+
+    // 1. Custom XDG_CONFIG_HOME and XDG_STATE_HOME are honored and config.json is auto-loaded
+    process.env.XDG_CONFIG_HOME = xdgConfig;
+    process.env.XDG_STATE_HOME = xdgState;
+    const xdgConfigPath = path.join(xdgConfig, "agent-memory", "config.json");
+    fs.writeFileSync(
+      xdgConfigPath,
+      JSON.stringify({ dreaming: { model: "xdg-dream-model" } }),
+    );
+
+    const cfgXdg = loadConfig();
+    assert.equal(cfgXdg.configDir, path.join(xdgConfig, "agent-memory"));
+    assert.equal(cfgXdg.configPath, xdgConfigPath);
+    assert.equal(cfgXdg.configLoaded, true);
+    assert.equal(cfgXdg.dataDir, path.join(xdgState, "agent-memory"));
+    assert.equal(cfgXdg.dreaming.model, "xdg-dream-model");
+    assert.deepEqual(cfgXdg.configWarnings, []);
+
+    // 2. AGENT_MEMORY_DATA_DIR still overrides XDG_STATE_HOME
+    const explicitDataDir = path.join(root, "explicit-state");
+    process.env.AGENT_MEMORY_DATA_DIR = explicitDataDir;
+    const cfgEnvData = loadConfig();
+    assert.equal(cfgEnvData.dataDir, explicitDataDir);
+    delete process.env.AGENT_MEMORY_DATA_DIR;
+
+    // 3. Empty or relative XDG env vars fall back to ~/.config and ~/.local/state
+    process.env.XDG_CONFIG_HOME = "   ";
+    process.env.XDG_STATE_HOME = "relative/state/path";
+    const cfgFallback = loadConfig();
+    assert.equal(cfgFallback.configDir, path.join(fakeHome, ".config", "agent-memory"));
+    assert.equal(cfgFallback.configPath, path.join(fakeHome, ".config", "agent-memory", "config.json"));
+    assert.equal(cfgFallback.configLoaded, false);
+    assert.equal(cfgFallback.dataDir, path.join(fakeHome, ".local", "state", "agent-memory"));
+  } finally {
+    restoreEnv();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit missing --config, AGENT_MEMORY_CONFIG, and malformed config.json fail with file path while programmatic loadConfig stays isolated", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-strict-cfg-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const missingFlagPath = path.join(root, "missing-flag.json");
+  const missingEnvPath = path.join(root, "missing-env.json");
+  const malformedPath = path.join(root, "malformed.json");
+  const arrayJsonPath = path.join(root, "array.json");
+
+  try {
+    // 1. Direct programmatic loadConfig({ configPath }) stays non-throwing for test isolation
+    const isolated = loadConfig({ configPath: missingFlagPath });
+    assert.equal(isolated.configPath, missingFlagPath);
+    assert.equal(isolated.configLoaded, false);
+
+    // 2. Opt-in strictConfig throws with file path
+    assert.throws(
+      () => loadConfig({ configPath: missingFlagPath, strictConfig: true }),
+      (err) => err instanceof Error && err.message.includes(missingFlagPath),
+    );
+
+    // 3. CLI --config pointing to missing file exits 1 and prints missing path to stderr
+    const flagRes = spawnSync(process.execPath, [cliPath, "status", "--config", missingFlagPath], {
+      encoding: "utf8",
+    });
+    assert.equal(flagRes.status, 1);
+    assert.equal(flagRes.stdout, "");
+    assert.ok(flagRes.stderr.includes(missingFlagPath), `expected stderr to include path, got: ${flagRes.stderr}`);
+
+    // 4. AGENT_MEMORY_CONFIG pointing to missing file exits 1 and prints missing path to stderr
+    const envRes = spawnSync(process.execPath, [cliPath, "status"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_CONFIG: missingEnvPath },
+    });
+    assert.equal(envRes.status, 1);
+    assert.equal(envRes.stdout, "");
+    assert.ok(envRes.stderr.includes(missingEnvPath), `expected stderr to include path, got: ${envRes.stderr}`);
+
+    // 5. Malformed JSON exits 1 and prints both file path and JSON parse error to stderr
+    fs.writeFileSync(malformedPath, "{ invalid json");
+    const badJsonRes = spawnSync(process.execPath, [cliPath, "status", "--config", malformedPath], {
+      encoding: "utf8",
+    });
+    assert.equal(badJsonRes.status, 1);
+    assert.equal(badJsonRes.stdout, "");
+    assert.ok(badJsonRes.stderr.includes(malformedPath), `expected stderr to include path, got: ${badJsonRes.stderr}`);
+    assert.match(badJsonRes.stderr, /Invalid JSON/i);
+
+    // 6. Non-object JSON fails with file path
+    fs.writeFileSync(arrayJsonPath, '["not", "an", "object"]');
+    assert.throws(
+      () => loadConfig({ configPath: arrayJsonPath }),
+      (err) => err instanceof Error && err.message.includes(arrayJsonPath) && /expected a JSON object/i.test(err.message),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig records structured warnings for unknown/misspelled keys and missing/empty/unreadable apiKeyFile with OPENAI_API_KEY fallback", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cfg-warn-"));
+  const savedEnv = {
+    AGENT_MEMORY_API_KEY: process.env.AGENT_MEMORY_API_KEY,
+    AGENT_MEMORY_API_KEY_FILE: process.env.AGENT_MEMORY_API_KEY_FILE,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  };
+  const restoreEnv = () => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+
+  let unreadableFile = null;
+  try {
+    delete process.env.AGENT_MEMORY_API_KEY;
+    delete process.env.AGENT_MEMORY_API_KEY_FILE;
+    delete process.env.OPENAI_API_KEY;
+
+    // 1. Unknown top-level and nested keys warn; valid enable/enabled aliases do not warn
+    const unknownCfgPath = path.join(root, "unknown-keys.json");
+    fs.writeFileSync(
+      unknownCfgPath,
+      JSON.stringify({
+        dream: { model: "typo-top" },
+        dreaming: { modle: "typo-nested", model: "gpt-4o-mini" },
+        recentConversations: { enable: false },
+        sources: { alma: { enabled: false, wrongKey: 1 } },
+      }),
+    );
+    const cfgUnknown = loadConfig({ configPath: unknownCfgPath });
+    const unknownPaths = cfgUnknown.configWarnings
+      .filter((w) => w.code === "unknown_config_key")
+      .map((w) => w.path)
+      .sort();
+    assert.deepEqual(unknownPaths, ["dream", "dreaming.modle", "sources.alma.wrongKey"]);
+
+    // 2. Missing apiKeyFile records api_key_file_missing warning and preserves OPENAI_API_KEY fallback
+    const missingKeyPath = path.join(root, "no-such-secret");
+    const missingKeyCfgPath = path.join(root, "missing-key.json");
+    fs.writeFileSync(missingKeyCfgPath, JSON.stringify({ apiKeyFile: missingKeyPath }));
+
+    const cfgMissingNoEnv = loadConfig({ configPath: missingKeyCfgPath });
+    assert.equal(cfgMissingNoEnv.apiKey, null);
+    assert.equal(cfgMissingNoEnv.apiKeySource, null);
+    assert.equal(cfgMissingNoEnv.configWarnings.length, 1);
+    assert.equal(cfgMissingNoEnv.configWarnings[0].code, "api_key_file_missing");
+    assert.equal(cfgMissingNoEnv.configWarnings[0].path, missingKeyPath);
+
+    process.env.OPENAI_API_KEY = "sk-fallback-secret-value";
+    const cfgMissingFallback = loadConfig({ configPath: missingKeyCfgPath });
+    assert.equal(cfgMissingFallback.apiKey, "sk-fallback-secret-value");
+    assert.equal(cfgMissingFallback.apiKeySource, "env:OPENAI_API_KEY");
+    assert.equal(cfgMissingFallback.configWarnings.length, 1);
+    assert.equal(cfgMissingFallback.configWarnings[0].code, "api_key_file_missing");
+    assert.ok(!cfgMissingFallback.configWarnings[0].message.includes("sk-fallback-secret-value"));
+
+    // 3. Empty apiKeyFile records api_key_file_empty warning and falls back to OPENAI_API_KEY
+    const emptyKeyFile = path.join(root, "empty-key");
+    fs.writeFileSync(emptyKeyFile, "  \n\t ");
+    const emptyKeyCfgPath = path.join(root, "empty-key.json");
+    fs.writeFileSync(emptyKeyCfgPath, JSON.stringify({ apiKeyFile: emptyKeyFile }));
+    const cfgEmptyFallback = loadConfig({ configPath: emptyKeyCfgPath });
+    assert.equal(cfgEmptyFallback.apiKey, "sk-fallback-secret-value");
+    assert.equal(cfgEmptyFallback.apiKeySource, "env:OPENAI_API_KEY");
+    assert.equal(cfgEmptyFallback.configWarnings[0].code, "api_key_file_empty");
+
+    // 4. Unreadable apiKeyFile (directory path and chmod 0o000 when non-root) records api_key_file_unreadable
+    delete process.env.OPENAI_API_KEY;
+    const dirAsKey = path.join(root, "dir-as-key");
+    fs.mkdirSync(dirAsKey, { recursive: true });
+    const dirKeyCfgPath = path.join(root, "dir-key.json");
+    fs.writeFileSync(dirKeyCfgPath, JSON.stringify({ apiKeyFile: dirAsKey }));
+    const cfgDirKey = loadConfig({ configPath: dirKeyCfgPath });
+    assert.equal(cfgDirKey.apiKey, null);
+    assert.equal(cfgDirKey.configWarnings[0].code, "api_key_file_unreadable");
+    assert.equal(cfgDirKey.configWarnings[0].path, dirAsKey);
+
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      unreadableFile = path.join(root, "unreadable-key");
+      fs.writeFileSync(unreadableFile, "sk-must-never-leak");
+      fs.chmodSync(unreadableFile, 0o000);
+      const unreadableCfgPath = path.join(root, "unreadable-key.json");
+      fs.writeFileSync(unreadableCfgPath, JSON.stringify({ apiKeyFile: unreadableFile }));
+      const cfgUnreadable = loadConfig({ configPath: unreadableCfgPath });
+      assert.equal(cfgUnreadable.apiKey, null);
+      assert.equal(cfgUnreadable.configWarnings[0].code, "api_key_file_unreadable");
+      assert.ok(!cfgUnreadable.configWarnings[0].message.includes("sk-must-never-leak"));
+    }
+  } finally {
+    if (unreadableFile) {
+      try {
+        fs.chmodSync(unreadableFile, 0o600);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    restoreEnv();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI status reports readiness diagnostics without leaking secrets, other commands warn on stderr with valid JSON stdout, and MCP stdout stays clean", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-status-diag-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const mcpPath = path.resolve("bin/agent-memory-mcp.mjs");
+
+  try {
+    const dataDir = path.join(root, "state");
+    const secretValue = "sk-super-secret-do-not-print-987654";
+    const keyFile = path.join(root, "api-key");
+    fs.writeFileSync(keyFile, `${secretValue}\n`);
+
+    const almaDbPath = path.join(root, "alma.db");
+    fs.writeFileSync(almaDbPath, "");
+    const missingObeliskDb = path.join(root, "missing-obelisk.sqlite");
+    const brainDir = path.join(root, "brain");
+    fs.mkdirSync(brainDir, { recursive: true });
+
+    const almaTargetDir = path.join(root, "alma-target");
+    fs.mkdirSync(almaTargetDir, { recursive: true });
+    const almaMemoryFile = path.join(almaTargetDir, "MEMORY.md");
+    fs.writeFileSync(almaMemoryFile, "# memory\n");
+    const piDir = path.join(root, "missing-pi");
+    const piAgentsFile = path.join(piDir, "AGENTS.md");
+    const geminiFile = path.join(root, "GEMINI.md");
+    const mcpConfigPath = path.join(root, "mcp_config.json");
+    fs.writeFileSync(mcpConfigPath, "{}");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        apiKeyFile: keyFile,
+        dream: { typo: true },
+        sources: {
+          alma: { enable: true, dbPath: almaDbPath },
+          obelisk: { enable: true, dbPath: missingObeliskDb },
+          antigravity: { enable: false, brainDir },
+        },
+        targets: {
+          alma: { enable: true, dir: almaTargetDir, memoryFile: almaMemoryFile },
+          pi: { enable: true, dir: piDir, agentsFile: piAgentsFile },
+          antigravity: { enable: false, geminiFile, mcpConfigPath },
+        },
+      }),
+    );
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.AGENT_MEMORY_API_KEY;
+    delete cleanEnv.AGENT_MEMORY_API_KEY_FILE;
+    delete cleanEnv.OPENAI_API_KEY;
+    delete cleanEnv.AGENT_MEMORY_CONFIG;
+
+    // 1. status reports config metadata, API key readiness/source, warnings, and source/target existence
+    const statusRes = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(statusRes.status, 0);
+    assert.ok(!statusRes.stdout.includes(secretValue), "status stdout must never expose raw API key");
+    assert.ok(!statusRes.stderr.includes(secretValue), "status stderr must never expose raw API key");
+    assert.ok(statusRes.stderr.includes('Unknown config key "dream"'));
+
+    const status = JSON.parse(statusRes.stdout);
+    // Existing fields preserved
+    assert.equal(status.dataDir, dataDir);
+    assert.equal(typeof status.apiUrl, "string");
+    assert.equal(typeof status.dreamingModel, "string");
+    assert.equal(typeof status.recommenderModel, "string");
+    assert.equal(typeof status.l0MemoryChars, "number");
+    assert.equal(typeof status.l2, "object");
+    // New readiness fields
+    assert.equal(status.configPath, cfgPath);
+    assert.equal(status.configLoaded, true);
+    assert.equal(status.apiKeyConfigured, true);
+    assert.equal(status.apiKeySource, "config:apiKeyFile");
+    assert.equal(status.warnings.length, 1);
+    assert.equal(status.warnings[0].code, "unknown_config_key");
+    assert.equal(status.warnings[0].path, "dream");
+    assert.deepEqual(status.sources, {
+      alma: { enabled: true, path: almaDbPath, exists: true },
+      obelisk: { enabled: true, path: missingObeliskDb, exists: false },
+      antigravity: { enabled: false, path: brainDir, exists: true },
+    });
+    assert.deepEqual(status.targets, {
+      alma: {
+        enabled: true,
+        dir: almaTargetDir,
+        dirExists: true,
+        memoryFile: almaMemoryFile,
+        memoryFileExists: true,
+      },
+      pi: {
+        enabled: true,
+        dir: piDir,
+        dirExists: false,
+        agentsFile: piAgentsFile,
+        agentsFileExists: false,
+      },
+      antigravity: {
+        enabled: false,
+        geminiFile,
+        geminiFileExists: false,
+        mcpConfigPath,
+        mcpConfigExists: true,
+      },
+    });
+
+    // 2. Other CLI commands emit concise warnings on stderr while keeping stdout valid JSON
+    const listRes = spawnSync(process.execPath, [cliPath, "list", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(listRes.status, 0);
+    assert.ok(listRes.stderr.includes('agent-memory: warning: Unknown config key "dream"'));
+    const listJson = JSON.parse(listRes.stdout);
+    assert.equal(listJson.count, 0);
+    assert.deepEqual(listJson.memories, []);
+
+    // 3. bin/agent-memory-mcp.mjs emits config warnings only on stderr and keeps stdout strictly valid MCP JSON-RPC
+    const initFrame = `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`;
+    const mcpRes = spawnSync(process.execPath, [mcpPath], {
+      input: initFrame,
+      encoding: "utf8",
+      env: { ...cleanEnv, AGENT_MEMORY_CONFIG: cfgPath },
+    });
+    assert.equal(mcpRes.status, 0);
+    assert.ok(mcpRes.stderr.includes('agent-memory-mcp: warning: Unknown config key "dream"'));
+    assert.ok(!mcpRes.stderr.includes(secretValue));
+    const mcpLines = mcpRes.stdout.trim().split("\n").filter(Boolean);
+    assert.equal(mcpLines.length, 1);
+    const mcpReply = JSON.parse(mcpLines[0]);
+    assert.equal(mcpReply.jsonrpc, "2.0");
+    assert.equal(mcpReply.id, 1);
+    assert.equal(mcpReply.result.serverInfo.name, "agent-memory");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
