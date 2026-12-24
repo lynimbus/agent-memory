@@ -73,30 +73,54 @@ function resolveScoringTerms(query) {
 export function scoreHeuristic(
   hits,
   query,
-  { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now(), cwd = null, project = null } = {},
+  {
+    maxSelected = 3,
+    minScore = 0.28,
+    snippetChars = 240,
+    nowMs = Date.now(),
+    cwd = null,
+    project = null,
+    terms: precomputedTerms = null,
+  } = {},
 ) {
-  const terms = resolveScoringTerms(query);
+  const terms = Array.isArray(precomputedTerms) ? precomputedTerms : resolveScoringTerms(query);
   if (terms.length === 0) return [];
 
   const activeProject = normalizeProjectPath(project || cwd);
   const allowAncestor = !normalizeProjectPath(project);
+  const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
   const scored = [];
   const seenSession = new Set();
 
   for (let i = 0; i < hits.length; i += 1) {
     const h = hits[i];
-    const textLower = `${h.session_title} ${h.category || ""} ${h.project || ""} ${h.content}`.toLowerCase();
     const titleLower = String(h.session_title || "").toLowerCase();
+    const categoryLower = h.category ? String(h.category).toLowerCase() : "";
+    const projectLower = h.project ? String(h.project).toLowerCase() : "";
+    let contentLower = null;
     let matched = 0;
     let titleHit = false;
     for (const t of terms) {
-      if (textLower.includes(t)) matched += 1;
-      if (titleLower.includes(t)) titleHit = true;
+      if (titleLower.includes(t)) {
+        matched += 1;
+        titleHit = true;
+      } else if (
+        (categoryLower && categoryLower.includes(t)) ||
+        (projectLower && projectLower.includes(t))
+      ) {
+        matched += 1;
+      } else {
+        if (contentLower === null) {
+          contentLower = String(h.content || "").toLowerCase();
+        }
+        if (contentLower.includes(t)) {
+          matched += 1;
+        }
+      }
     }
     if (matched === 0) continue;
 
     const projectMatch = Boolean(activeProject && matchesProjectFilter(h.project, activeProject, { allowAncestor }));
-    const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
     let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
     if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
     if (projectMatch) score += HEURISTIC_PROJECT_MATCH_BONUS;
@@ -117,7 +141,7 @@ export function scoreHeuristic(
       score: rounded,
       projectMatch,
       reason: `命中 ${matched} 个关键词（${h.source}）`,
-      summary: extractFocusedSnippet(h.content, terms, snippetChars),
+      summary: "",
     });
   }
 
@@ -134,6 +158,7 @@ export function scoreHeuristic(
     const sessKey = canonicalSessionKey(s.hit.session_id);
     if (seenSession.has(sessKey)) continue;
     seenSession.add(sessKey);
+    s.summary = extractFocusedSnippet(s.hit.content, terms, snippetChars);
     selected.push(s);
   }
   return selected;
@@ -210,19 +235,37 @@ export function renderRecalledBlock(memories) {
   return lines.join("\n");
 }
 
-function buildCandidateManifest(rawHits, terms, snippetChars) {
+function countUniqueCandidates(rawHits) {
+  const seenIds = new Set();
+  const seenSessions = new Set();
+  let count = 0;
+  for (const h of rawHits) {
+    const id = candidateId(h);
+    const sessKey = canonicalSessionKey(h.session_id);
+    if (seenIds.has(id) || seenSessions.has(sessKey)) continue;
+    seenIds.add(id);
+    seenSessions.add(sessKey);
+    count += 1;
+  }
+  return count;
+}
+
+function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = Infinity) {
   const hitByIdx = [];
   const seenIds = new Set();
   const seenManifestSessions = new Set();
   const manifest = [];
+  let candidateCount = 0;
   for (const h of rawHits) {
     const id = candidateId(h);
     const sessKey = canonicalSessionKey(h.session_id);
     if (seenIds.has(id) || seenManifestSessions.has(sessKey)) continue;
-    const idx = hitByIdx.length;
-    hitByIdx.push(h);
     seenIds.add(id);
     seenManifestSessions.add(sessKey);
+    candidateCount += 1;
+    if (manifest.length >= maxCandidates) continue;
+    const idx = hitByIdx.length;
+    hitByIdx.push(h);
     manifest.push({
       idx,
       source: h.source,
@@ -233,7 +276,7 @@ function buildCandidateManifest(rawHits, terms, snippetChars) {
       snippet: extractFocusedSnippet(h.content, terms, snippetChars),
     });
   }
-  return { hitByIdx, manifest };
+  return { hitByIdx, manifest, candidateCount };
 }
 
 async function retrieveCandidates(searchFn, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap }) {
@@ -287,7 +330,6 @@ async function selectWithLlmOrFallback({
   cwd,
   project,
   limit,
-  candidateCap,
   mode,
   timeoutMs,
   fetchImpl,
@@ -306,7 +348,7 @@ async function selectWithLlmOrFallback({
           cwd,
           project,
           indexSnippet: indexMd,
-          manifest: manifest.slice(0, candidateCap),
+          manifest,
           maxSelected: limit,
         },
         {
@@ -344,6 +386,7 @@ async function selectWithLlmOrFallback({
       snippetChars: cfg.recommender.snippetChars,
       cwd,
       project,
+      terms,
     });
     selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
     usedMode = "heuristic";
@@ -420,8 +463,11 @@ export async function recommendContext(
   }
 
   const terms = resolveScoringTerms(cleanPrompt);
-  const { hitByIdx, manifest } = buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars);
-  if (manifest.length === 0) {
+  const needsManifest = mode === "auto" || mode === "llm";
+  const { hitByIdx, manifest, candidateCount } = needsManifest
+    ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap)
+    : { hitByIdx: [], manifest: [], candidateCount: countUniqueCandidates(rawHits) };
+  if (candidateCount === 0) {
     return {
       memories: [],
       rendered: "",
@@ -442,7 +488,6 @@ export async function recommendContext(
     cwd: cleanCwd,
     project: cleanProject,
     limit: safeLimit,
-    candidateCap,
     mode,
     timeoutMs,
     fetchImpl,
@@ -454,6 +499,6 @@ export async function recommendContext(
     mode: usedMode,
     fallback,
     ...(fallbackReason ? { fallbackReason } : {}),
-    candidateCount: manifest.length,
+    candidateCount,
   };
 }
