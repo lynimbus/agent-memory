@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { collectAll } from "../src/collectors.mjs";
-import { loadConfig } from "../src/config.mjs";
+import { isEnabled, loadConfig } from "../src/config.mjs";
 import {
   commitDreaming,
   getHeadCommit,
@@ -476,13 +476,68 @@ function handleList({ cfg, flags }) {
   });
 }
 
+function pathExists(p) {
+  return Boolean(p && fs.existsSync(p));
+}
+
+function emitConfigWarnings(cfg) {
+  for (const w of cfg.configWarnings || []) {
+    process.stderr.write(`agent-memory: warning: ${w.message}\n`);
+  }
+}
+
 function handleStatus({ cfg }) {
   const store = createStoreApi(cfg);
   const cur = readCurrentMemory(cfg);
   const recentMd = readRecentConversations(cfg);
   return {
+    configPath: cfg.configPath,
+    configLoaded: Boolean(cfg.configLoaded),
     dataDir: cfg.dataDir,
     apiUrl: cfg.apiUrl,
+    apiKeyConfigured: Boolean(cfg.apiKey),
+    apiKeySource: cfg.apiKeySource ?? null,
+    warnings: cfg.configWarnings ?? [],
+    sources: {
+      alma: {
+        enabled: isEnabled(cfg.sources?.alma, false),
+        path: cfg.sources?.alma?.dbPath ?? null,
+        exists: pathExists(cfg.sources?.alma?.dbPath),
+      },
+      obelisk: {
+        enabled: isEnabled(cfg.sources?.obelisk, false),
+        path: cfg.sources?.obelisk?.dbPath ?? null,
+        exists: pathExists(cfg.sources?.obelisk?.dbPath),
+      },
+      antigravity: {
+        enabled: isEnabled(cfg.sources?.antigravity, false),
+        path: cfg.sources?.antigravity?.brainDir ?? null,
+        exists: pathExists(cfg.sources?.antigravity?.brainDir),
+      },
+    },
+    targets: {
+      alma: {
+        enabled: isEnabled(cfg.targets?.alma, false),
+        dir: cfg.targets?.alma?.dir ?? null,
+        dirExists: pathExists(cfg.targets?.alma?.dir),
+        memoryFile: cfg.targets?.alma?.memoryFile ?? null,
+        memoryFileExists: pathExists(cfg.targets?.alma?.memoryFile),
+      },
+      pi: {
+        enabled: isEnabled(cfg.targets?.pi, false),
+        dir: cfg.targets?.pi?.dir ?? null,
+        dirExists: pathExists(cfg.targets?.pi?.dir),
+        agentsFile: cfg.targets?.pi?.agentsFile ?? null,
+        agentsFileExists: pathExists(cfg.targets?.pi?.agentsFile),
+      },
+      antigravity: {
+        enabled: isEnabled(cfg.targets?.antigravity, false),
+        geminiFile: cfg.targets?.antigravity?.geminiFile ?? null,
+        geminiFileExists: pathExists(cfg.targets?.antigravity?.geminiFile),
+        mcpConfigPath: cfg.targets?.antigravity?.mcpConfigPath ?? null,
+        mcpConfigExists: pathExists(cfg.targets?.antigravity?.mcpConfigPath),
+      },
+    },
     dreamingModel: cfg.dreaming.model,
     recommenderModel: cfg.recommender.model,
     l0MemoryChars: cur.memoryMd.length,
@@ -518,14 +573,18 @@ const COMMAND_HANDLERS = Object.freeze({
 
 async function main() {
   const { cmd, positional, flags } = parseArgs(process.argv.slice(2));
-  const configPath = optStr(flags, "config");
-  const cfg = loadConfig(configPath ? { configPath } : {});
+  if (flags.config === true || (typeof flags.config === "string" && !flags.config.trim())) {
+    throw new Error("--config requires a file path");
+  }
+  const configPath = typeof flags.config === "string" ? flags.config.trim() : null;
+  const cfg = loadConfig(configPath ? { configPath, strictConfig: true } : {});
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(
       `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | uninstall-targets | status | history | rollback | remember | forget | list`,
     );
   }
+  emitConfigWarnings(cfg);
   out(await handler({ cfg, positional, flags }));
 }
 
