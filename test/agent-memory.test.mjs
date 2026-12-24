@@ -69,7 +69,7 @@ import {
   shutdownSqlWorker,
 } from "../src/store/sql.mjs";
 import { searchObeliskDb } from "../src/store/obelisk.mjs";
-import { searchLocalDb } from "../src/store/sqlite.mjs";
+import { saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
 import {
   buildSharedMemoryBlock,
   injectTargets,
@@ -4753,10 +4753,15 @@ test("searchLocalDb runs AND-first FTS5 pass, skips OR when satisfied, backfills
       assert.equal(singleTermHits.length, 3);
       assert.deepEqual(spyFtsExprs, ['"alpha"']);
 
-      // 5. Empty / stopword-only query skips FTS entirely and returns recent messages
+      // 5. Blank query skips FTS and returns recent messages; stopword-only query returns []
       spyFtsExprs.length = 0;
-      const emptyHits = searchLocalDb(spiedDb, { query: "the and for", source: "alma", limit: 2 });
-      assert.equal(emptyHits.length, 2);
+      const blankHits = searchLocalDb(spiedDb, { query: "   ", source: "alma", limit: 2 });
+      assert.equal(blankHits.length, 2);
+      assert.deepEqual(spyFtsExprs, []);
+
+      spyFtsExprs.length = 0;
+      const stopwordHits = searchLocalDb(spiedDb, { query: "the and for", source: "alma", limit: 2 });
+      assert.deepEqual(stopwordHits, []);
       assert.deepEqual(spyFtsExprs, []);
     });
   } finally {
@@ -5164,6 +5169,282 @@ test("rollbackMemory validates commitRef with git rev-parse --verify and returns
         return true;
       },
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isLowInformationQuery and extractQueryTerms preserve short technical terms and symbol-bearing tokens", () => {
+  // Short technical queries are NOT low-information
+  for (const q of ["pi", "go", "db", "ci", "pr", "C#", "C++", "@scope", "$PATH"]) {
+    assert.equal(textSearch.isLowInformationQuery(q), false, `expected '${q}' not to be low-information`);
+  }
+  // Empty strings and chatter remain low-information
+  for (const q of ["", "   ", "hi", "ok", "OK", "yes", "no", "thanks", "好的", "好", "嗯", "继续"]) {
+    assert.equal(textSearch.isLowInformationQuery(q), true, `expected '${q}' to be low-information`);
+  }
+
+  assert.deepEqual(textSearch.extractQueryTerms("pi go db ci pr"), ["pi", "go", "db", "ci", "pr"]);
+  assert.deepEqual(textSearch.extractQueryTerms("C++"), ["c++"]);
+  assert.deepEqual(textSearch.extractQueryTerms("C#"), ["c#"]);
+  assert.deepEqual(textSearch.extractQueryTerms("@scope"), ["@scope"]);
+  assert.deepEqual(textSearch.extractQueryTerms("@scope/pkg"), ["@scope/pkg"]);
+  assert.deepEqual(textSearch.extractQueryTerms("$PATH"), ["$path"]);
+  assert.deepEqual(
+    textSearch.extractQueryTerms("Debug C++, C#, @scope, and $PATH."),
+    ["debug", "c++", "c#", "@scope", "$path"],
+  );
+  assert.equal(textSearch.hasSymbolBearingTerms(["c++"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["c#"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["@scope"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["$path"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["sing-box", "sqlite"]), false);
+  assert.equal(textSearch.isStopwordOnlyQuery("the and for"), true);
+  assert.equal(textSearch.isStopwordOnlyQuery("请问 什么"), true);
+  assert.equal(textSearch.isStopwordOnlyQuery("C++"), false);
+  assert.equal(textSearch.isStopwordOnlyQuery("->"), false);
+  assert.equal(textSearch.isStopwordOnlyQuery(""), false);
+});
+
+test("searchLocalDb, searchObeliskDb, and searchExplicitMemoriesDb use bounded literal fallback for symbols and return [] for stopwords", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-literal-fallback-"));
+  try {
+    const archiveDbPath = path.join(root, "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    withArchiveDb(archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-c", source: "alma", title: "Plain C notes", created_at: "2026-12-20T00:00:00.000Z" },
+          { id: "s-cpp", source: "alma", title: "C++ Build", created_at: "2026-12-20T01:00:00.000Z" },
+          { id: "s-cs", source: "alma", title: "Dotnet C# Service", created_at: "2026-12-20T02:00:00.000Z" },
+          { id: "s-scope", source: "alma", title: "NPM Registry", created_at: "2026-12-20T03:00:00.000Z" },
+          { id: "s-path", source: "alma", title: "Shell Env", created_at: "2026-12-20T04:00:00.000Z" },
+        ],
+        messages: [
+          { id: "m-c", session_id: "s-c", source: "alma", role: "user", content: "Compiling plain C code with gcc -c flag", created_at: "2026-12-20T00:00:01.000Z" },
+          { id: "m-cpp", session_id: "s-cpp", source: "alma", role: "user", content: "Fix C++ template linker error in clang", created_at: "2026-12-20T01:00:01.000Z" },
+          { id: "m-cs", session_id: "s-cs", source: "alma", role: "user", content: "Migrate C# async handler to .NET 9", created_at: "2026-12-20T02:00:01.000Z" },
+          { id: "m-scope", session_id: "s-scope", source: "alma", role: "user", content: "Publish @scope/pkg to internal registry", created_at: "2026-12-20T03:00:01.000Z" },
+          { id: "m-path", session_id: "s-path", source: "alma", role: "user", content: "Prepend nix bin directory to $PATH", created_at: "2026-12-20T04:00:01.000Z" },
+        ],
+      });
+
+      saveExplicitMemory(db, { id: "mem_cpp", content: "Use C++20 for native modules", category: "convention" });
+      saveExplicitMemory(db, { id: "mem_plain_c", content: "Legacy C driver stays on C99", category: "convention" });
+
+      // C++ matches ONLY C++ row, not plain C or C#
+      assert.deepEqual(searchLocalDb(db, { query: "C++" }).map((r) => r.id), ["m-cpp"]);
+      assert.deepEqual(searchLocalDb(db, { query: "c++" }).map((r) => r.id), ["m-cpp"]);
+      assert.deepEqual(searchLocalDb(db, { query: "C#" }).map((r) => r.id), ["m-cs"]);
+      assert.deepEqual(searchLocalDb(db, { query: "@scope" }).map((r) => r.id), ["m-scope"]);
+      assert.deepEqual(searchLocalDb(db, { query: "$PATH" }).map((r) => r.id), ["m-path"]);
+      // Absent symbol query returns [] instead of recent messages
+      assert.deepEqual(searchLocalDb(db, { query: "F#" }), []);
+      // Stopword-only queries return [] instead of recent messages
+      assert.deepEqual(searchLocalDb(db, { query: "the and for" }), []);
+      assert.deepEqual(searchLocalDb(db, { query: "请问 什么" }), []);
+      // Blank query still returns recent messages
+      assert.equal(searchLocalDb(db, { query: "", limit: 2 }).length, 2);
+
+      // Explicit memories mirror the same rules
+      assert.deepEqual(searchExplicitMemoriesDb(db, { query: "C++" }).map((r) => r.id), ["mem_cpp"]);
+      assert.deepEqual(searchExplicitMemoriesDb(db, { query: "F#" }), []);
+      assert.deepEqual(searchExplicitMemoriesDb(db, { query: "the and for" }), []);
+      assert.equal(searchExplicitMemoriesDb(db, { query: "" }).length, 2);
+    });
+
+    // Obelisk DB mirrors the exact same behavior
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const t0 = "2026-12-20T00:00:00.000Z";
+      obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run("ob-s1", "pi", "Obelisk Languages", "/repo", t0, t0, 4);
+      const ins = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const insFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) VALUES (?, ?)");
+      const add = (uuid, text, ts, visibility = "visible") => {
+        const res = ins.run(uuid, "ob-s1", "user", text, ts, visibility, 0);
+        insFts.run(res.lastInsertRowid, text);
+      };
+      add("ob-c", "Plain C header file macro", "2026-12-20T00:00:01.000Z");
+      add("ob-cpp", "Investigate C++ move semantics bug", "2026-12-20T00:00:02.000Z");
+      add("ob-cpp-hidden", "Hidden C++ internal note", "2026-12-20T00:00:03.000Z", "hidden");
+      add("ob-cs", "Debug C# nullable reference warning", "2026-12-20T00:00:04.000Z");
+    } finally {
+      obDb.close();
+    }
+
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "C++" }).map((r) => r.id), ["ob-cpp"]);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "C#" }).map((r) => r.id), ["ob-cs"]);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "F#" }), []);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "the and for" }), []);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "请问 什么" }), []);
+    assert.equal(searchObeliskDb(obeliskDbPath, { query: "", limit: 2 }).length, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP explicit memory_search handles short terms/symbols, exposes skipReason, skips LLM on zero candidates, and honors limit=20", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const authedCfg = {
+      ...cfg,
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      apiKey: "test-key",
+    };
+
+    withArchiveDb(authedCfg.archiveDbPath, (db) => {
+      const sessions = [
+        { id: "s-pi", source: "alma", title: "Pi extension", created_at: "2026-12-21T00:00:00.000Z" },
+        { id: "s-go", source: "alma", title: "Go tooling", created_at: "2026-12-21T00:01:00.000Z" },
+        { id: "s-db", source: "alma", title: "DB tuning", created_at: "2026-12-21T00:02:00.000Z" },
+        { id: "s-ci", source: "alma", title: "CI pipeline", created_at: "2026-12-21T00:03:00.000Z" },
+        { id: "s-pr", source: "alma", title: "PR review", created_at: "2026-12-21T00:04:00.000Z" },
+        { id: "s-cs", source: "alma", title: "C# API", created_at: "2026-12-21T00:05:00.000Z" },
+        { id: "s-cpp", source: "alma", title: "C++ Build", created_at: "2026-12-21T00:06:00.000Z" },
+      ];
+      const messages = [
+        { id: "m-pi", session_id: "s-pi", source: "alma", role: "user", content: "Configure pi extension worker timeout", created_at: "2026-12-21T00:00:01.000Z" },
+        { id: "m-go", session_id: "s-go", source: "alma", role: "user", content: "Upgrade go toolchain to 1.24", created_at: "2026-12-21T00:01:01.000Z" },
+        { id: "m-db", session_id: "s-db", source: "alma", role: "user", content: "Optimize db WAL checkpoint interval", created_at: "2026-12-21T00:02:01.000Z" },
+        { id: "m-ci", session_id: "s-ci", source: "alma", role: "user", content: "Fix ci flake in nix sandbox", created_at: "2026-12-21T00:03:01.000Z" },
+        { id: "m-pr", session_id: "s-pr", source: "alma", role: "user", content: "Check pr diff before merge", created_at: "2026-12-21T00:04:01.000Z" },
+        { id: "m-cs", session_id: "s-cs", source: "alma", role: "user", content: "Benchmark C# minimal API throughput", created_at: "2026-12-21T00:05:01.000Z" },
+        { id: "m-cpp", session_id: "s-cpp", source: "alma", role: "user", content: "Resolve C++ constexpr compile error", created_at: "2026-12-21T00:06:01.000Z" },
+      ];
+      // Seed 24 distinct sessions for limit=20 testing
+      for (let i = 1; i <= 24; i += 1) {
+        const ts = `2026-12-22T00:${String(i).padStart(2, "0")}:00.000Z`;
+        sessions.push({ id: `s-scale-${i}`, source: "alma", title: `Scale Topic ${i}`, created_at: ts });
+        messages.push({
+          id: `m-scale-${i}`,
+          session_id: `s-scale-${i}`,
+          source: "alma",
+          role: "user",
+          content: `scaletoken architecture note number ${i}`,
+          created_at: ts,
+        });
+      }
+      ingestBatch(db, { sessions, messages });
+    });
+
+    // 1. Short technical terms and symbol queries execute retrieval via MCP memory_search
+    for (const q of ["pi", "go", "db", "ci", "pr", "C#", "C++"]) {
+      const resp = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `q-${q}`,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: q, mode: "heuristic" } },
+        },
+        { cfg: authedCfg },
+      );
+      const sc = resp.result.structuredContent;
+      assert.equal(sc.mode, "heuristic", `query '${q}' should run heuristic retrieval, not skip`);
+      assert.ok(sc.memories.length >= 1, `query '${q}' should return at least 1 match`);
+      const item = sc.memories[0];
+      for (const field of ["id", "content", "source", "session_id", "message_id", "timestamp", "score", "reason"]) {
+        assert.ok(Object.hasOwn(item, field), `memory item missing field '${field}'`);
+      }
+    }
+
+    // 2. Explicit skipReason checks for automatic recall vs disabled / mode_off / empty_query
+    const skipChatter = await recommendContext(authedCfg, { prompt: "好的", mode: "heuristic" });
+    assert.equal(skipChatter.mode, "skipped");
+    assert.equal(skipChatter.skipReason, "low_information");
+
+    const skipDisabled = await recommendContext(
+      { ...authedCfg, recommender: { ...authedCfg.recommender, enabled: false } },
+      { prompt: "scaletoken", mode: "heuristic" },
+    );
+    assert.equal(skipDisabled.mode, "skipped");
+    assert.equal(skipDisabled.skipReason, "disabled");
+
+    const skipOff = await recommendContext(authedCfg, { prompt: "scaletoken", mode: "off" });
+    assert.equal(skipOff.mode, "skipped");
+    assert.equal(skipOff.skipReason, "mode_off");
+
+    const skipEmpty = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "empty",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "   ", mode: "heuristic" } },
+      },
+      { cfg: authedCfg },
+    );
+    assert.equal(skipEmpty.result.structuredContent.mode, "skipped");
+    assert.equal(skipEmpty.result.structuredContent.skipReason, "empty_query");
+
+    // 3. Zero-candidate queries skip side-model LLM call completely
+    let llmCalls = 0;
+    const failIfCalledFetch = async () => {
+      llmCalls += 1;
+      throw new Error("LLM should not be called on zero candidates");
+    };
+    for (const q of ["the and for", "F#", "zzznonexistenttokenzzz"]) {
+      const res = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `zero-${q}`,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: q, mode: "llm" } },
+        },
+        { cfg: authedCfg, fetchImpl: failIfCalledFetch },
+      );
+      const sc = res.result.structuredContent;
+      assert.deepEqual(sc.memories, []);
+      assert.equal(sc.candidateCount, 0);
+      assert.equal(sc.skipReason, "no_candidates");
+    }
+    assert.equal(llmCalls, 0);
+
+    // 4. limit: 20 in heuristic mode returns 20 items (exceeding default maxCandidates=14)
+    const heur20 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "heur-20",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "scaletoken", limit: 20, mode: "heuristic" } },
+      },
+      { cfg: authedCfg },
+    );
+    assert.equal(heur20.result.structuredContent.memories.length, 20);
+    assert.ok(heur20.result.structuredContent.candidateCount >= 20);
+
+    // 5. limit: 20 in LLM mode sends >14 candidates and dynamic 0~20 system & user prompts
+    let capturedBody = null;
+    const llm20 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "llm-20",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "scaletoken", limit: 20, mode: "llm" } },
+      },
+      {
+        cfg: authedCfg,
+        fetchImpl: async (_url, init) => {
+          capturedBody = JSON.parse(init.body);
+          const selected = Array.from({ length: 20 }, (_, idx) => ({
+            idx,
+            reason: `relevant-${idx}`,
+            summary: `summary-${idx}`,
+          }));
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ selected }) } }] }),
+          };
+        },
+      },
+    );
+    assert.ok(capturedBody, "LLM should have been invoked for limit=20");
+    assert.match(capturedBody.messages[0].content, /0~20 条记录/);
+    assert.doesNotMatch(capturedBody.messages[0].content, /0~3 条记录/);
+    assert.match(capturedBody.messages[1].content, /最多选择 20 条/);
+    assert.equal(llm20.result.structuredContent.mode, "llm");
+    assert.equal(llm20.result.structuredContent.memories.length, 20);
+    assert.ok(llm20.result.structuredContent.candidateCount >= 20);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

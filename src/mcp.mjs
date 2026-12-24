@@ -250,6 +250,7 @@ function handleMemorySearch({ cfg, args, fetchImpl }) {
       enumValues: ["auto", "llm", "heuristic", "off"],
     }),
     fetchImpl,
+    explicit: true,
   });
 }
 
