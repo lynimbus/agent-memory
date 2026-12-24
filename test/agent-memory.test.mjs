@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 import {
+  formatOutput,
   runArchiveCommand,
   runDreamCommand,
   runForgetCommand,
@@ -36,6 +37,7 @@ import {
   getHeadCommit,
   getHistory,
   prepareDreaming,
+  previewRollbackMemory,
   rollbackMemory,
   runDreaming,
 } from "../src/dreaming.mjs";
@@ -9271,6 +9273,349 @@ test("openArchiveDb adds idx_messages_source to pre-existing databases that lack
   }
 });
 
+test("CLI rollback on empty state directory exits 1, leaves no memory/.git, and suggests agent-memory history", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    assert.equal(fs.existsSync(path.join(cfg.repoDir, ".git")), false);
+
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [cliPath, "rollback", "HEAD~1", "--config", cfgPath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      failed = true;
+      assert.equal(err.status, 1);
+      assert.match(err.stderr, /HEAD~1/);
+      assert.match(err.stderr, /agent-memory history/);
+      assert.doesNotMatch(err.stderr, /Command failed: git/i);
+    }
+    assert.equal(failed, true);
+    assert.equal(fs.existsSync(path.join(cfg.repoDir, ".git")), false);
+    assert.equal(fs.existsSync(cfg.repoDir), false);
+
+    // Dry-run on empty state directory also fails cleanly without creating memory/.git
+    assert.throws(
+      () => previewRollbackMemory(cfg.repoDir, "HEAD~1"),
+      (err) => {
+        assert.match(err.message, /HEAD~1/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(path.join(cfg.repoDir, ".git")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollbackMemory and previewRollbackMemory reject commits that lack MEMORY.md and INDEX.md without modifying disk", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    ensureMemoryRepo(cfg.repoDir);
+    fs.writeFileSync(path.join(cfg.repoDir, "README.txt"), "not memory\n", "utf8");
+    execFileSync("git", ["-C", cfg.repoDir, "add", "README.txt"]);
+    execFileSync("git", ["-C", cfg.repoDir, "commit", "-q", "-m", "chore: unrelated file"]);
+    const unrelatedHead = getHeadCommit(cfg.repoDir);
+
+    assert.throws(
+      () => previewRollbackMemory(cfg.repoDir, unrelatedHead),
+      (err) => {
+        assert.match(err.message, /does not contain MEMORY\.md or INDEX\.md/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
+
+    assert.throws(
+      () => rollbackMemory(cfg.repoDir, unrelatedHead),
+      (err) => {
+        assert.match(err.message, /does not contain MEMORY\.md or INDEX\.md/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
+    assert.equal(getHeadCommit(cfg.repoDir), unrelatedHead);
+    assert.equal(fs.existsSync(cfg.memoryMdPath), false);
+    assert.equal(fs.existsSync(cfg.indexMdPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback --dry-run succeeds while cfg.lockPath is held and previews commit, memory diff, and target changes without modifying disk", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    collectAll(cfg);
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- version one baseline",
+        index_md: "- [2026-12-23 | alma | alma:t1] version one",
+        summary: "v1 baseline",
+      }),
+    });
+    const r2 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- version two updated\n- extra line",
+        index_md: "- [2026-12-23 | alma | alma:t1] version two",
+        summary: "v2 update",
+      }),
+    });
+    injectTargets(cfg);
+
+    const headBefore = getHeadCommit(cfg.repoDir);
+    const memBefore = fs.readFileSync(cfg.memoryMdPath, "utf8");
+    const idxBefore = fs.readFileSync(cfg.indexMdPath, "utf8");
+    const almaBefore = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
+    const piBefore = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    const agyBefore = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // Even while cfg.lockPath is actively held, rollback --dry-run succeeds
+    await withLock(cfg.lockPath, async () => {
+      const preview = await runRollbackCommand(cfg, r1.git.head, { dryRun: true });
+      assert.equal(preview.dryRun, true);
+      assert.equal(preview.commit.hash, r1.git.head);
+      assert.equal(preview.commit.shortHash, r1.git.head.slice(0, 7));
+      assert.match(preview.commit.subject, /v1 baseline/);
+      assert.equal(preview.memory.changed, true);
+      assert.equal(preview.memory.files["MEMORY.md"].changed, true);
+      assert.equal(preview.memory.files["INDEX.md"].changed, true);
+      assert.ok(preview.memory.files["MEMORY.md"].addedLines >= 1);
+      assert.ok(preview.memory.files["MEMORY.md"].removedLines >= 1);
+      assert.ok(preview.targets.length >= 3);
+      assert.deepEqual(
+        preview.targets.map((t) => t.target).sort(),
+        ["alma", "antigravity", "pi"],
+      );
+      for (const t of preview.targets) {
+        assert.equal(t.action, "update");
+        assert.ok(typeof t.path === "string" && t.path.length > 0);
+      }
+
+      // CLI invocation with --dry-run also succeeds while lock is held
+      const cliOut = execFileSync(
+        process.execPath,
+        [cliPath, "rollback", r1.git.head, "--dry-run", "--config", cfgPath],
+        { encoding: "utf8" },
+      );
+      const parsed = JSON.parse(cliOut);
+      assert.equal(parsed.dryRun, true);
+      assert.equal(parsed.commit.hash, r1.git.head);
+      assert.equal(parsed.memory.changed, true);
+      assert.equal(parsed.targets.length, 3);
+    });
+
+    // Disk state, git HEAD, and all target files are completely untouched
+    assert.equal(getHeadCommit(cfg.repoDir), headBefore);
+    assert.equal(headBefore, r2.git.head);
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), memBefore);
+    assert.equal(fs.readFileSync(cfg.indexMdPath, "utf8"), idxBefore);
+    assert.equal(fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8"), almaBefore);
+    assert.equal(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), piBefore);
+    assert.equal(fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8"), agyBefore);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("withLock recovers dead PIDs within staleMs, preserves EPERM cross-user locks, and reports holder PID, age, and path on live contention", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- lock test",
+        index_md: "- [2026-12-23 | alma | alma:t1] lock test",
+        summary: "lock test",
+      }),
+    });
+
+    // 1. Dead PID inside the 15-minute staleMs window is reclaimed automatically
+    fs.mkdirSync(path.dirname(cfg.lockPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: 999_999, at: new Date().toISOString() }),
+      { mode: 0o600 },
+    );
+    let ranAfterDeadPid = false;
+    await withLock(
+      cfg.lockPath,
+      () => {
+        ranAfterDeadPid = true;
+        const current = JSON.parse(fs.readFileSync(cfg.lockPath, "utf8"));
+        assert.equal(current.pid, process.pid);
+      },
+      { staleMs: 15 * 60_000 },
+    );
+    assert.equal(ranAfterDeadPid, true);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // 2. EPERM from process.kill(pid, 0) is treated as a live process and NOT evicted
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: 424242, at: new Date(Date.now() - 5000).toISOString() }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () =>
+        withLock(
+          cfg.lockPath,
+          () => {
+            throw new Error("should not execute");
+          },
+          {
+            staleMs: 15 * 60_000,
+            killFn: () => {
+              const e = new Error("Operation not permitted");
+              e.code = "EPERM";
+              throw e;
+            },
+          },
+        ),
+      (err) => {
+        assert.match(err.message, /agent-memory lock is held/);
+        assert.match(err.message, /PID 424242/);
+        assert.match(err.message, /\d+[smh]/);
+        assert.ok(err.message.includes(cfg.lockPath));
+        return true;
+      },
+    );
+    // Lock file is still intact on disk
+    assert.equal(fs.existsSync(cfg.lockPath), true);
+    fs.unlinkSync(cfg.lockPath);
+
+    // 3. Stale lock exceeding staleMs is reclaimed even if PID check returns alive
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: process.pid, at: new Date(Date.now() - 20 * 60_000).toISOString() }),
+      { mode: 0o600 },
+    );
+    let ranAfterStaleAge = false;
+    await withLock(
+      cfg.lockPath,
+      () => {
+        ranAfterStaleAge = true;
+      },
+      { staleMs: 15 * 60_000 },
+    );
+    assert.equal(ranAfterStaleAge, true);
+
+    // 4. Holding cfg.lockPath with a live process rejects concurrent runRollbackCommand with PID, age, and path
+    await withLock(cfg.lockPath, async () => {
+      await assert.rejects(
+        () => runRollbackCommand(cfg, r1.git.head),
+        (err) => {
+          assert.match(err.message, /agent-memory lock is held/);
+          assert.match(err.message, new RegExp(`PID ${process.pid}`));
+          assert.match(err.message, /\d+s/);
+          assert.ok(err.message.includes(cfg.lockPath));
+          return true;
+        },
+      );
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("formatOutput and CLI status render plain-language labels in TTY mode while preserving JSON in piped and --json modes", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // 1. Piped stdout (non-TTY) preserves exact JSON contract
+    const pipedOut = execFileSync(process.execPath, [cliPath, "status", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    const statusData = JSON.parse(pipedOut);
+    assert.equal(typeof statusData.l0MemoryChars, "number");
+    assert.equal(typeof statusData.l1IndexChars, "number");
+    assert.equal(typeof statusData.l2, "object");
+
+    // 2. --json flag preserves exact JSON contract even when isTTY is true
+    const explicitJsonOut = execFileSync(
+      process.execPath,
+      [cliPath, "status", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.deepEqual(JSON.parse(explicitJsonOut), statusData);
+    assert.deepEqual(
+      JSON.parse(formatOutput("status", statusData, { isTTY: true, json: true })),
+      statusData,
+    );
+
+    // 3. TTY mode prints plain-language labels without internal keys
+    const ttyStatus = formatOutput("status", statusData, { isTTY: true, json: false });
+    assert.match(ttyStatus, /Agent Memory Status/);
+    assert.match(ttyStatus, /Core memory \(MEMORY\.md\):/);
+    assert.match(ttyStatus, /Topic index \(INDEX\.md\):/);
+    assert.match(ttyStatus, /Archive database:/);
+    assert.match(ttyStatus, /Local archive:/);
+    assert.doesNotMatch(ttyStatus, /\bl0MemoryChars\b/);
+    assert.doesNotMatch(ttyStatus, /\bl1IndexChars\b/);
+    assert.doesNotMatch(ttyStatus, /\bl2\b/);
+    assert.doesNotMatch(ttyStatus, /\[object Object\]/);
+
+    // 4. Rollback dry-run TTY summary is readable and human-friendly
+    const ttyRollbackPreview = formatOutput(
+      "rollback",
+      {
+        dryRun: true,
+        ref: "HEAD~1",
+        commit: { hash: "abcdef1234567", shortHash: "abcdef1", date: "2026-12-23T00:00:00Z", subject: "v1" },
+        memory: {
+          changed: true,
+          files: {
+            "MEMORY.md": { changed: true, currentChars: 120, targetChars: 100, charDelta: -20, addedLines: 2, removedLines: 3 },
+            "INDEX.md": { changed: false, currentChars: 50, targetChars: 50, charDelta: 0, addedLines: 0, removedLines: 0 },
+          },
+        },
+        targets: [{ target: "pi", path: "/tmp/AGENTS.md", action: "update" }],
+      },
+      { isTTY: true, json: false },
+    );
+    assert.match(ttyRollbackPreview, /Rollback preview \(dry-run/);
+    assert.match(ttyRollbackPreview, /abcdef1/);
+    assert.match(ttyRollbackPreview, /MEMORY\.md: update \(\+2\/-3 lines/);
+    assert.match(ttyRollbackPreview, /pi: update \(\/tmp\/AGENTS\.md\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("recommendContext preserves candidateCount parity across modes, caps LLM manifest at maxCandidates, and scores full rawHits on auto fallback", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-manifest-cap-"));
   try {
@@ -9544,5 +9889,3 @@ test("scoreHeuristic defers snippet extraction to selected items, avoids unneces
   assert.equal(viaQuery.length, 1);
   assert.deepEqual(viaPrecomputed, viaQuery);
 });
-
-
