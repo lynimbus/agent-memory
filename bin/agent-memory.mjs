@@ -19,7 +19,13 @@ import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "..
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
-import { injectTargets, installTargetIntegrations, uninstallTargetIntegrations } from "../src/targets.mjs";
+import {
+  KNOWN_TARGETS,
+  injectTargets,
+  installTargetIntegrations,
+  normalizeTargetSelection,
+  uninstallTargetIntegrations,
+} from "../src/targets.mjs";
 import { withLock } from "../src/utils.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -33,9 +39,12 @@ const BOOLEAN_FLAGS = new Set([
   "no-filter",
   "archive-only",
   "remove-legacy-alma-memory",
+  "detect",
   "force",
   "json",
 ]);
+
+const REPEATABLE_FLAGS = new Set(["target"]);
 
 function parseArgs(argv) {
   const positional = [];
@@ -43,13 +52,24 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a.startsWith("--")) {
-      const key = a.slice(2);
+      const eqIdx = a.indexOf("=");
+      const key = eqIdx === -1 ? a.slice(2) : a.slice(2, eqIdx);
+      const inlineVal = eqIdx === -1 ? undefined : a.slice(eqIdx + 1);
       const next = argv[i + 1];
-      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
-        flags[key] = next;
+      let val;
+      if (inlineVal !== undefined) {
+        val = inlineVal;
+      } else if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
+        val = next;
         i += 1;
       } else {
-        flags[key] = true;
+        val = true;
+      }
+      if (REPEATABLE_FLAGS.has(key)) {
+        if (!Array.isArray(flags[key])) flags[key] = [];
+        flags[key].push(val);
+      } else {
+        flags[key] = val;
       }
     } else {
       positional.push(a);
@@ -68,7 +88,7 @@ function formatTargetResultsTty(results) {
   if (entries.length === 0) return ["  (no enabled targets)"];
   const lines = [];
   for (const [name, res] of entries) {
-    if (!res || typeof res !== "object") continue;
+    if (!res || typeof res !== "object" || Array.isArray(res)) continue;
     if (res.error) {
       lines.push(`  - ${name}: error (${res.error})${res.path ? ` [${res.path}]` : ""}`);
     } else if (res.skipped) {
@@ -323,7 +343,12 @@ function out(cmd, data, flags = {}) {
 }
 
 function optStr(flags, key, fallback = null) {
-  return flags[key] ? String(flags[key]) : fallback;
+  const val = flags[key];
+  if (Array.isArray(val)) {
+    const last = val[val.length - 1];
+    return last && last !== true ? String(last) : fallback;
+  }
+  return val ? String(val) : fallback;
 }
 
 function optNum(flags, key, fallback) {
@@ -699,7 +724,23 @@ function handleInject({ cfg, flags }) {
   return res;
 }
 
+function parseInstallTargetFlags(flags) {
+  if (flags.target === undefined) return null;
+  const rawList = Array.isArray(flags.target) ? flags.target : [flags.target];
+  for (const item of rawList) {
+    if (item === true || typeof item !== "string" || !item.trim()) {
+      throw new Error(`--target requires a target name (${KNOWN_TARGETS.join(", ")})`);
+    }
+  }
+  const normalized = normalizeTargetSelection(rawList);
+  if (!normalized || normalized.length === 0) {
+    throw new Error(`--target requires a target name (${KNOWN_TARGETS.join(", ")})`);
+  }
+  return normalized;
+}
+
 async function handleInstallTargets({ cfg, flags }) {
+  const targets = parseInstallTargetFlags(flags);
   const res = await installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
     cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
@@ -707,6 +748,8 @@ async function handleInstallTargets({ cfg, flags }) {
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),
     removeLegacyAlmaMemory: optBool(flags, "remove-legacy-alma-memory"),
+    targets,
+    detect: optBool(flags, "detect"),
   });
   warnTargetErrors(res);
   return res;

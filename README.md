@@ -1,6 +1,6 @@
 # agent-memory
 
-Shared long-term memory and searchable conversation history for **Alma**, **Pi**, and **Antigravity** (with optional read-only **Obelisk** federation).
+Shared long-term memory and searchable conversation history for **Alma**, **Pi**, **Antigravity**, **Claude Code**, **Codex CLI**, and **Cursor** (with optional read-only **Obelisk** federation).
 
 `agent-memory` keeps your AI coding agents in sync by:
 
@@ -11,7 +11,7 @@ Shared long-term memory and searchable conversation history for **Alma**, **Pi**
 
 ## Prerequisites
 
-- **Node.js 24+** (uses built-in `node:sqlite`)
+- **Node.js 24+** (uses built-in `node:sqlite`, zero external npm dependencies)
 - **Git** (used to version `MEMORY.md` and `INDEX.md` history)
 
 ## Installation
@@ -27,14 +27,19 @@ programs.agent-memory = {
   apiKeyFile = "/run/secrets/openai-api-key"; # recommended cross-platform secret file
   dreaming.model = "gpt-4o-mini";
   recommender.model = "gpt-4o-mini";
+
+  # Optional: opt into Claude Code, Codex CLI, and Cursor integrations
+  targets.claude.enable = true;
+  targets.codex.enable = true;
+  targets.cursor.enable = true;
 };
 ```
 
 > **macOS note:** Never put plaintext API keys in your Nix config (which would copy them into `/nix/store`). Use `apiKeyFile` on both Linux and macOS — `environmentFile` is Linux `systemd`-only.
 
-### Option 2: Non-Nix (local checkout)
+### Option 2: Standalone Quickstart (Non-Nix, Node.js 24, Zero Dependencies)
 
-Clone the repository and run the CLI directly with Node 24+:
+Clone the repository and run the CLI directly with Node 24+ (no `npm install` needed):
 
 ```bash
 git clone https://github.com/lynimbus/agent-memory.git
@@ -42,6 +47,9 @@ cd agent-memory
 
 # Optional: run without SQLite ExperimentalWarning noise
 alias agent-memory='node --disable-warning=ExperimentalWarning /path/to/agent-memory/bin/agent-memory.mjs'
+
+# Check status and paths
+agent-memory status
 ```
 
 ## API Key Setup
@@ -105,18 +113,91 @@ To enable LLM-powered memory synthesis (`dream` / `sync`) and LLM context recomm
 
 ## Target Auto-Detection Modes
 
-Each target under `targets.{alma,pi,antigravity}.enable` (in `config.json` or Home Manager) accepts:
+Each target under `targets.{alma,pi,antigravity,claude,codex,cursor}.enable` (in `config.json` or Home Manager) accepts:
 
-- `"auto"` *(default)* — install and inject only when the agent's base directory exists.
+- `"auto"` *(default for `alma`, `pi`, `antigravity`)* — install and inject only when the agent's base directory exists.
 - `true` — always create and manage target files even if the agent directory does not exist yet.
-- `false` — disable this target completely (also respected by `--force`).
+- `false` *(default for opt-in `claude`, `codex`, `cursor`)* — disable this target unless explicitly selected via `--target` or `--detect` (also respected by `--force`).
+
+### Connecting Claude Code, Codex CLI, and Cursor
+
+Register the `agent-memory` MCP server in **Claude Code**, **Codex CLI**, or **Cursor** in one command (preserving all existing client settings and file permissions):
+
+```bash
+# Preview changes without modifying any files
+agent-memory install-targets --target claude --dry-run
+
+# Configure a single client (pass --mcp-cmd if agent-memory-mcp is not on PATH)
+agent-memory install-targets --target claude --mcp-cmd /path/to/agent-memory-mcp
+agent-memory install-targets --target codex --mcp-cmd /path/to/agent-memory-mcp
+agent-memory install-targets --target cursor --mcp-cmd /path/to/agent-memory-mcp
+
+# Configure multiple clients (repeatable or comma-separated)
+agent-memory install-targets --target claude,codex,cursor
+agent-memory install-targets --target claude --target cursor
+
+# Auto-detect and configure only clients whose config directory already exists
+agent-memory install-targets --detect
+```
+
+To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) into `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` inside `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->` markers, opt in via `~/.config/agent-memory/config.json`:
+
+```json
+{
+  "targets": {
+    "claude": { "enable": true, "injectPrompt": true },
+    "codex": { "enable": true, "injectPrompt": true },
+    "cursor": { "enable": true }
+  }
+}
+```
+
+Then run `agent-memory inject`.
+
+## Manual MCP Configuration
+
+If you prefer configuring MCP clients manually (replace `agent-memory-mcp` with an absolute wrapper path if it is not on your `PATH`):
+
+### Claude Code (`~/.claude.json`)
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "agent-memory-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.agent-memory]
+command = "agent-memory-mcp"
+args = []
+```
+
+### Cursor (`~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "agent-memory-mcp",
+      "args": []
+    }
+  }
+}
+```
 
 ## Quick Commands
 
 ```bash
-agent-memory status                        # Config, API key readiness, and detected sources/targets
-agent-memory install-targets [--force]     # Connect detected agents (or --force to pre-create)
-agent-memory uninstall-targets             # Remove managed markers, MCP entries, and Pi extension
+agent-memory status                                              # Config, API key readiness, and detected sources/targets
+agent-memory install-targets [--force] [--target ...] [--detect] # Connect detected or explicitly selected agents
+agent-memory uninstall-targets                                   # Remove managed markers, MCP entries, and Pi extension
 agent-memory archive                       # Zero-LLM SQLite archive + Recent Conversations + inject
 agent-memory recent                        # Refresh Recent Conversations (user-only window) + inject
 agent-memory sync                          # Archive + Recent Conversations + Dreaming synthesis + inject

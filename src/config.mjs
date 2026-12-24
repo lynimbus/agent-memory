@@ -299,6 +299,28 @@ export const DEFAULT_CONFIG = {
       mcpConfigPath: "~/.gemini/config/mcp_config.json",
       mcpServerName: "agent-memory",
     },
+    claude: {
+      enable: false,
+      dir: "~/.claude",
+      claudeFile: "~/.claude/CLAUDE.md",
+      mcpConfigPath: "~/.claude.json",
+      mcpServerName: "agent-memory",
+      injectPrompt: true,
+    },
+    codex: {
+      enable: false,
+      dir: "~/.codex",
+      agentsFile: "~/.codex/AGENTS.md",
+      configPath: "~/.codex/config.toml",
+      mcpServerName: "agent-memory",
+      injectPrompt: true,
+    },
+    cursor: {
+      enable: false,
+      dir: "~/.cursor",
+      mcpConfigPath: "~/.cursor/mcp.json",
+      mcpServerName: "agent-memory",
+    },
   },
 };
 
@@ -608,6 +630,23 @@ export function loadConfig(overrides = {}) {
         ...cfg.targets.antigravity,
         geminiFile: expandHome(cfg.targets.antigravity.geminiFile),
         mcpConfigPath: expandHome(cfg.targets.antigravity.mcpConfigPath),
+      },
+      claude: {
+        ...cfg.targets.claude,
+        dir: expandHome(cfg.targets.claude.dir),
+        claudeFile: expandHome(cfg.targets.claude.claudeFile),
+        mcpConfigPath: expandHome(cfg.targets.claude.mcpConfigPath),
+      },
+      codex: {
+        ...cfg.targets.codex,
+        dir: expandHome(cfg.targets.codex.dir),
+        agentsFile: expandHome(cfg.targets.codex.agentsFile),
+        configPath: expandHome(cfg.targets.codex.configPath),
+      },
+      cursor: {
+        ...cfg.targets.cursor,
+        dir: expandHome(cfg.targets.cursor.dir),
+        mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
       },
     },
   };
