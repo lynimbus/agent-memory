@@ -91,7 +91,9 @@ import {
   derivePiExtensionTimeoutMs,
   injectTargets,
   installTargetIntegrations,
+  removeCodexMcpToml,
   uninstallTargetIntegrations,
+  upsertCodexMcpToml,
 } from "../src/targets.mjs";
 import * as textSearch from "../src/text-search.mjs";
 import * as utils from "../src/utils.mjs";
@@ -100,6 +102,7 @@ import {
   MARKER_END,
   atomicWriteText,
   canonicalSessionKey,
+  makeTempDir,
   stripMemoryMarkers,
   stripPrivateTags,
   stripSystemWrappers,
@@ -11293,3 +11296,490 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("DEFAULT_CONFIG and loadConfig define opt-in claude, codex, and cursor targets with expanded paths and zero unknown-key warnings", () => {
+  assert.equal(DEFAULT_CONFIG.targets.claude.enable, false);
+  assert.equal(DEFAULT_CONFIG.targets.codex.enable, false);
+  assert.equal(DEFAULT_CONFIG.targets.cursor.enable, false);
+
+  const root = makeTempDir("agent-memory-new-targets-cfg-");
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        targets: {
+          claude: {
+            enable: true,
+            dir: "~/.claude",
+            claudeFile: "~/.claude/CLAUDE.md",
+            mcpConfigPath: "~/.claude.json",
+            mcpServerName: "agent-memory",
+            injectPrompt: true,
+          },
+          codex: {
+            enable: true,
+            dir: "~/.codex",
+            agentsFile: "~/.codex/AGENTS.md",
+            configPath: "~/.codex/config.toml",
+            mcpServerName: "agent-memory",
+            injectPrompt: false,
+          },
+          cursor: {
+            enable: true,
+            dir: "~/.cursor",
+            mcpConfigPath: "~/.cursor/mcp.json",
+            mcpServerName: "agent-memory",
+          },
+        },
+      }),
+    );
+
+    const loaded = loadConfig({ configPath: cfgPath, strictConfig: true });
+    assert.deepEqual(loaded.configWarnings, []);
+    const home = os.homedir();
+    assert.equal(loaded.targets.claude.dir, path.join(home, ".claude"));
+    assert.equal(loaded.targets.claude.claudeFile, path.join(home, ".claude", "CLAUDE.md"));
+    assert.equal(loaded.targets.claude.mcpConfigPath, path.join(home, ".claude.json"));
+    assert.equal(loaded.targets.codex.dir, path.join(home, ".codex"));
+    assert.equal(loaded.targets.codex.agentsFile, path.join(home, ".codex", "AGENTS.md"));
+    assert.equal(loaded.targets.codex.configPath, path.join(home, ".codex", "config.toml"));
+    assert.equal(loaded.targets.codex.injectPrompt, false);
+    assert.equal(loaded.targets.cursor.dir, path.join(home, ".cursor"));
+    assert.equal(loaded.targets.cursor.mcpConfigPath, path.join(home, ".cursor", "mcp.json"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("upsertCodexMcpToml and removeCodexMcpToml handle comments, unrelated tables, quoted keys, multiline strings/arrays, permissions, and idempotency", () => {
+  const root = makeTempDir("agent-memory-codex-toml-");
+  try {
+    const tomlPath = path.join(root, ".codex", "config.toml");
+
+    // 1. Create new file from scratch
+    const created = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/usr/local/bin/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(created.changed, true);
+    assert.equal(
+      fs.readFileSync(tomlPath, "utf8"),
+      '[mcp_servers.agent-memory]\ncommand = "/usr/local/bin/agent-memory-mcp"\nargs = []\n',
+    );
+
+    // Idempotent second run
+    const second = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/usr/local/bin/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(second.changed, false);
+
+    // 2. Preserve comments, top-level keys, multiline strings containing fake headers, unrelated tables, and file mode
+    const richToml = [
+      "# Top-level Codex configuration",
+      'model = "gpt-5-codex"',
+      'system_prompt = """',
+      "[mcp_servers.agent-memory]",
+      'command = "fake-inside-multiline"',
+      '"""',
+      "",
+      "[mcp_servers.other-tool] # unrelated server",
+      'command = "other-mcp"',
+      'args = ["--stdio"]',
+      "",
+      '[[projects]]',
+      'path = "/tmp/demo"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, richToml, { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(tomlPath, 0o644);
+    }
+
+    const dry = upsertCodexMcpToml(
+      tomlPath,
+      "agent-memory",
+      { command: "agent-memory-mcp", args: [] },
+      { dryRun: true },
+    );
+    assert.equal(dry.changed, true);
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.action, "update");
+    assert.equal(fs.readFileSync(tomlPath, "utf8"), richToml);
+
+    const appended = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(appended.changed, true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(tomlPath).mode & 0o777, 0o644);
+    }
+    const afterAppend = fs.readFileSync(tomlPath, "utf8");
+    assert.ok(afterAppend.includes("# Top-level Codex configuration"));
+    assert.ok(afterAppend.includes('command = "fake-inside-multiline"'));
+    assert.ok(afterAppend.includes("[mcp_servers.other-tool] # unrelated server"));
+    assert.ok(afterAppend.includes("[[projects]]"));
+    assert.ok(afterAppend.includes('[mcp_servers.agent-memory]\ncommand = "agent-memory-mcp"\nargs = []\n'));
+
+    // 3. Update existing quoted header with multiline args, extra keys, inline comments, and subtable
+    const existingQuoted = [
+      "# Keep header comment",
+      '[mcp_servers."agent-memory"] # existing section',
+      "# Keep section comment",
+      'command = "old-cmd"',
+      "args = [",
+      '  "--legacy",',
+      "]",
+      "startup_timeout_sec = 30",
+      "",
+      "[mcp_servers.agent-memory.env]",
+      'AGENT_MEMORY_DATA_DIR = "/tmp/mem"',
+      "",
+      "[profiles.default]",
+      'approval_policy = "on-request"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, existingQuoted);
+
+    const updated = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/opt/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(updated.changed, true);
+    const afterUpdate = fs.readFileSync(tomlPath, "utf8");
+    assert.ok(afterUpdate.includes('[mcp_servers."agent-memory"] # existing section'));
+    assert.ok(afterUpdate.includes("# Keep section comment"));
+    assert.ok(afterUpdate.includes('command = "/opt/agent-memory-mcp"'));
+    assert.ok(afterUpdate.includes("args = []"));
+    assert.ok(!afterUpdate.includes("--legacy"));
+    assert.ok(afterUpdate.includes("startup_timeout_sec = 30"));
+    assert.ok(afterUpdate.includes("[mcp_servers.agent-memory.env]"));
+    assert.ok(afterUpdate.includes('AGENT_MEMORY_DATA_DIR = "/tmp/mem"'));
+    assert.ok(afterUpdate.includes("[profiles.default]"));
+
+    // Idempotent after update
+    const updatedAgain = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/opt/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(updatedAgain.changed, false);
+
+    // 4. Single-quoted header update & removal
+    const singleQuoted = [
+      "[mcp_servers.'agent-memory']",
+      'command = "stale"',
+      "",
+      "[other]",
+      "enabled = true",
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, singleQuoted);
+    const fixedSingle = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(fixedSingle.changed, true);
+    assert.ok(fs.readFileSync(tomlPath, "utf8").includes('command = "agent-memory-mcp"\nargs = []\n'));
+
+    const removed = removeCodexMcpToml(tomlPath, "agent-memory");
+    assert.equal(removed.changed, true);
+    assert.equal(removed.removed, true);
+    assert.equal(fs.readFileSync(tomlPath, "utf8"), "[other]\nenabled = true\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI install-targets supports --target (single, comma-separated, repeatable), --detect, --dry-run, and preserves Claude/Cursor/Codex files & permissions", async () => {
+  const root = makeTempDir("agent-memory-cli-targets-");
+  try {
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const dataDir = path.join(root, "state");
+    const almaDir = path.join(root, "alma");
+    const piDir = path.join(root, "pi");
+    const agyDir = path.join(root, "gemini");
+    const claudeDir = path.join(root, ".claude");
+    const claudeMcpPath = path.join(root, ".claude.json");
+    const codexDir = path.join(root, ".codex");
+    const codexConfigPath = path.join(codexDir, "config.toml");
+    const cursorDir = path.join(root, ".cursor");
+    const cursorMcpPath = path.join(cursorDir, "mcp.json");
+
+    // Pre-populate Claude ~/.claude.json with unrelated top-level keys & custom 0o644 mode
+    const initialClaudeJson = {
+      numStartups: 42,
+      theme: "dark",
+      projects: { "/workspace/app": { allowedTools: ["Read"] } },
+      mcpServers: {
+        existing: { command: "existing-mcp", args: ["--flag"] },
+      },
+    };
+    fs.writeFileSync(claudeMcpPath, `${JSON.stringify(initialClaudeJson, null, 2)}\n`, { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(claudeMcpPath, 0o644);
+    }
+
+    // Create only claudeDir and cursorDir (leave codexDir, almaDir, piDir, agyDir absent for --detect test)
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(cursorDir, { recursive: true });
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        targets: {
+          alma: { enable: true, dir: almaDir, memoryFile: path.join(almaDir, "MEMORY.md"), apiUrl: "http://127.0.0.1:1" },
+          pi: { enable: true, dir: piDir, agentsFile: path.join(piDir, "AGENTS.md") },
+          antigravity: {
+            enable: true,
+            geminiFile: path.join(agyDir, "GEMINI.md"),
+            mcpConfigPath: path.join(agyDir, "config", "mcp_config.json"),
+          },
+          claude: {
+            enable: false,
+            dir: claudeDir,
+            claudeFile: path.join(claudeDir, "CLAUDE.md"),
+            mcpConfigPath: claudeMcpPath,
+            mcpServerName: "agent-memory",
+            injectPrompt: true,
+          },
+          codex: {
+            enable: false,
+            dir: codexDir,
+            agentsFile: path.join(codexDir, "AGENTS.md"),
+            configPath: codexConfigPath,
+            mcpServerName: "agent-memory",
+            injectPrompt: true,
+          },
+          cursor: {
+            enable: false,
+            dir: cursorDir,
+            mcpConfigPath: cursorMcpPath,
+            mcpServerName: "agent-memory",
+          },
+        },
+      }),
+    );
+
+    // 1. --dry-run with --target claude,codex,cursor reports planned changes without writing files
+    const dryRun = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--target",
+        "claude,codex,cursor",
+        "--dry-run",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const dryJson = JSON.parse(dryRun.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.claudeMcp.changed, true);
+    assert.equal(dryJson.claudeMcp.action, "update");
+    assert.equal(dryJson.codexMcp.changed, true);
+    assert.equal(dryJson.codexMcp.action, "create");
+    assert.equal(dryJson.cursorMcp.changed, true);
+    assert.equal(dryJson.cursorMcp.action, "create");
+    assert.equal(dryJson.almaMcp, undefined);
+    assert.equal(dryJson.antigravityMcp, undefined);
+    assert.equal(dryJson.piExtension, undefined);
+    assert.equal(fs.existsSync(codexConfigPath), false);
+    assert.equal(fs.existsSync(cursorMcpPath), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(claudeMcpPath, "utf8")), initialClaudeJson);
+
+    // 2. --detect configures only clients whose config dir exists (claude + cursor, NOT codex/alma/pi/antigravity)
+    const detectRun = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--detect",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const detectJson = JSON.parse(detectRun.stdout);
+    assert.equal(detectJson.claudeMcp.changed, true);
+    assert.equal(detectJson.cursorMcp.changed, true);
+    assert.equal(detectJson.codexMcp, undefined);
+    assert.equal(detectJson.almaMcp, undefined);
+    assert.equal(detectJson.piExtension, undefined);
+    assert.equal(detectJson.antigravityMcp, undefined);
+
+    // Verify Claude ~/.claude.json preserved unrelated top-level keys, other servers, and mode 0o644
+    const claudeAfter = JSON.parse(fs.readFileSync(claudeMcpPath, "utf8"));
+    assert.equal(claudeAfter.numStartups, 42);
+    assert.equal(claudeAfter.theme, "dark");
+    assert.deepEqual(claudeAfter.projects, initialClaudeJson.projects);
+    assert.deepEqual(claudeAfter.mcpServers.existing, { command: "existing-mcp", args: ["--flag"] });
+    assert.deepEqual(claudeAfter.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(claudeMcpPath).mode & 0o777, 0o644);
+    }
+
+    // Verify Cursor ~/.cursor/mcp.json was written and is idempotent
+    const cursorAfter = JSON.parse(fs.readFileSync(cursorMcpPath, "utf8"));
+    assert.deepEqual(cursorAfter.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+
+    // 3. Repeatable --target flags configure codex and re-check cursor idempotently
+    const repeatRun = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--target",
+        "codex",
+        "--target",
+        "cursor",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const repeatJson = JSON.parse(repeatRun.stdout);
+    assert.equal(repeatJson.codexMcp.changed, true);
+    assert.equal(repeatJson.cursorMcp.changed, false);
+    assert.equal(
+      fs.readFileSync(codexConfigPath, "utf8"),
+      '[mcp_servers.agent-memory]\ncommand = "/bin/agent-memory-mcp"\nargs = []\n',
+    );
+
+    // 4. Unknown --target exits non-zero with clear error
+    const badTarget = spawnSync(
+      process.execPath,
+      [cliPath, "install-targets", "--target", "vscode", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(badTarget.status, 0);
+    assert.match(badTarget.stderr, /Unknown target "vscode"/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("injectTargets updates Claude CLAUDE.md and Codex AGENTS.md only when enabled and injectPrompt is not false", () => {
+  const root = makeTempDir("agent-memory-inject-claude-codex-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, ".claude");
+    const codexDir = path.join(root, ".codex");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(claudeFile, "# My Claude Rules\n- Always run tests\n", { mode: 0o644 });
+    fs.writeFileSync(codexFile, "# My Codex Rules\n- Keep diffs small\n", { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(claudeFile, 0o644);
+      fs.chmodSync(codexFile, 0o644);
+    }
+
+    const baseCfg = loadConfig({
+      dataDir,
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false, dir: claudeDir, claudeFile, mcpConfigPath: path.join(root, ".claude.json") },
+        codex: { enable: false, dir: codexDir, agentsFile: codexFile, configPath: path.join(codexDir, "config.toml") },
+        cursor: { enable: false, dir: path.join(root, ".cursor"), mcpConfigPath: path.join(root, ".cursor", "mcp.json") },
+      },
+    });
+    fs.mkdirSync(path.dirname(baseCfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(baseCfg.memoryMdPath, "## Profile\n- Prefers Node 24 zero-dependency tools\n");
+
+    // 1. Disabled by default: neither file is modified
+    const resDisabled = injectTargets(baseCfg);
+    assert.deepEqual(resDisabled.results, {});
+    assert.doesNotMatch(fs.readFileSync(claudeFile, "utf8"), /agent-memory:begin/);
+    assert.doesNotMatch(fs.readFileSync(codexFile, "utf8"), /agent-memory:begin/);
+
+    // 2. Enabled with injectPrompt: true (default) updates both files inside markers while preserving user rules & mode
+    const enabledCfg = {
+      ...baseCfg,
+      targets: {
+        ...baseCfg.targets,
+        claude: { ...baseCfg.targets.claude, enable: true },
+        codex: { ...baseCfg.targets.codex, enable: true },
+      },
+    };
+    const resEnabled = injectTargets(enabledCfg);
+    assert.equal(resEnabled.results.claude.changed, true);
+    assert.equal(resEnabled.results.codex.changed, true);
+    const claudeContent = fs.readFileSync(claudeFile, "utf8");
+    const codexContent = fs.readFileSync(codexFile, "utf8");
+    assert.match(claudeContent, /Always run tests/);
+    assert.match(claudeContent, /agent-memory:begin/);
+    assert.match(claudeContent, /Prefers Node 24 zero-dependency tools/);
+    assert.match(codexContent, /Keep diffs small/);
+    assert.match(codexContent, /agent-memory:begin/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(claudeFile).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(codexFile).mode & 0o777, 0o644);
+    }
+
+    // 3. injectPrompt: false skips injection even when target is enabled
+    const noPromptCfg = {
+      ...enabledCfg,
+      targets: {
+        ...enabledCfg.targets,
+        claude: { ...enabledCfg.targets.claude, injectPrompt: false },
+        codex: { ...enabledCfg.targets.codex, injectPrompt: false },
+      },
+    };
+    const resNoPrompt = injectTargets(noPromptCfg);
+    assert.deepEqual(resNoPrompt.results, {});
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Home Manager module mirrors targets.claude, targets.codex, and targets.cursor with opt-in defaults matching DEFAULT_CONFIG", () => {
+  const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+
+  // Verify configJson serialization includes all three targets and their keys
+  for (const needle of [
+    "enable = cfg.targets.claude.enable;",
+    "dir = cfg.targets.claude.dir;",
+    "claudeFile = cfg.targets.claude.claudeFile;",
+    "mcpConfigPath = cfg.targets.claude.mcpConfigPath;",
+    "mcpServerName = cfg.targets.claude.mcpServerName;",
+    "injectPrompt = cfg.targets.claude.injectPrompt;",
+    "enable = cfg.targets.codex.enable;",
+    "dir = cfg.targets.codex.dir;",
+    "agentsFile = cfg.targets.codex.agentsFile;",
+    "configPath = cfg.targets.codex.configPath;",
+    "mcpServerName = cfg.targets.codex.mcpServerName;",
+    "injectPrompt = cfg.targets.codex.injectPrompt;",
+    "enable = cfg.targets.cursor.enable;",
+    "dir = cfg.targets.cursor.dir;",
+    "mcpConfigPath = cfg.targets.cursor.mcpConfigPath;",
+    "mcpServerName = cfg.targets.cursor.mcpServerName;",
+  ]) {
+    assert.ok(hmNix.includes(needle), `modules/home-manager.nix should include: ${needle}`);
+  }
+
+  // Verify option defaults match DEFAULT_CONFIG.targets
+  assert.match(hmNix, /claude\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /claudeFile\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.claude\/CLAUDE\.md";/);
+  assert.match(hmNix, /mcpConfigPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.claude\.json";/);
+  assert.match(hmNix, /codex\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /agentsFile\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codex\/AGENTS\.md";/);
+  assert.match(hmNix, /configPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codex\/config\.toml";/);
+  assert.match(hmNix, /cursor\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /mcpConfigPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.cursor\/mcp\.json";/);
+});
+

@@ -1,9 +1,10 @@
 /**
  * Target synchronization:
  *   1. Injects shared L0 (MEMORY.md) + L0.5 (RECENT.md) + L1 (INDEX.md) into Alma,
- *      Pi, and Antigravity using safe marker blocks that never disturb Magpie or
- *      user-authored rules.
- *   2. Registers the unified `agent-memory` MCP server in Alma and Antigravity.
+ *      Pi, Antigravity, and (when enabled) Claude Code and Codex CLI using safe
+ *      marker blocks that never disturb Magpie or user-authored rules.
+ *   2. Registers the unified `agent-memory` MCP server in Alma, Antigravity,
+ *      Claude Code, Codex CLI, and Cursor.
  *   3. Installs the Pi side-model Recommender extension.
  */
 
@@ -76,6 +77,75 @@ function runTargetStep(filePath, fn) {
   }
 }
 
+export const KNOWN_TARGETS = Object.freeze([
+  "alma",
+  "pi",
+  "antigravity",
+  "claude",
+  "codex",
+  "cursor",
+]);
+
+const KNOWN_TARGET_SET = new Set(KNOWN_TARGETS);
+
+export function normalizeTargetSelection(rawTargets) {
+  if (rawTargets === null || rawTargets === undefined) return null;
+  const rawList = Array.isArray(rawTargets) ? rawTargets : [rawTargets];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    for (const part of String(item ?? "").split(",")) {
+      const name = part.trim().toLowerCase();
+      if (!name) continue;
+      if (!KNOWN_TARGET_SET.has(name)) {
+        throw new Error(
+          `Unknown target "${part.trim()}". Valid targets: ${KNOWN_TARGETS.join(", ")}`,
+        );
+      }
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
+function isExistingDir(dirPath) {
+  if (!dirPath || typeof dirPath !== "string") return false;
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function isTargetConfigDirDetected(cfg, targetName) {
+  switch (targetName) {
+    case "alma":
+      return isExistingDir(cfg.targets?.alma?.dir);
+    case "pi":
+      return isExistingDir(cfg.targets?.pi?.dir);
+    case "antigravity": {
+      const mcpDir = cfg.targets?.antigravity?.mcpConfigPath
+        ? path.dirname(cfg.targets.antigravity.mcpConfigPath)
+        : null;
+      const geminiDir = cfg.targets?.antigravity?.geminiFile
+        ? path.dirname(cfg.targets.antigravity.geminiFile)
+        : null;
+      return isExistingDir(mcpDir) || isExistingDir(geminiDir);
+    }
+    case "claude":
+      return isExistingDir(cfg.targets?.claude?.dir);
+    case "codex":
+      return isExistingDir(cfg.targets?.codex?.dir);
+    case "cursor":
+      return isExistingDir(cfg.targets?.cursor?.dir);
+    default:
+      return false;
+  }
+}
+
 function enabledMarkerTargets(cfg) {
   const list = [];
   if (isEnabled(cfg.targets?.alma, false) && cfg.targets?.alma?.memoryFile) {
@@ -86,6 +156,20 @@ function enabledMarkerTargets(cfg) {
   }
   if (isEnabled(cfg.targets?.antigravity, false) && cfg.targets?.antigravity?.geminiFile) {
     list.push(["antigravity", cfg.targets.antigravity.geminiFile]);
+  }
+  if (
+    isEnabled(cfg.targets?.claude, false) &&
+    cfg.targets?.claude?.injectPrompt !== false &&
+    cfg.targets?.claude?.claudeFile
+  ) {
+    list.push(["claude", cfg.targets.claude.claudeFile]);
+  }
+  if (
+    isEnabled(cfg.targets?.codex, false) &&
+    cfg.targets?.codex?.injectPrompt !== false &&
+    cfg.targets?.codex?.agentsFile
+  ) {
+    list.push(["codex", cfg.targets.codex.agentsFile]);
   }
   return list;
 }
@@ -211,6 +295,374 @@ function removeMcpJsonEntry(jsonPath, serverName, { dryRun = false } = {}) {
   const mode = existingFileMode(jsonPath);
   atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
   return { path: jsonPath, changed: true, removed: true };
+}
+
+function formatTomlKeySegment(segment) {
+  const s = String(segment);
+  return /^[A-Za-z0-9_-]+$/.test(s) ? s : JSON.stringify(s);
+}
+
+function formatTomlString(value) {
+  return JSON.stringify(String(value ?? ""));
+}
+
+function formatTomlStringArray(values) {
+  const arr = Array.isArray(values) ? values : [];
+  return `[${arr.map((v) => formatTomlString(v)).join(", ")}]`;
+}
+
+function parseTomlDottedKey(raw) {
+  const segments = [];
+  let i = 0;
+  const n = raw.length;
+  const skipWs = () => {
+    while (i < n && (raw[i] === " " || raw[i] === "\t")) i += 1;
+  };
+  skipWs();
+  if (i >= n) return null;
+  while (i < n) {
+    skipWs();
+    if (i >= n) return null;
+    const ch = raw[i];
+    if (ch === '"') {
+      let val = "";
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        if (raw[i] === "\\") {
+          if (i + 1 >= n) return null;
+          const esc = raw[i + 1];
+          if (esc === '"' || esc === "\\") val += esc;
+          else if (esc === "n") val += "\n";
+          else if (esc === "r") val += "\r";
+          else if (esc === "t") val += "\t";
+          else if (esc === "b") val += "\b";
+          else if (esc === "f") val += "\f";
+          else val += esc;
+          i += 2;
+        } else if (raw[i] === '"') {
+          i += 1;
+          closed = true;
+          break;
+        } else {
+          val += raw[i];
+          i += 1;
+        }
+      }
+      if (!closed) return null;
+      segments.push(val);
+    } else if (ch === "'") {
+      const end = raw.indexOf("'", i + 1);
+      if (end === -1) return null;
+      segments.push(raw.slice(i + 1, end));
+      i = end + 1;
+    } else {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_-]/.test(raw[i])) i += 1;
+      if (i === start) return null;
+      segments.push(raw.slice(start, i));
+    }
+    skipWs();
+    if (i < n) {
+      if (raw[i] !== ".") return null;
+      i += 1;
+    }
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+function parseTomlTableHeader(line) {
+  const trimmed = line.trimStart();
+  if (!trimmed.startsWith("[")) return null;
+  const isArrayTable = trimmed.startsWith("[[");
+  const openLen = isArrayTable ? 2 : 1;
+  let inQuote = null;
+  let escaped = false;
+  let closeIdx = -1;
+  for (let i = openLen; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inQuote === '"') {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuote = null;
+      }
+    } else if (inQuote === "'") {
+      if (ch === "'") inQuote = null;
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === "#") {
+      break;
+    } else if (ch === "]") {
+      if (isArrayTable) {
+        if (trimmed[i + 1] === "]") {
+          closeIdx = i;
+          break;
+        }
+      } else {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx === -1) return null;
+  const after = trimmed.slice(closeIdx + openLen).trim();
+  if (after && !after.startsWith("#")) return null;
+  const inner = trimmed.slice(openLen, closeIdx);
+  const segments = parseTomlDottedKey(inner);
+  if (!segments) return null;
+  return { isArrayTable, segments };
+}
+
+function updateMultilineState(line, state) {
+  let inMulti = state;
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    if (inMulti) {
+      if (inMulti === '"""' && line[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (line.startsWith(inMulti, i)) {
+        i += 3;
+        inMulti = null;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    const ch = line[i];
+    if (ch === "#") break;
+    if (line.startsWith('"""', i)) {
+      inMulti = '"""';
+      i += 3;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      inMulti = "'''";
+      i += 3;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < n) {
+        if (line[i] === "\\") {
+          i += 2;
+        } else if (line[i] === '"') {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      const end = line.indexOf("'", i + 1);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return inMulti;
+}
+
+function countBracketDelta(line) {
+  let delta = 0;
+  let inQuote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuote === '"') {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inQuote = null;
+    } else if (inQuote === "'") {
+      if (ch === "'") inQuote = null;
+    } else if (ch === "#") {
+      break;
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === "[") {
+      delta += 1;
+    } else if (ch === "]") {
+      delta -= 1;
+    }
+  }
+  return delta;
+}
+
+function findTomlSectionBounds(lines, serverName) {
+  let inMulti = null;
+  let headerIdx = -1;
+  let sectionEnd = lines.length;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!inMulti) {
+      const header = parseTomlTableHeader(line);
+      if (header) {
+        if (headerIdx !== -1) {
+          sectionEnd = i;
+          break;
+        }
+        if (
+          !header.isArrayTable &&
+          header.segments.length === 2 &&
+          header.segments[0] === "mcp_servers" &&
+          header.segments[1] === serverName
+        ) {
+          headerIdx = i;
+        }
+      }
+    }
+    inMulti = updateMultilineState(line, inMulti);
+  }
+
+  return { headerIdx, sectionEnd };
+}
+
+function findTomlKeySpan(lines, startIdx, endIdx, keyName) {
+  const keyRe = new RegExp(`^\\s*${keyName}\\s*=`);
+  let inMulti = null;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const line = lines[i];
+    if (!inMulti && keyRe.test(line)) {
+      const eqIdx = line.indexOf("=");
+      const rhs = line.slice(eqIdx + 1);
+      let spanEnd = i;
+      let multiAfter = updateMultilineState(rhs, null);
+      let depth = countBracketDelta(rhs);
+      while ((multiAfter !== null || depth > 0) && spanEnd + 1 < endIdx) {
+        spanEnd += 1;
+        const nextLine = lines[spanEnd];
+        if (multiAfter !== null) {
+          multiAfter = updateMultilineState(nextLine, multiAfter);
+        } else {
+          depth += countBracketDelta(nextLine);
+        }
+      }
+      return { start: i, end: spanEnd };
+    }
+    inMulti = updateMultilineState(line, inMulti);
+  }
+  return null;
+}
+
+export function upsertCodexMcpToml(tomlPath, serverName, entry, { dryRun = false } = {}) {
+  const exists = fs.existsSync(tomlPath);
+  const prev = exists ? fs.readFileSync(tomlPath, "utf8") : "";
+  const eol = prev.includes("\r\n") ? "\r\n" : "\n";
+  const commandLine = `command = ${formatTomlString(entry.command)}`;
+  const argsLine = `args = ${formatTomlStringArray(entry.args)}`;
+
+  let next;
+  if (!prev.trim()) {
+    const header = `[mcp_servers.${formatTomlKeySegment(serverName)}]`;
+    next = `${header}${eol}${commandLine}${eol}${argsLine}${eol}`;
+  } else {
+    const hasTrailingNewline = prev.endsWith("\n");
+    const rawLines = prev.split(/\r?\n/);
+    if (hasTrailingNewline && rawLines[rawLines.length - 1] === "") {
+      rawLines.pop();
+    }
+    const { headerIdx, sectionEnd } = findTomlSectionBounds(rawLines, serverName);
+    if (headerIdx === -1) {
+      const header = `[mcp_servers.${formatTomlKeySegment(serverName)}]`;
+      const trimmedLines = [...rawLines];
+      while (trimmedLines.length > 0 && trimmedLines[trimmedLines.length - 1].trim() === "") {
+        trimmedLines.pop();
+      }
+      trimmedLines.push("", header, commandLine, argsLine);
+      next = `${trimmedLines.join(eol)}${eol}`;
+    } else {
+      const bodyLines = rawLines.slice(headerIdx + 1, sectionEnd);
+      const cmdSpan = findTomlKeySpan(bodyLines, 0, bodyLines.length, "command");
+      if (cmdSpan) {
+        bodyLines.splice(cmdSpan.start, cmdSpan.end - cmdSpan.start + 1, commandLine);
+      }
+      const argsSpan = findTomlKeySpan(bodyLines, 0, bodyLines.length, "args");
+      if (argsSpan) {
+        bodyLines.splice(argsSpan.start, argsSpan.end - argsSpan.start + 1, argsLine);
+      }
+      if (!cmdSpan && !argsSpan) {
+        bodyLines.unshift(commandLine, argsLine);
+      } else if (!cmdSpan) {
+        const currentArgsSpan = findTomlKeySpan(bodyLines, 0, bodyLines.length, "args");
+        bodyLines.splice(currentArgsSpan ? currentArgsSpan.start : 0, 0, commandLine);
+      } else if (!argsSpan) {
+        const currentCmdSpan = findTomlKeySpan(bodyLines, 0, bodyLines.length, "command");
+        bodyLines.splice(currentCmdSpan ? currentCmdSpan.end + 1 : 0, 0, argsLine);
+      }
+      const rebuilt = [
+        ...rawLines.slice(0, headerIdx + 1),
+        ...bodyLines,
+        ...rawLines.slice(sectionEnd),
+      ];
+      next = `${rebuilt.join(eol)}${eol}`;
+    }
+  }
+
+  if (next === prev) {
+    return { path: tomlPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    return {
+      path: tomlPath,
+      changed: true,
+      dryRun: true,
+      action: exists ? "update" : "create",
+      serverName,
+    };
+  }
+  const mode = existingFileMode(tomlPath);
+  atomicWriteText(tomlPath, next, mode !== undefined ? { mode } : undefined);
+  return { path: tomlPath, changed: true };
+}
+
+export function removeCodexMcpToml(tomlPath, serverName, { dryRun = false } = {}) {
+  if (!fs.existsSync(tomlPath)) {
+    return { path: tomlPath, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
+  }
+  const prev = fs.readFileSync(tomlPath, "utf8");
+  const eol = prev.includes("\r\n") ? "\r\n" : "\n";
+  const hasTrailingNewline = prev.endsWith("\n");
+  const rawLines = prev.split(/\r?\n/);
+  if (hasTrailingNewline && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
+  const { headerIdx, sectionEnd } = findTomlSectionBounds(rawLines, serverName);
+  if (headerIdx === -1) {
+    return { path: tomlPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    return { path: tomlPath, changed: true, dryRun: true, action: "remove", serverName };
+  }
+  const before = rawLines.slice(0, headerIdx);
+  const after = rawLines.slice(sectionEnd);
+  while (before.length > 0 && before[before.length - 1].trim() === "") {
+    before.pop();
+  }
+  while (after.length > 0 && after[0].trim() === "") {
+    after.shift();
+  }
+  let next;
+  if (before.length === 0 && after.length === 0) {
+    next = "";
+  } else if (before.length === 0) {
+    next = `${after.join(eol)}${eol}`;
+  } else if (after.length === 0) {
+    next = `${before.join(eol)}${eol}`;
+  } else {
+    next = `${[...before, "", ...after].join(eol)}${eol}`;
+  }
+  const mode = existingFileMode(tomlPath);
+  atomicWriteText(tomlPath, next, mode !== undefined ? { mode } : undefined);
+  return { path: tomlPath, changed: true, removed: true };
 }
 
 function resolveAlmaSnapshotPath(cfg) {
@@ -367,6 +819,17 @@ export function derivePiExtensionTimeoutMs(cfg) {
   return recommenderTimeoutMs + PI_EXTENSION_TIMEOUT_HEADROOM_MS;
 }
 
+function resolveInstallTargetSet(cfg, { targets = null, detect = false } = {}) {
+  const requested = normalizeTargetSelection(targets);
+  if (requested && requested.length > 0) {
+    return new Set(detect ? requested.filter((t) => isTargetConfigDirDetected(cfg, t)) : requested);
+  }
+  if (detect) {
+    return new Set(KNOWN_TARGETS.filter((t) => isTargetConfigDirDetected(cfg, t)));
+  }
+  return new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false)));
+}
+
 export async function installTargetIntegrations(
   cfg,
   {
@@ -376,13 +839,16 @@ export async function installTargetIntegrations(
     fetchImpl = fetch,
     dryRun = false,
     removeLegacyAlmaMemory = false,
+    targets = null,
+    detect = false,
   } = {},
 ) {
   const out = dryRun ? { dryRun: true } : {};
   const mcpEntry = { command: mcpCommand, args: [] };
   const snapshotPath = resolveAlmaSnapshotPath(cfg);
+  const selected = resolveInstallTargetSet(cfg, { targets, detect });
 
-  if (isEnabled(cfg.targets?.alma, false)) {
+  if (selected.has("alma") && cfg.targets?.alma) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
     const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
@@ -390,13 +856,13 @@ export async function installTargetIntegrations(
     out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
   }
 
-  if (isEnabled(cfg.targets?.antigravity, false)) {
+  if (selected.has("antigravity") && cfg.targets?.antigravity) {
     const mcpPath = cfg.targets.antigravity.mcpConfigPath;
     const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
     out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.pi, false) && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
+  if (selected.has("pi") && cfg.targets?.pi && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
     const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
     out.piExtension = runTargetStep(extDest, () => {
@@ -416,6 +882,24 @@ export async function installTargetIntegrations(
       atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
       return { path: extDest, changed: true };
     });
+  }
+
+  if (selected.has("claude") && cfg.targets?.claude) {
+    const mcpPath = cfg.targets.claude.mcpConfigPath;
+    const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
+    out.claudeMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+  }
+
+  if (selected.has("codex") && cfg.targets?.codex) {
+    const tomlPath = cfg.targets.codex.configPath;
+    const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
+    out.codexMcp = runTargetStep(tomlPath, () => upsertCodexMcpToml(tomlPath, serverName, mcpEntry, { dryRun }));
+  }
+
+  if (selected.has("cursor") && cfg.targets?.cursor) {
+    const mcpPath = cfg.targets.cursor.mcpConfigPath;
+    const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
+    out.cursorMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
   }
 
   return out;
@@ -465,6 +949,24 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
       fs.unlinkSync(extDest);
       return { path: extDest, changed: true, removed: true };
     });
+  }
+
+  if (isEnabled(cfg.targets?.claude, false)) {
+    const mcpPath = cfg.targets.claude.mcpConfigPath;
+    const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
+    out.claudeMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
+  }
+
+  if (isEnabled(cfg.targets?.codex, false)) {
+    const tomlPath = cfg.targets.codex.configPath;
+    const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
+    out.codexMcp = runTargetStep(tomlPath, () => removeCodexMcpToml(tomlPath, serverName, { dryRun }));
+  }
+
+  if (isEnabled(cfg.targets?.cursor, false)) {
+    const mcpPath = cfg.targets.cursor.mcpConfigPath;
+    const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
+    out.cursorMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
   }
 
   return out;

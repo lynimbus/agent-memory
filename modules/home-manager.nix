@@ -79,6 +79,28 @@ let
         mcpConfigPath = cfg.targets.antigravity.mcpConfigPath;
         mcpServerName = cfg.targets.antigravity.mcpServerName;
       };
+      claude = {
+        enable = cfg.targets.claude.enable;
+        dir = cfg.targets.claude.dir;
+        claudeFile = cfg.targets.claude.claudeFile;
+        mcpConfigPath = cfg.targets.claude.mcpConfigPath;
+        mcpServerName = cfg.targets.claude.mcpServerName;
+        injectPrompt = cfg.targets.claude.injectPrompt;
+      };
+      codex = {
+        enable = cfg.targets.codex.enable;
+        dir = cfg.targets.codex.dir;
+        agentsFile = cfg.targets.codex.agentsFile;
+        configPath = cfg.targets.codex.configPath;
+        mcpServerName = cfg.targets.codex.mcpServerName;
+        injectPrompt = cfg.targets.codex.injectPrompt;
+      };
+      cursor = {
+        enable = cfg.targets.cursor.enable;
+        dir = cfg.targets.cursor.dir;
+        mcpConfigPath = cfg.targets.cursor.mcpConfigPath;
+        mcpServerName = cfg.targets.cursor.mcpServerName;
+      };
     };
   };
 in
@@ -333,6 +355,76 @@ in
         mcpConfigPath = lib.mkOption {
           type = lib.types.str;
           default = "~/.gemini/config/mcp_config.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+      };
+      claude = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude";
+        };
+        claudeFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude/CLAUDE.md";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+      };
+      codex = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex";
+        };
+        agentsFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex/AGENTS.md";
+        };
+        configPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex/config.toml";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+      };
+      cursor = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.cursor";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.cursor/mcp.json";
         };
         mcpServerName = lib.mkOption {
           type = lib.types.str;
