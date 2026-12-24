@@ -2946,7 +2946,13 @@ test("collectAntigravity incremental append tails from byte offset and preserves
       const s = db.prepare("SELECT * FROM sessions WHERE id = ?").get("agy:conv-inc");
       const c = getMeta(db, "cursor:antigravity");
       const hits = db
-        .prepare("SELECT message_id, title FROM messages_fts WHERE messages_fts MATCH ?")
+        .prepare(
+          `SELECT m.id AS message_id, s.title
+           FROM messages_fts
+           JOIN messages m ON m.rowid = messages_fts.rowid
+           JOIN sessions s ON s.id = m.session_id
+           WHERE messages_fts MATCH ?`,
+        )
         .all("Scrub");
       return { session: s, cursor2: c, ftsHits: hits };
     });
@@ -7243,7 +7249,12 @@ test("Collectors drop private-only messages from archive.sqlite/FTS5 and skip ex
 
       // FTS5 must not contain any redacted or excluded terms
       const ftsHits = db
-        .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'secret OR Confidential OR password'")
+        .prepare(
+          `SELECT m.id AS message_id
+           FROM messages_fts
+           JOIN messages m ON m.rowid = messages_fts.rowid
+           WHERE messages_fts MATCH 'secret OR Confidential OR password'`,
+        )
         .all();
       assert.equal(ftsHits.length, 0);
     });
@@ -11597,6 +11608,268 @@ test("CLI --language flag overrides config language and modules/home-manager.nix
     const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
     assert.match(hmNix, /language\s*=\s*cfg\.language;/);
     assert.match(hmNix, /language\s*=\s*lib\.mkOption\s*\{[\s\S]*default\s*=\s*"zh";/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Fresh DB creates external-content single-column messages_fts with no duplicate content shadow table", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-fresh-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "state") });
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const ftsDef = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'")
+        .get();
+      assert.ok(ftsDef, "expected messages_fts virtual table");
+      assert.match(ftsDef.sql, /content\s*=\s*'messages'/i);
+      assert.match(ftsDef.sql, /content_rowid\s*=\s*'rowid'/i);
+      assert.match(ftsDef.sql, /tokenize\s*=\s*'unicode61'/i);
+
+      const contentShadow = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts_content'")
+        .get();
+      assert.equal(contentShadow, undefined, "external-content FTS5 must not create messages_fts_content");
+
+      const trigger = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_ad'")
+        .get();
+      assert.ok(trigger, "expected AFTER DELETE trigger messages_fts_ad");
+      assert.match(trigger.sql, /AFTER\s+DELETE\s+ON\s+messages/i);
+
+      assert.deepEqual(getMeta(db, "migration:messages_fts_external_content_v1"), { completed: true });
+
+      const nowMs = Date.now();
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:fresh-1",
+            source: "alma",
+            title: "数据库架构迁移 Architecture",
+            project: "/work/repo",
+            created_at_ms: nowMs,
+            updated_at_ms: nowMs + 1000,
+          },
+        ],
+        messages: [
+          {
+            id: "m-fresh-1",
+            session_id: "alma:fresh-1",
+            source: "alma",
+            role: "user",
+            content: "First message body with alpha token",
+            created_at_ms: nowMs,
+          },
+          {
+            id: "m-fresh-2",
+            session_id: "alma:fresh-1",
+            source: "alma",
+            role: "assistant",
+            content: "Second reply covering 索引优化 details",
+            created_at_ms: nowMs + 500,
+          },
+        ],
+      });
+
+      const stored = db.prepare("SELECT id, content, search_text FROM messages ORDER BY turn_index ASC").all();
+      assert.equal(stored[0].content, "First message body with alpha token");
+      assert.equal(stored[1].content, "Second reply covering 索引优化 details");
+
+      const titleHits = searchLocalDb(db, { query: "数据库架构", limit: 10 });
+      assert.equal(titleHits.length, 2);
+
+      const bodyHits = searchLocalDb(db, { query: "索引优化", limit: 10 });
+      assert.equal(bodyHits.length, 1);
+      assert.equal(bodyHits[0].id, "m-fresh-2");
+
+      // External-content FTS5 integrity check must pass
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Legacy contentful messages_fts DB migrates automatically and idempotently on openArchiveDb", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-migrate-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "state") });
+    fs.mkdirSync(path.dirname(cfg.archiveDbPath), { recursive: true });
+
+    // Seed a legacy DB with contentful multi-column messages_fts and body-only messages.search_text
+    const legacy = new DatabaseSync(cfg.archiveDbPath);
+    legacy.exec(`
+      CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+        role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(
+        message_id UNINDEXED, session_id UNINDEXED, source UNINDEXED, role UNINDEXED,
+        title, content, search_text, tokenize = 'unicode61'
+      );
+    `);
+
+    const t0 = "2026-12-20T10:00:00.000Z";
+    const t0Ms = Date.parse(t0);
+    legacy.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "alma:leg-1", "alma", "NixOS 存储优化", "/work/nix", t0, t0Ms, t0, t0Ms, 2, t0Ms,
+    );
+    legacy.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "alma:leg-empty-title", "alma", "", "/work/nix", t0, t0Ms, t0, t0Ms, 1, t0Ms,
+    );
+    legacy.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "m-leg-1", "alma:leg-1", 0, "alma", "user", "Check zpool scrub status", "Check zpool scrub status", null, t0, t0Ms,
+    );
+    legacy.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "m-leg-2", "alma:leg-1", 1, "alma", "assistant", "All pools healthy", "All pools healthy", null, t0, t0Ms + 1000,
+    );
+    legacy.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "m-leg-3", "alma:leg-empty-title", 0, "alma", "user", "Standalone untitled note", "Standalone untitled note", null, t0, t0Ms + 2000,
+    );
+    legacy.prepare("INSERT INTO messages_fts VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-leg-1", "alma:leg-1", "alma", "user", "NixOS 存储优化 存储 储优 优化", "Check zpool scrub status", "Check zpool scrub status",
+    );
+    legacy.prepare("INSERT INTO messages_fts VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-leg-2", "alma:leg-1", "alma", "assistant", "NixOS 存储优化 存储 储优 优化", "All pools healthy", "All pools healthy",
+    );
+    legacy.prepare("INSERT INTO messages_fts VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-leg-3", "alma:leg-empty-title", "alma", "user", "", "Standalone untitled note", "Standalone untitled note",
+    );
+    // Confirm legacy DB actually had messages_fts_content before migration
+    assert.ok(
+      legacy.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts_content'").get(),
+    );
+    legacy.close();
+
+    // First open triggers one-time migration
+    let searchTextsAfterFirstOpen;
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      assert.deepEqual(getMeta(db, "migration:messages_fts_external_content_v1"), { completed: true });
+
+      const ftsDef = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'")
+        .get();
+      assert.match(ftsDef.sql, /content\s*=\s*'messages'/i);
+      assert.match(ftsDef.sql, /content_rowid\s*=\s*'rowid'/i);
+      assert.equal(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts_content'").get(),
+        undefined,
+      );
+
+      // Raw display content must remain untouched
+      const rows = db.prepare("SELECT id, content, search_text FROM messages ORDER BY id ASC").all();
+      assert.equal(rows[0].content, "Check zpool scrub status");
+      assert.equal(rows[1].content, "All pools healthy");
+      assert.equal(rows[2].content, "Standalone untitled note");
+      searchTextsAfterFirstOpen = rows.map((r) => [r.id, r.search_text]);
+
+      // Both message content and session titles (English + CJK) match
+      const bodyHits = searchLocalDb(db, { query: "zpool scrub", limit: 10 });
+      assert.equal(bodyHits.length, 1);
+      assert.equal(bodyHits[0].id, "m-leg-1");
+
+      const titleHits = searchLocalDb(db, { query: "存储优化", limit: 10 });
+      assert.equal(titleHits.length, 2);
+      assert.deepEqual(new Set(titleHits.map((h) => h.id)), new Set(["m-leg-1", "m-leg-2"]));
+
+      const untitledHits = searchLocalDb(db, { query: "Standalone", limit: 10 });
+      assert.equal(untitledHits.length, 1);
+      assert.equal(untitledHits[0].id, "m-leg-3");
+
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
+    });
+
+    // Second open is idempotent: search_text is not modified again and integrity-check still passes
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const rows = db.prepare("SELECT id, search_text FROM messages ORDER BY id ASC").all();
+      assert.deepEqual(
+        rows.map((r) => [r.id, r.search_text]),
+        searchTextsAfterFirstOpen,
+      );
+      const titleHits = searchLocalDb(db, { query: "NixOS 存储优化", limit: 10 });
+      assert.equal(titleHits.length, 2);
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Cascading session delete fires messages_fts_ad trigger and passes FTS5 integrity-check", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-delete-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "state") });
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const nowMs = Date.now();
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:del-1",
+            source: "alma",
+            title: "Ephemeral Cascade Session",
+            project: "/work/tmp",
+            created_at_ms: nowMs,
+            updated_at_ms: nowMs + 1000,
+          },
+          {
+            id: "alma:keep-1",
+            source: "alma",
+            title: "Retained Session",
+            project: "/work/keep",
+            created_at_ms: nowMs,
+            updated_at_ms: nowMs + 1000,
+          },
+        ],
+        messages: [
+          {
+            id: "m-del-1",
+            session_id: "alma:del-1",
+            source: "alma",
+            role: "user",
+            content: "ephemeral cascade alpha payload",
+            created_at_ms: nowMs,
+          },
+          {
+            id: "m-del-2",
+            session_id: "alma:del-1",
+            source: "alma",
+            role: "assistant",
+            content: "ephemeral cascade beta response",
+            created_at_ms: nowMs + 500,
+          },
+          {
+            id: "m-keep-1",
+            session_id: "alma:keep-1",
+            source: "alma",
+            role: "user",
+            content: "retained permanent gamma payload",
+            created_at_ms: nowMs + 600,
+          },
+        ],
+      });
+
+      assert.equal(searchLocalDb(db, { query: "ephemeral cascade", limit: 10 }).length, 2);
+      assert.equal(searchLocalDb(db, { query: "retained permanent", limit: 10 }).length, 1);
+
+      // Cascade delete session -> deletes messages -> AFTER DELETE trigger cleans messages_fts
+      db.prepare("DELETE FROM sessions WHERE id = ?").run("alma:del-1");
+
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ?").get("alma:del-1").c, 0);
+      assert.equal(searchLocalDb(db, { query: "ephemeral cascade", limit: 10 }).length, 0);
+      assert.equal(searchLocalDb(db, { query: "retained permanent", limit: 10 }).length, 1);
+
+      // FTS5 integrity check must pass with no errors after cascaded deletes
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
