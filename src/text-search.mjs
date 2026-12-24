@@ -8,7 +8,7 @@ const SYMBOL_TOKEN_RE = /[+#@$]/;
 const TRAILING_TOKEN_PUNCT_RE = /[._/-]+$/;
 const STOPWORD_REMAINDER_PUNCT_RE = /[\s,.;:!?'"()[\]{}，。！？、；：（）【】《》]+/g;
 
-const LOW_INFO_EXACT = new Set([
+export const LOW_INFO_EXACT = new Set([
   "hi", "hello", "hey", "ok", "okay", "yes", "no", "thanks", "thx", "ty", "good", "nice", "cool",
   "继续", "好的", "好", "嗯", "嗯嗯", "谢谢", "收到", "明白", "可以", "行", "开始", "确认", "是的", "对",
 ]);
@@ -67,6 +67,24 @@ export function isLowInformationQuery(query) {
   if (!clean) return true;
   if (LOW_INFO_EXACT.has(clean)) return true;
   return false;
+}
+
+/**
+ * Render a standalone TypeScript snippet defining `LOW_INFO_EXACT` and
+ * `isLowInformationQuery` for install-time injection into the Pi extension.
+ */
+export function renderStandalonePromptFilter() {
+  const entries = JSON.stringify([...LOW_INFO_EXACT]);
+  return [
+    `const LOW_INFO_EXACT = new Set(${entries});`,
+    "",
+    "function isLowInformationQuery(query: string): boolean {",
+    '  const clean = String(query ?? "").replace(/\\s+/g, " ").trim().toLowerCase();',
+    "  if (!clean) return true;",
+    "  if (LOW_INFO_EXACT.has(clean)) return true;",
+    "  return false;",
+    "}",
+  ].join("\n");
 }
 
 /**

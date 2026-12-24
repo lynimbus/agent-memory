@@ -16,6 +16,7 @@ import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
 import { getTargetMemoryTemplates } from "./i18n.mjs";
 import { readRecentConversations } from "./recent.mjs";
+import { renderStandalonePromptFilter } from "./text-search.mjs";
 import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
 
 export function buildSharedMemoryBlock(cfg, { memoryOverride = null, language = cfg?.language } = {}) {
@@ -858,6 +859,8 @@ async function restoreAlmaSettingsSnapshot(
 
 const PI_EXTENSION_TIMEOUT_HEADROOM_MS = 2500;
 const DEFAULT_RECOMMENDER_TIMEOUT_MS = 4500;
+const PI_PROMPT_FILTER_PLACEHOLDER_RE =
+  /\/\/ __AGENT_MEMORY_PROMPT_FILTER_BEGIN__[\s\S]*?\/\/ __AGENT_MEMORY_PROMPT_FILTER_END__/;
 
 export function derivePiExtensionTimeoutMs(cfg) {
   const raw = Number(cfg?.recommender?.timeoutMs);
@@ -966,7 +969,8 @@ export async function installTargetIntegrations(
           .readFileSync(piExtensionSrc, "utf8")
           .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
           .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
-          .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
+          .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs))
+          .replace(PI_PROMPT_FILTER_PLACEHOLDER_RE, () => renderStandalonePromptFilter());
         const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
         if (prev === raw) {
           return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
