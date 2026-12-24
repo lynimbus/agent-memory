@@ -75,18 +75,44 @@ export const MCP_TOOLS = [
   },
   {
     name: "memory_turns",
-    description: "Read verbatim conversation turns from a specific session_id (optionally centered around message_id).",
+    description:
+      "Read verbatim conversation turns from a specific session_id, either paginated (limit/offset) or anchored around message_id (before/after). " +
+      "When message_id is provided, anchor mode takes precedence and limit/offset are ignored. " +
+      "Responses include total_messages and has_more; if the session exists but message_id is missing or filtered out, returns messages: [] with anchor_found: false (and anchor_reason: 'filtered' for filtered Obelisk messages) instead of { found: false }.",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["session_id"],
       properties: {
-        session_id: { type: "string" },
-        message_id: { type: "string" },
-        before: { type: "integer", minimum: 0, maximum: 100 },
-        after: { type: "integer", minimum: 0, maximum: 100 },
-        limit: { type: "integer", minimum: 1, maximum: 100 },
-        offset: { type: "integer", minimum: 0 },
+        session_id: { type: "string", description: "Target session ID to read turns from." },
+        message_id: {
+          type: "string",
+          description:
+            "Optional anchor message ID. Takes precedence over limit and offset; returns anchor_found: false (and anchor_reason: 'filtered' when hidden/filtered) with messages: [] if not found.",
+        },
+        before: {
+          type: "integer",
+          minimum: 0,
+          maximum: 100,
+          description: "Number of turns to include before message_id in anchor mode (default: 3).",
+        },
+        after: {
+          type: "integer",
+          minimum: 0,
+          maximum: 100,
+          description: "Number of turns to include after message_id in anchor mode (default: 3).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of turns to return in paginated mode (default: 30). Ignored when message_id is provided.",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "0-based turn offset in paginated mode (default: 0). Ignored when message_id is provided.",
+        },
       },
       additionalProperties: false,
     },

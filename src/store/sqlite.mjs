@@ -590,6 +590,11 @@ export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
   };
 }
 
+function clampNonNegativeInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
 export function queryLocalTurns(
   archiveDbPath,
   sessionId,
@@ -601,17 +606,53 @@ export function queryLocalTurns(
   return withArchiveDb(archiveDbPath, (db) => {
     const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
     if (!session || (isExcluded && isExcluded(session.project))) return null;
+    const totalMessages = Number(
+      db.prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ?").get(sessionId)?.c ?? 0,
+    );
+    const safeLimit = clampNonNegativeInt(limit);
+    const safeOffset = clampNonNegativeInt(offset);
+    const safeBefore = clampNonNegativeInt(before);
+    const safeAfter = clampNonNegativeInt(after);
     if (messageId) {
       const anchor = db.prepare("SELECT turn_index FROM messages WHERE session_id = ? AND id = ?").get(sessionId, messageId);
-      if (!anchor) return null;
+      if (!anchor) {
+        return {
+          session,
+          messages: [],
+          anchor_found: false,
+          anchor_id: messageId,
+          total_messages: totalMessages,
+          has_more: totalMessages > 0,
+        };
+      }
       const t = Number(anchor.turn_index);
       const rows = db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? AND turn_index BETWEEN ? AND ? ORDER BY turn_index ASC`)
-        .all(sessionId, Math.max(0, t - before), t + after);
-      return { session, messages: rows };
+        .all(sessionId, Math.max(0, t - safeBefore), t + safeAfter);
+      const hasMore = rows.length > 0
+        ? Boolean(
+            db.prepare("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND turn_index > ?) AS more")
+              .get(sessionId, Number(rows[rows.length - 1].turn_index))?.more,
+          )
+        : totalMessages > 0;
+      return {
+        session,
+        messages: rows,
+        anchor_found: true,
+        anchor_id: messageId,
+        total_messages: totalMessages,
+        has_more: hasMore,
+      };
     }
-    const rows = db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? ORDER BY turn_index ASC LIMIT ? OFFSET ?`)
-      .all(sessionId, limit, offset);
-    return { session, messages: rows };
+    const rows = safeLimit === 0
+      ? []
+      : db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? ORDER BY turn_index ASC LIMIT ? OFFSET ?`)
+          .all(sessionId, safeLimit, safeOffset);
+    return {
+      session,
+      messages: rows,
+      total_messages: totalMessages,
+      has_more: safeOffset + rows.length < totalMessages,
+    };
   });
 }
 
