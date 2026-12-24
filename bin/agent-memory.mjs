@@ -18,7 +18,7 @@ import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "..
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
-import { injectTargets, installTargetIntegrations } from "../src/targets.mjs";
+import { injectTargets, installTargetIntegrations, uninstallTargetIntegrations } from "../src/targets.mjs";
 import { withLock } from "../src/utils.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,6 +31,7 @@ const BOOLEAN_FLAGS = new Set([
   "dry-run",
   "no-filter",
   "archive-only",
+  "remove-legacy-alma-memory",
   "json",
 ]);
 
@@ -377,16 +378,45 @@ function handleSql({ cfg, positional, flags }) {
   return store.sql(stmt, [], { target: optStr(flags, "target", "local") });
 }
 
-function handleInject({ cfg }) {
-  return injectTargets(cfg);
+function warnTargetErrors(obj, prefix = "") {
+  if (!obj || typeof obj !== "object") return;
+  if (typeof obj.error === "string" && obj.error) {
+    const loc = obj.path ? ` (${obj.path})` : "";
+    const label = prefix ? `${prefix}${loc}` : loc.trim();
+    process.stderr.write(`agent-memory: warning: ${label ? `${label}: ` : ""}${obj.error}\n`);
+    return;
+  }
+  for (const [key, val] of Object.entries(obj)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      warnTargetErrors(val, prefix ? `${prefix}.${key}` : key);
+    }
+  }
 }
 
-function handleInstallTargets({ cfg, flags }) {
-  return installTargetIntegrations(cfg, {
+function handleInject({ cfg, flags }) {
+  const res = injectTargets(cfg, { dryRun: optBool(flags, "dry-run") });
+  warnTargetErrors(res.results);
+  return res;
+}
+
+async function handleInstallTargets({ cfg, flags }) {
+  const res = await installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
     cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
+    dryRun: optBool(flags, "dry-run"),
+    removeLegacyAlmaMemory: optBool(flags, "remove-legacy-alma-memory"),
   });
+  warnTargetErrors(res);
+  return res;
+}
+
+async function handleUninstallTargets({ cfg, flags }) {
+  const res = await uninstallTargetIntegrations(cfg, {
+    dryRun: optBool(flags, "dry-run"),
+  });
+  warnTargetErrors(res);
+  return res;
 }
 
 function handleHistory({ cfg, flags }) {
@@ -466,6 +496,7 @@ const COMMAND_HANDLERS = Object.freeze({
   sql: handleSql,
   inject: handleInject,
   "install-targets": handleInstallTargets,
+  "uninstall-targets": handleUninstallTargets,
   history: handleHistory,
   rollback: handleRollback,
   remember: handleRemember,
@@ -481,7 +512,7 @@ async function main() {
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(
-      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback | remember | forget | list`,
+      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | uninstall-targets | status | history | rollback | remember | forget | list`,
     );
   }
   out(await handler({ cfg, positional, flags }));

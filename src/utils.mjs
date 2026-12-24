@@ -146,12 +146,15 @@ export function upsertMarkerBlock(existingText, innerBody) {
         lastEndMatch = m;
       }
     }
-    if (lastEndMatch) {
-      const before = src.slice(0, startIdx).trimEnd();
-      const after = src.slice(lastEndMatch.index + lastEndMatch[0].length).trimStart();
-      const parts = [before, block, after].filter(Boolean);
-      return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
+    if (!lastEndMatch) {
+      throw new Error(
+        `Unmatched marker block: found ${MARKER_BEGIN} without a following ${MARKER_END}`,
+      );
     }
+    const before = src.slice(0, startIdx).trimEnd();
+    const after = src.slice(lastEndMatch.index + lastEndMatch[0].length).trimStart();
+    const parts = [before, block, after].filter(Boolean);
+    return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
   }
 
   if (!block) {

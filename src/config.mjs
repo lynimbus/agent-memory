@@ -216,6 +216,7 @@ export function loadConfig(overrides = {}) {
     indexMdPath: path.join(dataDir, "memory", "INDEX.md"),
     recentMdPath: path.join(dataDir, "RECENT.md"),
     statePath: path.join(dataDir, "state.json"),
+    almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
     sources: {
