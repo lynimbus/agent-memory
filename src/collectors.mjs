@@ -8,11 +8,12 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { compileProjectMatcher, isEnabled } from "./config.mjs";
+import { compileProjectMatcher, isEnabled, normalizeProjectPath } from "./config.mjs";
 import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
 import { sanitizeSingleLine, stripPrivateTags, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
-const ALMA_PROJECT_COLUMNS = ["project_path", "project", "workspace_path", "cwd"];
+const ALMA_PROJECT_COLUMNS = ["project_path", "project", "workspace_path", "workspace", "working_directory", "cwd"];
+const ANTIGRAVITY_PROJECT_KEYS = ["project_path", "project", "cwd", "workspace_root", "workspace_path", "workspace", "working_directory"];
 const MAX_ERROR_SAMPLES = 10;
 
 function pushErrorSample(samples, entry) {
@@ -130,8 +131,7 @@ export function collectAlma(cfg, { full = false } = {}) {
 
       for (const r of rows) {
         lastCursor = { created_at: r.created_at, id: r.id };
-        const threadProject =
-          typeof r.thread_project === "string" && r.thread_project.trim() ? r.thread_project.trim() : null;
+        const threadProject = normalizeProjectPath(r.thread_project) || null;
         if (threadProject && isExcluded(threadProject)) {
           skippedRowCount += 1;
           continue;
@@ -211,9 +211,11 @@ export function collectAlma(cfg, { full = false } = {}) {
 
 function extractAntigravityProject(obj) {
   if (!obj || typeof obj !== "object") return null;
-  for (const key of ["project_path", "project", "cwd", "workspace_root", "workspace"]) {
-    if (typeof obj[key] === "string" && obj[key].trim()) {
-      return obj[key].trim();
+  for (const container of [obj, obj.metadata]) {
+    if (!container || typeof container !== "object") continue;
+    for (const key of ANTIGRAVITY_PROJECT_KEYS) {
+      const normalized = normalizeProjectPath(container[key]);
+      if (normalized) return normalized;
     }
   }
   return null;
@@ -400,9 +402,7 @@ export function collectAntigravity(cfg, { full = false } = {}) {
           ? prev.firstTs
           : null;
       let project =
-        canResume && startOffset > 0 && typeof prev.project === "string" && prev.project.trim()
-          ? prev.project.trim()
-          : null;
+        canResume && startOffset > 0 ? (normalizeProjectPath(prev.project) || null) : null;
       let lastTs = null;
       let nextOffset = startOffset;
 

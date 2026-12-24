@@ -5,7 +5,7 @@
 
 import fs from "node:fs";
 
-import { compileProjectMatcher } from "../config.mjs";
+import { buildProjectFilterSql, compileProjectMatcher, normalizeProjectPath } from "../config.mjs";
 import {
   canonicalSessionKey,
   extractQueryTerms,
@@ -114,7 +114,7 @@ export function queryObeliskOverview(obeliskDbPath) {
 
 export function queryObeliskSessions(
   obeliskDbPath,
-  { source = null, since = null, limit = 25, excludedProjects = [] } = {},
+  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
@@ -130,6 +130,11 @@ export function queryObeliskSessions(
       if (since) {
         where.push("COALESCE(ended_at, started_at) >= ?");
         params.push(since);
+      }
+      const projectSql = buildProjectFilterSql("project_path", project);
+      if (projectSql) {
+        where.push(projectSql.clause);
+        params.push(...projectSql.params);
       }
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
       if (isExcluded) {
@@ -153,12 +158,14 @@ export function queryObeliskSessions(
   );
 }
 
-function buildObeliskSearchWhere({ since, until, subSource }) {
+function buildObeliskSearchWhere({ since, until, subSource, project = null, allowAncestor = false }) {
   const where = [OBELISK_VISIBLE_MESSAGE_FILTER];
   const params = [];
   if (since) { where.push("m.timestamp >= ?"); params.push(since); }
   if (until) { where.push("m.timestamp <= ?"); params.push(until.length === 10 ? `${until}T23:59:59.999Z` : until); }
   if (subSource) { where.push("s.source = ?"); params.push(subSource); }
+  const projectSql = buildProjectFilterSql("s.project_path", project, { allowAncestor });
+  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
   return { where, params };
 }
 
@@ -238,6 +245,8 @@ export function searchObeliskDb(
     since = null,
     until = null,
     source = null,
+    project = null,
+    allowAncestor = false,
     limit = 15,
     rawFts = false,
     excludedProjects = [],
@@ -248,7 +257,7 @@ export function searchObeliskDb(
   const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
-  const hasUserFilters = Boolean(since || until || subSource || isExcluded);
+  const hasUserFilters = Boolean(since || until || subSource || isExcluded || normalizeProjectPath(project));
   const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
 
   let andExpr = "";
@@ -279,7 +288,7 @@ export function searchObeliskDb(
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
-      const { where, params } = buildObeliskSearchWhere({ since, until, subSource });
+      const { where, params } = buildObeliskSearchWhere({ since, until, subSource, project, allowAncestor });
       if (useLiteralFallback) {
         return runObeliskLiteralFallback(db, cleanQuery, literalTerms, {
           where, params, safeLimit, isExcluded, stripPrivateTags,

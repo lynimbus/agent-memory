@@ -22,7 +22,14 @@ import {
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
 import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
-import { DEFAULT_CONFIG, isEnabled, isProjectExcluded, loadConfig, normalizeExcludedProjects } from "../src/config.mjs";
+import {
+  DEFAULT_CONFIG,
+  isEnabled,
+  isProjectExcluded,
+  loadConfig,
+  matchesProjectFilter,
+  normalizeExcludedProjects,
+} from "../src/config.mjs";
 import {
   callDreamingLlm,
   ensureMemoryRepo,
@@ -50,7 +57,7 @@ import {
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
-import { recommendContext } from "../src/recommender.mjs";
+import { recommendContext, scoreHeuristic } from "../src/recommender.mjs";
 import {
   SQL_LIMITS,
   buildLocalFtsSearchSql,
@@ -68,8 +75,8 @@ import {
   setSqlWorkerIdleTimeoutMs,
   shutdownSqlWorker,
 } from "../src/store/sql.mjs";
-import { searchObeliskDb } from "../src/store/obelisk.mjs";
-import { saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
+import { queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
+import { queryLocalSessions, saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
 import {
   buildSharedMemoryBlock,
   injectTargets,
@@ -7004,6 +7011,547 @@ test("recommendContext skips excluded cwd without searching or calling LLM, and 
     assert.equal(privateOnlyRes.mode, "skipped");
     assert.equal(privateOnlyRes.memories.length, 0);
     assert.equal(llmCalls, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Collectors extract and normalize project metadata from Alma and Antigravity while staying null-safe", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-proj-collect-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const almaLegacyDbPath = path.join(root, "alma-legacy.db");
+    const almaModernDbPath = path.join(root, "alma-modern.db");
+    const brainDir = path.join(root, "brain");
+
+    // 1. Legacy Alma DB with NO workspace/project column (strictly backward-compatible, project stays null)
+    const legacyDb = new DatabaseSync(almaLegacyDbPath);
+    legacyDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+    const now = "2026-12-23T10:00:00.000Z";
+    legacyDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run("legacy-t1", "Legacy Thread", now, now);
+    legacyDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "legacy-m1",
+      "legacy-t1",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "Legacy message without workspace column" }] }),
+      now,
+    );
+    legacyDb.close();
+
+    const legacyCfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir: path.join(root, "state-legacy"),
+      sources: {
+        alma: { enable: true, dbPath: almaLegacyDbPath },
+        obelisk: { enable: false, dbPath: path.join(root, "missing.sqlite") },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    const legacyRes = collectAlma(legacyCfg);
+    assert.equal(legacyRes.ok, true);
+    assert.equal(legacyRes.messagesInserted, 1);
+    const legacySessions = createStoreApi(legacyCfg).sessions();
+    assert.equal(legacySessions.length, 1);
+    assert.equal(legacySessions[0].project, null);
+
+    // 2. Modern Alma DB with workspace_path (including trailing slashes, repeated slashes, and NULL row)
+    const modernDb = new DatabaseSync(almaModernDbPath);
+    modernDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, workspace_path TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+    modernDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run(
+      "mod-t1",
+      "Normalized Repo Thread",
+      "/work//repos/alpha///",
+      now,
+      now,
+    );
+    modernDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run(
+      "mod-t2",
+      "Null Project Thread",
+      null,
+      now,
+      now,
+    );
+    modernDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "mod-m1",
+      "mod-t1",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "Alma alpha repo message" }] }),
+      now,
+    );
+    modernDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "mod-m2",
+      "mod-t2",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "Alma null project message" }] }),
+      now,
+    );
+    modernDb.close();
+
+    // 3. Antigravity transcripts: top-level workspace_root, nested metadata.project_path, and absent metadata
+    const convTop = path.join(brainDir, "conv-top", ".system_generated", "logs");
+    const convNested = path.join(brainDir, "conv-nested", ".system_generated", "logs");
+    const convNull = path.join(brainDir, "conv-null", ".system_generated", "logs");
+    fs.mkdirSync(convTop, { recursive: true });
+    fs.mkdirSync(convNested, { recursive: true });
+    fs.mkdirSync(convNull, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(convTop, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: now,
+        workspace_root: "/work/repos/beta/",
+        content: "<USER_REQUEST>\nCheck beta build\n</USER_REQUEST>",
+      })}\n`,
+    );
+    fs.writeFileSync(
+      path.join(convNested, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: now,
+        metadata: { project_path: "/work/repos/gamma//sub/" },
+        content: "<USER_REQUEST>\nCheck gamma nested metadata\n</USER_REQUEST>",
+      })}\n`,
+    );
+    fs.writeFileSync(
+      path.join(convNull, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: now,
+        content: "<USER_REQUEST>\nGeneral host question without project\n</USER_REQUEST>",
+      })}\n`,
+    );
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      sources: {
+        alma: { enable: true, dbPath: almaModernDbPath },
+        obelisk: { enable: false, dbPath: path.join(root, "missing.sqlite") },
+        antigravity: { enable: true, brainDir },
+      },
+    });
+    const res = collectAll(cfg);
+    assert.equal(res.alma.messagesInserted, 2);
+    assert.equal(res.antigravity.messagesInserted, 3);
+
+    const sessions = createStoreApi(cfg).sessions({ limit: 20 });
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+    assert.equal(byId.get("alma:mod-t1")?.project, "/work/repos/alpha");
+    assert.equal(byId.get("alma:mod-t2")?.project, null);
+    assert.equal(byId.get("agy:conv-top")?.project, "/work/repos/beta");
+    assert.equal(byId.get("agy:conv-nested")?.project, "/work/repos/gamma/sub");
+    assert.equal(byId.get("agy:conv-null")?.project, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Local, Obelisk, explicit, and federated stores filter by exact path, child path, trailing slashes, unambiguous basename, and preserve FTS5 candidate-cap fallback", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-proj-filter-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    // Seed Obelisk DB (read-only external DB with trailing slash and multiple projects)
+    const ob = new DatabaseSync(obeliskDbPath);
+    ob.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT,
+        started_at TEXT, ended_at TEXT, message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT,
+        timestamp TEXT, visibility TEXT, is_meta INTEGER
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    const insSess = ob.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insMsg = ob.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    const insFts = ob.prepare("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+
+    insSess.run("ob-root", "pi", "Alpha Root Obelisk", "/repos/alpha/", "2026-12-23T08:00:00.000Z", "2026-12-23T08:10:00.000Z", 1);
+    insMsg.run("ob-m1", "ob-root", "user", "quantum cache invalidation in alpha root", "2026-12-23T08:10:00.000Z");
+    insFts.run("ob-m1");
+
+    insSess.run("ob-child", "claude", "Alpha Child Obelisk", "/repos/alpha/packages/api", "2026-12-23T08:15:00.000Z", "2026-12-23T08:20:00.000Z", 1);
+    insMsg.run("ob-m2", "ob-child", "user", "quantum cache invalidation in alpha child api", "2026-12-23T08:20:00.000Z");
+    insFts.run("ob-m2");
+
+    insSess.run("ob-sibling", "pi", "Alpha V2 Sibling", "/repos/alpha-v2", "2026-12-23T08:25:00.000Z", "2026-12-23T08:30:00.000Z", 1);
+    insMsg.run("ob-m3", "ob-sibling", "user", "quantum cache invalidation in alpha-v2 sibling", "2026-12-23T08:30:00.000Z");
+    insFts.run("ob-m3");
+
+    insSess.run("ob-spam", "codex", "Other Repo Spam", "/repos/other", "2026-12-23T09:00:00.000Z", "2026-12-23T09:30:00.000Z", 25);
+    for (let i = 0; i < 25; i += 1) {
+      const id = `ob-spam-${i}`;
+      insMsg.run(id, "ob-spam", "user", `quantum quantum quantum quantum spam ${i}`, `2026-12-23T09:${String(i).padStart(2, "0")}:00.000Z`);
+      insFts.run(id);
+    }
+    ob.close();
+    const obMtimeBefore = fs.statSync(obeliskDbPath).mtimeMs;
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+
+    // Seed local archive with exact, child, sibling, null-project, and candidate-cap spam sessions + explicit memory
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const localSessions = [
+        { id: "loc-root", source: "alma", title: "Local Alpha Root", project: "/repos/alpha", created_at: "2026-12-23T07:00:00.000Z", updated_at: "2026-12-23T07:05:00.000Z" },
+        { id: "loc-child", source: "antigravity", title: "Local Alpha Child", project: "/repos/alpha/web", created_at: "2026-12-23T07:10:00.000Z", updated_at: "2026-12-23T07:15:00.000Z" },
+        { id: "loc-sibling", source: "alma", title: "Local My Alpha", project: "/repos/my-alpha", created_at: "2026-12-23T07:20:00.000Z", updated_at: "2026-12-23T07:25:00.000Z" },
+        { id: "loc-null", source: "alma", title: "Local Null Project", project: null, created_at: "2026-12-23T07:30:00.000Z", updated_at: "2026-12-23T07:35:00.000Z" },
+        { id: "loc-spam", source: "alma", title: "Local Other Spam", project: "/repos/other", created_at: "2026-12-23T07:40:00.000Z", updated_at: "2026-12-23T07:55:00.000Z" },
+      ];
+      const localMessages = [
+        { id: "loc-m1", session_id: "loc-root", source: "alma", role: "user", content: "quantum cache invalidation in local alpha root", created_at: "2026-12-23T07:05:00.000Z" },
+        { id: "loc-m2", session_id: "loc-child", source: "antigravity", role: "user", content: "quantum cache invalidation in local alpha child web", created_at: "2026-12-23T07:15:00.000Z" },
+        { id: "loc-m3", session_id: "loc-sibling", source: "alma", role: "user", content: "quantum cache invalidation in local my-alpha", created_at: "2026-12-23T07:25:00.000Z" },
+        { id: "loc-m4", session_id: "loc-null", source: "alma", role: "user", content: "quantum cache invalidation in null project", created_at: "2026-12-23T07:35:00.000Z" },
+      ];
+      for (let i = 0; i < 25; i += 1) {
+        localMessages.push({
+          id: `loc-spam-${i}`,
+          session_id: "loc-spam",
+          source: "alma",
+          role: "user",
+          content: `quantum quantum quantum quantum local spam ${i}`,
+          created_at: `2026-12-23T07:40:${String(i).padStart(2, "0")}.000Z`,
+        });
+      }
+      ingestBatch(db, { sessions: localSessions, messages: localMessages });
+      saveExplicitMemory(db, { content: "quantum rule for alpha repo", category: "rule", project: "alpha" });
+      saveExplicitMemory(db, { content: "quantum rule for other repo", category: "rule", project: "other" });
+    });
+
+    const store = createStoreApi(cfg);
+
+    // 1. Exact path with trailing slash matches root + child paths + bare-name explicit memory, excludes siblings & null
+    const pathSessions = store.sessions({ project: "/repos/alpha/", limit: 20 });
+    assert.deepEqual(
+      pathSessions.map((s) => s.id).sort(),
+      ["loc-child", "loc-root", "ob-child", "ob-root"],
+    );
+
+    const pathHits = store.search({ query: "quantum", project: "/repos/alpha/", limit: 20 });
+    assert.deepEqual(
+      pathHits.filter((h) => h.source !== "explicit").map((h) => h.session_id).sort(),
+      ["loc-child", "loc-root", "ob-child", "ob-root"],
+    );
+    const explicitHits = pathHits.filter((h) => h.source === "explicit");
+    assert.equal(explicitHits.length, 1);
+    assert.equal(explicitHits[0].project, "alpha");
+
+    // 2. Unambiguous basename filter: "alpha" matches /repos/alpha and /repos/alpha/ and bare "alpha",
+    //    but NOT /repos/my-alpha, /repos/alpha-v2, or /repos/alpha/web
+    const baseSessions = store.sessions({ project: "alpha", limit: 20 });
+    assert.deepEqual(
+      baseSessions.map((s) => s.id).sort(),
+      ["loc-root", "ob-root"],
+    );
+
+    const baseLocalSessions = queryLocalSessions(cfg.archiveDbPath, { project: "alpha", limit: 10 });
+    assert.deepEqual(baseLocalSessions.map((s) => s.id), ["loc-root"]);
+    const baseObSessions = queryObeliskSessions(obeliskDbPath, { project: "alpha", limit: 10 });
+    assert.deepEqual(baseObSessions.map((s) => s.id), ["ob-root"]);
+
+    // 3. FTS5 candidate-cap fallback: with limit=2 (candidateLimit=20) and 25 higher-BM25 spam rows in /repos/other,
+    //    both searchLocalDb and searchObeliskDb must fall back past the cap and return both /repos/alpha rows!
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const localCapped = searchLocalDb(db, { query: "quantum", project: "/repos/alpha", limit: 2 });
+      assert.deepEqual(localCapped.map((r) => r.session_id).sort(), ["loc-child", "loc-root"]);
+      const expCapped = searchExplicitMemoriesDb(db, { query: "quantum", project: "alpha", limit: 2 });
+      assert.equal(expCapped.length, 1);
+      assert.equal(expCapped[0].project, "alpha");
+    });
+
+    const obCapped = searchObeliskDb(obeliskDbPath, { query: "quantum", project: "/repos/alpha", limit: 2 });
+    assert.deepEqual(obCapped.map((r) => r.session_id).sort(), ["ob-child", "ob-root"]);
+
+    // 4. Obelisk DB was never mutated
+    assert.equal(fs.statSync(obeliskDbPath).mtimeMs, obMtimeBefore);
+
+    // 5. matchesProjectFilter unit checks (exact, child, ancestor guard against / and $HOME, basename)
+    assert.equal(matchesProjectFilter("/repos/alpha/", "/repos/alpha"), true);
+    assert.equal(matchesProjectFilter("/repos/alpha/sub", "/repos/alpha"), true);
+    assert.equal(matchesProjectFilter("/repos/alpha-v2", "/repos/alpha"), false);
+    assert.equal(matchesProjectFilter("/repos/alpha", "/repos/alpha/sub", { allowAncestor: true }), true);
+    assert.equal(matchesProjectFilter("/repos/alpha", "/repos/alpha/sub", { allowAncestor: false }), false);
+    assert.equal(matchesProjectFilter(os.homedir(), path.join(os.homedir(), "repos", "alpha"), { allowAncestor: true }), false);
+    assert.equal(matchesProjectFilter("/", "/repos/alpha", { allowAncestor: true }), false);
+    assert.equal(matchesProjectFilter(null, "alpha"), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext and scoreHeuristic prioritize cwd project, boost matching hits, include project in manifest, and fall back globally when sparse", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cwd-rank-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: false, dbPath: path.join(root, "no-obelisk.sqlite") },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-alpha-1", source: "alma", title: "Alpha Build", project: "/work/alpha", created_at_ms: baseMs, updated_at_ms: baseMs },
+          { id: "s-beta-1", source: "alma", title: "Beta Build", project: "/work/beta", created_at_ms: baseMs + 3600_000, updated_at_ms: baseMs + 3600_000 },
+          { id: "s-beta-2", source: "alma", title: "Beta Deploy", project: "/work/beta", created_at_ms: baseMs + 7200_000, updated_at_ms: baseMs + 7200_000 },
+          { id: "s-host", source: "alma", title: "NixOS Host", project: null, created_at_ms: baseMs + 10_800_000, updated_at_ms: baseMs + 10_800_000 },
+        ],
+        messages: [
+          { id: "m-a1", session_id: "s-alpha-1", source: "alma", role: "user", content: "Fix webpack bundle timeout error", created_at_ms: baseMs },
+          { id: "m-b1", session_id: "s-beta-1", source: "alma", role: "user", content: "Fix webpack bundle timeout error in beta", created_at_ms: baseMs + 3600_000 },
+          { id: "m-b2", session_id: "s-beta-2", source: "alma", role: "user", content: "Fix webpack bundle timeout error in beta deploy", created_at_ms: baseMs + 7200_000 },
+          { id: "m-host", session_id: "s-host", source: "alma", role: "user", content: "Rebuild NixOS flake switch command", created_at_ms: baseMs + 10_800_000 },
+        ],
+      });
+    });
+
+    // 1. Direct scoreHeuristic test: same-project hit gets bounded boost and outranks newer other-project hit
+    const directHits = [
+      { id: "m-b1", session_id: "s-beta-1", session_title: "Beta Build", project: "/work/beta", source: "alma", role: "user", content: "Fix webpack timeout", created_at_ms: baseMs + 3600_000 },
+      { id: "m-a1", session_id: "s-alpha-1", session_title: "Alpha Build", project: "/work/alpha", source: "alma", role: "user", content: "Fix webpack timeout", created_at_ms: baseMs },
+    ];
+    const ranked = scoreHeuristic(directHits, "webpack timeout", { cwd: "/work/alpha/packages/ui", nowMs: baseMs + 7200_000 });
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].hit.session_id, "s-alpha-1");
+    assert.ok(ranked[0].score > ranked[1].score, `Expected alpha score (${ranked[0].score}) > beta score (${ranked[1].score})`);
+    assert.ok(ranked[0].score <= 1, "Score must remain bounded at <= 1");
+
+    // 2. Sparse local hits (1 in /work/alpha, limit=3): alpha ranks #1, beta backfills slots #2 and #3
+    const sparseRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      cwd: "/work/alpha/src",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(sparseRes.memories.length, 3);
+    assert.equal(sparseRes.memories[0].session_id, "s-alpha-1");
+    assert.deepEqual(
+      new Set(sparseRes.memories.slice(1).map((m) => m.session_id)),
+      new Set(["s-beta-1", "s-beta-2"]),
+    );
+
+    // 3. Sufficient local hits (2 in /work/beta, limit=2): stays within /work/beta without pulling /work/alpha
+    const localFullRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      cwd: "/work/beta",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(localFullRes.memories.length, 2);
+    assert.deepEqual(
+      new Set(localFullRes.memories.map((m) => m.session_id)),
+      new Set(["s-beta-1", "s-beta-2"]),
+    );
+
+    // 4. Zero local hits (host-level NixOS query from /work/alpha): gracefully falls back to global search
+    const hostFallbackRes = await recommendContext(cfg, {
+      prompt: "NixOS flake switch",
+      cwd: "/work/alpha",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(hostFallbackRes.memories.length, 1);
+    assert.equal(hostFallbackRes.memories[0].session_id, "s-host");
+
+    // 5. Explicit project filter is strict (no global backfill even when fewer than limit match)
+    const strictProjRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      project: "alpha",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(strictProjRes.memories.length, 1);
+    assert.equal(strictProjRes.memories[0].session_id, "s-alpha-1");
+
+    // 6. Side-model LLM candidate manifest includes project labels
+    let capturedUserMsg = "";
+    const llmRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      cwd: "/work/alpha",
+      limit: 2,
+      mode: "llm",
+      explicit: true,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        capturedUserMsg = body.messages[1].content;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "same repo", summary: "alpha fix" }] }) } }],
+            }),
+        };
+      },
+    });
+    assert.equal(llmRes.mode, "llm");
+    assert.equal(llmRes.memories.length, 1);
+    assert.equal(llmRes.memories[0].session_id, "s-alpha-1");
+    assert.ok(capturedUserMsg.includes('"/work/alpha"'), "LLM manifest must include candidate project label");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP memory_search/memory_sessions and CLI search/sessions/recommend accept and validate project filter", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-cli-proj-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        sources: {
+          alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+          obelisk: { enable: false, dbPath: path.join(root, "no-obelisk.sqlite") },
+          antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+        },
+      }),
+    );
+    const cfg = loadConfig({ configPath: cfgPath });
+    const now = "2026-12-23T10:00:00.000Z";
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-one", source: "alma", title: "Project One", project: "/repos/proj-one", created_at: now, updated_at: now },
+          { id: "s-two", source: "alma", title: "Project Two", project: "/repos/proj-two", created_at: now, updated_at: now },
+        ],
+        messages: [
+          { id: "m-one", session_id: "s-one", source: "alma", role: "user", content: "Configure redis sentinel failover in proj-one", created_at: now },
+          { id: "m-two", session_id: "s-two", source: "alma", role: "user", content: "Configure redis sentinel failover in proj-two", created_at: now },
+        ],
+      });
+    });
+
+    // 1. MCP schema exposes project on memory_search and memory_sessions
+    const searchTool = MCP_TOOLS.find((t) => t.name === "memory_search");
+    const sessionsTool = MCP_TOOLS.find((t) => t.name === "memory_sessions");
+    assert.equal(searchTool.inputSchema.properties.project.type, "string");
+    assert.equal(sessionsTool.inputSchema.properties.project.type, "string");
+
+    // 2. MCP memory_search with project filter & validation
+    const mcpSearch = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "redis sentinel failover", project: "proj-one", mode: "heuristic" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(mcpSearch.result.isError, undefined);
+    assert.deepEqual(mcpSearch.result.structuredContent.memories.map((m) => m.session_id), ["s-one"]);
+
+    const mcpSearchBad = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "redis", project: 123 } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpSearchBad.result.isError, true);
+    assert.match(mcpSearchBad.result.content[0].text, /Invalid parameter 'project'/);
+
+    // 3. MCP memory_sessions with project filter & validation
+    const mcpSessions = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_sessions", arguments: { project: "/repos/proj-two/" } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpSessions.result.isError, undefined);
+    assert.deepEqual(mcpSessions.result.structuredContent.sessions.map((s) => s.id), ["s-two"]);
+
+    const mcpSessionsBad = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_sessions", arguments: { project: ["proj-two"] } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpSessionsBad.result.isError, true);
+    assert.match(mcpSessionsBad.result.content[0].text, /Invalid parameter 'project'/);
+
+    // 4. CLI search, sessions, recommend with --project and validation of empty --project
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const cliSearch = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliPath, "search", "redis sentinel", "--project", "proj-one", "--config", cfgPath],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.deepEqual(cliSearch.map((h) => h.session_id), ["s-one"]);
+
+    const cliSessions = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliPath, "sessions", "--project", "/repos/proj-two/", "--config", cfgPath],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.deepEqual(cliSessions.map((s) => s.id), ["s-two"]);
+
+    const cliRecommend = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliPath, "recommend", "redis sentinel", "--project", "proj-two", "--mode", "heuristic", "--config", cfgPath],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.deepEqual(cliRecommend.memories.map((m) => m.session_id), ["s-two"]);
+
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [cliPath, "search", "redis", "--project", "--config", cfgPath],
+          { encoding: "utf8", stdio: "pipe" },
+        ),
+      /--project requires a non-empty project path or name/,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

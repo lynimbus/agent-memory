@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { compileProjectMatcher } from "../config.mjs";
+import { buildProjectFilterSql, compileProjectMatcher } from "../config.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractQueryTerms, formatFtsTerms, hasSymbolBearingTerms,
   hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
@@ -287,7 +287,7 @@ export function ftsReachedCandidateCap(db, ftsExpr, candidateLimit) {
   );
 }
 
-function buildLocalSearchWhere({ since, until, source }) {
+function buildLocalSearchWhere({ since, until, source, project = null, allowAncestor = false }) {
   const where = [];
   const params = [];
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
@@ -295,6 +295,8 @@ function buildLocalSearchWhere({ since, until, source }) {
   if (sinceMs !== null) { where.push("m.created_at_ms >= ?"); params.push(sinceMs); }
   if (untilMs !== null) { where.push("m.created_at_ms <= ?"); params.push(untilMs); }
   if (source) { where.push("m.source = ?"); params.push(source); }
+  const projectSql = buildProjectFilterSql("s.project", project, { allowAncestor });
+  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
   return { where, params };
 }
 
@@ -429,9 +431,19 @@ function runLocalRecentFallback(db, { where, params, safeLimit, isExcluded = nul
 
 export function searchLocalDb(
   db,
-  { query = "", since = null, until = null, source = null, limit = 15, rawFts = false, excludedProjects = [] } = {},
+  {
+    query = "",
+    since = null,
+    until = null,
+    source = null,
+    project = null,
+    allowAncestor = false,
+    limit = 15,
+    rawFts = false,
+    excludedProjects = [],
+  } = {},
 ) {
-  const { where, params } = buildLocalSearchWhere({ since, until, source });
+  const { where, params } = buildLocalSearchWhere({ since, until, source, project, allowAncestor });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   let rows;
@@ -489,7 +501,10 @@ export function queryLocalOverview(archiveDbPath) {
   });
 }
 
-export function queryLocalSessions(archiveDbPath, { source = null, since = null, limit = 25, excludedProjects = [] } = {}) {
+export function queryLocalSessions(
+  archiveDbPath,
+  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+) {
   if (!fs.existsSync(archiveDbPath) || (source && source.startsWith("obelisk"))) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withArchiveDb(archiveDbPath, (db) => {
@@ -498,6 +513,8 @@ export function queryLocalSessions(archiveDbPath, { source = null, since = null,
     if (source) { where.push("source = ?"); params.push(source); }
     const sinceMs = parseTimeBoundMs(since, { isEnd: false });
     if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
+    const projectSql = buildProjectFilterSql("project", project);
+    if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     if (isExcluded) {
       const stmt = db.prepare(
@@ -812,7 +829,17 @@ export function forgetExplicitMemory(
 
 export function searchExplicitMemoriesDb(
   db,
-  { query = "", since = null, until = null, source = null, limit = 15, rawFts = false, excludedProjects = [] } = {},
+  {
+    query = "",
+    since = null,
+    until = null,
+    source = null,
+    project = null,
+    allowAncestor = false,
+    limit = 15,
+    rawFts = false,
+    excludedProjects = [],
+  } = {},
 ) {
   if (source && source !== "explicit") return [];
 
@@ -824,6 +851,8 @@ export function searchExplicitMemoriesDb(
   const untilMs = parseTimeBoundMs(until, { isEnd: true });
   if (sinceMs !== null) { where.push("e.updated_at_ms >= ?"); params.push(sinceMs); }
   if (untilMs !== null) { where.push("e.updated_at_ms <= ?"); params.push(untilMs); }
+  const projectSql = buildProjectFilterSql("e.project", project, { allowAncestor });
+  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
 
   const runRecent = () => {
     if (isExcluded) {
