@@ -43,13 +43,78 @@ export function atomicWriteText(targetPath, content, { mode = 0o600, dirMode = 0
   fs.renameSync(tmpPath, targetPath);
 }
 
-export async function withLock(lockPath, fn, { enabled = true, staleMs = 15 * 60_000 } = {}) {
+function isProcessAlive(pid, killFn = process.kill) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    killFn(pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === "ESRCH") return false;
+    if (err?.code === "EPERM") return true;
+    return null;
+  }
+}
+
+function formatLockAge(ms) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+function readLockMetadata(lockPath) {
+  const st = fs.statSync(lockPath);
+  const raw = fs.readFileSync(lockPath, "utf8");
+  let meta = null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") meta = parsed;
+  } catch {
+    meta = null;
+  }
+  const pid = Number.isInteger(meta?.pid) && meta.pid > 0 ? meta.pid : null;
+  const now = Date.now();
+  const mtimeAgeMs = Math.max(0, now - st.mtimeMs);
+  const parsedAtMs = typeof meta?.at === "string" ? Date.parse(meta.at) : Number.NaN;
+  const atAgeMs = Number.isFinite(parsedAtMs) ? Math.max(0, now - parsedAtMs) : null;
+  return {
+    pid,
+    ageMs: atAgeMs ?? mtimeAgeMs,
+    mtimeAgeMs,
+    atAgeMs,
+  };
+}
+
+function reclaimStaleLock(lockPath) {
+  const reclaimPath = `${lockPath}.reclaim.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    fs.renameSync(lockPath, reclaimPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return true;
+    return false;
+  }
+  try {
+    fs.unlinkSync(reclaimPath);
+  } catch {}
+  return true;
+}
+
+export async function withLock(
+  lockPath,
+  fn,
+  { enabled = true, staleMs = 15 * 60_000, killFn = process.kill } = {},
+) {
   if (!enabled) return await fn();
   const lockDir = path.dirname(lockPath);
   fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
   safeChmodSync(lockDir, 0o700);
   let fd = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  let lastMeta = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       fd = fs.openSync(lockPath, "wx", 0o600);
       safeChmodSync(lockPath, 0o600);
@@ -57,24 +122,36 @@ export async function withLock(lockPath, fn, { enabled = true, staleMs = 15 * 60
       break;
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
+      let info;
       try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
+        info = readLockMetadata(lockPath);
+      } catch (readErr) {
+        if (readErr?.code === "ENOENT") continue;
+        throw readErr;
+      }
+      lastMeta = info;
+      const alive = info.pid !== null ? isProcessAlive(info.pid, killFn) : null;
+      const isStaleByAge =
+        info.mtimeAgeMs > staleMs || (info.atAgeMs !== null && info.atAgeMs > staleMs);
+      if (alive === false || isStaleByAge) {
+        if (reclaimStaleLock(lockPath)) {
           continue;
         }
-      } catch {
-        continue;
       }
-      throw new Error(`agent-memory lock is held: ${lockPath}`);
+      const holderPart = info.pid !== null ? `by PID ${info.pid} ` : "";
+      const agePart = `for ${formatLockAge(info.ageMs)}`;
+      throw new Error(`agent-memory lock is held ${holderPart}(${agePart}): ${lockPath}`);
     }
+  }
+  if (fd === null) {
+    const holderPart = lastMeta?.pid ? `by PID ${lastMeta.pid} ` : "";
+    const agePart = lastMeta ? ` (${formatLockAge(lastMeta.ageMs)})` : "";
+    throw new Error(`agent-memory lock is held ${holderPart}${agePart}: ${lockPath}`.replace(/\s+/g, " "));
   }
   try {
     return await fn();
   } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch {}
-    }
+    try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(lockPath); } catch {}
   }
 }

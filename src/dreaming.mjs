@@ -51,11 +51,15 @@ const DREAMING_SYSTEM_PROMPT = `你是个人跨 Agent 长期记忆的离线「Dr
   "summary": "一句中文概括本次做梦更新了什么（无变化则写 no-op）"
 }`;
 
-function runGit(repoDir, args) {
+function runGitRaw(repoDir, args) {
   return execFileSync("git", ["-C", repoDir, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  });
+}
+
+function runGit(repoDir, args) {
+  return runGitRaw(repoDir, args).trim();
 }
 
 export function ensureMemoryRepo(repoDir) {
@@ -104,7 +108,9 @@ export function getHistory(repoDir, { limit = 15 } = {}) {
   }
 }
 
-export function rollbackMemory(repoDir, commitRef) {
+const ROLLBACK_MEMORY_FILES = ["MEMORY.md", "INDEX.md"];
+
+function resolveRollbackCommit(repoDir, commitRef) {
   const ref = String(commitRef ?? "").trim();
   if (!ref || ref.startsWith("-")) {
     throw new Error(
@@ -112,27 +118,168 @@ export function rollbackMemory(repoDir, commitRef) {
     );
   }
 
-  ensureMemoryRepo(repoDir);
-  let resolvedCommit;
+  const gitDir = path.join(repoDir, ".git");
+  if (!fs.existsSync(gitDir)) {
+    throw new Error(
+      `No memory history found (missing ${gitDir}); cannot rollback to "${ref}". Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+
+  let resolvedHash;
   try {
-    resolvedCommit = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+    resolvedHash = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
   } catch {
     throw new Error(
       `Invalid rollback commit reference "${ref}": commit not found in memory repository. Run \`agent-memory history\` to list available commits.`,
     );
   }
 
+  let files = [];
   try {
-    runGit(repoDir, ["checkout", resolvedCommit, "--", "MEMORY.md", "INDEX.md"]);
+    const listed = runGit(repoDir, ["ls-tree", "--name-only", resolvedHash, "--", ...ROLLBACK_MEMORY_FILES]);
+    files = listed
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => ROLLBACK_MEMORY_FILES.includes(s));
   } catch {
     throw new Error(
-      `Failed to restore MEMORY.md and INDEX.md from commit "${ref}". Run \`agent-memory history\` to choose a valid memory commit.`,
+      `Unable to inspect commit "${ref}" in memory repository. Run \`agent-memory history\` to list available commits.`,
     );
   }
 
-  safeChmodSync(path.join(repoDir, "MEMORY.md"), 0o600);
-  safeChmodSync(path.join(repoDir, "INDEX.md"), 0o600);
-  return commitMemoryRepo(repoDir, `memory(rollback): restore to ${ref}`);
+  if (files.length === 0) {
+    throw new Error(
+      `Invalid rollback commit reference "${ref}": commit does not contain MEMORY.md or INDEX.md. Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+
+  let commit = { hash: resolvedHash, shortHash: resolvedHash.slice(0, 7), date: null, subject: "" };
+  try {
+    const metaLine = runGit(repoDir, ["show", "-s", "--format=%H\t%h\t%aI\t%s", resolvedHash]);
+    const [hash, shortHash, date, subject] = metaLine.split("\t");
+    if (hash) {
+      commit = { hash, shortHash: shortHash || hash.slice(0, 7), date: date || null, subject: subject || "" };
+    }
+  } catch {
+    // Keep fallback commit metadata derived from resolvedHash
+  }
+
+  return { ref, commit, files };
+}
+
+function summarizeTextDiff(currentText, targetText) {
+  const cur = String(currentText ?? "");
+  const tgt = String(targetText ?? "");
+  const changed = cur !== tgt;
+  const curTrim = cur.trim();
+  const tgtTrim = tgt.trim();
+
+  if (!changed) {
+    return {
+      changed: false,
+      currentChars: curTrim.length,
+      targetChars: tgtTrim.length,
+      charDelta: 0,
+      addedLines: 0,
+      removedLines: 0,
+    };
+  }
+
+  const curLines = curTrim ? curTrim.split(/\r?\n/) : [];
+  const tgtLines = tgtTrim ? tgtTrim.split(/\r?\n/) : [];
+  const curCounts = new Map();
+  for (const line of curLines) {
+    curCounts.set(line, (curCounts.get(line) || 0) + 1);
+  }
+  let addedLines = 0;
+  for (const line of tgtLines) {
+    const remaining = curCounts.get(line) || 0;
+    if (remaining > 0) {
+      curCounts.set(line, remaining - 1);
+    } else {
+      addedLines += 1;
+    }
+  }
+  let removedLines = 0;
+  for (const remaining of curCounts.values()) {
+    removedLines += remaining;
+  }
+
+  return {
+    changed: true,
+    currentChars: curTrim.length,
+    targetChars: tgtTrim.length,
+    charDelta: tgtTrim.length - curTrim.length,
+    addedLines,
+    removedLines,
+  };
+}
+
+export function previewRollbackMemory(repoDir, commitRef) {
+  const resolved = resolveRollbackCommit(repoDir, commitRef);
+  const fileSummaries = {};
+  const restoredRaw = {};
+
+  for (const name of ROLLBACK_MEMORY_FILES) {
+    const diskPath = path.join(repoDir, name);
+    const currentRaw = fs.existsSync(diskPath) ? fs.readFileSync(diskPath, "utf8") : "";
+    const presentInCommit = resolved.files.includes(name);
+    let targetRaw = currentRaw;
+    if (presentInCommit) {
+      try {
+        targetRaw = runGitRaw(repoDir, ["show", `${resolved.commit.hash}:${name}`]);
+      } catch {
+        throw new Error(
+          `Failed to read ${name} from commit "${resolved.ref}". Run \`agent-memory history\` to choose a valid memory commit.`,
+        );
+      }
+    }
+    restoredRaw[name] = targetRaw;
+    fileSummaries[name] = {
+      presentInCommit,
+      ...summarizeTextDiff(currentRaw, targetRaw),
+    };
+  }
+
+  return {
+    dryRun: true,
+    ref: resolved.ref,
+    commit: resolved.commit,
+    files: resolved.files,
+    memory: {
+      changed: Object.values(fileSummaries).some((f) => f.changed),
+      files: fileSummaries,
+    },
+    restoredContent: {
+      memoryMd: restoredRaw["MEMORY.md"].trim(),
+      indexMd: restoredRaw["INDEX.md"].trim(),
+    },
+  };
+}
+
+export function rollbackMemory(repoDir, commitRef) {
+  const resolved = resolveRollbackCommit(repoDir, commitRef);
+  ensureMemoryRepo(repoDir);
+
+  try {
+    runGit(repoDir, ["checkout", resolved.commit.hash, "--", ...resolved.files]);
+  } catch {
+    throw new Error(
+      `Failed to restore ${resolved.files.join(" and ")} from commit "${resolved.ref}". Run \`agent-memory history\` to choose a valid memory commit.`,
+    );
+  }
+
+  for (const name of resolved.files) {
+    safeChmodSync(path.join(repoDir, name), 0o600);
+  }
+
+  try {
+    return commitMemoryRepo(repoDir, `memory(rollback): restore to ${resolved.ref}`);
+  } catch {
+    throw new Error(
+      `Failed to commit rollback to "${resolved.ref}". Run \`agent-memory history\` to inspect memory repository state.`,
+    );
+  }
 }
 
 export function readCurrentMemory(cfg) {
