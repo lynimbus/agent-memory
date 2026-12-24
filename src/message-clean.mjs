@@ -80,18 +80,33 @@ export function stripMemoryMarkers(raw) {
   return text;
 }
 
+function shouldExtractUserRequest(options) {
+  if (!options || typeof options !== "object") return true;
+  if (typeof options.extractUserRequest === "boolean") return options.extractUserRequest;
+  if ("source" in options || "role" in options) {
+    return options.source === "antigravity" && options.role === "user";
+  }
+  return true;
+}
+
 /**
  * Strip injected memory/system metadata wrappers from raw user/assistant turns
  * so archived messages stay clean and don't recursively index memory blocks.
+ *
+ * When `options` includes `{ source, role }` or `{ extractUserRequest }`,
+ * `<USER_REQUEST>` extraction is scoped to Antigravity user inputs (`source === "antigravity"`
+ * and `role === "user"`) unless overridden by `extractUserRequest`.
  */
-export function stripSystemWrappers(raw) {
+export function stripSystemWrappers(raw, options) {
   let text = String(raw ?? "");
   if (!text) return "";
   if (!text.includes("<")) return text.trim();
-  // Extract inner <USER_REQUEST> when present (Antigravity format).
-  const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
-  if (userReq) {
-    text = userReq[1];
+  // Extract inner <USER_REQUEST> when enabled (Antigravity user input format).
+  if (shouldExtractUserRequest(options)) {
+    const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
+    if (userReq) {
+      text = userReq[1];
+    }
   }
   text = text
     .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")
