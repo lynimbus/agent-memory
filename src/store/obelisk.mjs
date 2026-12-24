@@ -442,12 +442,26 @@ function clampNonNegativeInt(value) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
-function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter) {
+function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter, { source, stripPrivateTags }) {
   const where = `m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER}`;
-  const cols = "m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at";
-  const anchor = db.prepare(`SELECT m.rowid, ${cols} FROM messages m WHERE ${where} AND m.uuid = ? LIMIT 1`).get(sessionId, messageId);
+  const cols = "m.rowid, m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at";
+  const anchor = db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} AND m.uuid = ? LIMIT 1`).get(sessionId, messageId);
   if (!anchor) {
-    return db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} ORDER BY m.timestamp ASC, m.rowid ASC`).all(sessionId);
+    const existsRow = db.prepare("SELECT 1 FROM messages WHERE session_id = ? AND uuid = ? LIMIT 1").get(sessionId, messageId);
+    return {
+      found: false,
+      reason: existsRow ? "filtered" : null,
+      slice: [],
+      startIndex: 0,
+    };
+  }
+  if (!stripSystemWrappers(anchor.content, { source, role: anchor.role, stripPrivateTags })) {
+    return {
+      found: false,
+      reason: "filtered",
+      slice: [],
+      startIndex: 0,
+    };
   }
   const beforeRows = safeBefore > 0
     ? db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} AND (m.timestamp < ? OR (m.timestamp = ? AND m.rowid < ?)) ORDER BY m.timestamp DESC, m.rowid DESC LIMIT ?`)
@@ -458,7 +472,15 @@ function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter
     ? db.prepare(`SELECT ${cols} FROM messages m WHERE ${where} AND (m.timestamp > ? OR (m.timestamp = ? AND m.rowid > ?)) ORDER BY m.timestamp ASC, m.rowid ASC LIMIT ?`)
         .all(sessionId, anchor.created_at, anchor.created_at, anchor.rowid, safeAfter)
     : [];
-  return [...beforeRows, anchor, ...afterRows];
+  const slice = [...beforeRows, anchor, ...afterRows];
+  const first = slice[0];
+  const startIndex = Number(
+    db.prepare(
+      `SELECT COUNT(*) AS c FROM messages m
+       WHERE ${where} AND (m.timestamp < ? OR (m.timestamp = ? AND m.rowid < ?))`,
+    ).get(sessionId, first.created_at, first.created_at, first.rowid)?.c ?? 0,
+  );
+  return { found: true, reason: null, slice, startIndex };
 }
 
 export function queryObeliskTurns(
@@ -474,34 +496,71 @@ export function queryObeliskTurns(
         .prepare("SELECT id, source, title, project_path AS project, started_at AS created_at, ended_at AS updated_at, message_count FROM sessions WHERE id = ?")
         .get(sessionId);
       if (!session || (isExcluded && isExcluded(session.project))) return null;
+      const source = `obelisk:${session.source}`;
+      const sessionEnvelope = { ...session, source };
+      const totalMessages = Number(
+        db.prepare(`SELECT COUNT(*) AS c FROM messages m WHERE m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER}`)
+          .get(sessionId)?.c ?? 0,
+      );
       const safeLimit = clampNonNegativeInt(limit);
       const safeOffset = clampNonNegativeInt(offset);
       const safeBefore = clampNonNegativeInt(before);
       const safeAfter = clampNonNegativeInt(after);
-      let slice;
       if (messageId) {
-        slice = queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter);
-      } else if (safeLimit === 0) {
-        slice = [];
-      } else {
-        slice = db
-          .prepare(`SELECT m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at FROM messages m WHERE m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER} ORDER BY m.timestamp ASC, m.rowid ASC LIMIT ? OFFSET ?`)
-          .all(sessionId, safeLimit, safeOffset);
+        const anchorResult = queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter, {
+          source,
+          stripPrivateTags,
+        });
+        if (!anchorResult.found) {
+          return {
+            session: sessionEnvelope,
+            messages: [],
+            anchor_found: false,
+            anchor_id: messageId,
+            ...(anchorResult.reason ? { anchor_reason: anchorResult.reason } : {}),
+            total_messages: totalMessages,
+            has_more: totalMessages > 0,
+          };
+        }
+        const messages = anchorResult.slice
+          .map((r, i) => ({
+            id: r.id,
+            turn_index: anchorResult.startIndex + i,
+            source,
+            role: r.role,
+            content: stripSystemWrappers(r.content, { source, role: r.role, stripPrivateTags }),
+            created_at: r.created_at,
+          }))
+          .filter((m) => Boolean(m.content));
+        return {
+          session: sessionEnvelope,
+          messages,
+          anchor_found: true,
+          anchor_id: messageId,
+          total_messages: totalMessages,
+          has_more: anchorResult.startIndex + anchorResult.slice.length < totalMessages,
+        };
       }
-      const source = `obelisk:${session.source}`;
+      const slice = safeLimit === 0
+        ? []
+        : db
+            .prepare(`SELECT m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at FROM messages m WHERE m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER} ORDER BY m.timestamp ASC, m.rowid ASC LIMIT ? OFFSET ?`)
+            .all(sessionId, safeLimit, safeOffset);
       return {
-        session: { ...session, source },
-        // Obelisk messages table has no persisted turn_index column; synthesize from slice position.
+        session: sessionEnvelope,
+        // Obelisk messages table has no persisted turn_index column; synthesize from visible SQLite position.
         messages: slice
           .map((r, i) => ({
             id: r.id,
-            turn_index: i + safeOffset,
+            turn_index: safeOffset + i,
             source,
             role: r.role,
             content: stripSystemWrappers(r.content, { source, role: r.role, stripPrivateTags }),
             created_at: r.created_at,
           }))
           .filter((m) => Boolean(m.content)),
+        total_messages: totalMessages,
+        has_more: safeOffset + slice.length < totalMessages,
       };
     },
     { fallback: null },

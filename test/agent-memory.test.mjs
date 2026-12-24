@@ -1530,19 +1530,39 @@ test("store overview, sessions, search, recentMessages, recentUserConversations,
     const piConv = convs.find((c) => c.session_id === "ob-pi-1");
     assert.deepEqual(piConv.messages.map((m) => m.content), ["obelisk squircle turn 0", "obelisk turn 2", "obelisk turn 4"]);
 
-    // 6. turns: local anchor slicing & pagination
+    // 6. turns: local anchor slicing, pagination, and structured anchor-miss envelope
     const localAnchored = store.turns("alma:t1", { messageId: "lm2", before: 1, after: 1 });
     assert.deepEqual(localAnchored.messages.map((m) => m.id), ["lm1", "lm2", "lm3"]);
+    assert.equal(localAnchored.anchor_found, true);
+    assert.equal(localAnchored.anchor_id, "lm2");
+    assert.equal(localAnchored.total_messages, 5);
+    assert.equal(localAnchored.has_more, true);
     const localPaged = store.turns("alma:t1", { limit: 2, offset: 1 });
     assert.deepEqual(localPaged.messages.map((m) => m.id), ["lm1", "lm2"]);
-    assert.equal(store.turns("alma:t1", { messageId: "missing-msg" }), null);
+    assert.equal(localPaged.total_messages, 5);
+    assert.equal(localPaged.has_more, true);
+    const localMissingAnchor = store.turns("alma:t1", { messageId: "missing-msg" });
+    assert.equal(localMissingAnchor.session.id, "alma:t1");
+    assert.deepEqual(localMissingAnchor.messages, []);
+    assert.equal(localMissingAnchor.anchor_found, false);
+    assert.equal(localMissingAnchor.anchor_id, "missing-msg");
+    assert.equal("anchor_reason" in localMissingAnchor, false);
+    assert.equal(localMissingAnchor.total_messages, 5);
+    assert.equal(localMissingAnchor.has_more, true);
 
     // 7. turns: Obelisk anchor slicing, pagination, and unified OBELISK_VISIBLE_MESSAGE_FILTER (excludes empty/null/meta/hidden)
     const obAnchored = store.turns("ob-pi-1", { messageId: "o2", before: 1, after: 1 });
     assert.equal(obAnchored.session.source, "obelisk:pi");
     assert.deepEqual(obAnchored.messages.map((m) => m.id), ["o1", "o2", "o3"]);
+    assert.deepEqual(obAnchored.messages.map((m) => m.turn_index), [1, 2, 3]);
+    assert.equal(obAnchored.anchor_found, true);
+    assert.equal(obAnchored.anchor_id, "o2");
+    assert.equal(obAnchored.total_messages, 5);
+    assert.equal(obAnchored.has_more, true);
     const obAll = store.turns("ob-pi-1", { limit: 20, offset: 0 });
     assert.deepEqual(obAll.messages.map((m) => m.id), ["o0", "o1", "o2", "o3", "o4"]);
+    assert.equal(obAll.total_messages, 5);
+    assert.equal(obAll.has_more, false);
 
     // 8. sql targeting obelisk
     const obSql = store.sql("SELECT COUNT(*) AS c FROM sessions", [], { target: "obelisk" });
@@ -3377,54 +3397,129 @@ test("Obelisk store.turns() pushes pagination and anchor windowing into SQLite w
     assert.deepEqual(page1.messages.map((m) => m.turn_index), [0, 1, 2]);
     assert.equal(page1.messages[1].content, "msg-2");
     assert.equal(page1.messages[0].source, "obelisk:pi");
+    assert.equal(page1.total_messages, 7);
+    assert.equal(page1.has_more, true);
 
     const page2 = store.turns("ob-s1", { limit: 3, offset: 3 });
     assert.deepEqual(page2.messages.map((m) => m.id), ["m4", "m5", "m6"]);
     assert.deepEqual(page2.messages.map((m) => m.turn_index), [3, 4, 5]);
+    assert.equal(page2.total_messages, 7);
+    assert.equal(page2.has_more, true);
 
     const page3 = store.turns("ob-s1", { limit: 3, offset: 6 });
     assert.deepEqual(page3.messages.map((m) => m.id), ["m7"]);
     assert.deepEqual(page3.messages.map((m) => m.turn_index), [6]);
+    assert.equal(page3.total_messages, 7);
+    assert.equal(page3.has_more, false);
 
     // 2. limit = 0 and negative limit/offset clamping
     const emptyPage = store.turns("ob-s1", { limit: 0, offset: 2 });
     assert.deepEqual(emptyPage.messages, []);
+    assert.equal(emptyPage.total_messages, 7);
+    assert.equal(emptyPage.has_more, true);
 
     const negLimitPage = store.turns("ob-s1", { limit: -5, offset: -2 });
     assert.deepEqual(negLimitPage.messages, []);
+    assert.equal(negLimitPage.total_messages, 7);
+    assert.equal(negLimitPage.has_more, true);
 
     const negOffsetPage = store.turns("ob-s1", { limit: 2, offset: -3 });
     assert.deepEqual(negOffsetPage.messages.map((m) => m.id), ["m1", "m2"]);
     assert.deepEqual(negOffsetPage.messages.map((m) => m.turn_index), [0, 1]);
+    assert.equal(negOffsetPage.total_messages, 7);
+    assert.equal(negOffsetPage.has_more, true);
 
     // 3. Anchor lookup on tied timestamp (m3) with before and after
     const aroundM3 = store.turns("ob-s1", { messageId: "m3", before: 2, after: 2 });
     assert.deepEqual(aroundM3.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5"]);
     assert.deepEqual(aroundM3.messages.map((m) => m.turn_index), [0, 1, 2, 3, 4]);
     assert.equal("rowid" in aroundM3.messages[2], false);
+    assert.equal(aroundM3.anchor_found, true);
+    assert.equal(aroundM3.anchor_id, "m3");
+    assert.equal(aroundM3.total_messages, 7);
+    assert.equal(aroundM3.has_more, true);
 
-    // 4. Anchor lookup with before = 0, after = 0, and negative bounds
+    // 4. Anchor lookup with before = 0, after = 0, negative bounds, and slices starting past turn 0
     const beforeZero = store.turns("ob-s1", { messageId: "m3", before: 0, after: 2 });
     assert.deepEqual(beforeZero.messages.map((m) => m.id), ["m3", "m4", "m5"]);
+    assert.deepEqual(beforeZero.messages.map((m) => m.turn_index), [2, 3, 4]);
+    assert.equal(beforeZero.anchor_found, true);
+    assert.equal(beforeZero.total_messages, 7);
+    assert.equal(beforeZero.has_more, true);
 
     const afterZero = store.turns("ob-s1", { messageId: "m3", before: 2, after: 0 });
     assert.deepEqual(afterZero.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+    assert.deepEqual(afterZero.messages.map((m) => m.turn_index), [0, 1, 2]);
+    assert.equal(afterZero.has_more, true);
 
     const bothZero = store.turns("ob-s1", { messageId: "m3", before: 0, after: 0 });
     assert.deepEqual(bothZero.messages.map((m) => m.id), ["m3"]);
+    assert.deepEqual(bothZero.messages.map((m) => m.turn_index), [2]);
+    assert.equal(bothZero.has_more, true);
 
     const negBounds = store.turns("ob-s1", { messageId: "m3", before: -2, after: -1 });
     assert.deepEqual(negBounds.messages.map((m) => m.id), ["m3"]);
+    assert.deepEqual(negBounds.messages.map((m) => m.turn_index), [2]);
 
-    // 5. Missing messageId (and hidden/meta messageId) falls back to all visible rows
+    const aroundM5 = store.turns("ob-s1", { messageId: "m5", before: 1, after: 1, limit: 1, offset: 99 });
+    assert.deepEqual(aroundM5.messages.map((m) => m.id), ["m4", "m5", "m6"]);
+    assert.deepEqual(aroundM5.messages.map((m) => m.turn_index), [3, 4, 5]);
+    assert.equal(aroundM5.anchor_found, true);
+    assert.equal(aroundM5.anchor_id, "m5");
+    assert.equal(aroundM5.total_messages, 7);
+    assert.equal(aroundM5.has_more, true);
+
+    const aroundM6 = store.turns("ob-s1", { messageId: "m6", before: 1, after: 1 });
+    assert.deepEqual(aroundM6.messages.map((m) => m.id), ["m5", "m6", "m7"]);
+    assert.deepEqual(aroundM6.messages.map((m) => m.turn_index), [4, 5, 6]);
+    assert.equal(aroundM6.anchor_found, true);
+    assert.equal(aroundM6.total_messages, 7);
+    assert.equal(aroundM6.has_more, false);
+
+    // 5. Missing, hidden, meta, null-text, and cross-session messageId return structured anchor-miss envelopes (no uncapped dump)
     const missingAnchor = store.turns("ob-s1", { messageId: "does-not-exist", before: 1, after: 1 });
-    assert.deepEqual(missingAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+    assert.equal(missingAnchor.session.id, "ob-s1");
+    assert.deepEqual(missingAnchor.messages, []);
+    assert.equal(missingAnchor.anchor_found, false);
+    assert.equal(missingAnchor.anchor_id, "does-not-exist");
+    assert.equal("anchor_reason" in missingAnchor, false);
+    assert.equal(missingAnchor.total_messages, 7);
+    assert.equal(missingAnchor.has_more, true);
 
     const hiddenAnchor = store.turns("ob-s1", { messageId: "hidden-1", before: 1, after: 1 });
-    assert.deepEqual(hiddenAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+    assert.equal(hiddenAnchor.session.id, "ob-s1");
+    assert.deepEqual(hiddenAnchor.messages, []);
+    assert.equal(hiddenAnchor.anchor_found, false);
+    assert.equal(hiddenAnchor.anchor_id, "hidden-1");
+    assert.equal(hiddenAnchor.anchor_reason, "filtered");
+    assert.equal(hiddenAnchor.total_messages, 7);
+    assert.equal(hiddenAnchor.has_more, true);
 
     const metaAnchor = store.turns("ob-s1", { messageId: "meta-1", before: 1, after: 1 });
-    assert.deepEqual(metaAnchor.messages.map((m) => m.id), ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]);
+    assert.equal(metaAnchor.session.id, "ob-s1");
+    assert.deepEqual(metaAnchor.messages, []);
+    assert.equal(metaAnchor.anchor_found, false);
+    assert.equal(metaAnchor.anchor_id, "meta-1");
+    assert.equal(metaAnchor.anchor_reason, "filtered");
+    assert.equal(metaAnchor.total_messages, 7);
+    assert.equal(metaAnchor.has_more, true);
+
+    const nullAnchor = store.turns("ob-s1", { messageId: "null-1", before: 1, after: 1 });
+    assert.equal(nullAnchor.session.id, "ob-s1");
+    assert.deepEqual(nullAnchor.messages, []);
+    assert.equal(nullAnchor.anchor_found, false);
+    assert.equal(nullAnchor.anchor_id, "null-1");
+    assert.equal(nullAnchor.anchor_reason, "filtered");
+    assert.equal(nullAnchor.total_messages, 7);
+    assert.equal(nullAnchor.has_more, true);
+
+    const crossSessionAnchor = store.turns("ob-s1", { messageId: "other-1", before: 1, after: 1 });
+    assert.deepEqual(crossSessionAnchor.messages, []);
+    assert.equal(crossSessionAnchor.anchor_found, false);
+    assert.equal(crossSessionAnchor.anchor_id, "other-1");
+    assert.equal("anchor_reason" in crossSessionAnchor, false);
+    assert.equal(crossSessionAnchor.total_messages, 7);
+    assert.equal(crossSessionAnchor.has_more, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -7187,6 +7282,235 @@ test("Collectors extract and normalize project metadata from Alma and Antigravit
     assert.equal(byId.get("agy:conv-top")?.project, "/work/repos/beta");
     assert.equal(byId.get("agy:conv-nested")?.project, "/work/repos/gamma/sub");
     assert.equal(byId.get("agy:conv-null")?.project, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_turns and store.turns enforce identical anchor-miss, pagination, turn_index, and MCP schema contracts across local and Obelisk stores", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-turns-contract-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "missing-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+
+    // Seed local archive with:
+    // - "shared-sid": 6 messages (l0..l5) AND also present in Obelisk (to verify no fallthrough on local anchor miss)
+    // - "local-empty": 0 messages (to verify total_messages=0, has_more=false)
+    const localDb = openArchiveDb(cfg.archiveDbPath);
+    const baseMs = Date.parse("2026-12-20T10:00:00.000Z");
+    localDb
+      .prepare(
+        "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("shared-sid", "alma", "Shared Session", "/repo/a", new Date(baseMs).toISOString(), baseMs, new Date(baseMs + 5000).toISOString(), baseMs + 5000, 6, baseMs + 4000);
+    localDb
+      .prepare(
+        "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("local-empty", "alma", "Empty Session", "/repo/a", new Date(baseMs).toISOString(), baseMs, new Date(baseMs).toISOString(), baseMs, 0, null);
+    const insLocalMsg = localDb.prepare(
+      "INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    for (let i = 0; i < 6; i += 1) {
+      const ms = baseMs + i * 1000;
+      insLocalMsg.run(`l${i}`, "shared-sid", i, "alma", i % 2 === 0 ? "user" : "assistant", `local turn ${i}`, `local turn ${i}`, null, new Date(ms).toISOString(), ms);
+    }
+    localDb.close();
+
+    // Seed Obelisk DB with:
+    // - "shared-sid": different messages (only reachable if local wrongly fell through)
+    // - "ob-only": 6 visible messages (o0..o5) + hidden, meta, empty, and private-only rows
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT,
+        title TEXT,
+        project_path TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY,
+        session_id TEXT,
+        role TEXT,
+        text TEXT,
+        timestamp TEXT,
+        visibility TEXT,
+        is_meta INTEGER
+      );
+    `);
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("shared-sid", "pi", "Obelisk Shadow", "/repo/a", new Date(baseMs).toISOString(), new Date(baseMs + 1000).toISOString(), 1);
+    obDb
+      .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("ob-shadow-msg", "shared-sid", "user", "shadow message", new Date(baseMs).toISOString(), "visible", 0);
+
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("ob-only", "codex", "Obelisk Only", "/repo/b", new Date(baseMs).toISOString(), new Date(baseMs + 10000).toISOString(), 10);
+    const insOb = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    insOb.run("o0", "ob-only", "user", "ob turn 0", new Date(baseMs + 0).toISOString(), "visible", 0);
+    insOb.run("o-hidden", "ob-only", "assistant", "hidden", new Date(baseMs + 500).toISOString(), "hidden", 0);
+    insOb.run("o1", "ob-only", "assistant", "ob turn 1", new Date(baseMs + 1000).toISOString(), "visible", 0);
+    insOb.run("o-meta", "ob-only", "user", "meta", new Date(baseMs + 1500).toISOString(), "visible", 1);
+    insOb.run("o2", "ob-only", "user", "ob turn 2", new Date(baseMs + 2000).toISOString(), "visible", 0);
+    insOb.run("o-empty", "ob-only", "assistant", "", new Date(baseMs + 2500).toISOString(), "visible", 0);
+    insOb.run("o3", "ob-only", "assistant", "ob turn 3", new Date(baseMs + 3000).toISOString(), "visible", 0);
+    insOb.run("o-priv", "ob-only", "user", "<private>secret only</private>", new Date(baseMs + 3500).toISOString(), "visible", 0);
+    insOb.run("o4", "ob-only", "user", "ob turn 4", new Date(baseMs + 4000).toISOString(), "visible", 0);
+    insOb.run("o5", "ob-only", "assistant", "ob turn 5", new Date(baseMs + 5000).toISOString(), "visible", 0);
+    obDb.close();
+
+    const store = createStoreApi(cfg);
+
+    // 1. Identical key shapes between local and Obelisk for paginated, anchor-hit, and anchor-miss reads
+    const localPage = store.turns("shared-sid", { limit: 2, offset: 2 });
+    const obPage = store.turns("ob-only", { limit: 2, offset: 2 });
+    assert.deepEqual(Object.keys(localPage).sort(), Object.keys(obPage).sort());
+    assert.deepEqual(localPage.messages.map((m) => m.turn_index), [2, 3]);
+    assert.deepEqual(obPage.messages.map((m) => m.turn_index), [2, 3]);
+    assert.equal(localPage.total_messages, 6);
+    assert.equal(localPage.has_more, true);
+    assert.equal(obPage.total_messages, 7); // 6 normal + o-priv (passes SQL OBELISK_VISIBLE_MESSAGE_FILTER)
+    assert.equal(obPage.has_more, true);
+
+    const localHit = store.turns("shared-sid", { messageId: "l3", before: 1, after: 1 });
+    const obHit = store.turns("ob-only", { messageId: "o3", before: 1, after: 1 });
+    assert.deepEqual(Object.keys(localHit).sort(), Object.keys(obHit).sort());
+    assert.equal(localHit.anchor_found, true);
+    assert.equal(obHit.anchor_found, true);
+    assert.deepEqual(localHit.messages.map((m) => m.turn_index), [2, 3, 4]);
+    assert.deepEqual(obHit.messages.map((m) => m.turn_index), [2, 3]); // o-priv at index 4 stripped empty
+
+    // Anchor miss on shared-sid MUST stay in local (no fallthrough to Obelisk's ob-shadow-msg)
+    const localMiss = store.turns("shared-sid", { messageId: "ob-shadow-msg", before: 1, after: 1 });
+    const obMiss = store.turns("ob-only", { messageId: "no-such-id", before: 1, after: 1 });
+    assert.deepEqual(Object.keys(localMiss).sort(), Object.keys(obMiss).sort());
+    assert.equal(localMiss.session.source, "alma");
+    assert.equal(localMiss.anchor_found, false);
+    assert.equal(localMiss.anchor_id, "ob-shadow-msg");
+    assert.deepEqual(localMiss.messages, []);
+    assert.equal(localMiss.total_messages, 6);
+    assert.equal(localMiss.has_more, true);
+
+    // Empty session anchor miss has total_messages=0 and has_more=false
+    const emptyMiss = store.turns("local-empty", { messageId: "missing" });
+    assert.equal(emptyMiss.session.id, "local-empty");
+    assert.deepEqual(emptyMiss.messages, []);
+    assert.equal(emptyMiss.anchor_found, false);
+    assert.equal(emptyMiss.anchor_id, "missing");
+    assert.equal(emptyMiss.total_messages, 0);
+    assert.equal(emptyMiss.has_more, false);
+
+    // Obelisk private-only anchor returns anchor_found: false, anchor_reason: "filtered"
+    const privMiss = store.turns("ob-only", { messageId: "o-priv", before: 1, after: 1 });
+    assert.deepEqual(privMiss.messages, []);
+    assert.equal(privMiss.anchor_found, false);
+    assert.equal(privMiss.anchor_id, "o-priv");
+    assert.equal(privMiss.anchor_reason, "filtered");
+    assert.equal(privMiss.total_messages, 7);
+    assert.equal(privMiss.has_more, true);
+
+    // 2. MCP tools/list documents anchor precedence and anchor-miss/pagination fields
+    const listRes = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { cfg });
+    const turnsTool = listRes.result.tools.find((t) => t.name === "memory_turns");
+    assert.ok(turnsTool);
+    assert.match(turnsTool.description, /message_id.*precedence|precedence.*limit/i);
+    assert.match(turnsTool.description, /anchor_found/);
+    assert.match(turnsTool.description, /anchor_reason/);
+    assert.match(turnsTool.description, /total_messages/);
+    assert.match(turnsTool.description, /has_more/);
+    assert.match(turnsTool.inputSchema.properties.message_id.description, /precedence/i);
+    assert.match(turnsTool.inputSchema.properties.limit.description, /ignored when message_id/i);
+    assert.match(turnsTool.inputSchema.properties.offset.description, /ignored when message_id/i);
+
+    // 3. MCP tools/call memory_turns: local miss, obelisk filtered miss, obelisk deep anchor, and genuinely missing session
+    const mcpLocalMiss = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_turns", arguments: { session_id: "shared-sid", message_id: "stale-id", limit: 30, offset: 0 } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpLocalMiss.result.structuredContent.session.id, "shared-sid");
+    assert.equal(mcpLocalMiss.result.structuredContent.anchor_found, false);
+    assert.equal(mcpLocalMiss.result.structuredContent.anchor_id, "stale-id");
+    assert.deepEqual(mcpLocalMiss.result.structuredContent.messages, []);
+    assert.equal(mcpLocalMiss.result.structuredContent.total_messages, 6);
+    assert.equal(mcpLocalMiss.result.structuredContent.has_more, true);
+    assert.equal("found" in mcpLocalMiss.result.structuredContent, false);
+
+    const mcpObFiltered = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_turns", arguments: { session_id: "ob-only", message_id: "o-hidden", before: 2, after: 2 } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpObFiltered.result.structuredContent.session.id, "ob-only");
+    assert.equal(mcpObFiltered.result.structuredContent.anchor_found, false);
+    assert.equal(mcpObFiltered.result.structuredContent.anchor_id, "o-hidden");
+    assert.equal(mcpObFiltered.result.structuredContent.anchor_reason, "filtered");
+    assert.deepEqual(mcpObFiltered.result.structuredContent.messages, []);
+    assert.equal(mcpObFiltered.result.structuredContent.total_messages, 7);
+    assert.equal(mcpObFiltered.result.structuredContent.has_more, true);
+
+    const mcpObDeep = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_turns", arguments: { session_id: "ob-only", message_id: "o5", before: 1, after: 1, limit: 30, offset: 0 } },
+      },
+      { cfg },
+    );
+    assert.equal(mcpObDeep.result.structuredContent.anchor_found, true);
+    assert.equal(mcpObDeep.result.structuredContent.anchor_id, "o5");
+    assert.deepEqual(mcpObDeep.result.structuredContent.messages.map((m) => m.id), ["o4", "o5"]);
+    assert.deepEqual(mcpObDeep.result.structuredContent.messages.map((m) => m.turn_index), [5, 6]);
+    assert.equal(mcpObDeep.result.structuredContent.total_messages, 7);
+    assert.equal(mcpObDeep.result.structuredContent.has_more, false);
+
+    const mcpMissingSession = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_turns", arguments: { session_id: "does-not-exist", message_id: "x" } },
+      },
+      { cfg },
+    );
+    assert.deepEqual(mcpMissingSession.result.structuredContent, { found: false, session_id: "does-not-exist" });
+
+    // 4. CLI turns subcommand returns valid JSON with structured anchor-miss and pagination metadata
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    const cliStdout = execFileSync(
+      process.execPath,
+      [path.resolve("bin/agent-memory.mjs"), "turns", "shared-sid", "--message", "stale-id", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const cliJson = JSON.parse(cliStdout);
+    assert.equal(cliJson.session.id, "shared-sid");
+    assert.equal(cliJson.anchor_found, false);
+    assert.equal(cliJson.anchor_id, "stale-id");
+    assert.deepEqual(cliJson.messages, []);
+    assert.equal(cliJson.total_messages, 6);
+    assert.equal(cliJson.has_more, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
