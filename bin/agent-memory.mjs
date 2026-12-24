@@ -3,9 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseCliArgs } from "../src/cli.mjs";
+import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { isEnabled, loadConfig } from "../src/config.mjs";
+import {
+  formatConfigTty,
+  formatConfigView,
+  formatDoctorTty,
+  runDoctor,
+} from "../src/doctor.mjs";
 import {
   commitDreaming,
   getHeadCommit,
@@ -282,6 +288,10 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
     case "install-targets":
     case "uninstall-targets":
       return formatTargetsCommandTty(cmd, data);
+    case "config":
+      return formatConfigTty(data);
+    case "doctor":
+      return formatDoctorTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -840,7 +850,19 @@ function handleStatus({ cfg }) {
   };
 }
 
-const COMMAND_HANDLERS = Object.freeze({
+function handleConfig({ cfg }) {
+  return formatConfigView(cfg);
+}
+
+function handleDoctor({ configPath, language = null, flags }) {
+  return runDoctor({
+    configPath,
+    language,
+    checkApi: optBool(flags, "check-api"),
+  });
+}
+
+export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
   dream: handleDream,
@@ -859,6 +881,8 @@ const COMMAND_HANDLERS = Object.freeze({
   forget: handleForget,
   list: handleList,
   status: handleStatus,
+  config: handleConfig,
+  doctor: handleDoctor,
 });
 
 async function main() {
@@ -873,6 +897,16 @@ async function main() {
   }
   const configPath = typeof flags.config === "string" ? flags.config.trim() : null;
   const language = typeof flags.language === "string" ? flags.language.trim() : null;
+
+  if (cmd === "doctor") {
+    const report = await handleDoctor({ configPath, language, flags });
+    out("doctor", report, flags);
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   const overrides = {};
   if (configPath) {
     overrides.configPath = configPath;
@@ -884,9 +918,7 @@ async function main() {
   const cfg = loadConfig(overrides);
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
-    throw new Error(
-      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | uninstall-targets | status | history | rollback | remember | forget | list`,
-    );
+    throw new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);
   }
   emitConfigWarnings(cfg);
   out(cmd, await handler({ cfg, positional, flags }), flags);

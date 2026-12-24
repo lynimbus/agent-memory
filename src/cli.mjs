@@ -27,6 +27,8 @@ export const COMMAND_ORDER = Object.freeze([
   "remember",
   "forget",
   "list",
+  "config",
+  "doctor",
 ]);
 
 /**
@@ -529,6 +531,27 @@ export const COMMAND_REGISTRY = Object.freeze({
       }),
     }),
     examples: Object.freeze(["agent-memory list", "agent-memory list --category=tooling --status=all"]),
+  }),
+  config: Object.freeze({
+    summary: "Inspect effective resolved configuration (with API keys strictly redacted)",
+    usage: "",
+    flags: Object.freeze({}),
+    examples: Object.freeze(["agent-memory config", "agent-memory config --json"]),
+  }),
+  doctor: Object.freeze({
+    summary: "Run read-only environment, storage, source, and target health diagnostics",
+    usage: "",
+    flags: Object.freeze({
+      "check-api": Object.freeze({
+        type: "boolean",
+        description: "Opt-in live HTTP reachability probe against apiUrl",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory doctor",
+      "agent-memory doctor --json",
+      "agent-memory doctor --check-api",
+    ]),
   }),
 });
 

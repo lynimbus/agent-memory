@@ -89,6 +89,65 @@ function readLockMetadata(lockPath) {
   };
 }
 
+export function inspectLockFile(lockPath, { staleMs = 15 * 60_000, killFn = process.kill } = {}) {
+  if (!lockPath || !fs.existsSync(lockPath)) {
+    return {
+      exists: false,
+      path: lockPath,
+      pid: null,
+      alive: null,
+      ageMs: null,
+      formattedAge: null,
+      isStale: false,
+      unreadable: false,
+      error: null,
+    };
+  }
+  try {
+    const info = readLockMetadata(lockPath);
+    const alive = info.pid !== null ? isProcessAlive(info.pid, killFn) : null;
+    const isStaleByAge =
+      info.mtimeAgeMs > staleMs || (info.atAgeMs !== null && info.atAgeMs > staleMs);
+    const isStale = alive === false || isStaleByAge;
+    return {
+      exists: true,
+      path: lockPath,
+      pid: info.pid,
+      alive,
+      ageMs: info.ageMs,
+      formattedAge: formatLockAge(info.ageMs),
+      isStale,
+      unreadable: false,
+      error: null,
+    };
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return {
+        exists: false,
+        path: lockPath,
+        pid: null,
+        alive: null,
+        ageMs: null,
+        formattedAge: null,
+        isStale: false,
+        unreadable: false,
+        error: null,
+      };
+    }
+    return {
+      exists: true,
+      path: lockPath,
+      pid: null,
+      alive: null,
+      ageMs: null,
+      formattedAge: null,
+      isStale: false,
+      unreadable: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function reclaimStaleLock(lockPath) {
   const reclaimPath = `${lockPath}.reclaim.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {

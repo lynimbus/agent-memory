@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 import {
+  COMMAND_HANDLERS,
   formatOutput,
   runArchiveCommand,
   runDreamCommand,
@@ -28,6 +29,8 @@ import {
   CLI_VERSION,
   COMMAND_ORDER,
   COMMAND_REGISTRY,
+  formatCommandHelp,
+  formatTopLevelHelp,
   parseCliArgs,
 } from "../src/cli.mjs";
 import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
@@ -40,6 +43,12 @@ import {
   matchesProjectFilter,
   normalizeExcludedProjects,
 } from "../src/config.mjs";
+import {
+  formatConfigTty,
+  formatConfigView,
+  formatDoctorTty,
+  runDoctor,
+} from "../src/doctor.mjs";
 import {
   callDreamingLlm,
   ensureMemoryRepo,
@@ -1370,7 +1379,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list \| config \| doctor\n$/,
       );
     }
     assert.equal(failed, true);
@@ -12905,6 +12914,402 @@ test("claude, codex, and cursor targets support auto presence-gating, force over
     assert.equal(injForced.results.codex.changed, true);
     assert.equal(fs.existsSync(claudeFile), true);
     assert.equal(fs.existsSync(codexFile), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Unified src/cli.mjs registry stays in parity with COMMAND_HANDLERS and powers config/doctor help", () => {
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+
+  // 1. Registry parity with COMMAND_HANDLERS
+  const registered = new Set(Object.keys(COMMAND_REGISTRY));
+  const ordered = new Set(COMMAND_ORDER);
+  const handled = new Set(Object.keys(COMMAND_HANDLERS));
+  assert.deepEqual(registered, handled);
+  assert.deepEqual(ordered, handled);
+  assert.ok(registered.has("config"));
+  assert.ok(registered.has("doctor"));
+
+  // Every registered command has non-empty summary and renders valid help text
+  for (const name of COMMAND_ORDER) {
+    const spec = COMMAND_REGISTRY[name];
+    assert.ok(spec && spec.summary, `Missing spec summary for ${name}`);
+    const help = formatCommandHelp(name);
+    assert.ok(help && help.includes(`agent-memory ${name}`));
+  }
+
+  // 2. parseCliArgs handles --help, -h, help, config, and doctor --check-api --json
+  assert.equal(parseCliArgs(["-h"]).action, "help");
+  assert.equal(parseCliArgs(["--help"]).action, "help");
+  assert.equal(parseCliArgs(["help"]).text, formatTopLevelHelp());
+  assert.equal(parseCliArgs(["doctor", "--help"]).text, formatCommandHelp("doctor"));
+  assert.equal(parseCliArgs(["--help", "doctor"]).text, formatCommandHelp("doctor"));
+  const parsedDoctor = parseCliArgs(["doctor", "--check-api", "--json"]);
+  assert.equal(parsedDoctor.action, "run");
+  assert.equal(parsedDoctor.cmd, "doctor");
+  assert.equal(parsedDoctor.flags["check-api"], true);
+  assert.equal(parsedDoctor.flags.json, true);
+
+  // 3. Per-command help for doctor lists --check-api and global options
+  for (const args of [
+    ["doctor", "--help"],
+    ["doctor", "-h"],
+    ["help", "doctor"],
+  ]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
+    assert.equal(res.status, 0, `Expected exit 0 for ${args.join(" ")}`);
+    assert.ok(res.stdout.includes("--check-api"), `doctor help missing --check-api`);
+    assert.ok(res.stdout.includes("--json"), `doctor help missing --json`);
+    assert.ok(res.stdout.includes("--language <lang>"), `doctor help missing --language`);
+  }
+});
+
+test("CLI config subcommand outputs effective resolved config while strictly redacting raw API keys", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-config-cmd-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+
+  try {
+    const dataDir = path.join(root, "state");
+    const cfgPath = path.join(root, "config.json");
+    const keyFile = path.join(root, "secret.key");
+    const secretFromFile = "sk-file-secret-value-xyz-111";
+    const secretFromEnv = "sk-env-secret-value-abc-222";
+    const secretFromConfig = "sk-cfg-secret-value-def-333";
+
+    fs.writeFileSync(keyFile, `${secretFromFile}\n`);
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        apiUrl: "https://example.invalid/v1/chat/completions",
+        apiKey: secretFromConfig,
+        apiKeyFile: keyFile,
+        language: "en",
+        dreaming: { model: "custom-dream-model" },
+        recommender: { model: "custom-rec-model" },
+        extraTypoKey: true,
+      }),
+    );
+
+    const baseEnv = { ...process.env };
+    delete baseEnv.AGENT_MEMORY_API_KEY;
+    delete baseEnv.AGENT_MEMORY_API_KEY_FILE;
+    delete baseEnv.OPENAI_API_KEY;
+    delete baseEnv.AGENT_MEMORY_CONFIG;
+    delete baseEnv.AGENT_MEMORY_LANGUAGE;
+
+    // 1. Secret in config.json apiKey is redacted; all targets including claude/codex/cursor are preserved
+    const res1 = spawnSync(process.execPath, [cliPath, "config", "--json", "--config", cfgPath], {
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    assert.equal(res1.status, 0);
+    assert.ok(!res1.stdout.includes(secretFromConfig), "config stdout must not leak config apiKey");
+    assert.ok(!res1.stderr.includes(secretFromConfig), "config stderr must not leak config apiKey");
+    const parsed1 = JSON.parse(res1.stdout);
+    assert.equal(parsed1.apiKey, undefined);
+    assert.equal(parsed1.apiKeyConfigured, true);
+    assert.equal(parsed1.apiKeySource, "config:apiKey");
+    assert.equal(parsed1.dataDir, dataDir);
+    assert.equal(parsed1.configPath, cfgPath);
+    assert.equal(parsed1.configLoaded, true);
+    assert.equal(parsed1.language, "en");
+    assert.equal(parsed1.dreaming.model, "custom-dream-model");
+    assert.equal(parsed1.recommender.model, "custom-rec-model");
+    assert.ok(parsed1.targets.claude, "config view must preserve claude target");
+    assert.ok(parsed1.targets.codex, "config view must preserve codex target");
+    assert.ok(parsed1.targets.cursor, "config view must preserve cursor target");
+    assert.equal(parsed1.warnings.length, 1);
+    assert.equal(parsed1.warnings[0].path, "extraTypoKey");
+
+    // 2. Secret in AGENT_MEMORY_API_KEY env var is redacted and --language override is reflected
+    const res2 = spawnSync(process.execPath, [cliPath, "config", "--config", cfgPath, "--language", "ja"], {
+      encoding: "utf8",
+      env: { ...baseEnv, AGENT_MEMORY_API_KEY: secretFromEnv },
+    });
+    assert.equal(res2.status, 0);
+    assert.ok(!res2.stdout.includes(secretFromEnv));
+    assert.ok(!res2.stderr.includes(secretFromEnv));
+    const parsed2 = JSON.parse(res2.stdout);
+    assert.equal(parsed2.apiKeyConfigured, true);
+    assert.equal(parsed2.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.equal(parsed2.language, "ja");
+
+    // 3. Secret in apiKeyFile is redacted when apiKey is omitted from config.json
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        apiKeyFile: keyFile,
+      }),
+    );
+    const res3 = spawnSync(process.execPath, [cliPath, "config", "--config", cfgPath], {
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    assert.equal(res3.status, 0);
+    assert.ok(!res3.stdout.includes(secretFromFile));
+    const parsed3 = JSON.parse(res3.stdout);
+    assert.equal(parsed3.apiKeyConfigured, true);
+    assert.equal(parsed3.apiKeySource, "config:apiKeyFile");
+    assert.equal(parsed3.apiKeyFile, keyFile);
+
+    // 4. TTY formatter renders readable sections (including new targets and language) without leaking secrets
+    const cfgObj = loadConfig({ configPath: cfgPath, apiKey: "sk-direct-override-secret" });
+    const view = formatConfigView(cfgObj);
+    const ttyText = formatOutput("config", view, { isTTY: true, json: false });
+    assert.equal(ttyText, formatConfigTty(view));
+    assert.match(ttyText, /Agent Memory Effective Configuration/);
+    assert.match(ttyText, /API key:\s+configured \(override\)/);
+    assert.match(ttyText, /claude:/);
+    assert.match(ttyText, /codex:/);
+    assert.match(ttyText, /cursor:/);
+    assert.ok(!ttyText.includes("sk-direct-override-secret"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --json, --check-api, and exit codes", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+
+  try {
+    // Prepare a fully healthy setup: archive, git repo commit, installed targets, injected markers, API key
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- Healthy test memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] test",
+        summary: "initial healthy commit",
+      }),
+    });
+    await installTargetIntegrations(cfg, {
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+      fetchImpl: async () => ({ ok: false, status: 503 }),
+    });
+    injectTargets(cfg);
+
+    const cfgPath = path.join(root, "healthy-config.json");
+    const obeliskDbPath = path.join(root, "obelisk-healthy.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY);");
+    obDb.close();
+    const secretVal = "sk-doctor-secret-never-print-456";
+    const keyFile = path.join(root, "doctor.key");
+    fs.writeFileSync(keyFile, `${secretVal}\n`);
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        apiUrl: "https://api.openai.com/v1/chat/completions",
+        apiKeyFile: keyFile,
+        sources: {
+          ...cfg.sources,
+          obelisk: { enable: true, dbPath: obeliskDbPath },
+        },
+        targets: cfg.targets,
+      }),
+    );
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.AGENT_MEMORY_API_KEY;
+    delete cleanEnv.AGENT_MEMORY_API_KEY_FILE;
+    delete cleanEnv.OPENAI_API_KEY;
+    delete cleanEnv.AGENT_MEMORY_CONFIG;
+
+    // 1. Healthy doctor run exits 0, produces valid JSON, and does not leak secrets or create files
+    const beforeFiles = fs.readdirSync(cfg.dataDir).sort();
+    const healthyRes = spawnSync(process.execPath, [cliPath, "doctor", "--json", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(healthyRes.status, 0, `Expected exit 0, stdout=${healthyRes.stdout}, stderr=${healthyRes.stderr}`);
+    assert.ok(!healthyRes.stdout.includes(secretVal));
+    assert.ok(!healthyRes.stderr.includes(secretVal));
+    const healthyReport = JSON.parse(healthyRes.stdout);
+    assert.equal(healthyReport.ok, true);
+    assert.equal(healthyReport.summary.fail, 0);
+    assert.ok(healthyReport.checks.some((c) => c.id === "runtime.sqlite" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "runtime.git" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "api.credentials" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "storage.archiveDb" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "storage.memoryRepo" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "source.alma" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "source.obelisk" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "source.antigravity" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "target.alma.mcp" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "target.alma.markers" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "target.antigravity.mcp" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "target.antigravity.markers" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "target.pi.extension" && c.status === "pass"));
+    assert.ok(healthyReport.checks.some((c) => c.id === "target.pi.markers" && c.status === "pass"));
+    assert.deepEqual(fs.readdirSync(cfg.dataDir).sort(), beforeFiles, "doctor must remain strictly read-only");
+
+    // 2. Warning case: stale lock file (dead PID) produces warn with remediation, keeps lock untouched, exits 0
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: 999999, at: new Date(Date.now() - 3600_000).toISOString() }),
+    );
+    const staleLockRes = spawnSync(process.execPath, [cliPath, "doctor", "--json", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(staleLockRes.status, 0);
+    const staleReport = JSON.parse(staleLockRes.stdout);
+    const lockCheck = staleReport.checks.find((c) => c.id === "storage.lock.main");
+    assert.equal(lockCheck.status, "warn");
+    assert.match(lockCheck.message, /Stale lock file/);
+    assert.ok(lockCheck.remediation && lockCheck.remediation.includes("rm -f"));
+    assert.equal(fs.existsSync(cfg.lockPath), true, "doctor must NOT delete stale lock files");
+    fs.unlinkSync(cfg.lockPath);
+
+    // 3. Failure cases: missing API key, broken MCP JSON, corrupt source DB, unmatched marker block -> exit 1
+    const brokenDir = path.join(root, "broken");
+    fs.mkdirSync(brokenDir, { recursive: true });
+    const corruptAlmaDb = path.join(brokenDir, "corrupt-alma.db");
+    fs.writeFileSync(corruptAlmaDb, "not a sqlite file at all");
+    const brokenAlmaDir = path.join(brokenDir, "alma");
+    fs.mkdirSync(brokenAlmaDir, { recursive: true });
+    fs.writeFileSync(path.join(brokenAlmaDir, "mcp.json"), "{ invalid json");
+    const brokenMemoryFile = path.join(brokenAlmaDir, "MEMORY.md");
+    fs.writeFileSync(brokenMemoryFile, "<!-- agent-memory:begin -->\nunclosed marker\n");
+
+    const brokenCfgPath = path.join(brokenDir, "config.json");
+    fs.writeFileSync(
+      brokenCfgPath,
+      JSON.stringify({
+        dataDir: path.join(brokenDir, "new-state"),
+        apiUrl: "https://api.openai.com/v1/chat/completions",
+        sources: {
+          alma: { enable: true, dbPath: corruptAlmaDb },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+        },
+        targets: {
+          alma: { enable: true, dir: brokenAlmaDir, memoryFile: brokenMemoryFile },
+          pi: { enable: false },
+          antigravity: { enable: false },
+        },
+      }),
+    );
+
+    const failRes = spawnSync(process.execPath, [cliPath, "doctor", "--json", "--config", brokenCfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(failRes.status, 1, "doctor must exit 1 when critical checks fail");
+    const failReport = JSON.parse(failRes.stdout);
+    assert.equal(failReport.ok, false);
+    assert.ok(failReport.summary.fail >= 4);
+    assert.equal(failReport.checks.find((c) => c.id === "api.credentials")?.status, "fail");
+    assert.equal(failReport.checks.find((c) => c.id === "source.alma")?.status, "fail");
+    assert.equal(failReport.checks.find((c) => c.id === "target.alma.mcp")?.status, "fail");
+    assert.equal(failReport.checks.find((c) => c.id === "target.alma.markers")?.status, "fail");
+    // Ensure non-existent dataDir was NOT created by doctor
+    assert.equal(fs.existsSync(path.join(brokenDir, "new-state")), false);
+    for (const c of failReport.checks.filter((x) => x.status === "fail")) {
+      assert.ok(c.remediation && c.remediation.length > 0, `Failed check ${c.id} missing remediation`);
+    }
+
+    // 4. Malformed config.json is reported as structured JSON fail with exit 1
+    const badJsonCfg = path.join(brokenDir, "bad.json");
+    fs.writeFileSync(badJsonCfg, "{bad");
+    const badCfgRes = spawnSync(process.execPath, [cliPath, "doctor", "--json", "--config", badJsonCfg], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(badCfgRes.status, 1);
+    const badCfgReport = JSON.parse(badCfgRes.stdout);
+    assert.equal(badCfgReport.ok, false);
+    assert.equal(badCfgReport.checks.find((c) => c.id === "config.file")?.status, "fail");
+
+    // 5. Default runDoctor makes 0 network calls; --check-api probes /models and handles 200 / 401 / network error
+    let fetchCalls = 0;
+    const offlineReport = await runDoctor({
+      cfg: loadConfig({ configPath: cfgPath }),
+      checkApi: false,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return { ok: true, status: 200 };
+      },
+    });
+    assert.equal(fetchCalls, 0);
+    assert.equal(offlineReport.checks.some((c) => c.id === "api.endpoint"), false);
+
+    let probedUrl = "";
+    const onlineOk = await runDoctor({
+      cfg: loadConfig({ configPath: cfgPath }),
+      checkApi: true,
+      fetchImpl: async (url) => {
+        probedUrl = url;
+        return { ok: true, status: 200 };
+      },
+    });
+    assert.equal(probedUrl, "https://api.openai.com/v1/models");
+    assert.equal(onlineOk.checks.find((c) => c.id === "api.endpoint")?.status, "pass");
+
+    const onlineAuthFail = await runDoctor({
+      cfg: loadConfig({ configPath: cfgPath }),
+      checkApi: true,
+      fetchImpl: async () => ({ ok: false, status: 401 }),
+    });
+    assert.equal(onlineAuthFail.ok, false);
+    assert.equal(onlineAuthFail.checks.find((c) => c.id === "api.endpoint")?.status, "fail");
+
+    const onlineNetErr = await runDoctor({
+      cfg: loadConfig({ configPath: cfgPath }),
+      checkApi: true,
+      fetchImpl: async () => {
+        throw new Error(`connect ECONNREFUSED using ${secretVal}`);
+      },
+    });
+    const netCheck = onlineNetErr.checks.find((c) => c.id === "api.endpoint");
+    assert.equal(netCheck?.status, "fail");
+    assert.ok(!netCheck.message.includes(secretVal), "doctor must redact secrets from network error messages");
+
+    // 6. Enabled claude, codex, and cursor targets are checked cleanly by doctor
+    const newTargetsDir = path.join(root, "new-targets");
+    const claudeDir = path.join(newTargetsDir, ".claude");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const claudeMcp = path.join(newTargetsDir, ".claude.json");
+    const codexDir = path.join(newTargetsDir, ".codex");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    const codexToml = path.join(codexDir, "config.toml");
+    const cursorDir = path.join(newTargetsDir, ".cursor");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+    const newTargetsCfg = loadConfig({
+      configPath: path.join(newTargetsDir, "nonexistent.json"),
+      dataDir: cfg.dataDir,
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: true, dir: claudeDir, claudeFile, mcpConfigPath: claudeMcp },
+        codex: { enable: true, dir: codexDir, agentsFile: codexFile, configPath: codexToml },
+        cursor: { enable: true, dir: cursorDir, mcpConfigPath: cursorMcp },
+      },
+    });
+    await installTargetIntegrations(newTargetsCfg, { mcpCommand: "/bin/mock-mcp" });
+    injectTargets(newTargetsCfg);
+    const newTargetsReport = await runDoctor({ cfg: newTargetsCfg });
+    assert.equal(newTargetsReport.ok, true);
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.claude.mcp")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.claude.markers")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.codex.mcp")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.codex.markers")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.cursor.mcp")?.status, "pass");
+
+    // 7. TTY formatter renders [PASS]/[WARN]/[FAIL] and Fix: lines cleanly
+    const ttyDoctor = formatOutput("doctor", failReport, { isTTY: true, json: false });
+    assert.equal(ttyDoctor, formatDoctorTty(failReport));
+    assert.match(ttyDoctor, /Agent Memory Doctor/);
+    assert.match(ttyDoctor, /\[FAIL\] api\.credentials:/);
+    assert.match(ttyDoctor, /Fix:/);
+    assert.match(ttyDoctor, /Summary:/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
