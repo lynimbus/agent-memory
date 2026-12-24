@@ -21,11 +21,33 @@ import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = { name: "agent-memory", version: "0.1.0" };
 
+export const READ_ONLY_TOOL_ANNOTATIONS = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
+const WRITE_TOOL_ANNOTATIONS = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+});
+
+const DESTRUCTIVE_TOOL_ANNOTATIONS = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+});
+
 export const MCP_TOOLS = [
   {
     name: "memory_search",
     description:
       "Search unified cross-agent memory (Alma, Pi, Claude, Codex, Antigravity) using FTS5 + fast side-model recommender. Returns Alma-native `memories` (`[{id, content}]`).",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -45,6 +67,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_sessions",
     description: "List recent cross-agent conversation sessions from L2 archive and Obelisk.",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -59,6 +82,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_turns",
     description: "Read verbatim conversation turns from a specific session_id (optionally centered around message_id).",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["session_id"],
@@ -84,6 +108,7 @@ export const MCP_TOOLS = [
       "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
       "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
       "Discover full schemas via SELECT name FROM sqlite_master WHERE type='table' or PRAGMA table_info(<table>).",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["sql"],
@@ -112,12 +137,14 @@ export const MCP_TOOLS = [
     name: "memory_read",
     description:
       "Read the current explicit pinned memories, Dreaming-synthesized L0 MEMORY.md, L0.5 RECENT.md (recent user-only conversations), and L1 INDEX.md.",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "memory_save",
     description:
       "Save an explicit memory (preference, decision, convention, or constraint) immediately to local SQLite and refresh agent target prompt files without calling an LLM.",
+    annotations: WRITE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       required: ["content"],
@@ -133,6 +160,7 @@ export const MCP_TOOLS = [
     name: "memory_forget",
     description:
       "Forget (soft-delete) one or more active explicit memories by ID or text match, removing them immediately from target prompt files and search.",
+    annotations: DESTRUCTIVE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
@@ -148,6 +176,7 @@ export const MCP_TOOLS = [
     name: "memory_list",
     description:
       "List explicit memories (active by default) with optional filtering by category, project, or status.",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {

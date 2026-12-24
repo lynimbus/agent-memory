@@ -913,6 +913,44 @@ test("MCP handleMcpMessage dispatches all 8 tools, 4 resources, notifications, a
     assert.equal(badRes.error.code, -32602);
     assert.match(badRes.error.message, /Unknown resource URI: memory:\/\/MISSING\.md/);
 
+    // tools/list exposes accurate MCP annotations for all read-only and mutating tools
+    const listToolsRes = await handleMcpMessage({ jsonrpc: "2.0", id: 19, method: "tools/list", params: {} }, { cfg });
+    const listedTools = listToolsRes.result.tools;
+    assert.equal(listedTools.length, MCP_TOOLS.length);
+    const toolsByName = new Map(listedTools.map((t) => [t.name, t]));
+    const expectedReadOnlyAnnotations = {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    };
+    for (const toolName of [
+      "memory_search",
+      "memory_sessions",
+      "memory_turns",
+      "memory_sql",
+      "memory_read",
+      "memory_list",
+    ]) {
+      assert.deepEqual(
+        toolsByName.get(toolName)?.annotations,
+        expectedReadOnlyAnnotations,
+        `Expected read-only annotations on ${toolName}`,
+      );
+    }
+    assert.deepEqual(toolsByName.get("memory_save")?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+    assert.deepEqual(toolsByName.get("memory_forget")?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+
     // All 5 tools
     const searchRes = await handleMcpMessage(
       { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "memory_search", arguments: { query: "valgrind", mode: "heuristic" } } },
@@ -7298,6 +7336,101 @@ test("Local, Obelisk, explicit, and federated stores filter by exact path, child
   }
 });
 
+test("messages(source) covering index, query plan, and store.overview().local accuracy", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-msg-source-idx-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+    const store = createStoreApi(cfg);
+
+    // 1. Missing archive returns zeroed stats
+    assert.deepEqual(store.overview().local, {
+      sessionCount: 0,
+      messageCount: 0,
+      explicitMemoryCount: 0,
+      earliestAt: null,
+      latestAt: null,
+      bySource: [],
+    });
+
+    // 2. Empty initialized archive creates idx_messages_source, uses covering index, and returns zeroed stats
+    const db = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const indexes = db.prepare("PRAGMA index_list(messages)").all();
+      assert.ok(indexes.some((idx) => idx.name === "idx_messages_source"));
+
+      const plan = db
+        .prepare("EXPLAIN QUERY PLAN SELECT source, COUNT(*) AS c FROM messages GROUP BY source ORDER BY source")
+        .all();
+      const details = plan.map((row) => String(row.detail || "")).join(" | ");
+      assert.match(details, /COVERING INDEX idx_messages_source/);
+      assert.doesNotMatch(details, /USE TEMP B-TREE FOR GROUP BY/i);
+    } finally {
+      db.close();
+    }
+
+    assert.deepEqual(store.overview().local, {
+      sessionCount: 0,
+      messageCount: 0,
+      explicitMemoryCount: 0,
+      earliestAt: null,
+      latestAt: null,
+      bySource: [],
+    });
+
+    // 3. Multi-source archive returns exact counts, timestamps, and alphabetically sorted bySource
+    const t1 = Date.parse("2026-12-18T08:00:00.000Z");
+    const t2 = Date.parse("2026-12-19T09:30:00.000Z");
+    const t3 = Date.parse("2026-12-20T14:45:00.000Z");
+    const t4 = Date.parse("2026-12-21T18:15:00.000Z");
+
+    const db2 = openArchiveDb(cfg.archiveDbPath);
+    try {
+      ingestBatch(db2, {
+        sessions: [
+          { id: "s-pi", source: "pi", title: "Pi session", created_at_ms: t2, updated_at_ms: t4 },
+          { id: "s-alma", source: "alma", title: "Alma session", created_at_ms: t1, updated_at_ms: t3 },
+          { id: "s-ag", source: "antigravity", title: "AG session", created_at_ms: t3, updated_at_ms: t3 },
+        ],
+        messages: [
+          { id: "m1", session_id: "s-pi", source: "pi", role: "user", content: "Pi prompt 1", created_at_ms: t2 },
+          { id: "m2", session_id: "s-pi", source: "pi", role: "assistant", content: "Pi reply 1", created_at_ms: t4 },
+          { id: "m3", session_id: "s-alma", source: "alma", role: "user", content: "Alma prompt 1", created_at_ms: t1 },
+          { id: "m4", session_id: "s-alma", source: "alma", role: "assistant", content: "Alma reply 1", created_at_ms: t2 },
+          { id: "m5", session_id: "s-alma", source: "alma", role: "user", content: "Alma prompt 2", created_at_ms: t3 },
+          { id: "m6", session_id: "s-ag", source: "antigravity", role: "user", content: "AG prompt 1", created_at_ms: t3 },
+          // Message whose source differs from its parent session's source is still grouped by messages.source
+          { id: "m7", session_id: "s-ag", source: "custom", role: "assistant", content: "Custom source reply", created_at_ms: t4 },
+        ],
+      });
+    } finally {
+      db2.close();
+    }
+
+    assert.deepEqual(store.overview().local, {
+      sessionCount: 3,
+      messageCount: 7,
+      explicitMemoryCount: 0,
+      earliestAt: new Date(t1).toISOString(),
+      latestAt: new Date(t4).toISOString(),
+      bySource: [
+        { source: "alma", count: 3 },
+        { source: "antigravity", count: 1 },
+        { source: "custom", count: 1 },
+        { source: "pi", count: 2 },
+      ],
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("recommendContext and scoreHeuristic prioritize cwd project, boost matching hits, include project in manifest, and fall back globally when sparse", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cwd-rank-"));
   try {
@@ -7552,6 +7685,106 @@ test("MCP memory_search/memory_sessions and CLI search/sessions/recommend accept
         ),
       /--project requires a non-empty project path or name/,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb adds idx_messages_source to pre-existing databases that lack it", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-legacy-msg-source-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+    fs.mkdirSync(path.dirname(cfg.archiveDbPath), { recursive: true });
+
+    const t1 = Date.parse("2026-12-19T10:00:00.000Z");
+    const t2 = Date.parse("2026-12-20T12:00:00.000Z");
+
+    // Seed a pre-existing database without idx_messages_source
+    const legacyDb = new DatabaseSync(cfg.archiveDbPath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          project TEXT,
+          created_at TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          last_user_at_ms INTEGER
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          turn_index INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          search_text TEXT NOT NULL,
+          model TEXT,
+          created_at TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_messages_session_turn ON messages(session_id, turn_index);
+        CREATE INDEX idx_messages_created_ms ON messages(created_at_ms, id);
+        CREATE INDEX idx_sessions_updated_ms ON sessions(updated_at_ms);
+        CREATE INDEX idx_sessions_last_user_ms ON sessions(last_user_at_ms DESC);
+      `);
+      legacyDb.prepare(
+        "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run("s1", "pi", "Legacy session", null, new Date(t1).toISOString(), t1, new Date(t2).toISOString(), t2, 2, t1);
+      const insertMsg = legacyDb.prepare(
+        "INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      insertMsg.run("m1", "s1", 0, "pi", "user", "Legacy pi message", "legacy pi message", null, new Date(t1).toISOString(), t1);
+      insertMsg.run("m2", "s1", 1, "alma", "assistant", "Legacy alma message", "legacy alma message", null, new Date(t2).toISOString(), t2);
+
+      const beforeIndexes = legacyDb.prepare("PRAGMA index_list(messages)").all();
+      assert.equal(beforeIndexes.some((idx) => idx.name === "idx_messages_source"), false);
+    } finally {
+      legacyDb.close();
+    }
+
+    // Opening via openArchiveDb creates idx_messages_source automatically
+    const migratedDb = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const afterIndexes = migratedDb.prepare("PRAGMA index_list(messages)").all();
+      assert.ok(afterIndexes.some((idx) => idx.name === "idx_messages_source"));
+
+      const plan = migratedDb
+        .prepare("EXPLAIN QUERY PLAN SELECT source, COUNT(*) AS c FROM messages GROUP BY source ORDER BY source")
+        .all();
+      const details = plan.map((row) => String(row.detail || "")).join(" | ");
+      assert.match(details, /COVERING INDEX idx_messages_source/);
+      assert.doesNotMatch(details, /USE TEMP B-TREE FOR GROUP BY/i);
+    } finally {
+      migratedDb.close();
+    }
+
+    // Re-opening is idempotent and overview() returns exact pre-existing data
+    const store = createStoreApi(cfg);
+    assert.deepEqual(store.overview().local, {
+      sessionCount: 1,
+      messageCount: 2,
+      explicitMemoryCount: 0,
+      earliestAt: new Date(t1).toISOString(),
+      latestAt: new Date(t2).toISOString(),
+      bySource: [
+        { source: "alma", count: 1 },
+        { source: "pi", count: 1 },
+      ],
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
