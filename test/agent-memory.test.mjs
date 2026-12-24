@@ -3807,6 +3807,212 @@ test("memory_sql runs off the main event loop and enforces worker timeout withou
   }
 });
 
+test("memory_sql exposes inline local/obelisk schemas, coerces boolean params, and returns guided path-free errors", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. tools/list returns concise local + obelisk schema metadata and discovery hints
+    const listRes = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { cfg });
+    const sqlTool = listRes.result.tools.find((t) => t.name === "memory_sql");
+    assert.ok(sqlTool, "Expected memory_sql tool in tools/list");
+    for (const token of [
+      "sessions",
+      "messages",
+      "messages_fts",
+      "ingest_meta",
+      "content",
+      "created_at",
+      "project_path",
+      "started_at",
+      "ended_at",
+      "text",
+      "timestamp",
+      "uuid",
+      "visibility",
+      "is_meta",
+      "sqlite_master",
+      "PRAGMA table_info",
+    ]) {
+      assert.ok(sqlTool.description.includes(token), `Expected memory_sql description to mention ${token}`);
+    }
+    assert.ok(sqlTool.description.length < 1200, `Expected concise memory_sql description, got ${sqlTool.description.length} chars`);
+    assert.match(sqlTool.inputSchema.properties.sql.description, /SELECT/i);
+    assert.match(sqlTool.inputSchema.properties.params.description, /boolean/i);
+    assert.match(sqlTool.inputSchema.properties.target.description, /local.*obelisk/i);
+
+    // 2. Missing local SQLite archive file returns a path-free actionable error (before collectAll)
+    const missingLocalRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT 1" } } },
+      { cfg },
+    );
+    assert.equal(missingLocalRes.result.isError, true);
+    const missingLocalText = missingLocalRes.result.content[0].text;
+    assert.match(missingLocalText, /missing/i);
+    assert.match(missingLocalText, /ingest|archive|config/i);
+    assert.equal(missingLocalText.includes(cfg.archiveDbPath), false, "Must not expose local archive path");
+    assert.equal(missingLocalText.includes(root), false, "Must not expose root filesystem path");
+
+    // 3. Disabled Obelisk target returns a clear error suggesting target 'local' with no 'null' path
+    const disabledObeliskCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: {
+        alma: cfg.sources.alma,
+        antigravity: cfg.sources.antigravity,
+        obelisk: { enable: false, dbPath: path.join(root, "secret-obelisk.db") },
+      },
+    });
+    const disabledObeliskRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT 1", target: "obelisk" } },
+      },
+      { cfg: disabledObeliskCfg },
+    );
+    assert.equal(disabledObeliskRes.result.isError, true);
+    const disabledText = disabledObeliskRes.result.content[0].text;
+    assert.match(disabledText, /obelisk.*disabled/i);
+    assert.match(disabledText, /local/i);
+    assert.equal(/\bnull\b/i.test(disabledText), false, `Must not include 'null' path string: ${disabledText}`);
+    assert.equal(disabledText.includes(root), false, "Must not expose filesystem path");
+
+    // 4. Enabled-but-missing Obelisk DB file returns a path-free actionable error
+    const missingObeliskPath = path.join(root, "missing-obelisk.db");
+    const missingObeliskCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: {
+        alma: cfg.sources.alma,
+        antigravity: cfg.sources.antigravity,
+        obelisk: { enable: true, dbPath: missingObeliskPath },
+      },
+    });
+    const missingObeliskRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT 1", target: "obelisk" } },
+      },
+      { cfg: missingObeliskCfg },
+    );
+    assert.equal(missingObeliskRes.result.isError, true);
+    const missingObeliskText = missingObeliskRes.result.content[0].text;
+    assert.match(missingObeliskText, /obelisk.*missing/i);
+    assert.equal(missingObeliskText.includes(missingObeliskPath), false, "Must not expose Obelisk DB path");
+    assert.equal(missingObeliskText.includes(root), false, "Must not expose root filesystem path");
+
+    // 5. Boolean parameter coercion on local and Obelisk DBs without driver errors
+    collectAll(cfg);
+
+    const boolLocalTrue = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT ? AS flag_true, ? AS flag_false", params: [true, false] } },
+      },
+      { cfg },
+    );
+    assert.notEqual(boolLocalTrue.result.isError, true, boolLocalTrue.result.content?.[0]?.text);
+    assert.deepEqual(boolLocalTrue.result.structuredContent.rows, [{ flag_true: 1, flag_false: 0 }]);
+
+    // Unsupported parameter types are still rejected by validateSqlParams
+    const badParamRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT ?", params: [{ nested: true }] } },
+      },
+      { cfg },
+    );
+    assert.equal(badParamRes.result.isError, true);
+    assert.match(badParamRes.result.content[0].text, /unsupported type/i);
+
+    // Seed an Obelisk DB and filter by boolean is_meta = ?
+    const obeliskDbPath = path.join(root, "obelisk-bool.db");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "ob-1", "pi", "Bool test", "/repo", "2026-12-20T00:00:00Z", "2026-12-20T00:05:00Z", 2,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-vis", "ob-1", "user", "normal message", "2026-12-20T00:01:00Z", "visible", 0,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-meta", "ob-1", "system", "meta message", "2026-12-20T00:02:00Z", "visible", 1,
+    );
+    obDb.close();
+
+    const obCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: {
+        alma: cfg.sources.alma,
+        antigravity: cfg.sources.antigravity,
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+    const obFalseRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { sql: "SELECT uuid, text FROM messages WHERE is_meta = ?", params: [false], target: "obelisk" },
+        },
+      },
+      { cfg: obCfg },
+    );
+    assert.notEqual(obFalseRes.result.isError, true, obFalseRes.result.content?.[0]?.text);
+    assert.deepEqual(obFalseRes.result.structuredContent.rows, [{ uuid: "m-vis", text: "normal message" }]);
+
+    const obTrueRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { sql: "SELECT uuid, text FROM messages WHERE is_meta = ?", params: [true], target: "obelisk" },
+        },
+      },
+      { cfg: obCfg },
+    );
+    assert.notEqual(obTrueRes.result.isError, true, obTrueRes.result.content?.[0]?.text);
+    assert.deepEqual(obTrueRes.result.structuredContent.rows, [{ uuid: "m-meta", text: "meta message" }]);
+
+    // 6. Single row exceeding SQL_LIMITS.maxBytes (262144 bytes) reports row size, limit, and substr() guidance
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE oversized_rows (id INTEGER PRIMARY KEY, content TEXT NOT NULL)");
+    const hugeContent = "A".repeat(SQL_LIMITS.maxBytes + 8192);
+    db.prepare("INSERT INTO oversized_rows VALUES (1, ?)").run(hugeContent);
+    db.close();
+
+    const oversizedRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT id, content FROM oversized_rows LIMIT 1" } },
+      },
+      { cfg },
+    );
+    assert.equal(oversizedRes.result.isError, true);
+    const oversizedText = oversizedRes.result.content[0].text;
+    assert.match(oversizedText, /maximum output size/i);
+    assert.match(oversizedText, new RegExp(`${SQL_LIMITS.maxBytes}\\s+bytes`));
+    assert.match(oversizedText, /\b\d{6,}\s+bytes\b/);
+    assert.match(oversizedText, /substr\(/i);
+    assert.match(oversizedText, /fewer columns/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("MCP tools enforce declared inputSchema bounds and reject invalid arguments", async () => {
   const { root, cfg } = makeFixture();
   try {

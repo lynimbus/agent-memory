@@ -118,6 +118,10 @@ export function validateReadonlySql(
   return clean;
 }
 
+function normalizeSqlParams(params) {
+  return params.map((p) => (typeof p === "boolean" ? (p ? 1 : 0) : p));
+}
+
 export function executeReadonlySql(
   dbPath,
   statement,
@@ -131,6 +135,7 @@ export function executeReadonlySql(
   } = {},
 ) {
   const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
+  const boundParams = normalizeSqlParams(params);
   const rowCap = Math.max(1, Math.floor(Number(maxRows) || SQL_LIMITS.maxRows));
   const byteCap = Math.max(64, Math.floor(Number(maxBytes) || SQL_LIMITS.maxBytes));
 
@@ -143,7 +148,7 @@ export function executeReadonlySql(
       let truncated = false;
       let truncatedReason = null;
 
-      for (const row of stmt.iterate(...params)) {
+      for (const row of stmt.iterate(...boundParams)) {
         if (rows.length >= rowCap) {
           truncated = true;
           truncatedReason = "row_limit";
@@ -154,7 +159,9 @@ export function executeReadonlySql(
         const separatorBytes = rows.length > 0 ? 1 : 0;
         if (totalBytes + separatorBytes + rowBytes > byteCap) {
           if (rows.length === 0) {
-            throw new Error(`SQL query result exceeds maximum output size (${byteCap} bytes)`);
+            throw new Error(
+              `SQL query result exceeds maximum output size (first row is ${rowBytes} bytes, limit is ${byteCap} bytes). Try selecting fewer columns or truncating large text columns with substr(content, 1, 2000).`,
+            );
           }
           truncated = true;
           truncatedReason = "byte_limit";

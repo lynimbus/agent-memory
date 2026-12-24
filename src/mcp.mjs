@@ -70,14 +70,34 @@ export const MCP_TOOLS = [
   {
     name: "memory_sql",
     description:
-      "Run a bounded read-only SQL query (SELECT / WITH / EXPLAIN / PRAGMA table_info; no recursive CTEs or multi-statement SQL) against the L2 archive or Obelisk SQLite DB.",
+      "Run a bounded read-only SQL query (SELECT / WITH / EXPLAIN / PRAGMA table_info; no recursive CTEs or multi-statement SQL) against the local L2 archive or Obelisk SQLite DB. " +
+      "Local tables: sessions(id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms); " +
+      "messages(id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms); " +
+      "messages_fts(message_id, session_id, source, role, title, content, search_text); " +
+      "ingest_meta(key, value); explicit_memories(id, content, category, project, status, created_at, updated_at). " +
+      "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
+      "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
+      "Discover full schemas via SELECT name FROM sqlite_master WHERE type='table' or PRAGMA table_info(<table>).",
     inputSchema: {
       type: "object",
       required: ["sql"],
       properties: {
-        sql: { type: "string", maxLength: SQL_LIMITS.maxSqlLength },
-        params: { type: "array", maxItems: SQL_LIMITS.maxParams },
-        target: { type: "string", enum: ["local", "obelisk"] },
+        sql: {
+          type: "string",
+          maxLength: SQL_LIMITS.maxSqlLength,
+          description: "Read-only SQL statement (SELECT, WITH, EXPLAIN, or PRAGMA table_info).",
+        },
+        params: {
+          type: "array",
+          maxItems: SQL_LIMITS.maxParams,
+          items: { type: ["string", "number", "boolean", "null"] },
+          description: "Optional positional '?' parameters (string, number, boolean, or null; booleans bind as 1/0).",
+        },
+        target: {
+          type: "string",
+          enum: ["local", "obelisk"],
+          description: "Target SQLite database: 'local' (default L2 archive) or 'obelisk' (external Obelisk DB when enabled).",
+        },
       },
       additionalProperties: false,
     },

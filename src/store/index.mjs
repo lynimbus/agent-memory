@@ -276,8 +276,30 @@ function getTurns({ archiveDbPath, obeliskPath, excludedProjects, stripPrivateTa
   return queryObeliskTurns(obeliskPath, sessionId, { ...opts, excludedProjects, stripPrivateTags });
 }
 
+function resolveSqlTargetPath({ archiveDbPath, obeliskPath, obeliskEnabled }, target) {
+  if (target === "obelisk") {
+    if (!obeliskEnabled) {
+      throw new Error(
+        "Obelisk target is disabled in configuration. Use target 'local' to query the local archive, or enable sources.obelisk in config.",
+      );
+    }
+    if (!obeliskPath || !fs.existsSync(obeliskPath)) {
+      throw new Error(
+        "Obelisk SQLite database file is missing. Check sources.obelisk.dbPath in configuration, or use target 'local'.",
+      );
+    }
+    return obeliskPath;
+  }
+  if (!archiveDbPath || !fs.existsSync(archiveDbPath)) {
+    throw new Error(
+      "Local archive SQLite database file is missing. Run archive ingestion (e.g. 'agent-memory sync' or 'agent-memory archive') or check your configuration.",
+    );
+  }
+  return archiveDbPath;
+}
+
 function runReadonlySql(
-  { archiveDbPath, obeliskPath },
+  ctx,
   statement,
   params = [],
   {
@@ -288,13 +310,14 @@ function runReadonlySql(
     maxParams = SQL_LIMITS.maxParams,
   } = {},
 ) {
-  const dbPath = target === "obelisk" ? obeliskPath : archiveDbPath;
-  const { rows } = executeReadonlySql(dbPath, statement, params, { maxRows, maxBytes, maxSqlLength, maxParams });
+  const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
+  const dbPath = resolveSqlTargetPath(ctx, target);
+  const { rows } = executeReadonlySql(dbPath, clean, params, { maxRows, maxBytes, maxSqlLength, maxParams });
   return rows;
 }
 
 async function runReadonlySqlAsync(
-  { archiveDbPath, obeliskPath },
+  ctx,
   statement,
   params = [],
   {
@@ -307,10 +330,7 @@ async function runReadonlySqlAsync(
   } = {},
 ) {
   const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
-  const dbPath = target === "obelisk" ? obeliskPath : archiveDbPath;
-  if (!dbPath || !fs.existsSync(dbPath)) {
-    throw new Error(`SQLite database not found: ${dbPath}`);
-  }
+  const dbPath = resolveSqlTargetPath(ctx, target);
   const effectiveTimeoutMs = Math.max(50, Math.floor(Number(timeoutMs) || SQL_LIMITS.timeoutMs));
   return await runSqlInWorker({ dbPath, statement: clean, params, maxRows, maxBytes, timeoutMs: effectiveTimeoutMs });
 }
@@ -323,12 +343,14 @@ async function runReadonlySqlAsync(
  * preserve `snake_case` columns (`session_id`, `created_at_ms`, `last_user_ms`, `message_count`, etc.).
  */
 export function createStoreApi(cfg) {
-  const obeliskPath = isEnabled(cfg.sources?.obelisk, false) ? cfg.sources.obelisk.dbPath : null;
+  const obeliskEnabled = isEnabled(cfg.sources?.obelisk, false);
+  const obeliskPath = obeliskEnabled ? cfg.sources.obelisk.dbPath : null;
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
   const stripPrivateTags = cfg.privacy?.stripPrivateTags !== false;
   const ctx = {
     archiveDbPath: cfg.archiveDbPath,
     obeliskPath,
+    obeliskEnabled,
     excludedProjects,
     isExcludedProject: compileProjectMatcher(excludedProjects),
     stripPrivateTags,
