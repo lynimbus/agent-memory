@@ -12,6 +12,7 @@ import path from "node:path";
 
 import { isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
+import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
 
@@ -19,11 +20,15 @@ const USAGE_NOTE =
   "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然融入，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。`Recent Conversations` 仅含近期用户原话且长消息以 `…` 截断，切勿替截断处补全或猜测精确数字/细节；需要完整原文、命令或报错时，请调用 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。";
 
 export function buildSharedMemoryBlock(cfg) {
+  const explicitMd = isEnabled(cfg.explicitMemories, true) ? readExplicitMemoriesMarkdown(cfg) : "";
   const { memoryMd, indexMd } = readCurrentMemory(cfg);
   const recentMd = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
-  if (!memoryMd && !recentMd && !indexMd) return "";
+  if (!explicitMd && !memoryMd && !recentMd && !indexMd) return "";
 
   const parts = ["# Agent Memory (Unified L0/L1)", USAGE_NOTE];
+  if (explicitMd) {
+    parts.push(`## 置顶显式记忆 (Pinned Explicit Memories)\n\n${explicitMd}`);
+  }
   if (memoryMd) parts.push(memoryMd);
   if (recentMd) {
     parts.push(
@@ -52,12 +57,33 @@ function syncMarkerFile(filePath, innerBody) {
   return { path: filePath, changed: true };
 }
 
-export function injectTargets(cfg) {
+export function injectTargets(cfg, { clearIfEmpty = false } = {}) {
   const shared = buildSharedMemoryBlock(cfg);
   const results = {};
 
   if (!shared) {
-    return { skipped: true, reason: "no MEMORY.md, RECENT.md, or INDEX.md yet", results };
+    if (!clearIfEmpty) {
+      return { skipped: true, reason: "no explicit memories, MEMORY.md, RECENT.md, or INDEX.md yet", results };
+    }
+    if (isEnabled(cfg.targets?.alma, false)) {
+      const target = cfg.targets.alma.memoryFile;
+      if (fs.existsSync(target)) {
+        const prev = fs.readFileSync(target, "utf8");
+        if (prev !== "") {
+          atomicWriteText(target, "");
+          results.alma = { path: target, changed: true };
+        } else {
+          results.alma = { path: target, changed: false };
+        }
+      }
+    }
+    if (isEnabled(cfg.targets?.pi, false) && fs.existsSync(cfg.targets.pi.agentsFile)) {
+      results.pi = syncMarkerFile(cfg.targets.pi.agentsFile, "");
+    }
+    if (isEnabled(cfg.targets?.antigravity, false) && fs.existsSync(cfg.targets.antigravity.geminiFile)) {
+      results.antigravity = syncMarkerFile(cfg.targets.antigravity.geminiFile, "");
+    }
+    return { skipped: false, cleared: true, results };
   }
 
   if (isEnabled(cfg.targets?.alma, false)) {

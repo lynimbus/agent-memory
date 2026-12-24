@@ -28,12 +28,17 @@ import {
   validateReadonlySql,
 } from "./sql.mjs";
 import {
+  forgetExplicitMemory,
+  listExplicitMemories,
+  listRecentForgottenMemories,
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessions,
   queryLocalTurns,
   queryLocalUserMessagesForSessions,
   queryLocalUserSessionMetadata,
+  saveExplicitMemory,
+  searchExplicitMemoriesDb,
   searchLocalDb,
   withArchiveDb,
 } from "./sqlite.mjs";
@@ -176,13 +181,45 @@ function searchArchive(
   { query = "", since = null, until = null, source = null, limit = 15, includeObelisk = true, rawFts = false } = {},
 ) {
   const queryLocal = fs.existsSync(archiveDbPath) && (!source || !source.startsWith("obelisk"));
-  const localHits = queryLocal
-    ? withArchiveDb(archiveDbPath, (db) => searchLocalDb(db, { query, since, until, source, limit, rawFts }))
-    : [];
-  const obHits = includeObelisk
-    ? searchObeliskDb(obeliskPath, { query, since, until, source, limit, rawFts })
-    : [];
-  return [...localHits, ...obHits];
+  let explicitHits = [];
+  let localHits = [];
+  if (queryLocal) {
+    ({ explicitHits, localHits } = withArchiveDb(archiveDbPath, (db) => ({
+      explicitHits: searchExplicitMemoriesDb(db, { query, since, until, source, limit, rawFts }),
+      localHits: source === "explicit" ? [] : searchLocalDb(db, { query, since, until, source, limit, rawFts }),
+    })));
+  }
+  const obHits =
+    includeObelisk && source !== "explicit"
+      ? searchObeliskDb(obeliskPath, { query, since, until, source, limit, rawFts })
+      : [];
+  return [...explicitHits, ...localHits, ...obHits];
+}
+
+function saveExplicit({ archiveDbPath }, opts = {}) {
+  return withArchiveDb(archiveDbPath, (db) => saveExplicitMemory(db, opts));
+}
+
+function listExplicit({ archiveDbPath }, opts = {}) {
+  if (!fs.existsSync(archiveDbPath)) return [];
+  return withArchiveDb(archiveDbPath, (db) => listExplicitMemories(db, opts));
+}
+
+function forgetExplicit({ archiveDbPath }, opts = {}) {
+  if (!fs.existsSync(archiveDbPath)) {
+    const cleanId = opts?.id ? String(opts.id).trim() : "";
+    const cleanQuery = opts?.query ? String(opts.query).trim() : "";
+    if (!cleanId && !cleanQuery) {
+      throw new Error("Either 'id' or 'query' is required to forget a memory");
+    }
+    return { forgotten: false, count: 0, ids: [], memories: [] };
+  }
+  return withArchiveDb(archiveDbPath, (db) => forgetExplicitMemory(db, opts));
+}
+
+function recentForgotten({ archiveDbPath }, opts = {}) {
+  if (!fs.existsSync(archiveDbPath)) return [];
+  return withArchiveDb(archiveDbPath, (db) => listRecentForgottenMemories(db, opts));
 }
 
 function getRecentMessages({ archiveDbPath, obeliskPath }, { sinceIso, limit = 400 } = {}) {
@@ -264,6 +301,10 @@ export function createStoreApi(cfg) {
     loadUserMessagesForSessions: (sessionMetas, opts) => loadUserMessagesForSessions(ctx, sessionMetas, opts),
     recentUserConversations: (opts) => getRecentUserConversations(ctx, opts),
     turns: (sessionId, opts) => getTurns(ctx, sessionId, opts),
+    saveExplicit: (opts) => saveExplicit(ctx, opts),
+    listExplicit: (opts) => listExplicit(ctx, opts),
+    forgetExplicit: (opts) => forgetExplicit(ctx, opts),
+    recentForgotten: (opts) => recentForgotten(ctx, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),
     sqlAsync: (statement, params, opts) => runReadonlySqlAsync(ctx, statement, params, opts),
   };

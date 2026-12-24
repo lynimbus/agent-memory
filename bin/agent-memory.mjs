@@ -14,6 +14,7 @@ import {
   rollbackMemory,
   synthesizeDreaming,
 } from "../src/dreaming.mjs";
+import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "../src/explicit.mjs";
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
@@ -23,6 +24,16 @@ import { withLock } from "../src/utils.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PI_EXT = path.resolve(__dirname, "../extensions/pi-agent-memory.ts");
 
+const BOOLEAN_FLAGS = new Set([
+  "full",
+  "no-recent",
+  "no-inject",
+  "dry-run",
+  "no-filter",
+  "archive-only",
+  "json",
+]);
+
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -31,7 +42,7 @@ function parseArgs(argv) {
     if (a.startsWith("--")) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
+      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
         flags[key] = next;
         i += 1;
       } else {
@@ -222,6 +233,28 @@ export async function runRollbackCommand(cfg, ref) {
   });
 }
 
+export async function runRememberCommand(cfg, { content, category = null, project = null } = {}) {
+  const text = String(content ?? "").trim();
+  if (!text) throw new Error("memory content is required");
+  const { memory, inject } = await saveExplicitMemoryAndRefresh(cfg, {
+    content: text,
+    category,
+    project,
+    source: "cli",
+  });
+  return { id: memory.id, memory, inject };
+}
+
+export async function runForgetCommand(cfg, { id = null, query = null, category = null, project = null } = {}) {
+  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project });
+}
+
+export function runListCommand(cfg, { category = null, project = null, status = "active", limit = 100, offset = 0 } = {}) {
+  const store = createStoreApi(cfg);
+  const memories = store.listExplicit({ category, project, status, limit, offset });
+  return { count: memories.length, memories };
+}
+
 function handleArchive({ cfg, flags }) {
   return runArchiveCommand(cfg, {
     full: optBool(flags, "full"),
@@ -327,6 +360,44 @@ function handleRollback({ cfg, positional, flags }) {
   return runRollbackCommand(cfg, String(flags.commit || positional[0] || ""));
 }
 
+function handleRemember({ cfg, positional, flags }) {
+  const content = String(flags.content ?? positional.join(" "));
+  return runRememberCommand(cfg, {
+    content,
+    category: optStr(flags, "category"),
+    project: optStr(flags, "project"),
+  });
+}
+
+function handleForget({ cfg, positional, flags }) {
+  let id = optStr(flags, "id");
+  let query = optStr(flags, "query");
+  if (!id && !query && positional.length > 0) {
+    const joined = positional.join(" ").trim();
+    if (positional.length === 1 && /^mem_[0-9a-f]+$/i.test(joined)) {
+      id = joined;
+    } else {
+      query = joined;
+    }
+  }
+  return runForgetCommand(cfg, {
+    id,
+    query,
+    category: optStr(flags, "category"),
+    project: optStr(flags, "project"),
+  });
+}
+
+function handleList({ cfg, flags }) {
+  return runListCommand(cfg, {
+    category: optStr(flags, "category"),
+    project: optStr(flags, "project"),
+    status: optStr(flags, "status", "active"),
+    limit: optNum(flags, "limit", 100),
+    offset: optNum(flags, "offset", 0),
+  });
+}
+
 function handleStatus({ cfg }) {
   const store = createStoreApi(cfg);
   const cur = readCurrentMemory(cfg);
@@ -360,6 +431,9 @@ const COMMAND_HANDLERS = Object.freeze({
   "install-targets": handleInstallTargets,
   history: handleHistory,
   rollback: handleRollback,
+  remember: handleRemember,
+  forget: handleForget,
+  list: handleList,
   status: handleStatus,
 });
 
@@ -370,7 +444,7 @@ async function main() {
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(
-      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback`,
+      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | status | history | rollback | remember | forget | list`,
     );
   }
   out(await handler({ cfg, positional, flags }));

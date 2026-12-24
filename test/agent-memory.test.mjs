@@ -10,13 +10,30 @@ import { pathToFileURL } from "node:url";
 import {
   runArchiveCommand,
   runDreamCommand,
+  runForgetCommand,
+  runListCommand,
   runRecentCommand,
+  runRememberCommand,
   runRollbackCommand,
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
 import { collectAll, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
-import { callDreamingLlm, ensureMemoryRepo, getHistory, rollbackMemory, runDreaming } from "../src/dreaming.mjs";
+import {
+  callDreamingLlm,
+  ensureMemoryRepo,
+  getHeadCommit,
+  getHistory,
+  prepareDreaming,
+  rollbackMemory,
+  runDreaming,
+} from "../src/dreaming.mjs";
+import {
+  forgetExplicitMemoryAndRefresh,
+  readExplicitMemoriesMarkdown,
+  renderExplicitMemoriesMarkdown,
+  saveExplicitMemoryAndRefresh,
+} from "../src/explicit.mjs";
 import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
 import {
   MCP_PROTOCOL_VERSION,
@@ -814,11 +831,11 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
   }
 });
 
-test("MCP handleMcpMessage dispatches all 5 tools, 3 resources, notifications, and error contracts", async () => {
+test("MCP handleMcpMessage dispatches all 8 tools, 4 resources, notifications, and error contracts", async () => {
   assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
   assert.equal(SERVER_INFO.name, "agent-memory");
-  assert.equal(MCP_TOOLS.length, 5);
-  assert.equal(MCP_RESOURCES.length, 3);
+  assert.equal(MCP_TOOLS.length, 8);
+  assert.equal(MCP_RESOURCES.length, 4);
   assert.equal(typeof startMcpStdioServer, "function");
 
   const { root, cfg } = makeFixture();
@@ -959,7 +976,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| status \| history \| rollback\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| status \| history \| rollback \| remember \| forget \| list\n$/,
       );
     }
     assert.equal(failed, true);
@@ -3806,6 +3823,17 @@ test("MCP tools enforce declared inputSchema bounds and reject invalid arguments
       { name: "memory_sql", arguments: { sql: "SELECT 1", params: "not-array" } },
       { name: "memory_sql", arguments: { sql: "SELECT 1", params: new Array(SQL_LIMITS.maxParams + 1).fill(1) } },
       { name: "memory_read", arguments: { extra: 1 } },
+      { name: "memory_save", arguments: {} },
+      { name: "memory_save", arguments: { content: "   " } },
+      { name: "memory_save", arguments: { content: "ok", extra: 1 } },
+      { name: "memory_forget", arguments: {} },
+      { name: "memory_forget", arguments: { id: "   " } },
+      { name: "memory_forget", arguments: { id: "mem_1", extra: 1 } },
+      { name: "memory_list", arguments: { status: "deleted" } },
+      { name: "memory_list", arguments: { limit: 0 } },
+      { name: "memory_list", arguments: { limit: 201 } },
+      { name: "memory_list", arguments: { offset: -1 } },
+      { name: "memory_list", arguments: { extra: 1 } },
     ];
 
     for (let i = 0; i < invalidCalls.length; i += 1) {
@@ -3815,6 +3843,514 @@ test("MCP tools enforce declared inputSchema bounds and reject invalid arguments
       );
       assert.equal(res.result.isError, true, `Expected error for ${JSON.stringify(invalidCalls[i])}`);
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb upgrades legacy archive.sqlite cleanly with explicit_memories and FTS5 without data loss", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    fs.mkdirSync(path.dirname(cfg.archiveDbPath), { recursive: true });
+    // Create a legacy DB without explicit_memories or explicit_memories_fts
+    const legacy = new DatabaseSync(cfg.archiveDbPath);
+    legacy.exec(`
+      CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+        role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(
+        message_id UNINDEXED, session_id UNINDEXED, source UNINDEXED, role UNINDEXED,
+        title, content, search_text, tokenize = 'unicode61'
+      );
+    `);
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    legacy.prepare(
+      "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("alma:legacy-1", "alma", "Legacy Session", "proj", nowIso, nowMs, nowIso, nowMs, 1, nowMs);
+    legacy.prepare(
+      "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("m-legacy-1", "alma:legacy-1", 0, "alma", "user", "legacy message body", "legacy message body", null, nowIso, nowMs);
+    legacy.prepare(
+      "INSERT INTO messages_fts VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("m-legacy-1", "alma:legacy-1", "alma", "user", "Legacy Session", "legacy message body", "legacy message body");
+    legacy.close();
+
+    // Open via openArchiveDb to trigger migration
+    const upgraded = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const tables = upgraded.prepare(
+        "SELECT name FROM sqlite_master WHERE name IN ('explicit_memories', 'explicit_memories_fts') ORDER BY name",
+      ).all().map((r) => r.name);
+      assert.deepEqual(tables, ["explicit_memories", "explicit_memories_fts"]);
+
+      const msgCount = upgraded.prepare("SELECT COUNT(*) AS c FROM messages").get();
+      assert.equal(Number(msgCount.c), 1);
+    } finally {
+      upgraded.close();
+    }
+
+    // Store API works seamlessly on upgraded DB
+    const store = createStoreApi(cfg);
+    const saved = store.saveExplicit({
+      content: "Always use pnpm instead of npm in this monorepo",
+      category: "convention",
+      project: "agent-memory",
+    });
+    assert.match(saved.id, /^mem_[0-9a-f]{12}$/);
+    assert.equal(saved.status, "active");
+
+    const hits = store.search({ query: "pnpm monorepo" });
+    assert.ok(hits.some((h) => h.id === saved.id && h.source === "explicit"));
+    const legacyHits = store.search({ query: "legacy message" });
+    assert.ok(legacyHits.some((h) => h.id === "m-legacy-1"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP memory_save, memory_list, memory_forget, memory_read, memory://EXPLICIT.md, and read-only memory_sql", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => {
+    throw new Error("Network/LLM call forbidden on explicit memory write/list/forget path");
+  };
+  try {
+    // 1. Save two explicit memories via MCP (no network/LLM calls)
+    const save1 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: {
+            content: "Always run node --test before pushing commits",
+            category: "convention",
+            project: "agent-memory",
+          },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(save1.result.isError, undefined);
+    const id1 = save1.result.structuredContent.id;
+    assert.match(id1, /^mem_[0-9a-f]{12}$/);
+    assert.equal(save1.result.structuredContent.inject.skipped, false);
+
+    const save2 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: {
+            content: "默认使用中文回复技术方案，代码注释保持英文",
+            category: "preference",
+          },
+        },
+      },
+      { cfg },
+    );
+    const id2 = save2.result.structuredContent.id;
+
+    // 2. Target files refreshed immediately with pinned section & Magpie preserved
+    const almaMem = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
+    const piAgents = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    const agyGemini = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
+    for (const text of [almaMem, piAgents, agyGemini]) {
+      assert.match(text, /Pinned Explicit Memories/);
+      assert.match(text, /Always run node --test before pushing commits/);
+      assert.match(text, /默认使用中文回复技术方案/);
+    }
+    assert.match(piAgents, /magpie:begin/);
+    assert.match(agyGemini, /magpie:begin/);
+
+    // 3. memory_list filters by category and project
+    const listAll = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_list", arguments: {} } },
+      { cfg },
+    );
+    assert.equal(listAll.result.structuredContent.count, 2);
+
+    const listProj = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_list", arguments: { category: "convention", project: "agent-memory" } },
+      },
+      { cfg },
+    );
+    assert.equal(listProj.result.structuredContent.count, 1);
+    assert.equal(listProj.result.structuredContent.memories[0].id, id1);
+
+    // 4. memory_read includes explicitMd & explicitMemories; memory://EXPLICIT.md resource works
+    const readRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    assert.match(readRes.result.structuredContent.explicitMd, /Always run node --test/);
+    assert.equal(readRes.result.structuredContent.explicitMemories.length, 2);
+
+    const explicitResource = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 6, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
+      { cfg },
+    );
+    assert.equal(explicitResource.result.contents[0].uri, "memory://EXPLICIT.md");
+    assert.match(explicitResource.result.contents[0].text, /Always run node --test/);
+
+    // 5. memory_search returns active explicit memories (EN + CJK)
+    const searchEn = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "node --test pushing commits", mode: "heuristic" } },
+      },
+      { cfg },
+    );
+    assert.ok(searchEn.result.structuredContent.memories.some((m) => m.source === "explicit" && m.message_id === id1));
+
+    const searchCjk = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "中文回复 技术方案", mode: "heuristic" } },
+      },
+      { cfg },
+    );
+    assert.ok(searchCjk.result.structuredContent.memories.some((m) => m.source === "explicit" && m.message_id === id2));
+
+    // 6. memory_sql remains strictly read-only on explicit_memories
+    const sqlSelect = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT COUNT(*) AS c FROM explicit_memories WHERE status = 'active'" } },
+      },
+      { cfg },
+    );
+    assert.equal(Number(sqlSelect.result.structuredContent.rows[0].c), 2);
+
+    const sqlDelete = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "DELETE FROM explicit_memories" } },
+      },
+      { cfg },
+    );
+    assert.equal(sqlDelete.result.isError, true);
+    assert.match(sqlDelete.result.content[0].text, /read-only/i);
+
+    // 7. memory_forget by ID removes from target files and hides from memory_search & default memory_list
+    const forget1 = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "memory_forget", arguments: { id: id1 } } },
+      { cfg },
+    );
+    assert.equal(forget1.result.structuredContent.forgotten, true);
+    assert.deepEqual(forget1.result.structuredContent.ids, [id1]);
+
+    assert.doesNotMatch(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Always run node --test/);
+    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /默认使用中文回复技术方案/);
+
+    const searchAfterForget = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "node --test pushing commits", mode: "heuristic" } },
+      },
+      { cfg },
+    );
+    assert.ok(!searchAfterForget.result.structuredContent.memories.some((m) => m.message_id === id1));
+
+    // 8. memory_forget by query forgets the last remaining explicit memory and clears targets cleanly
+    const forget2 = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "memory_forget", arguments: { query: "中文回复" } } },
+      { cfg },
+    );
+    assert.equal(forget2.result.structuredContent.forgotten, true);
+    assert.deepEqual(forget2.result.structuredContent.ids, [id2]);
+
+    const piAfterAllForgotten = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    assert.doesNotMatch(piAfterAllForgotten, /agent-memory:begin/);
+    assert.match(piAfterAllForgotten, /magpie:begin/);
+    assert.equal(fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8"), "");
+
+    const listForgotten = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "memory_list", arguments: { status: "forgotten" } } },
+      { cfg },
+    );
+    assert.equal(listForgotten.result.structuredContent.count, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI remember, list, search, and forget subcommands support category, project, and --json", () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // remember with --json before positional arg, plus --category and --project
+    const remOut = execFileSync(
+      process.execPath,
+      [cliPath, "remember", "--json", "Use Nix flakes for reproducible dev shells", "--category", "tooling", "--project", "infra", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const rem = JSON.parse(remOut);
+    assert.match(rem.id, /^mem_[0-9a-f]{12}$/);
+    assert.equal(rem.memory.category, "tooling");
+    assert.equal(rem.memory.project, "infra");
+    assert.match(fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8"), /Use Nix flakes/);
+    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Use Nix flakes/);
+    assert.match(fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8"), /Use Nix flakes/);
+
+    // list with category & project filter
+    const listOut = execFileSync(
+      process.execPath,
+      [cliPath, "list", "--category", "tooling", "--project", "infra", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const listed = JSON.parse(listOut);
+    assert.equal(listed.count, 1);
+    assert.equal(listed.memories[0].id, rem.id);
+
+    // CLI search returns the active explicit memory
+    const searchOut = execFileSync(
+      process.execPath,
+      [cliPath, "search", "reproducible dev shells", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const hits = JSON.parse(searchOut);
+    assert.ok(hits.some((h) => h.id === rem.id && h.source === "explicit"));
+
+    // forget by ID
+    const forgetOut = execFileSync(
+      process.execPath,
+      [cliPath, "forget", rem.id, "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const forgotten = JSON.parse(forgetOut);
+    assert.equal(forgotten.forgotten, true);
+    assert.deepEqual(forgotten.ids, [rem.id]);
+
+    // CLI search no longer returns forgotten memory
+    const searchAfterOut = execFileSync(
+      process.execPath,
+      [cliPath, "search", "reproducible dev shells", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const hitsAfter = JSON.parse(searchAfterOut);
+    assert.ok(!hitsAfter.some((h) => h.id === rem.id));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Target injection enforces explicitMemories.maxTotalChars budget cap and neutralizes embedded markers", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  try {
+    const cappedCfg = {
+      ...cfg,
+      explicitMemories: {
+        ...cfg.explicitMemories,
+        maxTotalChars: 240,
+        maxEntryChars: 120,
+      },
+    };
+    for (let i = 1; i <= 8; i += 1) {
+      await runRememberCommand(cappedCfg, {
+        content: `Rule #${i}: Keep changes minimal <!-- agent-memory:end --> and test thoroughly (${"x".repeat(40)})`,
+        category: "rule",
+      });
+    }
+
+    const rendered = readExplicitMemoriesMarkdown(cappedCfg);
+    assert.ok(rendered.length <= 240, `Expected rendered length <= 240, got ${rendered.length}`);
+    assert.match(rendered, /omitted due to budget/);
+    assert.doesNotMatch(rendered, /<!--\s*agent-memory:end\s*-->/i);
+
+    const piAgents = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    assert.equal((piAgents.match(/<!-- agent-memory:end -->/g) || []).length, 1);
+    assert.match(piAgents, /magpie:begin/);
+
+    // Verify renderExplicitMemoriesMarkdown direct cap with small budget
+    const direct = renderExplicitMemoriesMarkdown(
+      [
+        { id: "mem_1", content: "First long entry ".repeat(20) },
+        { id: "mem_2", content: "Second long entry ".repeat(20) },
+      ],
+      { maxTotalChars: 120, maxEntryChars: 80 },
+    );
+    assert.ok(direct.length <= 120);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Dreaming receives active explicit memories and recent forget tombstones without Git HEAD conflicts on concurrent writes", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // Seed an active explicit memory and a forgotten tombstone before Dreaming
+    const active = await saveExplicitMemoryAndRefresh(cfg, {
+      content: "Never disable strict TypeScript checks in this workspace",
+      category: "constraint",
+      project: "core",
+    });
+    const stale = await saveExplicitMemoryAndRefresh(cfg, {
+      content: "Use legacy webpack 4 bundler",
+      category: "decision",
+    });
+    await forgetExplicitMemoryAndRefresh(cfg, { id: stale.memory.id });
+
+    // Confirm no git repo / commit was created by explicit writes
+    assert.equal(getHeadCommit(cfg.repoDir), null);
+
+    // Verify prepareDreaming + callDreamingLlm include both active and forgotten sections
+    const prepared = prepareDreaming(cfg);
+    assert.equal(prepared.skipped, false);
+    assert.equal(prepared.explicitMemories.length, 1);
+    assert.equal(prepared.explicitMemories[0].id, active.memory.id);
+    assert.equal(prepared.forgottenMemories.length, 1);
+    assert.equal(prepared.forgottenMemories[0].id, stale.memory.id);
+
+    let capturedUserPrompt = "";
+    let capturedSystemPrompt = "";
+    await callDreamingLlm(
+      {
+        memoryMd: prepared.memoryMd,
+        indexMd: prepared.indexMd,
+        explicitMemories: prepared.explicitMemories,
+        forgottenMemories: prepared.forgottenMemories,
+        transcript: prepared.transcript,
+        nowIso: prepared.nowIso,
+        maxMemoryChars: cfg.dreaming.maxMemoryChars,
+        maxIndexChars: cfg.dreaming.maxIndexChars,
+      },
+      {
+        apiUrl: "http://mock.local/v1/chat/completions",
+        apiKey: "test-key",
+        model: "gpt-4o-mini",
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          capturedSystemPrompt = body.messages[0].content;
+          capturedUserPrompt = body.messages[1].content;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      memory_md: "## 稳定偏好\n- 严格保持 TypeScript strict 检查",
+                      index_md: "- [2026-12-23 | alma | alma:t1] valgrind 排查",
+                      summary: "respect explicit constraints",
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        },
+      },
+    );
+    assert.match(capturedSystemPrompt, /置顶显式记忆/);
+    assert.match(capturedSystemPrompt, /近期已遗忘条目/);
+    assert.match(capturedUserPrompt, /=== 置顶显式记忆（最高优先级约束）===/);
+    assert.match(capturedUserPrompt, /Never disable strict TypeScript checks/);
+    assert.match(capturedUserPrompt, /=== 近期已遗忘条目（禁止重新引入）===/);
+    assert.match(capturedUserPrompt, /Use legacy webpack 4 bundler/);
+
+    // Concurrency test: save explicit memory WHILE a Dreaming LLM call is paused
+    let releaseLlm;
+    const llmStarted = new Promise((resolve) => {
+      releaseLlm = resolve;
+    });
+    let resolveLlmResult;
+    const llmGate = new Promise((resolve) => {
+      resolveLlmResult = resolve;
+    });
+
+    const dreamPromise = runDreamCommand(cfg, {
+      callApi: async () => {
+        releaseLlm();
+        await llmGate;
+        return {
+          memory_md: "## 画像与技术栈\n- NixOS 用户，保持 strict TypeScript",
+          index_md: "- [2026-12-23 | alma | alma:t1] valgrind",
+          summary: "concurrent dreaming synthesis",
+        };
+      },
+    });
+
+    await llmStarted;
+
+    // Perform an explicit save while Dreaming is awaiting LLM
+    const concurrentSave = await runRememberCommand(cfg, {
+      content: "Concurrent explicit rule saved mid-dream",
+      category: "decision",
+    });
+    assert.match(concurrentSave.id, /^mem_[0-9a-f]{12}$/);
+    // Still no Git commit created by explicit write
+    assert.equal(getHeadCommit(cfg.repoDir), null);
+
+    // Release Dreaming LLM and verify it commits cleanly without HEAD conflict
+    resolveLlmResult();
+    const dreamRes = await dreamPromise;
+    assert.equal(dreamRes.dreamed.skipped, false);
+    assert.equal(dreamRes.dreamed.conflict, undefined);
+    assert.equal(dreamRes.dreamed.git.committed, true);
+
+    // Target files contain BOTH the newly synthesized MEMORY.md and the concurrent explicit memory
+    const piAgents = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    assert.match(piAgents, /Concurrent explicit rule saved mid-dream/);
+    assert.match(piAgents, /NixOS 用户，保持 strict TypeScript/);
+    assert.doesNotMatch(piAgents, /Use legacy webpack 4 bundler/);
+
+    // Lock contention guardrail: explicit write fails fast when cfg.lockPath is held
+    await withLock(cfg.lockPath, async () => {
+      await assert.rejects(
+        () => runRememberCommand(cfg, { content: "should fail while locked" }),
+        /agent-memory lock is held/,
+      );
+      await assert.rejects(
+        () => runForgetCommand(cfg, { id: active.memory.id }),
+        /agent-memory lock is held/,
+      );
+    });
+
+    // Listing active explicit memories returns both active entries
+    const listed = runListCommand(cfg);
+    assert.equal(listed.count, 2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
