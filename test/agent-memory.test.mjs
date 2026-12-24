@@ -27,6 +27,7 @@ import {
 import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
+  getTargetMode,
   isEnabled,
   isProjectExcluded,
   loadConfig,
@@ -11305,6 +11306,240 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
   }
 });
 
+test("getTargetMode and isEnabled handle auto, true, and false target modes compatibly", () => {
+  assert.equal(DEFAULT_CONFIG.targets.alma.enable, "auto");
+  assert.equal(DEFAULT_CONFIG.targets.pi.enable, "auto");
+  assert.equal(DEFAULT_CONFIG.targets.antigravity.enable, "auto");
+
+  assert.equal(getTargetMode(DEFAULT_CONFIG.targets.alma, false), "auto");
+  assert.equal(getTargetMode({ enable: "auto" }, false), "auto");
+  assert.equal(getTargetMode({ enable: true }, false), true);
+  assert.equal(getTargetMode({ enable: false }, false), false);
+  assert.equal(getTargetMode({ enable: "auto", enabled: false }, false), false);
+  assert.equal(getTargetMode({ enable: "auto", enabled: true }, false), true);
+  assert.equal(getTargetMode({ enable: false, enabled: "auto" }, false), false);
+  assert.equal(getTargetMode({}, false), false);
+  assert.equal(getTargetMode(null, "auto"), "auto");
+
+  assert.equal(isEnabled({ enable: "auto" }, false), true);
+  assert.equal(isEnabled({ enabled: "auto" }, false), true);
+  assert.equal(isEnabled({ enable: "auto", enabled: false }, false), false);
+  assert.equal(isEnabled({ enable: false, enabled: "auto" }, false), false);
+});
+
+test("CLI install-targets on clean HOME skips all uninstalled agents, installs selectively when ~/.pi/agent exists, and creates enabled targets with --force", () => {
+  const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-clean-home-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const baseEnv = {
+    ...process.env,
+    HOME: cleanHome,
+    XDG_CONFIG_HOME: path.join(cleanHome, ".config"),
+    XDG_STATE_HOME: path.join(cleanHome, ".local", "state"),
+  };
+  delete baseEnv.AGENT_MEMORY_CONFIG;
+  delete baseEnv.AGENT_MEMORY_DATA_DIR;
+
+  try {
+    // 1. Clean HOME: exits 0, creates zero agent files/dirs, reports structured skipped: true
+    const cleanRes = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "install-targets"],
+      { encoding: "utf8", env: baseEnv },
+    );
+    assert.equal(cleanRes.status, 0, cleanRes.stderr);
+    assert.doesNotMatch(cleanRes.stderr, /ExperimentalWarning: SQLite/);
+    const cleanOut = JSON.parse(cleanRes.stdout);
+    assert.equal(cleanOut.almaMcp.skipped, true);
+    assert.equal(cleanOut.almaMcp.changed, false);
+    assert.match(cleanOut.almaMcp.reason, /agent directory not found/);
+    assert.equal(cleanOut.almaSettings.skipped, true);
+    assert.match(cleanOut.almaSettings.reason, /agent directory not found/);
+    assert.equal(cleanOut.antigravityMcp.skipped, true);
+    assert.equal(cleanOut.antigravityMcp.changed, false);
+    assert.match(cleanOut.antigravityMcp.reason, /agent directory not found/);
+    assert.equal(cleanOut.piExtension.skipped, true);
+    assert.equal(cleanOut.piExtension.changed, false);
+    assert.match(cleanOut.piExtension.reason, /agent directory not found/);
+
+    assert.equal(fs.existsSync(path.join(cleanHome, ".config", "alma")), false);
+    assert.equal(fs.existsSync(path.join(cleanHome, ".gemini")), false);
+    assert.equal(fs.existsSync(path.join(cleanHome, ".pi")), false);
+
+    // 2. Selective install when only ~/.pi/agent exists
+    fs.mkdirSync(path.join(cleanHome, ".pi", "agent"), { recursive: true });
+    const selectiveRes = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "install-targets"],
+      { encoding: "utf8", env: baseEnv },
+    );
+    assert.equal(selectiveRes.status, 0, selectiveRes.stderr);
+    const selectiveOut = JSON.parse(selectiveRes.stdout);
+    assert.equal(selectiveOut.piExtension.changed, true);
+    assert.equal(selectiveOut.piExtension.skipped, undefined);
+    assert.equal(fs.existsSync(path.join(cleanHome, ".pi", "agent", "extensions", "agent-memory.ts")), true);
+    assert.equal(selectiveOut.almaMcp.skipped, true);
+    assert.equal(selectiveOut.antigravityMcp.skipped, true);
+    assert.equal(fs.existsSync(path.join(cleanHome, ".config", "alma")), false);
+    assert.equal(fs.existsSync(path.join(cleanHome, ".gemini")), false);
+
+    // 3. --force on a clean HOME creates all enabled targets
+    const forceHome = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-force-home-"));
+    try {
+      const forceEnv = {
+        ...baseEnv,
+        HOME: forceHome,
+        XDG_CONFIG_HOME: path.join(forceHome, ".config"),
+        XDG_STATE_HOME: path.join(forceHome, ".local", "state"),
+      };
+      const forceRes = spawnSync(
+        process.execPath,
+        [
+          "--disable-warning=ExperimentalWarning",
+          cliPath,
+          "install-targets",
+          "--force",
+          "--mcp-cmd",
+          "/bin/mock-mcp",
+          "--cli-cmd",
+          "/bin/mock-cli",
+        ],
+        { encoding: "utf8", env: forceEnv },
+      );
+      assert.equal(forceRes.status, 0, forceRes.stderr);
+      const forceOut = JSON.parse(forceRes.stdout);
+      assert.equal(forceOut.almaMcp.changed, true);
+      assert.equal(forceOut.antigravityMcp.changed, true);
+      assert.equal(forceOut.piExtension.changed, true);
+      assert.equal(fs.existsSync(path.join(forceHome, ".config", "alma", "mcp.json")), true);
+      assert.equal(fs.existsSync(path.join(forceHome, ".gemini", "config", "mcp_config.json")), true);
+      assert.equal(fs.existsSync(path.join(forceHome, ".pi", "agent", "extensions", "agent-memory.ts")), true);
+
+      // 4. --force still respects explicit enable: false
+      const cfgPath = path.join(forceHome, "disabled-agy.json");
+      const disabledAgyMcp = path.join(forceHome, "disabled-gemini", "config", "mcp_config.json");
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          targets: {
+            antigravity: {
+              enable: false,
+              geminiFile: path.join(forceHome, "disabled-gemini", "GEMINI.md"),
+              mcpConfigPath: disabledAgyMcp,
+            },
+          },
+        }),
+      );
+      const forceDisabledRes = spawnSync(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", cliPath, "install-targets", "--force", "--config", cfgPath],
+        { encoding: "utf8", env: forceEnv },
+      );
+      assert.equal(forceDisabledRes.status, 0, forceDisabledRes.stderr);
+      const forceDisabledOut = JSON.parse(forceDisabledRes.stdout);
+      assert.equal(forceDisabledOut.antigravityMcp, undefined);
+      assert.equal(fs.existsSync(disabledAgyMcp), false);
+    } finally {
+      fs.rmSync(forceHome, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(cleanHome, { recursive: true, force: true });
+  }
+});
+
+test("installTargetIntegrations and injectTargets honor enable: true vs auto vs false and force overrides", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-target-modes-"));
+  const piExtSrc = path.resolve("extensions/pi-agent-memory.ts");
+  try {
+    const dataDir = path.join(root, "state");
+    const almaDir = path.join(root, "alma-missing");
+    const piDir = path.join(root, "pi-missing");
+    const agyDir = path.join(root, "agy-missing");
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      targets: {
+        alma: {
+          enable: true,
+          dir: almaDir,
+          memoryFile: path.join(almaDir, "MEMORY.md"),
+          apiUrl: "http://127.0.0.1:1",
+        },
+        pi: {
+          enable: "auto",
+          dir: piDir,
+          agentsFile: path.join(piDir, "AGENTS.md"),
+        },
+        antigravity: {
+          enable: false,
+          geminiFile: path.join(agyDir, "GEMINI.md"),
+          mcpConfigPath: path.join(agyDir, "config", "mcp_config.json"),
+        },
+      },
+    });
+
+    const installed = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/mock-mcp",
+      cliCommand: "/bin/mock-cli",
+      piExtensionSrc: piExtSrc,
+      fetchImpl: async () => {
+        throw new Error("offline");
+      },
+    });
+    // alma (enable: true) force-creates even though almaDir was absent
+    assert.equal(installed.almaMcp.changed, true);
+    assert.equal(fs.existsSync(path.join(almaDir, "mcp.json")), true);
+    // pi (enable: "auto") skips because piDir is absent
+    assert.equal(installed.piExtension.skipped, true);
+    assert.equal(installed.piExtension.changed, false);
+    assert.equal(fs.existsSync(piDir), false);
+    // antigravity (enable: false) is omitted
+    assert.equal(installed.antigravityMcp, undefined);
+    assert.equal(fs.existsSync(agyDir), false);
+
+    // Seed MEMORY.md so injectTargets has shared memory content to inject
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Runs NixOS and macOS\n");
+
+    const injAuto = injectTargets(cfg);
+    assert.equal(injAuto.skipped, false);
+    assert.equal(injAuto.results.alma.changed, true);
+    assert.equal(injAuto.results.pi.skipped, true);
+    assert.equal(injAuto.results.pi.changed, false);
+    assert.match(injAuto.results.pi.reason, /agent directory not found/);
+    assert.equal(injAuto.results.antigravity, undefined);
+    assert.equal(fs.existsSync(path.join(piDir, "AGENTS.md")), false);
+
+    // Creating piDir makes auto-mode injectTargets succeed on Pi
+    fs.mkdirSync(piDir, { recursive: true });
+    const injPresent = injectTargets(cfg);
+    assert.equal(injPresent.results.pi.changed, true);
+    assert.equal(injPresent.results.pi.skipped, undefined);
+    assert.equal(fs.existsSync(path.join(piDir, "AGENTS.md")), true);
+
+    // force: true creates auto targets even when base directory does not exist yet
+    const freshPiDir = path.join(root, "pi-force");
+    const cfgForce = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      targets: {
+        alma: { enable: false, dir: almaDir, memoryFile: path.join(almaDir, "MEMORY.md") },
+        pi: { enable: "auto", dir: freshPiDir, agentsFile: path.join(freshPiDir, "AGENTS.md") },
+        antigravity: {
+          enable: false,
+          geminiFile: path.join(agyDir, "GEMINI.md"),
+          mcpConfigPath: path.join(agyDir, "config", "mcp_config.json"),
+        },
+      },
+    });
+    const injForced = injectTargets(cfgForce, { force: true });
+    assert.equal(injForced.results.pi.changed, true);
+    assert.equal(fs.existsSync(path.join(freshPiDir, "AGENTS.md")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Fresh DB creates external-content single-column messages_fts with no duplicate content shadow table", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-fresh-"));
   try {
@@ -11380,6 +11615,25 @@ test("Fresh DB creates external-content single-column messages_fts with no dupli
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("default.nix suppresses SQLite ExperimentalWarning and modules/home-manager.nix configures auto targets, fail-fast activation, and Linux/Darwin scheduling", () => {
+  const defaultNix = fs.readFileSync(path.resolve("default.nix"), "utf8");
+  const warningFlags = defaultNix.match(/--add-flags\s+"--disable-warning=ExperimentalWarning"/g) || [];
+  assert.equal(warningFlags.length, 2, "both agent-memory and agent-memory-mcp wrappers must suppress ExperimentalWarning");
+
+  const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+  assert.match(hmNix, /targetEnableType\s*=\s*lib\.types\.either\s+lib\.types\.bool\s+\(lib\.types\.enum\s+\[\s*"auto"\s*\]\);/);
+  const autoDefaults = hmNix.match(/type\s*=\s*targetEnableType;\s*\n\s*default\s*=\s*"auto";/g) || [];
+  assert.equal(autoDefaults.length, 3, "alma, pi, and antigravity targets must default to \"auto\"");
+  assert.doesNotMatch(hmNix, />\/dev\/null\s*\|\|\s*true/);
+  assert.match(hmNix, /exit 1/);
+  assert.match(hmNix, /systemd\.user\.services\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isLinux/);
+  assert.match(hmNix, /systemd\.user\.timers\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isLinux/);
+  assert.match(hmNix, /launchd\.agents\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isDarwin/);
+  assert.match(hmNix, /agent-memory-archive\s*=\s*\{[\s\S]*StartInterval\s*=\s*cfg\.launchd\.archiveStartInterval;/);
+  assert.match(hmNix, /agent-memory-dream\s*=\s*\{[\s\S]*StartCalendarInterval\s*=\s*cfg\.launchd\.dreamStartCalendarInterval;/);
+  assert.doesNotMatch(hmNix, /AGENT_MEMORY_API_KEY\s*=/, "launchd.agents must never serialize plaintext API keys into /nix/store");
 });
 
 test("Legacy contentful messages_fts DB migrates automatically and idempotently on openArchiveDb", () => {
