@@ -472,114 +472,209 @@ in
         };
       };
     };
-  };
 
-  config = lib.mkIf cfg.enable {
-    home.packages = [ pkg ];
+    backup = {
+      enable = lib.mkEnableOption "periodic hot backup of agent-memory SQLite archive and Markdown state";
 
-    xdg.configFile."agent-memory/config.json".text = configJson;
-
-    warnings = lib.optional (pkgs.stdenv.isDarwin && cfg.environmentFile != null) ''
-      programs.agent-memory.environmentFile is only used by systemd user services on Linux.
-      On macOS (launchd), use programs.agent-memory.apiKeyFile to load your API key from a runtime file.
-    '';
-
-    home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-      if ! XDG_CONFIG_HOME="${config.xdg.configHome}" XDG_STATE_HOME="${config.xdg.stateHome}" $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
-        --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
-        >/dev/null; then
-        echo "agent-memory: error: target setup failed during Home Manager activation" >&2
-        exit 1
-      fi
-    '';
-
-    systemd.user.services = lib.mkIf pkgs.stdenv.isLinux {
-      agent-memory-archive = {
-        Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
-        Service = {
-          Type = "oneshot";
-          UMask = "0077";
-          Environment = [
-            "XDG_CONFIG_HOME=${config.xdg.configHome}"
-            "XDG_STATE_HOME=${config.xdg.stateHome}"
-          ];
-          ExecStart = "${pkg}/bin/agent-memory archive";
-        }
-        // lib.optionalAttrs (cfg.environmentFile != null) {
-          EnvironmentFile = cfg.environmentFile;
-        };
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-memory-backup;
+        description = "The agent-memory-backup package to install.";
       };
 
-      agent-memory-dream = {
-        Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
-        Service = {
-          Type = "oneshot";
-          UMask = "0077";
-          Environment = [
-            "XDG_CONFIG_HOME=${config.xdg.configHome}"
-            "XDG_STATE_HOME=${config.xdg.stateHome}"
-          ];
-          ExecStart = "${pkg}/bin/agent-memory sync";
-        }
-        // lib.optionalAttrs (cfg.environmentFile != null) {
-          EnvironmentFile = cfg.environmentFile;
-        };
-      };
-    };
-
-    systemd.user.timers = lib.mkIf pkgs.stdenv.isLinux {
-      agent-memory-archive = {
-        Unit.Description = "Periodic lossless L2 conversation archiving";
-        Timer = {
-          OnCalendar = cfg.archiveInterval;
-          Persistent = true;
-        };
-        Install.WantedBy = [ "timers.target" ];
+      repo = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Git repository URL used to store agent-memory backups (e.g. git@github.com:user/backup.git).";
       };
 
-      agent-memory-dream = {
-        Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
-        Timer = {
-          OnCalendar = cfg.dreaming.interval;
-          RandomizedDelaySec = "5m";
-          Persistent = true;
-        };
-        Install.WantedBy = [ "timers.target" ];
-      };
-    };
-
-    launchd.agents = lib.mkIf pkgs.stdenv.isDarwin {
-      agent-memory-archive = {
-        enable = true;
-        config = {
-          ProgramArguments = [
-            "${pkg}/bin/agent-memory"
-            "archive"
-          ];
-          EnvironmentVariables = {
-            XDG_CONFIG_HOME = config.xdg.configHome;
-            XDG_STATE_HOME = config.xdg.stateHome;
-          };
-          StartInterval = cfg.launchd.archiveStartInterval;
-          ProcessType = "Background";
-        };
+      subdir = lib.mkOption {
+        type = lib.types.str;
+        default = "agent-memory";
+        description = "Target subdirectory inside the backup Git repository. Only this subdirectory is synced; sibling directories are never modified.";
       };
 
-      agent-memory-dream = {
-        enable = true;
-        config = {
-          ProgramArguments = [
-            "${pkg}/bin/agent-memory"
-            "sync"
-          ];
-          EnvironmentVariables = {
-            XDG_CONFIG_HOME = config.xdg.configHome;
-            XDG_STATE_HOME = config.xdg.stateHome;
-          };
-          StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
-          ProcessType = "Background";
-        };
+      branch = lib.mkOption {
+        type = lib.types.str;
+        default = "main";
+        description = "Git branch used by agent-memory-backup.";
+      };
+
+      calendar = lib.mkOption {
+        type = lib.types.str;
+        default = "daily";
+        description = "systemd OnCalendar schedule for agent-memory-backup.";
+      };
+
+      randomizedDelaySec = lib.mkOption {
+        type = lib.types.str;
+        default = "10min";
+        description = "systemd RandomizedDelaySec for agent-memory-backup.";
+      };
+
+      cacheDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional override for AGENT_MEMORY_BACKUP_CACHE (defaults to ~/.cache/agent-memory-backup).";
       };
     };
   };
+
+  config = lib.mkMerge [
+    (lib.mkIf cfg.enable {
+      home.packages = [ pkg ];
+
+      xdg.configFile."agent-memory/config.json".text = configJson;
+
+      warnings = lib.optional (pkgs.stdenv.isDarwin && cfg.environmentFile != null) ''
+        programs.agent-memory.environmentFile is only used by systemd user services on Linux.
+        On macOS (launchd), use programs.agent-memory.apiKeyFile to load your API key from a runtime file.
+      '';
+
+      home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        if ! XDG_CONFIG_HOME="${config.xdg.configHome}" XDG_STATE_HOME="${config.xdg.stateHome}" $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
+          --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
+          >/dev/null; then
+          echo "agent-memory: error: target setup failed during Home Manager activation" >&2
+          exit 1
+        fi
+      '';
+
+      systemd.user.services = lib.mkIf pkgs.stdenv.isLinux {
+        agent-memory-archive = {
+          Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
+          Service = {
+            Type = "oneshot";
+            UMask = "0077";
+            Environment = [
+              "XDG_CONFIG_HOME=${config.xdg.configHome}"
+              "XDG_STATE_HOME=${config.xdg.stateHome}"
+            ];
+            ExecStart = "${pkg}/bin/agent-memory archive";
+          }
+          // lib.optionalAttrs (cfg.environmentFile != null) {
+            EnvironmentFile = cfg.environmentFile;
+          };
+        };
+
+        agent-memory-dream = {
+          Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
+          Service = {
+            Type = "oneshot";
+            UMask = "0077";
+            Environment = [
+              "XDG_CONFIG_HOME=${config.xdg.configHome}"
+              "XDG_STATE_HOME=${config.xdg.stateHome}"
+            ];
+            ExecStart = "${pkg}/bin/agent-memory sync";
+          }
+          // lib.optionalAttrs (cfg.environmentFile != null) {
+            EnvironmentFile = cfg.environmentFile;
+          };
+        };
+      };
+
+      systemd.user.timers = lib.mkIf pkgs.stdenv.isLinux {
+        agent-memory-archive = {
+          Unit.Description = "Periodic lossless L2 conversation archiving";
+          Timer = {
+            OnCalendar = cfg.archiveInterval;
+            Persistent = true;
+          };
+          Install.WantedBy = [ "timers.target" ];
+        };
+
+        agent-memory-dream = {
+          Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
+          Timer = {
+            OnCalendar = cfg.dreaming.interval;
+            RandomizedDelaySec = "5m";
+            Persistent = true;
+          };
+          Install.WantedBy = [ "timers.target" ];
+        };
+      };
+
+      launchd.agents = lib.mkIf pkgs.stdenv.isDarwin {
+        agent-memory-archive = {
+          enable = true;
+          config = {
+            ProgramArguments = [
+              "${pkg}/bin/agent-memory"
+              "archive"
+            ];
+            EnvironmentVariables = {
+              XDG_CONFIG_HOME = config.xdg.configHome;
+              XDG_STATE_HOME = config.xdg.stateHome;
+            };
+            StartInterval = cfg.launchd.archiveStartInterval;
+            ProcessType = "Background";
+          };
+        };
+
+        agent-memory-dream = {
+          enable = true;
+          config = {
+            ProgramArguments = [
+              "${pkg}/bin/agent-memory"
+              "sync"
+            ];
+            EnvironmentVariables = {
+              XDG_CONFIG_HOME = config.xdg.configHome;
+              XDG_STATE_HOME = config.xdg.stateHome;
+            };
+            StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
+            ProcessType = "Background";
+          };
+        };
+      };
+    })
+
+    (lib.mkIf cfg.backup.enable {
+      assertions = [
+        {
+          assertion = cfg.backup.repo != "";
+          message = "programs.agent-memory.backup.repo must be set when programs.agent-memory.backup.enable is true.";
+        }
+      ];
+
+      home.packages = [ cfg.backup.package ];
+
+      systemd.user.services.agent-memory-backup = lib.mkIf pkgs.stdenv.isLinux {
+        Unit = {
+          Description = "Hot backup of agent-memory SQLite archive and Markdown state";
+          After = [ "network-online.target" ];
+          StartLimitIntervalSec = "2h";
+          StartLimitBurst = 3;
+        };
+        Service = {
+          Type = "oneshot";
+          UMask = "0077";
+          ExecStart = "${cfg.backup.package}/bin/agent-memory-backup";
+          Restart = "on-failure";
+          RestartSec = "10min";
+          Environment = [
+            "XDG_CACHE_HOME=${config.xdg.cacheHome}"
+            "XDG_STATE_HOME=${config.xdg.stateHome}"
+            "AGENT_MEMORY_DATA_DIR=${cfg.dataDir}"
+            "AGENT_MEMORY_BACKUP_REPO=${cfg.backup.repo}"
+            "AGENT_MEMORY_BACKUP_SUBDIR=${cfg.backup.subdir}"
+            "AGENT_MEMORY_BACKUP_BRANCH=${cfg.backup.branch}"
+          ]
+          ++ lib.optional (cfg.backup.cacheDir != null) "AGENT_MEMORY_BACKUP_CACHE=${cfg.backup.cacheDir}";
+        };
+      };
+
+      systemd.user.timers.agent-memory-backup = lib.mkIf pkgs.stdenv.isLinux {
+        Unit.Description = "Periodic hot backup of agent-memory data";
+        Timer = {
+          OnCalendar = cfg.backup.calendar;
+          Persistent = true;
+          RandomizedDelaySec = cfg.backup.randomizedDelaySec;
+          AccuracySec = "1m";
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+    })
+  ];
 }
