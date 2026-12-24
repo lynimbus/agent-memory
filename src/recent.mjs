@@ -237,28 +237,12 @@ export function readRecentConversations(cfg) {
   return fs.readFileSync(cfg.recentMdPath, "utf8").trim();
 }
 
-export function refreshRecentConversations(
-  cfg,
-  {
-    dryRun = false,
-    maxSessions = cfg.recentConversations?.maxSessions ?? 40,
-    maxMsgChars = cfg.recentConversations?.maxMsgChars ?? 220,
-    maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 8,
-    maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 10_000,
-    filterNoise = cfg.recentConversations?.filterNoise ?? true,
-  } = {},
-) {
+export function refreshRecentConversations(cfg, { dryRun = false, ...buildOpts } = {}) {
   if (!isEnabled(cfg.recentConversations)) {
     return { skipped: true, reason: "disabled", sessionCount: 0, totalChars: 0 };
   }
 
-  const built = buildRecentConversations(cfg, {
-    maxSessions,
-    maxMsgChars,
-    maxMsgsPerSession,
-    maxTotalChars,
-    filterNoise,
-  });
+  const built = buildRecentConversations(cfg, buildOpts);
 
   if (dryRun) {
     return {

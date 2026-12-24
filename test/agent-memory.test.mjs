@@ -13314,3 +13314,169 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("refreshRecentConversations forwards option overrides to buildRecentConversations and preserves fallback defaults", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-refresh-opts-"));
+  try {
+    const almaDir = path.join(root, "alma");
+    fs.mkdirSync(almaDir, { recursive: true });
+    const almaDbPath = path.join(almaDir, "chat_threads.db");
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+    const insertThread = almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)");
+    const insertMsg = almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)");
+
+    // Newer substantive session with 2 user turns (first turn > 40 chars)
+    insertThread.run("t-new", "SQLite WAL Tuning", "2026-12-23T10:00:00.000Z", "2026-12-23T10:05:00.000Z");
+    insertMsg.run(
+      "m-new-1",
+      "t-new",
+      JSON.stringify({
+        role: "user",
+        parts: [{ type: "text", text: "How should we configure SQLite WAL mode and busy_timeout for concurrent readers?" }],
+      }),
+      "2026-12-23T10:00:00.000Z",
+    );
+    insertMsg.run(
+      "m-new-2",
+      "t-new",
+      JSON.stringify({
+        role: "user",
+        parts: [{ type: "text", text: "Also verify checkpoint frequency under bursty writes." }],
+      }),
+      "2026-12-23T10:05:00.000Z",
+    );
+
+    // Cron noise session (filtered out when filterNoise is true, included when filterNoise is false)
+    insertThread.run("t-noise", "⏰ Cron: Check in", "2026-12-23T09:00:00.000Z", "2026-12-23T09:01:00.000Z");
+    insertMsg.run(
+      "m-noise-1",
+      "t-noise",
+      JSON.stringify({
+        role: "user",
+        parts: [{ type: "text", text: "Check in on the user the way a close friend would" }],
+      }),
+      "2026-12-23T09:00:00.000Z",
+    );
+
+    // Older substantive session
+    insertThread.run("t-old", "Nix Flake Update", "2026-12-22T08:00:00.000Z", "2026-12-22T08:01:00.000Z");
+    insertMsg.run(
+      "m-old-1",
+      "t-old",
+      JSON.stringify({
+        role: "user",
+        parts: [{ type: "text", text: "Update flake.lock inputs and verify tests pass." }],
+      }),
+      "2026-12-22T08:00:00.000Z",
+    );
+    almaDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      recentConversations: {
+        enabled: true,
+        maxSessions: 10,
+        maxMsgChars: 220,
+        maxMsgsPerSession: 8,
+        maxTotalChars: 10_000,
+        filterNoise: true,
+      },
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        obelisk: { enable: false, dbPath: path.join(root, "missing.sqlite") },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+    collectAll(cfg);
+
+    // 1. Disabled config returns skipped result without writing RECENT.md
+    const disabledRes = refreshRecentConversations({
+      ...cfg,
+      recentConversations: { enabled: false },
+    });
+    assert.deepEqual(disabledRes, {
+      skipped: true,
+      reason: "disabled",
+      sessionCount: 0,
+      totalChars: 0,
+    });
+    assert.equal(fs.existsSync(cfg.recentMdPath), false);
+
+    // 2. Omitted options resolve defaults via buildRecentConversations and persist RECENT.md
+    const expectedDefault = buildRecentConversations(cfg);
+    const defaultRes = refreshRecentConversations(cfg);
+    assert.deepEqual(defaultRes, {
+      skipped: false,
+      changed: true,
+      path: cfg.recentMdPath,
+      sessionCount: 2,
+      totalChars: expectedDefault.totalChars,
+    });
+    const persistedDefault = fs.readFileSync(cfg.recentMdPath, "utf8");
+    assert.equal(persistedDefault, `${expectedDefault.markdown}\n`);
+    assert.doesNotMatch(persistedDefault, /Check in on the user/);
+    assert.match(persistedDefault, /SQLite WAL mode.*\|\|\|\|.*checkpoint frequency/);
+    assert.match(persistedDefault, /Update flake\.lock inputs/);
+
+    // 3. Explicit overrides including filterNoise: false and dryRun: true forward cleanly without mutating disk
+    const unfilteredDryRun = refreshRecentConversations(cfg, {
+      dryRun: true,
+      filterNoise: false,
+    });
+    assert.equal(unfilteredDryRun.dryRun, true);
+    assert.equal(unfilteredDryRun.skipped, false);
+    assert.equal(unfilteredDryRun.sessionCount, 3);
+    assert.match(unfilteredDryRun.markdown, /Check in on the user/);
+    assert.equal(fs.readFileSync(cfg.recentMdPath, "utf8"), persistedDefault);
+
+    // Additional explicit overrides (maxSessions, maxMsgChars, maxMsgsPerSession, maxTotalChars)
+    const constrainedDryRun = refreshRecentConversations(cfg, {
+      dryRun: true,
+      maxSessions: 1,
+      maxMsgChars: 30,
+      maxMsgsPerSession: 1,
+      maxTotalChars: 500,
+    });
+    assert.equal(constrainedDryRun.dryRun, true);
+    assert.equal(constrainedDryRun.sessionCount, 1);
+    assert.doesNotMatch(constrainedDryRun.markdown, /\|\|\|\|/);
+    assert.match(constrainedDryRun.markdown, /…$/);
+
+    // 4. Explicit undefined override values still trigger fallback defaults in buildRecentConversations
+    const undefinedOverridesRes = refreshRecentConversations(cfg, {
+      dryRun: true,
+      maxSessions: undefined,
+      maxMsgChars: undefined,
+      maxMsgsPerSession: undefined,
+      maxTotalChars: undefined,
+      filterNoise: undefined,
+    });
+    assert.equal(undefinedOverridesRes.dryRun, true);
+    assert.equal(undefinedOverridesRes.skipped, false);
+    assert.equal(undefinedOverridesRes.sessionCount, expectedDefault.sessionCount);
+    assert.equal(undefinedOverridesRes.totalChars, expectedDefault.totalChars);
+    assert.equal(undefinedOverridesRes.markdown, expectedDefault.markdown);
+
+    // Also verify hardcoded fallback defaults apply when cfg.recentConversations omits option keys
+    const sparseCfg = {
+      ...cfg,
+      recentConversations: { enabled: true },
+    };
+    const sparseUndefinedRes = refreshRecentConversations(sparseCfg, {
+      dryRun: true,
+      maxSessions: undefined,
+      maxMsgChars: undefined,
+      maxMsgsPerSession: undefined,
+      maxTotalChars: undefined,
+      filterNoise: undefined,
+    });
+    assert.equal(sparseUndefinedRes.sessionCount, 2);
+    assert.equal(sparseUndefinedRes.markdown, expectedDefault.markdown);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
