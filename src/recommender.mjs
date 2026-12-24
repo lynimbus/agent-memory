@@ -58,7 +58,7 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
 
   for (let i = 0; i < hits.length; i += 1) {
     const h = hits[i];
-    const textLower = `${h.session_title} ${h.content}`.toLowerCase();
+    const textLower = `${h.session_title} ${h.category || ""} ${h.project || ""} ${h.content}`.toLowerCase();
     const titleLower = String(h.session_title || "").toLowerCase();
     let matched = 0;
     let titleHit = false;
@@ -71,6 +71,7 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
     const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
     let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
     if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
+    if (h.source === "explicit" || h.explicit) score += 0.08;
     score += Math.max(
       HEURISTIC_RANK_DECAY_FLOOR,
       HEURISTIC_RANK_DECAY_BASE / (1 + i * HEURISTIC_RANK_DECAY_SLOPE),
@@ -148,9 +149,13 @@ function formatMemoryItem(hit, { summary, reason, score = null }) {
   const date = String(hit.created_at || "").slice(0, 10) || "unknown";
   const title = sanitizeSingleLine(hit.session_title || "(untitled)").slice(0, 60);
   const body = sanitizeSingleLine(summary || hit.content).slice(0, 320);
+  const refSuffix =
+    hit.source === "explicit" || hit.explicit
+      ? `(memory_id=${hit.id})`
+      : `(session=${hit.session_id})`;
   return {
     id: candidateId(hit),
-    content: `[${hit.source} | ${date} | ${title}] ${body} (session=${hit.session_id})`,
+    content: `[${hit.source} | ${date} | ${title}] ${body} ${refSuffix}`,
     source: hit.source,
     session_id: hit.session_id,
     message_id: hit.id,

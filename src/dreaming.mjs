@@ -41,6 +41,8 @@ const DREAMING_SYSTEM_PROMPT = `你是个人跨 Agent 长期记忆的离线「Dr
 规则：
 - 严格忠实于现有记忆与对话事实，严禁编造或替截断片段补全数字/细节。
 - 主动消解矛盾、合并重复、修正过时时态（例如过去计划的日期已过则改为已完成或移除）。
+- 若提供了「置顶显式记忆（最高优先级约束）」，必须将其视为用户明确指定的权威规则：保留并遵循其中的偏好与约束，不得用历史对话覆盖或推翻它们。
+- 若提供了「近期已遗忘条目（禁止重新引入）」，这些是用户明确要求遗忘或撤销的事实：请从 MEMORY.md 与 INDEX.md 中清理对应过时陈述，严禁依据旧对话重新引入。
 - 如果新增对话完全没有值得更新的信息，保持现有内容不变即可。
 - 必须输出严格合法的 JSON（不要输出 JSON 以外的文字）：
 {
@@ -205,6 +207,19 @@ function formatTranscriptForDreaming(
   return sections.join("\n\n");
 }
 
+function formatExplicitConstraints(items, { includeForgottenAt = false } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return "";
+  return items
+    .map((m) => {
+      const tags = [m.id];
+      if (m.category) tags.push(sanitizeSingleLine(m.category));
+      if (m.project) tags.push(`project:${sanitizeSingleLine(m.project)}`);
+      if (includeForgottenAt && m.forgotten_at) tags.push(`forgotten:${String(m.forgotten_at).slice(0, 10)}`);
+      return `- [${tags.join(" | ")}] ${sanitizeSingleLine(m.content)}`;
+    })
+    .join("\n");
+}
+
 function isNoOpSummary(summary) {
   return /^no-?op$/i.test(String(summary ?? "").trim());
 }
@@ -237,10 +252,22 @@ function validateDreamingOutput(result, { prevMemoryMd = "", prevIndexMd = "" } 
 }
 
 export async function callDreamingLlm(
-  { memoryMd, indexMd, transcript, nowIso, maxMemoryChars, maxIndexChars },
+  {
+    memoryMd,
+    indexMd,
+    transcript,
+    explicitMemories = [],
+    forgottenMemories = [],
+    nowIso,
+    maxMemoryChars,
+    maxIndexChars,
+  },
   { apiUrl, apiKey, model, timeoutMs = 120_000, fetchImpl = fetch },
 ) {
-  const userPrompt = [
+  const explicitBlock = formatExplicitConstraints(explicitMemories);
+  const forgottenBlock = formatExplicitConstraints(forgottenMemories, { includeForgottenAt: true });
+
+  const sections = [
     `当前时间（UTC）：${nowIso}`,
     `预算上限：memory_md ≤ ${maxMemoryChars} 字符；index_md ≤ ${maxIndexChars} 字符。`,
     "",
@@ -249,10 +276,16 @@ export async function callDreamingLlm(
     "",
     "=== 现有 INDEX.md ===",
     indexMd || "(空)",
-    "",
-    "=== 近期跨 Agent 对话记录 ===",
-    transcript,
-  ].join("\n");
+  ];
+  if (explicitBlock) {
+    sections.push("", "=== 置顶显式记忆（最高优先级约束）===", explicitBlock);
+  }
+  if (forgottenBlock) {
+    sections.push("", "=== 近期已遗忘条目（禁止重新引入）===", forgottenBlock);
+  }
+  sections.push("", "=== 近期跨 Agent 对话记录 ===", transcript);
+
+  const userPrompt = sections.join("\n");
 
   const obj = await callOpenAiJsonChat({
     apiUrl,
@@ -294,6 +327,13 @@ export function prepareDreaming(
 
   const current = readCurrentMemory(cfg);
   const baseHead = getHeadCommit(cfg.repoDir);
+  const explicitMemories = store.listExplicit({ status: "active", limit: 200 });
+  const forgottenDays = Math.max(1, Number(cfg.explicitMemories?.recentForgottenDays) || 30);
+  const forgottenLimit = Math.max(1, Number(cfg.explicitMemories?.recentForgottenLimit) || 25);
+  const forgottenMemories = store.recentForgotten({
+    sinceMs: now.getTime() - forgottenDays * 86_400_000,
+    limit: forgottenLimit,
+  });
 
   return {
     skipped: false,
@@ -302,6 +342,8 @@ export function prepareDreaming(
     nowIso: now.toISOString(),
     memoryMd: current.memoryMd,
     indexMd: current.indexMd,
+    explicitMemories,
+    forgottenMemories,
     transcript,
   };
 }
@@ -315,6 +357,8 @@ export async function synthesizeDreaming(
     {
       memoryMd: prepared.memoryMd,
       indexMd: prepared.indexMd,
+      explicitMemories: prepared.explicitMemories ?? [],
+      forgottenMemories: prepared.forgottenMemories ?? [],
       transcript: prepared.transcript,
       nowIso: prepared.nowIso,
       maxMemoryChars: cfg.dreaming.maxMemoryChars,

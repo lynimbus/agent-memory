@@ -28,6 +28,11 @@ let
       maxTotalChars = cfg.recentConversations.maxTotalChars;
       filterNoise = cfg.recentConversations.filterNoise;
     };
+    explicitMemories = {
+      enabled = cfg.explicitMemories.enabled;
+      maxTotalChars = cfg.explicitMemories.maxTotalChars;
+      maxEntryChars = cfg.explicitMemories.maxEntryChars;
+    };
     recommender = {
       enabled = cfg.recommender.enabled;
       mode = cfg.recommender.mode;
@@ -171,6 +176,24 @@ in
       filterNoise = lib.mkOption {
         type = lib.types.bool;
         default = true;
+      };
+    };
+
+    explicitMemories = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Inject active explicit pinned memories into shared prompt memory.";
+      };
+      maxTotalChars = lib.mkOption {
+        type = lib.types.int;
+        default = 3000;
+        description = "Maximum total characters for the injected pinned explicit memories section.";
+      };
+      maxEntryChars = lib.mkOption {
+        type = lib.types.int;
+        default = 500;
+        description = "Maximum characters per explicit memory entry when injected into targets.";
       };
     };
 

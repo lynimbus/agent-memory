@@ -62,6 +62,13 @@ export const DEFAULT_CONFIG = {
     maxTotalChars: 10_000,
     filterNoise: true,
   },
+  explicitMemories: {
+    enabled: true,
+    maxTotalChars: 3000,
+    maxEntryChars: 500,
+    recentForgottenLimit: 25,
+    recentForgottenDays: 30,
+  },
   recommender: {
     enabled: true,
     mode: "auto", // auto | llm | heuristic | off

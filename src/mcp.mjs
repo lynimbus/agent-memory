@@ -9,6 +9,11 @@
 import readline from "node:readline";
 
 import { readCurrentMemory } from "./dreaming.mjs";
+import {
+  forgetExplicitMemoryAndRefresh,
+  readExplicitMemoriesMarkdown,
+  saveExplicitMemoryAndRefresh,
+} from "./explicit.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
@@ -80,12 +85,59 @@ export const MCP_TOOLS = [
   {
     name: "memory_read",
     description:
-      "Read the current Dreaming-synthesized L0 MEMORY.md, L0.5 RECENT.md (recent user-only conversations), and L1 INDEX.md.",
+      "Read the current explicit pinned memories, Dreaming-synthesized L0 MEMORY.md, L0.5 RECENT.md (recent user-only conversations), and L1 INDEX.md.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "memory_save",
+    description:
+      "Save an explicit memory (preference, decision, convention, or constraint) immediately to local SQLite and refresh agent target prompt files without calling an LLM.",
+    inputSchema: {
+      type: "object",
+      required: ["content"],
+      properties: {
+        content: { type: "string", maxLength: 4000, description: "The fact, preference, decision, or rule to remember." },
+        category: { type: "string", maxLength: 100, description: "Optional category tag (e.g. preference, decision, convention)." },
+        project: { type: "string", maxLength: 200, description: "Optional project name or scope." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_forget",
+    description:
+      "Forget (soft-delete) one or more active explicit memories by ID or text match, removing them immediately from target prompt files and search.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", maxLength: 128, description: "Exact explicit memory ID to forget." },
+        query: { type: "string", maxLength: 500, description: "Text query to match active explicit memories to forget." },
+        category: { type: "string", maxLength: 100, description: "Optional category filter when forgetting by query." },
+        project: { type: "string", maxLength: 200, description: "Optional project filter when forgetting by query." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_list",
+    description:
+      "List explicit memories (active by default) with optional filtering by category, project, or status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", maxLength: 100, description: "Optional category filter." },
+        project: { type: "string", maxLength: 200, description: "Optional project filter." },
+        status: { type: "string", enum: ["active", "forgotten", "all"], description: "Filter by status (default: active)." },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    },
   },
 ];
 
 export const MCP_RESOURCES = [
+  { uri: "memory://EXPLICIT.md", name: "Explicit Pinned Memories", mimeType: "text/markdown" },
   { uri: "memory://MEMORY.md", name: "Unified L0 Memory", mimeType: "text/markdown" },
   { uri: "memory://RECENT.md", name: "Recent Conversations (User Messages)", mimeType: "text/markdown" },
   { uri: "memory://INDEX.md", name: "Unified L1 Topic Index", mimeType: "text/markdown" },
@@ -149,6 +201,7 @@ function parseStringArg(value, name, { required = false, defaultValue = null, en
 }
 
 const MCP_RESOURCE_READERS = Object.freeze({
+  "memory://EXPLICIT.md": (cfg) => readExplicitMemoriesMarkdown(cfg),
   "memory://MEMORY.md": (cfg) => readCurrentMemory(cfg).memoryMd,
   "memory://RECENT.md": (cfg) => readRecentConversations(cfg),
   "memory://INDEX.md": (cfg) => readCurrentMemory(cfg).indexMd,
@@ -230,9 +283,54 @@ async function handleMemorySql({ store, args, sqlOptions }) {
     : { count: rows.length, truncated: false, rows };
 }
 
-function handleMemoryRead({ cfg, args }) {
+function handleMemoryRead({ cfg, store, args }) {
   rejectUnknownKeys(args, new Set());
-  return { ...readCurrentMemory(cfg), recentMd: readRecentConversations(cfg) };
+  return {
+    ...readCurrentMemory(cfg),
+    recentMd: readRecentConversations(cfg),
+    explicitMd: readExplicitMemoriesMarkdown(cfg),
+    explicitMemories: store.listExplicit({ status: "active", limit: 200 }),
+  };
+}
+
+async function handleMemorySave({ cfg, args }) {
+  rejectUnknownKeys(args, new Set(["content", "category", "project"]));
+  const content = parseStringArg(args.content, "content", { required: true, maxLength: 4000 });
+  const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
+  const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  const { memory, inject } = await saveExplicitMemoryAndRefresh(cfg, {
+    content,
+    category,
+    project,
+    source: "mcp",
+  });
+  return { id: memory.id, memory, inject };
+}
+
+async function handleMemoryForget({ cfg, args }) {
+  rejectUnknownKeys(args, new Set(["id", "query", "category", "project"]));
+  const id = parseStringArg(args.id, "id", { defaultValue: null, maxLength: 128 });
+  const query = parseStringArg(args.query, "query", { defaultValue: null, maxLength: 500 });
+  if ((!id || !id.trim()) && (!query || !query.trim())) {
+    throw new Error("Either 'id' or 'query' is required");
+  }
+  const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
+  const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project });
+}
+
+function handleMemoryList({ store, args }) {
+  rejectUnknownKeys(args, new Set(["category", "project", "status", "limit", "offset"]));
+  const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
+  const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  const status = parseStringArg(args.status, "status", {
+    defaultValue: "active",
+    enumValues: ["active", "forgotten", "all"],
+  });
+  const limit = parseIntArg(args.limit, "limit", { defaultValue: 100, min: 1, max: 200 });
+  const offset = parseIntArg(args.offset, "offset", { defaultValue: 0, min: 0 });
+  const memories = store.listExplicit({ category, project, status, limit, offset });
+  return { count: memories.length, memories };
 }
 
 const MCP_TOOL_HANDLERS = Object.freeze({
@@ -241,6 +339,9 @@ const MCP_TOOL_HANDLERS = Object.freeze({
   memory_turns: handleMemoryTurns,
   memory_sql: handleMemorySql,
   memory_read: handleMemoryRead,
+  memory_save: handleMemorySave,
+  memory_forget: handleMemoryForget,
+  memory_list: handleMemoryList,
 });
 
 async function handleToolCall(params, { cfg, fetchImpl, sqlOptions }) {
