@@ -342,8 +342,12 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "boolean",
         description: "Preview target file updates without writing",
       }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Create and inject auto-mode targets even if their base directory does not exist yet",
+      }),
     }),
-    examples: Object.freeze(["agent-memory inject", "agent-memory inject --dry-run"]),
+    examples: Object.freeze(["agent-memory inject", "agent-memory inject --dry-run", "agent-memory inject --force"]),
   }),
   "install-targets": Object.freeze({
     summary: "Install MCP, extension, and memory markers into configured agent targets",
@@ -366,6 +370,20 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<path>",
         description: "Path to the Pi extension source file",
       }),
+      target: Object.freeze({
+        type: "string",
+        multiple: true,
+        valueLabel: "<name>",
+        description: "Target client(s) to install (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+      }),
+      detect: Object.freeze({
+        type: "boolean",
+        description: "Auto-detect and configure only targets whose config directory already exists",
+      }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Create auto-mode target configs even if their base directory does not exist yet",
+      }),
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Preview target installation without writing files",
@@ -377,7 +395,8 @@ export const COMMAND_REGISTRY = Object.freeze({
     }),
     examples: Object.freeze([
       "agent-memory install-targets --dry-run",
-      "agent-memory install-targets --mcp-cmd /path/to/agent-memory-mcp --cli-cmd /path/to/agent-memory",
+      "agent-memory install-targets --target claude,codex,cursor --mcp-cmd /path/to/agent-memory-mcp",
+      "agent-memory install-targets --detect",
     ]),
   }),
   "uninstall-targets": Object.freeze({
@@ -513,6 +532,7 @@ function toParseArgsOptions(flagSpecs) {
   for (const [name, spec] of Object.entries(flagSpecs)) {
     const entry = { type: spec.type === "boolean" ? "boolean" : "string" };
     if (spec.short) entry.short = spec.short;
+    if (spec.multiple) entry.multiple = true;
     options[name] = entry;
   }
   return options;

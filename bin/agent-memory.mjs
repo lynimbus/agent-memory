@@ -20,7 +20,13 @@ import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "..
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
-import { injectTargets, installTargetIntegrations, uninstallTargetIntegrations } from "../src/targets.mjs";
+import {
+  KNOWN_TARGETS,
+  injectTargets,
+  installTargetIntegrations,
+  normalizeTargetSelection,
+  uninstallTargetIntegrations,
+} from "../src/targets.mjs";
 import { withLock } from "../src/utils.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -36,7 +42,7 @@ function formatTargetResultsTty(results) {
   if (entries.length === 0) return ["  (no enabled targets)"];
   const lines = [];
   for (const [name, res] of entries) {
-    if (!res || typeof res !== "object") continue;
+    if (!res || typeof res !== "object" || Array.isArray(res)) continue;
     if (res.error) {
       lines.push(`  - ${name}: error (${res.error})${res.path ? ` [${res.path}]` : ""}`);
     } else if (res.skipped) {
@@ -291,7 +297,12 @@ function out(cmd, data, flags = {}) {
 }
 
 function optStr(flags, key, fallback = null) {
-  return flags[key] ? String(flags[key]) : fallback;
+  const val = flags[key];
+  if (Array.isArray(val)) {
+    const last = val[val.length - 1];
+    return last && last !== true ? String(last) : fallback;
+  }
+  return val ? String(val) : fallback;
 }
 
 function optNum(flags, key, fallback) {
@@ -659,18 +670,40 @@ function warnTargetErrors(obj, prefix = "") {
 }
 
 function handleInject({ cfg, flags }) {
-  const res = injectTargets(cfg, { dryRun: optBool(flags, "dry-run") });
+  const res = injectTargets(cfg, {
+    dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
+  });
   warnTargetErrors(res.results);
   return res;
 }
 
+function parseInstallTargetFlags(flags) {
+  if (flags.target === undefined) return null;
+  const rawList = Array.isArray(flags.target) ? flags.target : [flags.target];
+  for (const item of rawList) {
+    if (item === true || typeof item !== "string" || !item.trim()) {
+      throw new Error(`--target requires a target name (${KNOWN_TARGETS.join(", ")})`);
+    }
+  }
+  const normalized = normalizeTargetSelection(rawList);
+  if (!normalized || normalized.length === 0) {
+    throw new Error(`--target requires a target name (${KNOWN_TARGETS.join(", ")})`);
+  }
+  return normalized;
+}
+
 async function handleInstallTargets({ cfg, flags }) {
+  const targets = parseInstallTargetFlags(flags);
   const res = await installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
     cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
     dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
     removeLegacyAlmaMemory: optBool(flags, "remove-legacy-alma-memory"),
+    targets,
+    detect: optBool(flags, "detect"),
   });
   warnTargetErrors(res);
   return res;

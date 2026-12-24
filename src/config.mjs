@@ -182,14 +182,34 @@ export function normalizeRecommenderLanguage(raw) {
   return String(raw ?? "").trim().toLowerCase() === "zh" ? "zh" : "en";
 }
 
+function parseSwitchValue(val) {
+  if (typeof val === "boolean") return val;
+  if (val === "auto") return true;
+  return undefined;
+}
+
 export function isEnabled(section, defaultValue = true) {
   if (!section || typeof section !== "object") return Boolean(defaultValue);
-  const hasEnabled = typeof section.enabled === "boolean";
-  const hasEnable = typeof section.enable === "boolean";
-  if (hasEnabled && hasEnable) return section.enabled && section.enable;
-  if (hasEnabled) return section.enabled;
-  if (hasEnable) return section.enable;
+  const enabledVal = parseSwitchValue(section.enabled);
+  const enableVal = parseSwitchValue(section.enable);
+  if (enabledVal !== undefined && enableVal !== undefined) return enabledVal && enableVal;
+  if (enabledVal !== undefined) return enabledVal;
+  if (enableVal !== undefined) return enableVal;
   return Boolean(defaultValue);
+}
+
+/**
+ * Resolve target enable mode:
+ *   - false: explicitly disabled
+ *   - true: explicitly enabled (force-create even if agent directory is absent)
+ *   - "auto": enabled only when the agent's base directory already exists
+ */
+export function getTargetMode(section, defaultMode = false) {
+  if (!section || typeof section !== "object") return defaultMode;
+  if (section.enable === false || section.enabled === false) return false;
+  if (section.enable === true || section.enabled === true) return true;
+  if (section.enable === "auto" || section.enabled === "auto") return "auto";
+  return defaultMode;
 }
 
 /**
@@ -260,7 +280,7 @@ export const DEFAULT_CONFIG = {
   },
   targets: {
     alma: {
-      enable: true,
+      enable: "auto",
       dir: "~/.config/alma",
       memoryFile: "~/.config/alma/MEMORY.md",
       mcpServerName: "agent-memory",
@@ -269,14 +289,36 @@ export const DEFAULT_CONFIG = {
       maxRetrievedMemories: 5,
     },
     pi: {
-      enable: true,
+      enable: "auto",
       dir: "~/.pi/agent",
       agentsFile: "~/.pi/agent/AGENTS.md",
     },
     antigravity: {
-      enable: true,
+      enable: "auto",
       geminiFile: "~/.gemini/GEMINI.md",
       mcpConfigPath: "~/.gemini/config/mcp_config.json",
+      mcpServerName: "agent-memory",
+    },
+    claude: {
+      enable: false,
+      dir: "~/.claude",
+      claudeFile: "~/.claude/CLAUDE.md",
+      mcpConfigPath: "~/.claude.json",
+      mcpServerName: "agent-memory",
+      injectPrompt: true,
+    },
+    codex: {
+      enable: false,
+      dir: "~/.codex",
+      agentsFile: "~/.codex/AGENTS.md",
+      configPath: "~/.codex/config.toml",
+      mcpServerName: "agent-memory",
+      injectPrompt: true,
+    },
+    cursor: {
+      enable: false,
+      dir: "~/.cursor",
+      mcpConfigPath: "~/.cursor/mcp.json",
       mcpServerName: "agent-memory",
     },
   },
@@ -588,6 +630,23 @@ export function loadConfig(overrides = {}) {
         ...cfg.targets.antigravity,
         geminiFile: expandHome(cfg.targets.antigravity.geminiFile),
         mcpConfigPath: expandHome(cfg.targets.antigravity.mcpConfigPath),
+      },
+      claude: {
+        ...cfg.targets.claude,
+        dir: expandHome(cfg.targets.claude.dir),
+        claudeFile: expandHome(cfg.targets.claude.claudeFile),
+        mcpConfigPath: expandHome(cfg.targets.claude.mcpConfigPath),
+      },
+      codex: {
+        ...cfg.targets.codex,
+        dir: expandHome(cfg.targets.codex.dir),
+        agentsFile: expandHome(cfg.targets.codex.agentsFile),
+        configPath: expandHome(cfg.targets.codex.configPath),
+      },
+      cursor: {
+        ...cfg.targets.cursor,
+        dir: expandHome(cfg.targets.cursor.dir),
+        mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
       },
     },
   };
