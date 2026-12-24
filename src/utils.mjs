@@ -215,10 +215,6 @@ export async function withLock(
   }
 }
 
-export function sanitizeSingleLine(text) {
-  return String(text ?? "").replace(/\s+/g, " ").trim();
-}
-
 export function truncateText(text, maxChars = 1200) {
   const s = String(text ?? "").trim();
   if (s.length <= maxChars) return s;
@@ -308,6 +304,7 @@ export {
   canonicalSessionKey,
   isNoiseSession,
   isSyntheticUserMessage,
+  sanitizeSingleLine,
   stripMemoryMarkers,
   stripPrivateTags,
   stripSystemWrappers,

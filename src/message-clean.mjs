@@ -20,7 +20,7 @@ const SYNTHETIC_USER_MESSAGE_PATTERNS = [
   /^<context_from_earlier_conversation>/i,
 ];
 
-function normalizeSingleLine(text) {
+export function sanitizeSingleLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 
@@ -42,7 +42,7 @@ export function canonicalSessionKey(sessionId) {
 }
 
 export function isSyntheticUserMessage(text) {
-  const clean = normalizeSingleLine(text);
+  const clean = sanitizeSingleLine(text);
   if (!clean) return true;
   for (const re of SYNTHETIC_USER_MESSAGE_PATTERNS) {
     if (re.test(clean)) return true;
@@ -51,11 +51,11 @@ export function isSyntheticUserMessage(text) {
 }
 
 export function isNoiseSession({ title = "", firstUserMessage = "" } = {}) {
-  const cleanTitle = normalizeSingleLine(title);
+  const cleanTitle = sanitizeSingleLine(title);
   for (const re of NOISE_TITLE_PATTERNS) {
     if (cleanTitle && re.test(cleanTitle)) return true;
   }
-  const cleanMsg = normalizeSingleLine(firstUserMessage);
+  const cleanMsg = sanitizeSingleLine(firstUserMessage);
   for (const re of NOISE_MESSAGE_PATTERNS) {
     if (cleanMsg && re.test(cleanMsg)) return true;
   }
