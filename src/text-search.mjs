@@ -54,7 +54,7 @@ export function isLowInformationQuery(query) {
 /**
  * Extract salient search terms (Latin identifiers + CJK runs/bigrams) for FTS5 & scoring.
  */
-export function extractQueryTerms(query) {
+export function extractQueryTerms(query, { includeCjkBigrams = true } = {}) {
   const clean = normalizeSingleLine(query);
   if (!clean) return [];
   const terms = [];
@@ -71,6 +71,10 @@ export function extractQueryTerms(query) {
   }
   for (const m of clean.matchAll(CJK_RUN_RE)) {
     const run = m[0];
+    if (!includeCjkBigrams) {
+      add(run);
+      continue;
+    }
     if (run.length <= 4) {
       add(run);
     }
@@ -83,11 +87,15 @@ export function extractQueryTerms(query) {
   return terms.slice(0, 16);
 }
 
-export function buildSafeFtsQuery(query, { mode = "or" } = {}) {
-  const terms = extractQueryTerms(query);
-  if (terms.length === 0) return "";
+export function formatFtsTerms(terms, mode = "or") {
+  if (!terms || terms.length === 0) return "";
   const escaped = terms.map((t) => `"${t.replaceAll('"', '""')}"`);
   return escaped.join(mode === "and" ? " AND " : " OR ");
+}
+
+export function buildSafeFtsQuery(query, { mode = "or", includeCjkBigrams = true } = {}) {
+  const terms = extractQueryTerms(query, { includeCjkBigrams });
+  return formatFtsTerms(terms, mode);
 }
 
 export function extractFocusedSnippet(rawText, terms = [], maxChars = 240) {

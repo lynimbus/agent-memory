@@ -42,6 +42,8 @@ import {
   withArchiveDb,
   withReadonlyDb,
 } from "../src/store.mjs";
+import { searchObeliskDb } from "../src/store/obelisk.mjs";
+import { searchLocalDb } from "../src/store/sqlite.mjs";
 import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
 import * as textSearch from "../src/text-search.mjs";
 import * as utils from "../src/utils.mjs";
@@ -3815,6 +3817,273 @@ test("MCP tools enforce declared inputSchema bounds and reject invalid arguments
       );
       assert.equal(res.result.isError, true, `Expected error for ${JSON.stringify(invalidCalls[i])}`);
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("extractQueryTerms and buildSafeFtsQuery support AND/OR modes and optional CJK bigram omission", () => {
+  // Default behavior remains backward compatible (mode: "or", includeCjkBigrams: true)
+  const defaultTerms = textSearch.extractQueryTerms("记忆检索 sqlite");
+  assert.deepEqual(defaultTerms, ["sqlite", "记忆检索", "记忆", "忆检", "检索"]);
+  assert.equal(
+    textSearch.buildSafeFtsQuery("记忆检索 sqlite"),
+    '"sqlite" OR "记忆检索" OR "记忆" OR "忆检" OR "检索"',
+  );
+  assert.equal(
+    textSearch.buildSafeFtsQuery("记忆检索 sqlite", { mode: "and" }),
+    '"sqlite" AND "记忆检索" AND "记忆" AND "忆检" AND "检索"',
+  );
+
+  // includeCjkBigrams: false keeps Latin tokens and original CJK runs (even > 4 chars) without synthetic bigrams
+  assert.deepEqual(
+    textSearch.extractQueryTerms("记忆检索 sqlite", { includeCjkBigrams: false }),
+    ["sqlite", "记忆检索"],
+  );
+  assert.deepEqual(
+    textSearch.extractQueryTerms("内存检索优化方案 sqlite", { includeCjkBigrams: false }),
+    ["sqlite", "内存检索优化方案"],
+  );
+  assert.equal(
+    textSearch.buildSafeFtsQuery("内存检索优化方案 sqlite", { mode: "and", includeCjkBigrams: false }),
+    '"sqlite" AND "内存检索优化方案"',
+  );
+
+  // Stopwords are still filtered when includeCjkBigrams: false
+  assert.deepEqual(
+    textSearch.extractQueryTerms("请问 sqlite 什么", { includeCjkBigrams: false }),
+    ["sqlite"],
+  );
+  assert.equal(textSearch.formatFtsTerms(["alpha", 'beta"x'], "and"), '"alpha" AND "beta""x"');
+  assert.equal(textSearch.formatFtsTerms([], "and"), "");
+});
+
+test("searchLocalDb runs AND-first FTS5 pass, skips OR when satisfied, backfills uniquely on OR fallback, and preserves rawFts/single-term behavior", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-and-local-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-15T00:00:00.000Z");
+    const sessions = [
+      { id: "s-local", source: "alma", title: "Local AND-first", created_at_ms: baseMs, updated_at_ms: baseMs },
+      { id: "s-other", source: "antigravity", title: "Other source", created_at_ms: baseMs, updated_at_ms: baseMs },
+    ];
+    const messages = [
+      // 3 conjunctive matches with extra filler words (lower BM25 than OR-only spam below)
+      {
+        id: "and-1",
+        session_id: "s-local",
+        source: "alma",
+        role: "user",
+        content: "alpha filler words filler words filler words beta one",
+        created_at_ms: baseMs + 1000,
+      },
+      {
+        id: "and-2",
+        session_id: "s-local",
+        source: "alma",
+        role: "user",
+        content: "alpha filler words filler words filler words beta two",
+        created_at_ms: baseMs + 2000,
+      },
+      {
+        id: "and-3",
+        session_id: "s-local",
+        source: "alma",
+        role: "user",
+        content: "alpha filler words filler words filler words beta three",
+        created_at_ms: baseMs + 3000,
+      },
+      // 4 high-BM25 single-term matches (would outrank and-1..3 under unconditional OR)
+      {
+        id: "or-only-1",
+        session_id: "s-local",
+        source: "alma",
+        role: "user",
+        content: "alpha alpha alpha alpha alpha",
+        created_at_ms: baseMs + 4000,
+      },
+      {
+        id: "or-only-2",
+        session_id: "s-local",
+        source: "alma",
+        role: "user",
+        content: "alpha alpha alpha alpha",
+        created_at_ms: baseMs + 5000,
+      },
+      {
+        id: "or-only-3",
+        session_id: "s-local",
+        source: "alma",
+        role: "user",
+        content: "beta beta beta beta",
+        created_at_ms: baseMs + 6000,
+      },
+      {
+        id: "or-only-other-source",
+        session_id: "s-other",
+        source: "antigravity",
+        role: "user",
+        content: "alpha beta antigravity match",
+        created_at_ms: baseMs + 7000,
+      },
+    ];
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+
+      const spyFtsExprs = [];
+      const spiedDb = {
+        prepare(sql) {
+          const stmt = db.prepare(sql);
+          if (!/messages_fts\s+MATCH\s+\?/i.test(sql)) return stmt;
+          return {
+            all(...args) {
+              spyFtsExprs.push(String(args[0] ?? ""));
+              return stmt.all(...args);
+            },
+            get(...args) {
+              return stmt.get(...args);
+            },
+          };
+        },
+      };
+
+      // 1. AND satisfies safeLimit (3) -> executes ONLY AND pass, never OR pass
+      spyFtsExprs.length = 0;
+      const andSatisfied = searchLocalDb(spiedDb, { query: "alpha beta", source: "alma", limit: 3 });
+      assert.equal(andSatisfied.length, 3);
+      assert.deepEqual(
+        new Set(andSatisfied.map((r) => r.id)),
+        new Set(["and-1", "and-2", "and-3"]),
+      );
+      assert.deepEqual(spyFtsExprs, ['"alpha" AND "beta"']);
+
+      // 2. AND returns fewer than safeLimit (3 < 5) -> falls back to OR, preserves Phase 1 first, deduplicates IDs
+      spyFtsExprs.length = 0;
+      const backfilled = searchLocalDb(spiedDb, { query: "alpha beta", source: "alma", limit: 5 });
+      assert.equal(backfilled.length, 5);
+      assert.equal(new Set(backfilled.map((r) => r.id)).size, 5, "merged results must not contain duplicate IDs");
+      assert.deepEqual(
+        backfilled.slice(0, 3).map((r) => r.id),
+        andSatisfied.map((r) => r.id),
+        "Phase 1 AND hits must be preserved at the front in their original order",
+      );
+      assert.deepEqual(spyFtsExprs, ['"alpha" AND "beta"', '"alpha" OR "beta"']);
+
+      // 3. rawFts: true executes single-pass verbatim expression
+      spyFtsExprs.length = 0;
+      const rawHits = searchLocalDb(spiedDb, { query: '"alpha" OR "beta"', source: "alma", limit: 3, rawFts: true });
+      assert.equal(rawHits.length, 3);
+      assert.deepEqual(spyFtsExprs, ['"alpha" OR "beta"']);
+
+      // 4. Single-term query executes single-pass
+      spyFtsExprs.length = 0;
+      const singleTermHits = searchLocalDb(spiedDb, { query: "alpha", source: "alma", limit: 3 });
+      assert.equal(singleTermHits.length, 3);
+      assert.deepEqual(spyFtsExprs, ['"alpha"']);
+
+      // 5. Empty / stopword-only query skips FTS entirely and returns recent messages
+      spyFtsExprs.length = 0;
+      const emptyHits = searchLocalDb(spiedDb, { query: "the and for", source: "alma", limit: 2 });
+      assert.equal(emptyHits.length, 2);
+      assert.deepEqual(spyFtsExprs, []);
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("searchObeliskDb runs AND-first without synthetic CJK bigrams, falls back to OR with dedup, and preserves rawFts/single-term behavior", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-and-obelisk-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const t0 = "2026-12-15T00:00:00.000Z";
+      obDb
+        .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run("ob-s1", "pi", "Obelisk Two-Phase", "/repo", t0, t0, 12);
+
+      const ins = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const insFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) VALUES (?, ?)");
+      const addRow = (uuid, text, ts, visibility = "visible", isMeta = 0) => {
+        const res = ins.run(uuid, "ob-s1", "user", text, ts, visibility, isMeta);
+        insFts.run(res.lastInsertRowid, text);
+      };
+
+      // Background rows so both query terms have positive IDF in BM25
+      for (let i = 0; i < 15; i += 1) {
+        addRow(`ob-bg-${i}`, `unrelated background discussion entry number ${i}`, `2026-12-15T00:00:${String(i + 1).padStart(2, "0")}.000Z`);
+      }
+
+      // Mixed CJK+Latin conjunctive matches (both 4-char CJK run and 6-char CJK run) with extra filler words
+      addRow("ob-cjk-1", "讨论了 记忆检索 和 sqlite 相关的大量背景细节说明一 extra filler words", "2026-12-15T00:01:00.000Z");
+      addRow("ob-cjk-2", "讨论了 记忆检索 和 sqlite 相关的大量背景细节说明二 extra filler words", "2026-12-15T00:02:00.000Z");
+      addRow("ob-long-cjk-1", "设计了 内存检索优化方案 与 sqlite 的结合细节一 extra filler words", "2026-12-15T00:03:00.000Z");
+      addRow("ob-long-cjk-2", "设计了 内存检索优化方案 与 sqlite 的结合细节二 extra filler words", "2026-12-15T00:04:00.000Z");
+
+      // Hidden/meta row that matches AND terms but must be filtered out by OBELISK_VISIBLE_MESSAGE_FILTER
+      addRow("ob-hidden-cjk", "记忆检索 sqlite hidden", "2026-12-15T00:05:00.000Z", "hidden", 0);
+
+      // High-BM25 single-term rows that genuinely outrank the conjunctive rows under unconditional OR
+      addRow("ob-or-spam-1", "记忆检索 记忆检索 记忆检索 记忆检索", "2026-12-15T00:06:00.000Z");
+      addRow("ob-or-spam-2", "记忆检索 记忆检索 记忆检索", "2026-12-15T00:07:00.000Z");
+      addRow("ob-or-spam-3", "sqlite sqlite sqlite sqlite", "2026-12-15T00:08:00.000Z");
+      addRow("ob-or-spam-4", "sqlite sqlite sqlite", "2026-12-15T00:09:00.000Z");
+    } finally {
+      obDb.close();
+    }
+
+    // 1. Mixed 4-char CJK + Latin: AND satisfies limit=2 without synthetic bigrams, skipping OR spam
+    const cjkAndHits = searchObeliskDb(obeliskDbPath, { query: "记忆检索 sqlite", limit: 2 });
+    assert.deepEqual(
+      new Set(cjkAndHits.map((r) => r.id)),
+      new Set(["ob-cjk-1", "ob-cjk-2"]),
+    );
+
+    // 2. Mixed 6-char CJK + Latin: AND satisfies limit=2 using original CJK run without synthetic bigrams
+    const longCjkAndHits = searchObeliskDb(obeliskDbPath, { query: "内存检索优化方案 sqlite", limit: 2 });
+    assert.deepEqual(
+      new Set(longCjkAndHits.map((r) => r.id)),
+      new Set(["ob-long-cjk-1", "ob-long-cjk-2"]),
+    );
+
+    // 3. When AND returns fewer than limit (2 < 4), OR fallback backfills uniquely with Phase 1 first
+    const backfilled = searchObeliskDb(obeliskDbPath, { query: "记忆检索 sqlite", limit: 4 });
+    assert.equal(backfilled.length, 4);
+    assert.equal(new Set(backfilled.map((r) => r.id)).size, 4, "Obelisk merged results must not duplicate IDs");
+    assert.deepEqual(
+      backfilled.slice(0, 2).map((r) => r.id),
+      cjkAndHits.map((r) => r.id),
+      "Phase 1 AND hits must remain at the front",
+    );
+    assert.equal(
+      backfilled.some((r) => r.id === "ob-hidden-cjk"),
+      false,
+      "Hidden Obelisk rows must never be returned",
+    );
+
+    // 4. rawFts: true preserves raw OR ranking (returns high-BM25 sqlite spam first)
+    const rawOrHits = searchObeliskDb(obeliskDbPath, {
+      query: '"sqlite" OR "记忆检索"',
+      limit: 2,
+      rawFts: true,
+    });
+    assert.equal(rawOrHits.length, 2);
+    assert.ok(rawOrHits.every((r) => r.id.startsWith("ob-or-spam-")));
+
+    // 5. Single-term query behaves identically
+    const singleHits = searchObeliskDb(obeliskDbPath, { query: "sqlite", limit: 2 });
+    assert.equal(singleHits.length, 2);
+    assert.ok(singleHits.every((r) => r.id.startsWith("ob-or-spam-")));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
