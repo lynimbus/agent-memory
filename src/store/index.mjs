@@ -201,11 +201,11 @@ function getOverview({ archiveDbPath, obeliskPath }) {
 
 function listSessions(
   { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject },
-  { source = null, since = null, limit = 25, includeObelisk = true } = {},
+  { source = null, since = null, project = null, limit = 25, includeObelisk = true } = {},
 ) {
-  const localRows = queryLocalSessions(archiveDbPath, { source, since, limit, excludedProjects });
+  const localRows = queryLocalSessions(archiveDbPath, { source, since, project, limit, excludedProjects });
   const obeliskRows = includeObelisk
-    ? queryObeliskSessions(obeliskPath, { source, since, limit, excludedProjects })
+    ? queryObeliskSessions(obeliskPath, { source, since, project, limit, excludedProjects })
     : [];
   const combined = [...localRows, ...obeliskRows].filter((s) => !isExcludedProject(s.project));
   return dedupeSessionsPreferLocal(combined, limit);
@@ -213,18 +213,48 @@ function listSessions(
 
 function searchArchive(
   { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags },
-  { query = "", since = null, until = null, source = null, limit = 15, includeObelisk = true, rawFts = false } = {},
+  {
+    query = "",
+    since = null,
+    until = null,
+    source = null,
+    project = null,
+    allowAncestor = false,
+    limit = 15,
+    includeObelisk = true,
+    rawFts = false,
+  } = {},
 ) {
   const queryLocal = fs.existsSync(archiveDbPath) && (!source || !source.startsWith("obelisk"));
   let explicitHits = [];
   let localHits = [];
   if (queryLocal) {
     ({ explicitHits, localHits } = withArchiveDb(archiveDbPath, (db) => ({
-      explicitHits: searchExplicitMemoriesDb(db, { query, since, until, source, limit, rawFts, excludedProjects }),
+      explicitHits: searchExplicitMemoriesDb(db, {
+        query,
+        since,
+        until,
+        source,
+        project,
+        allowAncestor,
+        limit,
+        rawFts,
+        excludedProjects,
+      }),
       localHits:
         source === "explicit"
           ? []
-          : searchLocalDb(db, { query, since, until, source, limit, rawFts, excludedProjects }),
+          : searchLocalDb(db, {
+              query,
+              since,
+              until,
+              source,
+              project,
+              allowAncestor,
+              limit,
+              rawFts,
+              excludedProjects,
+            }),
     })));
   }
   const obHits =
@@ -234,6 +264,8 @@ function searchArchive(
           since,
           until,
           source,
+          project,
+          allowAncestor,
           limit,
           rawFts,
           excludedProjects,

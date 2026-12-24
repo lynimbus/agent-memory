@@ -53,6 +53,11 @@ export const MCP_TOOLS = [
       properties: {
         query: { type: "string", description: "Keywords or natural-language question." },
         cwd: { type: "string", description: "Optional current working directory." },
+        project: {
+          type: "string",
+          maxLength: 500,
+          description: "Optional project path or basename filter (restricts search to matching project).",
+        },
         limit: { type: "integer", minimum: 1, maximum: 20 },
         mode: { type: "string", enum: ["auto", "llm", "heuristic", "off"] },
       },
@@ -68,6 +73,7 @@ export const MCP_TOOLS = [
       properties: {
         source: { type: "string", description: "Optional source filter (alma, antigravity, obelisk:pi, etc.)." },
         since: { type: "string", description: "Optional start date/ISO timestamp." },
+        project: { type: "string", maxLength: 500, description: "Optional project path or basename filter." },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
       additionalProperties: false,
@@ -291,10 +297,11 @@ function handleResourceRead(uri, cfg, { ok, fail }) {
 }
 
 function handleMemorySearch({ cfg, args, fetchImpl }) {
-  rejectUnknownKeys(args, new Set(["query", "cwd", "limit", "mode"]));
+  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "limit", "mode"]));
   return recommendContext(cfg, {
     prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
     cwd: parseStringArg(args.cwd, "cwd", { defaultValue: null }),
+    project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
     limit: parseIntArg(args.limit, "limit", {
       defaultValue: cfg.recommender.maxSelected,
       min: 1,
@@ -310,10 +317,11 @@ function handleMemorySearch({ cfg, args, fetchImpl }) {
 }
 
 function handleMemorySessions({ store, args }) {
-  rejectUnknownKeys(args, new Set(["source", "since", "limit"]));
+  rejectUnknownKeys(args, new Set(["source", "since", "project", "limit"]));
   const sessions = store.sessions({
     source: parseStringArg(args.source, "source", { defaultValue: null }),
     since: parseStringArg(args.since, "since", { defaultValue: null }),
+    project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
     limit: parseIntArg(args.limit, "limit", { defaultValue: 25, min: 1, max: 100 }),
   });
   return { count: sessions.length, sessions };

@@ -9,7 +9,13 @@
  *      ranking on timeout or network error.
  */
 
-import { isEnabled, isProjectExcluded, normalizeExcludedProjects } from "./config.mjs";
+import {
+  isEnabled,
+  isProjectExcluded,
+  matchesProjectFilter,
+  normalizeExcludedProjects,
+  normalizeProjectPath,
+} from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
@@ -48,6 +54,7 @@ function candidateId(hit) {
 const HEURISTIC_TERM_DENOM_CAP = 4;
 const HEURISTIC_TERM_COVERAGE_WEIGHT = 0.72;
 const HEURISTIC_TITLE_HIT_BONUS = 0.12;
+const HEURISTIC_PROJECT_MATCH_BONUS = 0.12;
 const HEURISTIC_RANK_DECAY_BASE = 0.08;
 const HEURISTIC_RANK_DECAY_FLOOR = 0.02;
 const HEURISTIC_RANK_DECAY_SLOPE = 0.3;
@@ -63,10 +70,16 @@ function resolveScoringTerms(query) {
   return [];
 }
 
-function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now() } = {}) {
+export function scoreHeuristic(
+  hits,
+  query,
+  { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now(), cwd = null, project = null } = {},
+) {
   const terms = resolveScoringTerms(query);
   if (terms.length === 0) return [];
 
+  const activeProject = normalizeProjectPath(project || cwd);
+  const allowAncestor = !normalizeProjectPath(project);
   const scored = [];
   const seenSession = new Set();
 
@@ -82,9 +95,11 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
     }
     if (matched === 0) continue;
 
+    const projectMatch = Boolean(activeProject && matchesProjectFilter(h.project, activeProject, { allowAncestor }));
     const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
     let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
     if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
+    if (projectMatch) score += HEURISTIC_PROJECT_MATCH_BONUS;
     if (h.source === "explicit" || h.explicit) score += 0.08;
     score += Math.max(
       HEURISTIC_RANK_DECAY_FLOOR,
@@ -100,12 +115,18 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
       id: candidateId(h),
       hit: h,
       score: rounded,
+      projectMatch,
       reason: `命中 ${matched} 个关键词（${h.source}）`,
       summary: extractFocusedSnippet(h.content, terms, snippetChars),
     });
   }
 
-  scored.sort((a, b) => b.score - a.score || b.hit.created_at_ms - a.hit.created_at_ms);
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      Number(b.projectMatch) - Number(a.projectMatch) ||
+      b.hit.created_at_ms - a.hit.created_at_ms,
+  );
 
   const selected = [];
   for (const s of scored) {
@@ -119,12 +140,13 @@ function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippet
 }
 
 async function callRecommenderLlm(
-  { prompt, cwd, indexSnippet, manifest, maxSelected },
+  { prompt, cwd, project, indexSnippet, manifest, maxSelected },
   { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch },
 ) {
   const userContent = [
     `当前提问：${sanitizeSingleLine(prompt)}`,
     cwd ? `当前目录：${cwd}` : "",
+    project ? `项目过滤：${project}` : "",
     indexSnippet ? `\n近期目录参考：\n${indexSnippet.slice(0, 800)}` : "",
     `\n最多选择 ${maxSelected} 条。候选清单：`,
     JSON.stringify(manifest),
@@ -206,11 +228,53 @@ function buildCandidateManifest(rawHits, terms, snippetChars) {
       source: h.source,
       date: String(h.created_at || "").slice(0, 10),
       title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
+      ...(h.project ? { project: sanitizeSingleLine(h.project).slice(0, 120) } : {}),
       role: h.role,
       snippet: extractFocusedSnippet(h.content, terms, snippetChars),
     });
   }
   return { hitByIdx, manifest };
+}
+
+function retrieveCandidates(store, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap }) {
+  if (cleanProject) {
+    return store.search({
+      query: cleanPrompt,
+      project: cleanProject,
+      limit: candidateCap,
+      includeObelisk: true,
+    });
+  }
+  if (!cleanCwd) {
+    return store.search({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+  }
+
+  const projectHits = store.search({
+    query: cleanPrompt,
+    project: cleanCwd,
+    allowAncestor: true,
+    limit: candidateCap,
+    includeObelisk: true,
+  });
+  const uniqueProjectSessions = new Set(projectHits.map((h) => canonicalSessionKey(h.session_id))).size;
+  if (uniqueProjectSessions >= safeLimit) {
+    return projectHits;
+  }
+
+  const globalHits = store.search({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+  if (projectHits.length === 0) return globalHits;
+
+  const merged = [...projectHits];
+  const seenIds = new Set(projectHits.map((h) => candidateId(h)));
+  const maxMerged = Math.max(candidateCap, projectHits.length);
+  for (const hit of globalHits) {
+    const id = candidateId(hit);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    merged.push(hit);
+    if (merged.length >= maxMerged) break;
+  }
+  return merged;
 }
 
 async function selectWithLlmOrFallback({
@@ -221,6 +285,7 @@ async function selectWithLlmOrFallback({
   cleanPrompt,
   terms,
   cwd,
+  project,
   limit,
   candidateCap,
   mode,
@@ -239,6 +304,7 @@ async function selectWithLlmOrFallback({
         {
           prompt: cleanPrompt,
           cwd,
+          project,
           indexSnippet: indexMd,
           manifest: manifest.slice(0, candidateCap),
           maxSelected: limit,
@@ -276,6 +342,8 @@ async function selectWithLlmOrFallback({
       maxSelected: limit,
       minScore: cfg.recommender.minScore,
       snippetChars: cfg.recommender.snippetChars,
+      cwd,
+      project,
     });
     selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
     usedMode = "heuristic";
@@ -289,6 +357,7 @@ export async function recommendContext(
   {
     prompt = "",
     cwd = null,
+    project = null,
     limit = cfg.recommender.maxSelected,
     mode = cfg.recommender.mode,
     timeoutMs = cfg.recommender.timeoutMs,
@@ -300,8 +369,13 @@ export async function recommendContext(
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
   const sanitizedPrompt = shouldStripPrivate ? stripPrivateTags(prompt) : String(prompt ?? "");
   const cleanPrompt = sanitizeSingleLine(sanitizedPrompt);
+  const cleanCwd = normalizeProjectPath(cwd) || null;
+  const cleanProject = normalizeProjectPath(project) || null;
   let skipReason = null;
-  if (cwd && isProjectExcluded(cwd, excludedProjects)) {
+  if (
+    (cleanCwd && isProjectExcluded(cleanCwd, excludedProjects)) ||
+    (cleanProject && isProjectExcluded(cleanProject, excludedProjects))
+  ) {
     skipReason = "excluded_project";
   } else if (!isEnabled(cfg.recommender)) {
     skipReason = "disabled";
@@ -321,7 +395,7 @@ export async function recommendContext(
   const candidateCap = Math.min(MAX_CANDIDATE_CAP, Math.max(baseCandidates, safeLimit * 2));
 
   const store = createStoreApi(cfg);
-  const rawHits = store.search({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+  const rawHits = retrieveCandidates(store, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap });
   if (rawHits.length === 0) {
     return {
       memories: [],
@@ -353,7 +427,8 @@ export async function recommendContext(
     manifest,
     cleanPrompt,
     terms,
-    cwd,
+    cwd: cleanCwd,
+    project: cleanProject,
     limit: safeLimit,
     candidateCap,
     mode,

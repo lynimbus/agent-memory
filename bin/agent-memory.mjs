@@ -72,6 +72,14 @@ function optBool(flags, key) {
   return Boolean(flags[key]);
 }
 
+function parseProjectFlag(flags) {
+  if (flags.project === undefined) return null;
+  if (typeof flags.project !== "string" || !flags.project.trim()) {
+    throw new Error("--project requires a non-empty project path or name");
+  }
+  return flags.project.trim();
+}
+
 export async function runArchiveCommand(cfg, { full = false, noRecent = false, noInject = false } = {}) {
   return await withLock(cfg.lockPath, () => {
     const archive = collectAll(cfg, { full });
@@ -333,6 +341,7 @@ function handleRecommend({ cfg, positional, flags }) {
   return recommendContext(cfg, {
     prompt,
     cwd: optStr(flags, "cwd"),
+    project: parseProjectFlag(flags),
     limit: optNum(flags, "limit", cfg.recommender.maxSelected),
     mode: optStr(flags, "mode", cfg.recommender.mode),
   });
@@ -344,6 +353,7 @@ function handleSearch({ cfg, positional, flags }) {
   return store.search({
     query,
     source: optStr(flags, "source"),
+    project: parseProjectFlag(flags),
     since: optStr(flags, "since"),
     until: optStr(flags, "until"),
     limit: optNum(flags, "limit", 15),
@@ -354,6 +364,7 @@ function handleSessions({ cfg, flags }) {
   const store = createStoreApi(cfg);
   return store.sessions({
     source: optStr(flags, "source"),
+    project: parseProjectFlag(flags),
     since: optStr(flags, "since"),
     limit: optNum(flags, "limit", 25),
   });
