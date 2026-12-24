@@ -294,7 +294,7 @@ function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [], dryRun = 
       : {};
   const removedKeys = [];
   for (const key of removeKeys) {
-    if (key !== serverName && Object.prototype.hasOwnProperty.call(servers, key)) {
+    if (key !== serverName && Object.hasOwn(servers, key)) {
       delete servers[key];
       removedKeys.push(key);
     }
@@ -329,7 +329,7 @@ function removeMcpJsonEntry(jsonPath, serverName, { dryRun = false } = {}) {
     !doc.mcpServers ||
     typeof doc.mcpServers !== "object" ||
     Array.isArray(doc.mcpServers) ||
-    !Object.prototype.hasOwnProperty.call(doc.mcpServers, serverName)
+    !Object.hasOwn(doc.mcpServers, serverName)
   ) {
     return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
   }
@@ -764,7 +764,7 @@ async function configureAlmaAutoRetrieve(
       const snapshot = {
         savedAt: new Date().toISOString(),
         apiUrl: baseUrl,
-        hadMemory: Object.prototype.hasOwnProperty.call(current ?? {}, "memory"),
+        hadMemory: Object.hasOwn(current ?? {}, "memory"),
         memory: current?.memory ?? null,
       };
       atomicWriteText(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`, {

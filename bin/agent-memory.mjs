@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
@@ -35,8 +34,7 @@ import {
 } from "../src/targets.mjs";
 import { withLock } from "../src/utils.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_PI_EXT = path.resolve(__dirname, "../extensions/pi-agent-memory.ts");
+const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
 
 function formatSignedDelta(n) {
   if (!Number.isFinite(n) || n === 0) return "0";
@@ -927,7 +925,7 @@ async function main() {
 function isMainModule() {
   if (!process.argv[1]) return false;
   try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename);
   } catch {
     return false;
   }
