@@ -78,6 +78,48 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
   return { status: "ok", message: { role, content: text, model: parsed.model || parsed.metadata?.model || null } };
 }
 
+function statFingerprint(filePath, { optional = false } = {}) {
+  try {
+    const stat = fs.statSync(filePath);
+    return {
+      ino: stat.ino,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+  } catch (err) {
+    if (optional && (err?.code === "ENOENT" || err?.code === "ENOTDIR")) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function readAlmaFingerprints(dbPath) {
+  const resolved = fs.realpathSync(dbPath);
+  const dbStat = statFingerprint(resolved);
+  const walStat = statFingerprint(`${resolved}-wal`, { optional: true });
+  return { dbStat, walStat };
+}
+
+function isValidStatFingerprint(fp) {
+  return Boolean(
+    fp &&
+      typeof fp === "object" &&
+      typeof fp.ino === "number" &&
+      Number.isFinite(fp.ino) &&
+      typeof fp.size === "number" &&
+      Number.isFinite(fp.size) &&
+      typeof fp.mtimeMs === "number" &&
+      Number.isFinite(fp.mtimeMs),
+  );
+}
+
+function sameStatFingerprint(a, b) {
+  if (a === null && b === null) return true;
+  if (!isValidStatFingerprint(a) || !isValidStatFingerprint(b)) return false;
+  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
 export function collectAlma(cfg, { full = false } = {}) {
   const emptyTelemetry = {
     sessionsUpserted: 0,
@@ -97,10 +139,23 @@ export function collectAlma(cfg, { full = false } = {}) {
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
 
+  // Capture DB and -wal fingerprints before opening the database so concurrent
+  // writes during a scan produce a mismatch on the next incremental run.
+  const { dbStat, walStat } = readAlmaFingerprints(dbPath);
+
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
     const cursor = full ? null : getMeta(archiveDb, "cursor:alma");
+    const fingerprintsMatch =
+      !full &&
+      Boolean(cursor && typeof cursor === "object") &&
+      sameStatFingerprint(cursor.dbStat, dbStat) &&
+      sameStatFingerprint(cursor.walStat, walStat);
 
-    const { sessions, messages, newCursor, parseErrors, skippedRows, errorSamples } = withReadonlyDb(dbPath, (roDb) => {
+    if (fingerprintsMatch) {
+      return { ok: true, skipped: false, error: null, ...emptyTelemetry };
+    }
+
+    const { sessions, messages, newRowCursor, parseErrors, skippedRows, errorSamples } = withReadonlyDb(dbPath, (roDb) => {
       const projectCol = detectAlmaProjectColumn(roDb);
       const projectSelect = projectCol ? `t.${projectCol} AS thread_project` : "NULL AS thread_project";
       const where = [];
@@ -127,10 +182,13 @@ export function collectAlma(cfg, { full = false } = {}) {
       const samples = [];
       let parseErrCount = 0;
       let skippedRowCount = 0;
-      let lastCursor = cursor;
+      let lastRowCursor =
+        cursor?.created_at && cursor?.id
+          ? { created_at: cursor.created_at, id: cursor.id }
+          : null;
 
       for (const r of rows) {
-        lastCursor = { created_at: r.created_at, id: r.id };
+        lastRowCursor = { created_at: r.created_at, id: r.id };
         const threadProject = normalizeProjectPath(r.thread_project) || null;
         if (threadProject && isExcluded(threadProject)) {
           skippedRowCount += 1;
@@ -186,7 +244,7 @@ export function collectAlma(cfg, { full = false } = {}) {
       return {
         sessions: [...sessionMap.values()],
         messages: outMsgs,
-        newCursor: lastCursor,
+        newRowCursor: lastRowCursor,
         parseErrors: parseErrCount,
         skippedRows: skippedRowCount,
         errorSamples: samples,
@@ -194,8 +252,23 @@ export function collectAlma(cfg, { full = false } = {}) {
     });
 
     const stats = ingestBatch(archiveDb, { sessions, messages }, { stripPrivateTags: shouldStripPrivate });
-    if (newCursor) {
-      setMeta(archiveDb, "cursor:alma", newCursor);
+    const cursorAdvanced = Boolean(
+      newRowCursor &&
+        (newRowCursor.created_at !== cursor?.created_at || newRowCursor.id !== cursor?.id),
+    );
+    const fingerprintsChanged =
+      !cursor ||
+      typeof cursor !== "object" ||
+      !sameStatFingerprint(cursor.dbStat, dbStat) ||
+      !sameStatFingerprint(cursor.walStat, walStat);
+
+    if (full || cursorAdvanced || fingerprintsChanged) {
+      const nextCursor = {
+        ...(newRowCursor ? { created_at: newRowCursor.created_at, id: newRowCursor.id } : {}),
+        dbStat,
+        walStat,
+      };
+      setMeta(archiveDb, "cursor:alma", nextCursor);
     }
     return {
       ok: true,
