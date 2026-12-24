@@ -1,0 +1,819 @@
+import { parseArgs } from "node:util";
+
+import { SERVER_INFO } from "./mcp.mjs";
+
+export const CLI_NAME = SERVER_INFO.name;
+export const CLI_VERSION = SERVER_INFO.version;
+
+/**
+ * Canonical order of operational subcommands (also used in unknown-command errors).
+ */
+export const COMMAND_ORDER = Object.freeze([
+  "sync",
+  "archive",
+  "recent",
+  "dream",
+  "recommend",
+  "search",
+  "sessions",
+  "turns",
+  "sql",
+  "inject",
+  "install-targets",
+  "uninstall-targets",
+  "status",
+  "history",
+  "rollback",
+  "remember",
+  "forget",
+  "list",
+  "config",
+  "doctor",
+]);
+
+/**
+ * Global flags accepted before or after any subcommand.
+ */
+export const GLOBAL_FLAGS = Object.freeze({
+  config: Object.freeze({
+    type: "string",
+    valueLabel: "<path>",
+    description: "Path to config.json (overrides default XDG/AGENT_MEMORY_CONFIG)",
+  }),
+  language: Object.freeze({
+    type: "string",
+    valueLabel: "<lang>",
+    description: "Output language override for prompts and injected memory headers (e.g. zh, en, ja)",
+  }),
+  json: Object.freeze({
+    type: "boolean",
+    description: "Force JSON output on stdout (even in a TTY)",
+  }),
+  help: Object.freeze({
+    type: "boolean",
+    short: "h",
+    description: "Show help message and exit",
+  }),
+  version: Object.freeze({
+    type: "boolean",
+    short: "V",
+    description: "Show version and exit",
+  }),
+});
+
+/**
+ * Declarative registry for all operational CLI subcommands.
+ * Flag types: "boolean" | "string" | "number"
+ */
+export const COMMAND_REGISTRY = Object.freeze({
+  status: Object.freeze({
+    summary: "Show configuration, readiness diagnostics, memory stats, and archive overview (default)",
+    usage: "",
+    flags: Object.freeze({}),
+    examples: Object.freeze(["agent-memory", "agent-memory status --json"]),
+  }),
+  sync: Object.freeze({
+    summary: "Run L2 archive, recent conversations, Dreaming v3 synthesis, and target injection",
+    usage: "",
+    flags: Object.freeze({
+      full: Object.freeze({
+        type: "boolean",
+        description: "Re-ingest all source sessions from scratch",
+      }),
+      "archive-only": Object.freeze({
+        type: "boolean",
+        description: "Run archive, recent conversations, and target injection without dreaming",
+      }),
+      hours: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config dreaming.lookbackHours",
+        description: "Dreaming lookback window in hours",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview dreaming synthesis without writing files or committing",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory sync", "agent-memory --dry-run sync --hours=48"]),
+  }),
+  archive: Object.freeze({
+    summary: "Zero-LLM L2 ingest, Recent Conversations refresh, and target injection",
+    usage: "",
+    flags: Object.freeze({
+      full: Object.freeze({
+        type: "boolean",
+        description: "Re-ingest all source sessions from scratch",
+      }),
+      "no-recent": Object.freeze({
+        type: "boolean",
+        description: "Skip refreshing Recent Conversations (RECENT.md)",
+      }),
+      "no-inject": Object.freeze({
+        type: "boolean",
+        description: "Skip injecting memory into configured agent targets",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory archive", "agent-memory archive --full --no-inject"]),
+  }),
+  recent: Object.freeze({
+    summary: "Refresh the Recent Conversations (RECENT.md) window and inject targets",
+    usage: "",
+    flags: Object.freeze({
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview RECENT.md refresh without writing files or injecting",
+      }),
+      "no-inject": Object.freeze({
+        type: "boolean",
+        description: "Skip injecting memory into configured agent targets",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recentConversations.maxSessions",
+        description: "Maximum number of recent sessions to include",
+      }),
+      "max-chars": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recentConversations.maxMsgChars",
+        description: "Maximum characters per user message",
+      }),
+      "max-total-chars": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recentConversations.maxTotalChars",
+        description: "Maximum total characters in RECENT.md",
+      }),
+      "no-filter": Object.freeze({
+        type: "boolean",
+        description: "Disable noise filtering on user messages",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory recent", "agent-memory recent --dry-run --limit=20"]),
+  }),
+  dream: Object.freeze({
+    summary: "Run offline Dreaming v3 synthesis into MEMORY.md and INDEX.md",
+    usage: "",
+    flags: Object.freeze({
+      hours: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config dreaming.lookbackHours",
+        description: "Lookback window in hours",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview dreaming synthesis without writing files or committing",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory dream", "agent-memory dream --hours 24 --dry-run"]),
+  }),
+  recommend: Object.freeze({
+    summary: "Recommend relevant memories for a prompt",
+    usage: "[prompt...]",
+    flags: Object.freeze({
+      prompt: Object.freeze({
+        type: "string",
+        valueLabel: "<text>",
+        description: "Prompt text to match (overrides positional prompt)",
+      }),
+      cwd: Object.freeze({
+        type: "string",
+        valueLabel: "<path>",
+        description: "Working directory hint for context recommendation",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter recommendations to a project path or name",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.maxSelected",
+        description: "Maximum number of memories to select",
+      }),
+      mode: Object.freeze({
+        type: "string",
+        valueLabel: "<mode>",
+        defaultLabel: "config recommender.mode",
+        description: "Recommender mode (auto, llm, heuristic)",
+      }),
+    }),
+    examples: Object.freeze([
+      'agent-memory recommend --prompt "redis sentinel setup"',
+      'agent-memory recommend "nix flake" --mode=heuristic --limit=5',
+    ]),
+  }),
+  search: Object.freeze({
+    summary: "Search archived conversations and explicit memories",
+    usage: "[query...]",
+    flags: Object.freeze({
+      query: Object.freeze({
+        type: "string",
+        valueLabel: "<text>",
+        description: "Search query text (overrides positional query)",
+      }),
+      source: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by source (alma, pi, antigravity, obelisk, explicit)",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by project path or name",
+      }),
+      since: Object.freeze({
+        type: "string",
+        valueLabel: "<time>",
+        description: "Filter messages on or after ISO timestamp or relative bound",
+      }),
+      until: Object.freeze({
+        type: "string",
+        valueLabel: "<time>",
+        description: "Filter messages on or before ISO timestamp or relative bound",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "15",
+        description: "Maximum number of search results",
+      }),
+    }),
+    examples: Object.freeze([
+      'agent-memory search "keyword"',
+      "agent-memory search --limit=5 --source=pi deployment",
+    ]),
+  }),
+  sessions: Object.freeze({
+    summary: "List archived conversation sessions",
+    usage: "",
+    flags: Object.freeze({
+      source: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by source",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by project path or name",
+      }),
+      since: Object.freeze({
+        type: "string",
+        valueLabel: "<time>",
+        description: "Filter sessions on or after ISO timestamp or relative bound",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "25",
+        description: "Maximum number of sessions to list",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory sessions", "agent-memory sessions --source=alma --limit=10"]),
+  }),
+  turns: Object.freeze({
+    summary: "Read conversation turns for a session",
+    usage: "<session_id>",
+    flags: Object.freeze({
+      session: Object.freeze({
+        type: "string",
+        valueLabel: "<id>",
+        description: "Session ID to inspect (alternative to positional <session_id>)",
+      }),
+      message: Object.freeze({
+        type: "string",
+        valueLabel: "<id>",
+        description: "Center turn window around a specific message ID",
+      }),
+      before: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "3",
+        description: "Number of turns before --message",
+      }),
+      after: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "3",
+        description: "Number of turns after --message",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "30",
+        description: "Maximum number of turns to return",
+      }),
+      offset: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "0",
+        description: "Pagination offset",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory turns <session_id>",
+      "agent-memory turns <session_id> --message <msg_id> --before=5 --after=5",
+    ]),
+  }),
+  sql: Object.freeze({
+    summary: "Run a read-only SQL query against the archive database",
+    usage: "[statement...]",
+    flags: Object.freeze({
+      sql: Object.freeze({
+        type: "string",
+        valueLabel: "<query>",
+        description: "Read-only SQL statement (overrides positional statement)",
+      }),
+      target: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        defaultLabel: "local",
+        description: "Target archive database (local or obelisk)",
+      }),
+    }),
+    examples: Object.freeze([
+      'agent-memory sql "SELECT count(*) FROM sessions"',
+      'agent-memory sql --target=obelisk "SELECT count(*) FROM sessions"',
+    ]),
+  }),
+  inject: Object.freeze({
+    summary: "Inject MEMORY.md, RECENT.md, and explicit memories into configured targets",
+    usage: "",
+    flags: Object.freeze({
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview target file updates without writing",
+      }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Create and inject auto-mode targets even if their base directory does not exist yet",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory inject", "agent-memory inject --dry-run", "agent-memory inject --force"]),
+  }),
+  "install-targets": Object.freeze({
+    summary: "Install MCP, extension, and memory markers into configured agent targets",
+    usage: "",
+    flags: Object.freeze({
+      "mcp-cmd": Object.freeze({
+        type: "string",
+        valueLabel: "<cmd>",
+        defaultLabel: "agent-memory-mcp",
+        description: "Command path for the MCP server binary",
+      }),
+      "cli-cmd": Object.freeze({
+        type: "string",
+        valueLabel: "<cmd>",
+        defaultLabel: "agent-memory",
+        description: "Command path for the CLI binary",
+      }),
+      "pi-ext": Object.freeze({
+        type: "string",
+        valueLabel: "<path>",
+        description: "Path to the Pi extension source file",
+      }),
+      target: Object.freeze({
+        type: "string",
+        multiple: true,
+        valueLabel: "<name>",
+        description: "Target client(s) to install (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+      }),
+      detect: Object.freeze({
+        type: "boolean",
+        description: "Auto-detect and configure only targets whose config directory already exists",
+      }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Create auto-mode target configs even if their base directory does not exist yet",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview target installation without writing files",
+      }),
+      "remove-legacy-alma-memory": Object.freeze({
+        type: "boolean",
+        description: "Remove legacy Alma memory configuration",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory install-targets --dry-run",
+      "agent-memory install-targets --target claude,codex,cursor --mcp-cmd /path/to/agent-memory-mcp",
+      "agent-memory install-targets --detect",
+    ]),
+  }),
+  "uninstall-targets": Object.freeze({
+    summary: "Remove agent-memory markers and integrations from configured agent targets",
+    usage: "",
+    flags: Object.freeze({
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview target removal without modifying files",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory uninstall-targets --dry-run"]),
+  }),
+  history: Object.freeze({
+    summary: "Show Git commit history for MEMORY.md and INDEX.md",
+    usage: "",
+    flags: Object.freeze({
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "15",
+        description: "Maximum number of commits to show",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory history", "agent-memory history --limit=30"]),
+  }),
+  rollback: Object.freeze({
+    summary: "Roll back MEMORY.md and INDEX.md to a previous commit and re-inject targets",
+    usage: "<commit>",
+    flags: Object.freeze({
+      commit: Object.freeze({
+        type: "string",
+        valueLabel: "<ref>",
+        description: "Git commit ref to restore (alternative to positional <commit>)",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview memory diff and affected targets without modifying disk",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory rollback HEAD~1 --dry-run", "agent-memory rollback <commit>"]),
+  }),
+  remember: Object.freeze({
+    summary: "Save an explicit memory and refresh targets",
+    usage: "<content...>",
+    flags: Object.freeze({
+      content: Object.freeze({
+        type: "string",
+        valueLabel: "<text>",
+        description: "Explicit memory content (overrides positional text)",
+      }),
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Optional category label",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Optional project scope",
+      }),
+    }),
+    examples: Object.freeze([
+      'agent-memory remember "Use Nix flakes for reproducible dev shells" --category=tooling',
+    ]),
+  }),
+  forget: Object.freeze({
+    summary: "Forget explicit memories by ID, query, category, or project and refresh targets",
+    usage: "[id-or-query...]",
+    flags: Object.freeze({
+      id: Object.freeze({
+        type: "string",
+        valueLabel: "<id>",
+        description: "Explicit memory ID (e.g. mem_...) to forget",
+      }),
+      query: Object.freeze({
+        type: "string",
+        valueLabel: "<text>",
+        description: "Text query matching explicit memories to forget",
+      }),
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by category",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by project",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory forget mem_abc123def456", 'agent-memory forget "stale note"']),
+  }),
+  list: Object.freeze({
+    summary: "List saved explicit memories",
+    usage: "",
+    flags: Object.freeze({
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by category",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by project",
+      }),
+      status: Object.freeze({
+        type: "string",
+        valueLabel: "<status>",
+        defaultLabel: "active",
+        description: "Filter by status (active, forgotten, all)",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "100",
+        description: "Maximum number of explicit memories to list",
+      }),
+      offset: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "0",
+        description: "Pagination offset",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory list", "agent-memory list --category=tooling --status=all"]),
+  }),
+  config: Object.freeze({
+    summary: "Inspect effective resolved configuration (with API keys strictly redacted)",
+    usage: "",
+    flags: Object.freeze({}),
+    examples: Object.freeze(["agent-memory config", "agent-memory config --json"]),
+  }),
+  doctor: Object.freeze({
+    summary: "Run read-only environment, storage, source, and target health diagnostics",
+    usage: "",
+    flags: Object.freeze({
+      "check-api": Object.freeze({
+        type: "boolean",
+        description: "Opt-in live HTTP reachability probe against apiUrl",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory doctor",
+      "agent-memory doctor --json",
+      "agent-memory doctor --check-api",
+    ]),
+  }),
+});
+
+function toParseArgsOptions(flagSpecs) {
+  const options = {};
+  for (const [name, spec] of Object.entries(flagSpecs)) {
+    const entry = { type: spec.type === "boolean" ? "boolean" : "string" };
+    if (spec.short) entry.short = spec.short;
+    if (spec.multiple) entry.multiple = true;
+    options[name] = entry;
+  }
+  return options;
+}
+
+const ALL_KNOWN_FLAG_SPECS = (() => {
+  const merged = { ...GLOBAL_FLAGS };
+  for (const cmdSpec of Object.values(COMMAND_REGISTRY)) {
+    for (const [name, spec] of Object.entries(cmdSpec.flags)) {
+      if (!Object.hasOwn(merged, name)) {
+        merged[name] = spec;
+      }
+    }
+  }
+  return merged;
+})();
+
+const ALL_KNOWN_PARSE_OPTIONS = toParseArgsOptions(ALL_KNOWN_FLAG_SPECS);
+
+function buildKnownFlagTokenSet(flagSpecs) {
+  const tokens = new Set();
+  for (const [name, spec] of Object.entries(flagSpecs)) {
+    tokens.add(`--${name}`);
+    if (spec.short) tokens.add(`-${spec.short}`);
+  }
+  return tokens;
+}
+
+function unknownCommandError(cmd) {
+  return new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);
+}
+
+function formatFlagLine(name, spec) {
+  const shortPart = spec.short ? `-${spec.short}, ` : "    ";
+  const valuePart = spec.type === "boolean" ? "" : ` ${spec.valueLabel || "<value>"}`;
+  const left = `  ${shortPart}--${name}${valuePart}`;
+  const defaultSuffix = spec.defaultLabel ? ` (default: ${spec.defaultLabel})` : "";
+  const pad = Math.max(2, 32 - left.length);
+  return `${left}${" ".repeat(pad)}${spec.description}${defaultSuffix}`;
+}
+
+export function formatTopLevelHelp() {
+  const lines = [
+    `Usage: ${CLI_NAME} [options] [command] [args]`,
+    "",
+    "Unified cross-agent memory CLI. Running with no command defaults to 'status'.",
+    "",
+    "Commands:",
+  ];
+
+  for (const name of COMMAND_ORDER) {
+    const spec = COMMAND_REGISTRY[name];
+    const pad = Math.max(2, 20 - name.length);
+    lines.push(`  ${name}${" ".repeat(pad)}${spec.summary}`);
+  }
+  lines.push(`  help${" ".repeat(16)}Show top-level usage or help for a specific command`);
+
+  lines.push("", "Global Options:");
+  for (const [name, spec] of Object.entries(GLOBAL_FLAGS)) {
+    lines.push(formatFlagLine(name, spec));
+  }
+
+  lines.push(
+    "",
+    `Run '${CLI_NAME} help <command>' or '${CLI_NAME} <command> --help' for command-specific options.`,
+    "",
+  );
+  return lines.join("\n");
+}
+
+export function formatCommandHelp(cmd) {
+  if (!Object.hasOwn(COMMAND_REGISTRY, cmd)) {
+    throw unknownCommandError(cmd);
+  }
+  const spec = COMMAND_REGISTRY[cmd];
+  const usageSuffix = spec.usage ? ` ${spec.usage}` : "";
+  const lines = [
+    `Usage: ${CLI_NAME} ${cmd} [options]${usageSuffix}`,
+    "",
+    spec.summary,
+  ];
+
+  const flagEntries = Object.entries(spec.flags);
+  if (flagEntries.length > 0) {
+    lines.push("", "Options:");
+    for (const [name, flagSpec] of flagEntries) {
+      lines.push(formatFlagLine(name, flagSpec));
+    }
+  }
+
+  lines.push("", "Global Options:");
+  for (const [name, flagSpec] of Object.entries(GLOBAL_FLAGS)) {
+    lines.push(formatFlagLine(name, flagSpec));
+  }
+
+  if (spec.examples && spec.examples.length > 0) {
+    lines.push("", "Examples:");
+    for (const ex of spec.examples) {
+      lines.push(`  ${ex}`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function extractMissingOptionName(err) {
+  const msg = String(err?.message || "");
+  const match = msg.match(/Option '(--[a-z0-9-]+|-[a-zA-Z])(?:\s|<|')/);
+  return match ? match[1] : null;
+}
+
+function formatMissingOptionError(optName, cmd) {
+  if (optName === "--config") {
+    return new Error("--config requires a file path");
+  }
+  if (optName === "--language") {
+    return new Error("--language requires a non-empty language code");
+  }
+  if (optName === "--project") {
+    return new Error("--project requires a non-empty project path or name");
+  }
+  return new Error(`Option '${optName}' requires a value. Run '${CLI_NAME} help ${cmd}' for usage.`);
+}
+
+/**
+ * Parse and validate CLI arguments using node:util parseArgs driven by COMMAND_REGISTRY.
+ *
+ * Returns one of:
+ *   - { action: "help", text: string }
+ *   - { action: "version", text: string }
+ *   - { action: "run", cmd: string, positional: string[], flags: Record<string, any> }
+ */
+export function parseCliArgs(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+
+  // Pass 1: discover subcommand, help, or version without rejecting command-specific flags
+  // and without letting boolean flags (like --dry-run) swallow a following subcommand.
+  const discovery = parseArgs({
+    args,
+    options: ALL_KNOWN_PARSE_OPTIONS,
+    allowPositionals: true,
+    strict: false,
+    tokens: true,
+  });
+
+  const firstPositional = discovery.positionals[0];
+
+  // Handle `agent-memory help [command]`
+  if (firstPositional === "help") {
+    const target = discovery.positionals[1];
+    if (!target || target === "help") {
+      return { action: "help", text: formatTopLevelHelp() };
+    }
+    return { action: "help", text: formatCommandHelp(target) };
+  }
+
+  // Handle `--version` / `-V`
+  if (discovery.values.version === true) {
+    return { action: "version", text: `${CLI_NAME} ${CLI_VERSION}\n` };
+  }
+
+  // Handle `--help` / `-h` (top-level or per-command)
+  if (discovery.values.help === true) {
+    if (!firstPositional) {
+      return { action: "help", text: formatTopLevelHelp() };
+    }
+    return { action: "help", text: formatCommandHelp(firstPositional) };
+  }
+
+  const cmd = firstPositional || "status";
+  if (!Object.hasOwn(COMMAND_REGISTRY, cmd)) {
+    throw unknownCommandError(cmd);
+  }
+
+  const cmdSpec = COMMAND_REGISTRY[cmd];
+  const mergedFlagSpecs = { ...GLOBAL_FLAGS, ...cmdSpec.flags };
+  const strictOptions = toParseArgsOptions(mergedFlagSpecs);
+  const knownFlagTokens = buildKnownFlagTokenSet(mergedFlagSpecs);
+
+  // Pass 2: strict parse against the resolved command's declared options + global options.
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args,
+      options: strictOptions,
+      allowPositionals: true,
+      strict: true,
+      tokens: true,
+    });
+  } catch (err) {
+    if (err?.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") {
+      const missingOpt = extractMissingOptionName(err);
+      if (missingOpt) {
+        throw formatMissingOptionError(missingOpt, cmd);
+      }
+      throw new Error(`${err.message}. Run '${CLI_NAME} help ${cmd}' for usage.`);
+    }
+    if (err?.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+      throw new Error(`${err.message} for command '${cmd}'. Run '${CLI_NAME} help ${cmd}' for usage.`);
+    }
+    throw new Error(`${err?.message || err}. Run '${CLI_NAME} help ${cmd}' for usage.`);
+  }
+
+  // Detect missing option values where a string/number flag consumed a following known flag
+  // (e.g., `search redis --project --config cfg.json` or `status --config --json`).
+  for (const token of parsed.tokens) {
+    if (token.kind !== "option") continue;
+    const spec = mergedFlagSpecs[token.name];
+    if (!spec || spec.type === "boolean") continue;
+    if (token.inlineValue === false && typeof token.value === "string" && knownFlagTokens.has(token.value)) {
+      if (token.name === "config") {
+        throw new Error("--config requires a file path");
+      }
+      if (token.name === "language") {
+        throw new Error("--language requires a non-empty language code");
+      }
+      if (token.name === "project") {
+        throw new Error("--project requires a non-empty project path or name");
+      }
+      throw new Error(
+        `Option '--${token.name}' requires a value (got '${token.value}'). Use '--${token.name}=${token.value}' to pass a literal value starting with '-'.`,
+      );
+    }
+  }
+
+  // Validate --config is non-empty when provided
+  if (parsed.values.config !== undefined && !String(parsed.values.config).trim()) {
+    throw new Error("--config requires a file path");
+  }
+
+  // Validate --language is non-empty when provided
+  if (parsed.values.language !== undefined && !String(parsed.values.language).trim()) {
+    throw new Error("--language requires a non-empty language code");
+  }
+
+  // Build validated flags object with strict numeric parsing
+  const flags = {};
+  for (const [name, rawValue] of Object.entries(parsed.values)) {
+    const spec = mergedFlagSpecs[name];
+    if (!spec) continue;
+    if (spec.type === "number") {
+      const trimmed = String(rawValue).trim();
+      const num = Number(trimmed);
+      if (!trimmed || !Number.isFinite(num)) {
+        throw new Error(`Invalid value for --${name}: '${rawValue}' (expected a finite number)`);
+      }
+      flags[name] = num;
+    } else {
+      flags[name] = rawValue;
+    }
+  }
+
+  const positional = firstPositional ? parsed.positionals.slice(1) : [];
+  return { action: "run", cmd, positional, flags };
+}

@@ -15,6 +15,7 @@ let
     dataDir = cfg.dataDir;
     apiUrl = cfg.apiUrl;
     apiKeyFile = cfg.apiKeyFile;
+    language = cfg.language;
     dreaming = {
       model = cfg.dreaming.model;
       lookbackHours = cfg.dreaming.lookbackHours;
@@ -80,6 +81,28 @@ let
         mcpConfigPath = cfg.targets.antigravity.mcpConfigPath;
         mcpServerName = cfg.targets.antigravity.mcpServerName;
       };
+      claude = {
+        enable = cfg.targets.claude.enable;
+        dir = cfg.targets.claude.dir;
+        claudeFile = cfg.targets.claude.claudeFile;
+        mcpConfigPath = cfg.targets.claude.mcpConfigPath;
+        mcpServerName = cfg.targets.claude.mcpServerName;
+        injectPrompt = cfg.targets.claude.injectPrompt;
+      };
+      codex = {
+        enable = cfg.targets.codex.enable;
+        dir = cfg.targets.codex.dir;
+        agentsFile = cfg.targets.codex.agentsFile;
+        configPath = cfg.targets.codex.configPath;
+        mcpServerName = cfg.targets.codex.mcpServerName;
+        injectPrompt = cfg.targets.codex.injectPrompt;
+      };
+      cursor = {
+        enable = cfg.targets.cursor.enable;
+        dir = cfg.targets.cursor.dir;
+        mcpConfigPath = cfg.targets.cursor.mcpConfigPath;
+        mcpServerName = cfg.targets.cursor.mcpServerName;
+      };
     };
   };
 in
@@ -119,6 +142,12 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Optional runtime file path containing the bearer token for the chat completions endpoint (e.g. from sops-nix or agenix; falls back to AGENT_MEMORY_API_KEY / OPENAI_API_KEY).";
+    };
+
+    language = lib.mkOption {
+      type = lib.types.str;
+      default = "zh";
+      description = "Output language for Dreaming prompts, Recommender prompts/headers, and injected target memory headers (e.g. \"zh\", \"en\", or any BCP-47 language tag like \"ja\" or \"fr\").";
     };
 
     environmentFile = lib.mkOption {
@@ -363,6 +392,79 @@ in
         mcpConfigPath = lib.mkOption {
           type = lib.types.str;
           default = "~/.gemini/config/mcp_config.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+      };
+      claude = {
+        enable = lib.mkOption {
+          type = targetEnableType;
+          default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude";
+        };
+        claudeFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude/CLAUDE.md";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+      };
+      codex = {
+        enable = lib.mkOption {
+          type = targetEnableType;
+          default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex";
+        };
+        agentsFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex/AGENTS.md";
+        };
+        configPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex/config.toml";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+      };
+      cursor = {
+        enable = lib.mkOption {
+          type = targetEnableType;
+          default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.cursor";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.cursor/mcp.json";
         };
         mcpServerName = lib.mkOption {
           type = lib.types.str;

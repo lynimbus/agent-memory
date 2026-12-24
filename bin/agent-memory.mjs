@@ -3,11 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  formatCommandHelp,
-  formatGlobalHelp,
-  getBooleanFlagNames,
-} from "../src/cli-registry.mjs";
+import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { isEnabled, loadConfig } from "../src/config.mjs";
 import {
@@ -30,41 +26,17 @@ import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "..
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
-import { injectTargets, installTargetIntegrations, uninstallTargetIntegrations } from "../src/targets.mjs";
+import {
+  KNOWN_TARGETS,
+  injectTargets,
+  installTargetIntegrations,
+  normalizeTargetSelection,
+  uninstallTargetIntegrations,
+} from "../src/targets.mjs";
 import { withLock } from "../src/utils.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PI_EXT = path.resolve(__dirname, "../extensions/pi-agent-memory.ts");
-
-const BOOLEAN_FLAGS = getBooleanFlagNames();
-
-export function parseArgs(argv) {
-  const positional = [];
-  const flags = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === "-h") {
-      flags.help = true;
-    } else if (a.startsWith("--")) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
-        flags[key] = next;
-        i += 1;
-      } else {
-        flags[key] = true;
-      }
-    } else {
-      positional.push(a);
-    }
-  }
-  return {
-    cmd: positional[0] || "status",
-    hasCommand: positional.length > 0,
-    positional: positional.slice(1),
-    flags,
-  };
-}
 
 function formatSignedDelta(n) {
   if (!Number.isFinite(n) || n === 0) return "0";
@@ -76,7 +48,7 @@ function formatTargetResultsTty(results) {
   if (entries.length === 0) return ["  (no enabled targets)"];
   const lines = [];
   for (const [name, res] of entries) {
-    if (!res || typeof res !== "object") continue;
+    if (!res || typeof res !== "object" || Array.isArray(res)) continue;
     if (res.error) {
       lines.push(`  - ${name}: error (${res.error})${res.path ? ` [${res.path}]` : ""}`);
     } else if (res.skipped) {
@@ -335,11 +307,16 @@ function out(cmd, data, flags = {}) {
 }
 
 function optStr(flags, key, fallback = null) {
-  return flags[key] ? String(flags[key]) : fallback;
+  const val = flags[key];
+  if (Array.isArray(val)) {
+    const last = val[val.length - 1];
+    return last && last !== true ? String(last) : fallback;
+  }
+  return val ? String(val) : fallback;
 }
 
 function optNum(flags, key, fallback) {
-  return flags[key] ? Number(flags[key]) : fallback;
+  return flags[key] !== undefined ? Number(flags[key]) : fallback;
 }
 
 function optBool(flags, key) {
@@ -711,7 +688,23 @@ function handleInject({ cfg, flags }) {
   return res;
 }
 
+function parseInstallTargetFlags(flags) {
+  if (flags.target === undefined) return null;
+  const rawList = Array.isArray(flags.target) ? flags.target : [flags.target];
+  for (const item of rawList) {
+    if (item === true || typeof item !== "string" || !item.trim()) {
+      throw new Error(`--target requires a target name (${KNOWN_TARGETS.join(", ")})`);
+    }
+  }
+  const normalized = normalizeTargetSelection(rawList);
+  if (!normalized || normalized.length === 0) {
+    throw new Error(`--target requires a target name (${KNOWN_TARGETS.join(", ")})`);
+  }
+  return normalized;
+}
+
 async function handleInstallTargets({ cfg, flags }) {
+  const targets = parseInstallTargetFlags(flags);
   const res = await installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
     cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
@@ -719,6 +712,8 @@ async function handleInstallTargets({ cfg, flags }) {
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),
     removeLegacyAlmaMemory: optBool(flags, "remove-legacy-alma-memory"),
+    targets,
+    detect: optBool(flags, "detect"),
   });
   warnTargetErrors(res);
   return res;
@@ -799,6 +794,7 @@ function handleStatus({ cfg }) {
     configLoaded: Boolean(cfg.configLoaded),
     dataDir: cfg.dataDir,
     apiUrl: cfg.apiUrl,
+    language: cfg.language,
     apiKeyConfigured: Boolean(cfg.apiKey),
     apiKeySource: cfg.apiKeySource ?? null,
     warnings: cfg.configWarnings ?? [],
@@ -858,9 +854,10 @@ function handleConfig({ cfg }) {
   return formatConfigView(cfg);
 }
 
-function handleDoctor({ configPath, flags }) {
+function handleDoctor({ configPath, language = null, flags }) {
   return runDoctor({
     configPath,
+    language,
     checkApi: optBool(flags, "check-api"),
   });
 }
@@ -889,50 +886,20 @@ export const COMMAND_HANDLERS = Object.freeze({
 });
 
 async function main() {
-  const { cmd, hasCommand, positional, flags } = parseArgs(process.argv.slice(2));
-
-  if (hasCommand && cmd === "help") {
-    if (flags.help) {
-      process.stdout.write(formatCommandHelp("help"));
-      return;
-    }
-    if (positional.length === 0) {
-      process.stdout.write(formatGlobalHelp());
-      return;
-    }
-    const target = positional[0];
-    const helpText = formatCommandHelp(target);
-    if (!helpText) {
-      throw new Error(
-        `Unknown command: ${target}. Run \`agent-memory --help\` to see available commands.`,
-      );
-    }
-    process.stdout.write(helpText);
+  const parsed = parseCliArgs(process.argv.slice(2));
+  if (parsed.action === "help" || parsed.action === "version") {
+    process.stdout.write(parsed.text);
     return;
   }
-
-  if (flags.help) {
-    if (!hasCommand) {
-      process.stdout.write(formatGlobalHelp());
-      return;
-    }
-    const helpText = formatCommandHelp(cmd);
-    if (!helpText) {
-      throw new Error(
-        `Unknown command: ${cmd}. Run \`agent-memory --help\` to see available commands.`,
-      );
-    }
-    process.stdout.write(helpText);
-    return;
-  }
-
-  if (flags.config === true || (typeof flags.config === "string" && !flags.config.trim())) {
-    throw new Error("--config requires a file path");
+  const { cmd, positional, flags } = parsed;
+  if (flags.language === true || (typeof flags.language === "string" && !flags.language.trim())) {
+    throw new Error("--language requires a non-empty language code");
   }
   const configPath = typeof flags.config === "string" ? flags.config.trim() : null;
+  const language = typeof flags.language === "string" ? flags.language.trim() : null;
 
   if (cmd === "doctor") {
-    const report = await handleDoctor({ configPath, flags });
+    const report = await handleDoctor({ configPath, language, flags });
     out("doctor", report, flags);
     if (!report.ok) {
       process.exitCode = 1;
@@ -940,12 +907,18 @@ async function main() {
     return;
   }
 
-  const cfg = loadConfig(configPath ? { configPath, strictConfig: true } : {});
+  const overrides = {};
+  if (configPath) {
+    overrides.configPath = configPath;
+    overrides.strictConfig = true;
+  }
+  if (language) {
+    overrides.language = language;
+  }
+  const cfg = loadConfig(overrides);
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
-    throw new Error(
-      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | uninstall-targets | status | history | rollback | remember | forget | list | config | doctor | help`,
-    );
+    throw new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);
   }
   emitConfigWarnings(cfg);
   out(cmd, await handler({ cfg, positional, flags }), flags);

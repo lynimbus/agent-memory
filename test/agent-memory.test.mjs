@@ -16,7 +16,6 @@ const execFileAsync = promisify(execFile);
 import {
   COMMAND_HANDLERS,
   formatOutput,
-  parseArgs,
   runArchiveCommand,
   runDreamCommand,
   runForgetCommand,
@@ -27,12 +26,13 @@ import {
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
 import {
+  CLI_VERSION,
+  COMMAND_ORDER,
   COMMAND_REGISTRY,
   formatCommandHelp,
-  formatGlobalHelp,
-  getCommandSpec,
-  getRegisteredCommandNames,
-} from "../src/cli-registry.mjs";
+  formatTopLevelHelp,
+  parseCliArgs,
+} from "../src/cli.mjs";
 import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
@@ -58,6 +58,7 @@ import {
   previewRollbackMemory,
   rollbackMemory,
   runDreaming,
+  synthesizeDreaming,
 } from "../src/dreaming.mjs";
 import {
   forgetExplicitMemoryAndRefresh,
@@ -65,6 +66,12 @@ import {
   renderExplicitMemoriesMarkdown,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
+import {
+  getDreamingSystemPrompt,
+  getRecommenderSystemPrompt,
+  normalizeLanguage,
+  resolveLocale,
+} from "../src/i18n.mjs";
 import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
 import {
   MCP_PROTOCOL_VERSION,
@@ -77,7 +84,7 @@ import {
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
-import { recommendContext, scoreHeuristic } from "../src/recommender.mjs";
+import { callRecommenderLlm, recommendContext, renderRecalledBlock, scoreHeuristic } from "../src/recommender.mjs";
 import {
   SQL_LIMITS,
   buildLocalFtsSearchSql,
@@ -107,7 +114,9 @@ import {
   derivePiExtensionTimeoutMs,
   injectTargets,
   installTargetIntegrations,
+  removeCodexMcpToml,
   uninstallTargetIntegrations,
+  upsertCodexMcpToml,
 } from "../src/targets.mjs";
 import * as textSearch from "../src/text-search.mjs";
 import * as utils from "../src/utils.mjs";
@@ -116,6 +125,7 @@ import {
   MARKER_END,
   atomicWriteText,
   canonicalSessionKey,
+  makeTempDir,
   stripMemoryMarkers,
   stripPrivateTags,
   stripSystemWrappers,
@@ -1369,7 +1379,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list \| config \| doctor \| help\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list \| config \| doctor\n$/,
       );
     }
     assert.equal(failed, true);
@@ -11321,6 +11331,579 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
   }
 });
 
+test("CLI declarative registry supports --help, -h, help, <command> --help, help <command>, and --version/-V without running status or loading config", () => {
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cleanEnv = {
+    ...process.env,
+    AGENT_MEMORY_CONFIG: "/nonexistent/agent-memory-should-not-load.json",
+  };
+
+  // Registry sanity: CLI_VERSION matches SERVER_INFO.version and COMMAND_ORDER matches COMMAND_REGISTRY keys
+  assert.equal(CLI_VERSION, SERVER_INFO.version);
+  assert.deepEqual([...COMMAND_ORDER].sort(), Object.keys(COMMAND_REGISTRY).sort());
+
+  // 1. Top-level help via --help, -h, and help
+  for (const args of [["--help"], ["-h"], ["help"], ["help", "help"]]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 0, `expected exit 0 for ${args.join(" ")}, stderr: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("agent-memory:"), `unexpected CLI stderr: ${res.stderr}`);
+    assert.match(res.stdout, /^Usage: agent-memory \[options\] \[command\] \[args\]/m);
+    for (const cmdName of COMMAND_ORDER) {
+      assert.ok(
+        res.stdout.includes(`  ${cmdName}`),
+        `expected top-level help (${args.join(" ")}) to include command '${cmdName}'`,
+      );
+    }
+    assert.ok(res.stdout.includes("--config <path>"));
+    assert.ok(res.stdout.includes("--language <lang>"));
+    assert.ok(res.stdout.includes("--json"));
+    assert.ok(res.stdout.includes("-h, --help"));
+    assert.ok(res.stdout.includes("-V, --version"));
+  }
+
+  // 2. Per-command help via <cmd> --help, <cmd> -h, and help <cmd>
+  for (const args of [
+    ["search", "--help"],
+    ["search", "-h"],
+    ["help", "search"],
+  ]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 0, `expected exit 0 for ${args.join(" ")}, stderr: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("agent-memory:"), `unexpected CLI stderr: ${res.stderr}`);
+    assert.match(res.stdout, /^Usage: agent-memory search \[options\] \[query\.\.\.\]/m);
+    assert.ok(res.stdout.includes("--query <text>"));
+    assert.ok(res.stdout.includes("--limit <n>"));
+    assert.ok(res.stdout.includes("default: 15"));
+    assert.ok(res.stdout.includes("--project <name>"));
+  }
+
+  // Unknown command help fails with exit 1
+  for (const args of [
+    ["help", "no-such-command"],
+    ["no-such-command", "--help"],
+  ]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /Unknown command: no-such-command/);
+  }
+
+  // 3. Version via --version and -V
+  for (const args of [["--version"], ["-V"]]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 0, `expected exit 0 for ${args.join(" ")}, stderr: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("agent-memory:"), `unexpected CLI stderr: ${res.stderr}`);
+    assert.equal(res.stdout, `agent-memory ${SERVER_INFO.version}\n`);
+  }
+});
+
+test("CLI parseArgs supports --flag=value, boolean flag before subcommand, global flags before/after subcommand, bare status default, and strict validation", () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    // Seed two explicit memories matching "alpha" so search --limit=1 can be verified end-to-end
+    const r1 = spawnSync(
+      process.execPath,
+      [cliPath, "--config", cfgPath, "remember", "alpha first note about nix"],
+      { encoding: "utf8" },
+    );
+    assert.equal(r1.status, 0, r1.stderr);
+    const r2 = spawnSync(
+      process.execPath,
+      [cliPath, "remember", "alpha second note about sqlite", `--config=${cfgPath}`],
+      { encoding: "utf8" },
+    );
+    assert.equal(r2.status, 0, r2.stderr);
+
+    // 1. Bare `agent-memory` (no args) defaults to status using AGENT_MEMORY_CONFIG
+    const bareRes = spawnSync(process.execPath, [cliPath], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_CONFIG: cfgPath },
+    });
+    assert.equal(bareRes.status, 0, bareRes.stderr);
+    const bareStatus = JSON.parse(bareRes.stdout);
+    assert.equal(bareStatus.dataDir, cfg.dataDir);
+    assert.equal(bareStatus.configPath, cfgPath);
+
+    // 2. --flag=value passes limit: 1 and query "alpha" without dropping the query
+    const searchEqRes = spawnSync(
+      process.execPath,
+      [cliPath, "search", "--limit=1", "alpha", `--config=${cfgPath}`],
+      { encoding: "utf8" },
+    );
+    assert.equal(searchEqRes.status, 0, searchEqRes.stderr);
+    const searchEqHits = JSON.parse(searchEqRes.stdout);
+    assert.equal(searchEqHits.length, 1);
+    assert.match(searchEqHits[0].snippet || searchEqHits[0].content || "", /alpha/i);
+
+    // 3. Global flags before and after subcommand without swallowing positionals
+    const globalBeforeRes = spawnSync(
+      process.execPath,
+      [cliPath, "--config", cfgPath, "--json", "search", "alpha"],
+      { encoding: "utf8" },
+    );
+    assert.equal(globalBeforeRes.status, 0, globalBeforeRes.stderr);
+    const globalBeforeHits = JSON.parse(globalBeforeRes.stdout);
+    assert.equal(globalBeforeHits.length, 2);
+
+    const globalAfterRes = spawnSync(
+      process.execPath,
+      [cliPath, "search", "alpha", "--config", cfgPath, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(globalAfterRes.status, 0, globalAfterRes.stderr);
+    assert.equal(JSON.parse(globalAfterRes.stdout).length, 2);
+
+    // 4. Boolean flag before subcommand (`--dry-run sync`) runs sync in dry-run instead of status
+    const drySyncRes = spawnSync(
+      process.execPath,
+      [cliPath, "--dry-run", "sync", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(drySyncRes.status, 0, drySyncRes.stderr);
+    const drySync = JSON.parse(drySyncRes.stdout);
+    assert.ok(Object.hasOwn(drySync, "archive"), "expected sync output with archive key");
+    assert.ok(Object.hasOwn(drySync, "dream"), "expected sync output with dream key");
+    assert.equal(drySync.recent, null);
+    assert.equal(drySync.inject, null);
+
+    // 5. Strict validation rejects unknown flags with exit 1
+    const unknownFlagRes = spawnSync(
+      process.execPath,
+      [cliPath, "search", "--typo-flag", "alpha", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(unknownFlagRes.status, 1);
+    assert.match(unknownFlagRes.stderr, /Unknown option '--typo-flag'/);
+
+    // Command-mismatched flag (valid on search, invalid on status) rejected with exit 1
+    const mismatchedFlagRes = spawnSync(
+      process.execPath,
+      [cliPath, "status", "--limit", "5", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(mismatchedFlagRes.status, 1);
+    assert.match(mismatchedFlagRes.stderr, /Unknown option '--limit'/);
+
+    // 6. Strict validation rejects invalid numeric flags with exit 1
+    for (const args of [
+      ["search", "--limit", "abc", "alpha", "--config", cfgPath],
+      ["search", "--limit=NaN", "alpha", "--config", cfgPath],
+      ["search", "--limit=", "alpha", "--config", cfgPath],
+      ["dream", "--hours", "not-a-number", "--config", cfgPath],
+      ["turns", "s1", "--offset", "Infinity", "--config", cfgPath],
+    ]) {
+      const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
+      assert.equal(res.status, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, /Invalid value for --/);
+    }
+
+    // 7. Strict validation rejects missing flag values and swallowed known flags
+    for (const [args, pattern] of [
+      [["search", "alpha", "--limit"], /requires a value/],
+      [["search", "--limit", "--json", "alpha", "--config", cfgPath], /requires a value/],
+      [["status", "--config"], /--config requires a file path/],
+      [["status", "--config", "--json"], /--config requires a file path/],
+      [["status", "--config="], /--config requires a file path/],
+      [["status", "--language"], /--language requires a non-empty language code/],
+      [["status", "--language", "--json"], /--language requires a non-empty language code/],
+      [["status", "--language="], /--language requires a non-empty language code/],
+    ]) {
+      const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
+      assert.equal(res.status, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    // 8. Unit checks on parseCliArgs for zero numeric values (e.g., --offset=0, --before 0)
+    const parsedZero = parseCliArgs(["turns", "sess-1", "--before", "0", "--offset=0"]);
+    assert.equal(parsedZero.action, "run");
+    assert.equal(parsedZero.cmd, "turns");
+    assert.deepEqual(parsedZero.positional, ["sess-1"]);
+    assert.equal(parsedZero.flags.before, 0);
+    assert.equal(parsedZero.flags.offset, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig resolves language with precedence (override > env > config > default) and falls back to 'zh' on invalid values", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-cfg-"));
+  const prevEnvLang = process.env.AGENT_MEMORY_LANGUAGE;
+  try {
+    delete process.env.AGENT_MEMORY_LANGUAGE;
+    const missingCfgPath = path.join(root, "nonexistent.json");
+
+    // 1. Default is "zh" while recommender.language retains its PR #36 default "en"
+    assert.equal(DEFAULT_CONFIG.language, "zh");
+    const defCfg = loadConfig({ configPath: missingCfgPath, dataDir: path.join(root, "data") });
+    assert.equal(defCfg.language, "zh");
+    assert.equal(defCfg.recommender.language, "en");
+
+    // 2. Config file language sets both top-level and recommender.language without unknown-key warnings
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ language: "en-US" }), "utf8");
+    const fileCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.equal(fileCfg.language, "en");
+    assert.equal(fileCfg.recommender.language, "en");
+    assert.equal(
+      fileCfg.configWarnings.some((w) => w.path === "language"),
+      false,
+    );
+
+    // 3. AGENT_MEMORY_LANGUAGE overrides config file
+    process.env.AGENT_MEMORY_LANGUAGE = "zh_TW";
+    const envCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.equal(envCfg.language, "zh");
+    assert.equal(envCfg.recommender.language, "zh");
+
+    // 4. Explicit override beats AGENT_MEMORY_LANGUAGE and config file
+    const overrideCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data"), language: "ja" });
+    assert.equal(overrideCfg.language, "ja");
+    assert.equal(overrideCfg.recommender.language, "ja");
+
+    // 5. Empty, whitespace-only, or non-string language values fall back to "zh"
+    delete process.env.AGENT_MEMORY_LANGUAGE;
+    for (const invalid of ["", "   ", "\t\n", null, 123, false, {}]) {
+      const fallbackCfg = loadConfig({ configPath: missingCfgPath, dataDir: path.join(root, "data"), language: invalid });
+      assert.equal(fallbackCfg.language, "zh");
+    }
+
+    // Whitespace-only AGENT_MEMORY_LANGUAGE is ignored rather than overriding config file
+    process.env.AGENT_MEMORY_LANGUAGE = "   ";
+    const wsEnvCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.equal(wsEnvCfg.language, "en");
+  } finally {
+    if (prevEnvLang === undefined) {
+      delete process.env.AGENT_MEMORY_LANGUAGE;
+    } else {
+      process.env.AGENT_MEMORY_LANGUAGE = prevEnvLang;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("i18n normalizes locale tags and adds explicit output-language directive for custom languages", () => {
+  // zh and en variants (case-insensitive, hyphen or underscore)
+  for (const tag of ["zh", "ZH", "zh-CN", "zh_TW", "Zh-Hans"]) {
+    assert.equal(normalizeLanguage(tag), "zh");
+    const loc = resolveLocale(tag);
+    assert.equal(loc.templateKey, "zh");
+    assert.equal(loc.outputLanguageDirective, null);
+  }
+  for (const tag of ["en", "EN", "en-US", "en_GB", "En-Au"]) {
+    assert.equal(normalizeLanguage(tag), "en");
+    const loc = resolveLocale(tag);
+    assert.equal(loc.templateKey, "en");
+    assert.equal(loc.outputLanguageDirective, null);
+  }
+
+  // Empty / whitespace / non-string fall back to "zh"
+  for (const invalid of [undefined, null, "", "   ", 42, []]) {
+    assert.equal(normalizeLanguage(invalid), "zh");
+    assert.equal(resolveLocale(invalid).templateKey, "zh");
+  }
+
+  // Custom languages map to English template with explicit output-language directive
+  for (const [raw, expected] of [
+    ["ja", "ja"],
+    ["FR", "fr"],
+    ["de", "de"],
+    ["es", "es"],
+    ["pt_BR", "pt-BR"],
+  ]) {
+    const loc = resolveLocale(raw);
+    assert.equal(loc.language, expected);
+    assert.equal(loc.templateKey, "en");
+    assert.ok(loc.outputLanguageDirective);
+    assert.ok(loc.outputLanguageDirective.includes(expected));
+  }
+
+  // Prompt builders include directive for custom languages
+  const jaDreamSys = getDreamingSystemPrompt("ja");
+  assert.match(jaDreamSys, /offline "Dreaming" synthesizer/i);
+  assert.match(jaDreamSys, /\bja\b/);
+
+  const frRecSys = getRecommenderSystemPrompt(3, "fr");
+  assert.match(frRecSys, /real-time memory recommender/i);
+  assert.match(frRecSys, /\bfr\b/);
+});
+
+test("Dreaming and Recommender render localized zh/en/custom prompts and keep 'zh' default for direct callers", async () => {
+  const captured = [];
+  const makeMockFetch = (replyObj) => async (_url, init) => {
+    captured.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(replyObj) } }],
+        }),
+    };
+  };
+
+  // 1. callDreamingLlm defaults to "zh" when language is omitted
+  const dreamReply = { memory_md: "## Profile\n- ok", index_md: "- [2026-12-24 | alma | s1] test", summary: "ok" };
+  await callDreamingLlm(
+    {
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hello",
+      explicitMemories: [{ id: "mem_1", category: "pref", content: "Use Nix" }],
+      forgottenMemories: [{ id: "mem_2", content: "Old fact", forgotten_at: "2026-12-20T00:00:00Z" }],
+      nowIso: "2026-12-24T00:00:00Z",
+      maxMemoryChars: 2600,
+      maxIndexChars: 1600,
+    },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(dreamReply) },
+  );
+  assert.match(captured[0].messages[0].content, /离线「Dreaming」合成器/);
+  assert.match(captured[0].messages[1].content, /当前时间（UTC）/);
+  assert.match(captured[0].messages[1].content, /置顶显式记忆/);
+  assert.match(captured[0].messages[1].content, /近期已遗忘条目/);
+
+  // 2. callDreamingLlm with "en-US" emits English system and user prompts
+  await callDreamingLlm(
+    {
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hello",
+      explicitMemories: [{ id: "mem_1", category: "pref", content: "Use Nix" }],
+      forgottenMemories: [{ id: "mem_2", content: "Old fact", forgotten_at: "2026-12-20T00:00:00Z" }],
+      nowIso: "2026-12-24T00:00:00Z",
+      maxMemoryChars: 2600,
+      maxIndexChars: 1600,
+      language: "en-US",
+    },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(dreamReply) },
+  );
+  assert.match(captured[1].messages[0].content, /offline "Dreaming" synthesizer/i);
+  assert.match(captured[1].messages[1].content, /Current time \(UTC\):/);
+  assert.match(captured[1].messages[1].content, /Pinned Explicit Memories/);
+  assert.match(captured[1].messages[1].content, /Recently Forgotten Entries/);
+
+  // 3. synthesizeDreaming passes cfg.language through to callApi
+  let forwardedLang = null;
+  await synthesizeDreaming(
+    loadConfig({ language: "ja", apiKey: "k" }),
+    {
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hi",
+      nowIso: "2026-12-24T00:00:00Z",
+      explicitMemories: [],
+      forgottenMemories: [],
+    },
+    {
+      callApi: async (input) => {
+        forwardedLang = input.language;
+        return dreamReply;
+      },
+    },
+  );
+  assert.equal(forwardedLang, "ja");
+
+  // 4. Direct callers of scoreHeuristic, renderRecalledBlock, and callRecommenderLlm default to "zh"
+  const hits = [
+    {
+      id: "m1",
+      session_id: "s1",
+      source: "alma",
+      session_title: "Webpack config",
+      content: "Fix webpack timeout in production",
+      created_at: "2026-12-23T00:00:00Z",
+      created_at_ms: Date.parse("2026-12-23T00:00:00Z"),
+    },
+  ];
+  const heurDefault = scoreHeuristic(hits, "webpack timeout");
+  assert.equal(heurDefault.length, 1);
+  assert.match(heurDefault[0].reason, /命中 \d+ 个关键词（alma）/);
+
+  const heurEn = scoreHeuristic(hits, "webpack timeout", { language: "en-GB" });
+  assert.match(heurEn[0].reason, /^Matched \d+ keywords? \(alma\)$/);
+
+  const recallDefault = renderRecalledBlock([{ content: "item 1" }]);
+  assert.match(recallDefault, /以下为系统根据当前提问自动召回的历史上下文/);
+  const recallEn = renderRecalledBlock([{ content: "item 1" }], { language: "en" });
+  assert.match(recallEn, /automatically recalled for the current request/i);
+
+  const recReply = { selected: [{ idx: 0, reason: "ok", summary: "sum" }] };
+  await callRecommenderLlm(
+    { prompt: "webpack timeout", manifest: [{ idx: 0, snippet: "webpack" }], maxSelected: 3 },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(recReply) },
+  );
+  assert.match(captured[2].messages[0].content, /实时记忆推荐器/);
+  assert.match(captured[2].messages[1].content, /当前提问：/);
+
+  await callRecommenderLlm(
+    { prompt: "webpack timeout", manifest: [{ idx: 0, snippet: "webpack" }], maxSelected: 3, language: "fr" },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(recReply) },
+  );
+  assert.match(captured[3].messages[0].content, /real-time memory recommender/i);
+  assert.match(captured[3].messages[0].content, /\bfr\b/);
+  assert.match(captured[3].messages[1].content, /Current prompt:/);
+});
+
+test("buildSharedMemoryBlock localizes USAGE_NOTE and section headings for zh and en", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-targets-"));
+  try {
+    const baseCfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    fs.mkdirSync(baseCfg.repoDir, { recursive: true });
+    fs.writeFileSync(baseCfg.memoryMdPath, "## Profile\n- Test user\n", "utf8");
+    fs.writeFileSync(baseCfg.indexMdPath, "- [2026-12-24 | alma | s1] Topic\n", "utf8");
+    fs.writeFileSync(baseCfg.recentMdPath, "- [2026-12-24 00:00 UTC | alma] Hello\n", "utf8");
+    withArchiveDb(baseCfg.archiveDbPath, (db) => {
+      saveExplicitMemory(db, { content: "Prefer concise replies", category: "preference" });
+    });
+
+    // Default ("zh") emits Chinese USAGE_NOTE and Chinese section headings
+    const zhBlock = buildSharedMemoryBlock(baseCfg);
+    assert.match(zhBlock, /跨 Agent 统一记忆（自动合成）/);
+    assert.match(zhBlock, /## 置顶显式记忆 \(Pinned Explicit Memories\)/);
+    assert.match(zhBlock, /## 近期会话原文 \(Recent Conversations · 仅用户消息，倒序，\|\|\|\| 分隔\)/);
+    assert.match(zhBlock, /## 近期历史目录 \(L1 Index\)/);
+
+    // "en" emits English USAGE_NOTE and English section headings
+    const enCfg = { ...baseCfg, language: "en" };
+    const enBlock = buildSharedMemoryBlock(enCfg);
+    assert.match(enBlock, /Unified cross-agent memory \(auto-synthesized\)/);
+    assert.match(enBlock, /## Pinned Explicit Memories/);
+    assert.match(enBlock, /## Recent Conversations \(User messages only, reverse chronological, separated by \|\|\|\|\)/);
+    assert.match(enBlock, /## Recent History Index \(L1 Index\)/);
+    assert.doesNotMatch(enBlock, /跨 Agent 统一记忆/);
+
+    // Omitted language on a minimal cfg object falls back to "zh"
+    const { language: _omitted, ...noLangCfg } = baseCfg;
+    const fallbackBlock = buildSharedMemoryBlock(noLangCfg);
+    assert.equal(fallbackBlock, zhBlock);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI --language flag overrides config language and modules/home-manager.nix exposes language option", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-cli-"));
+  try {
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: path.join(root, "state"),
+        language: "zh",
+        sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+      }),
+      "utf8",
+    );
+
+    const enStatus = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath, "--language", "en-US", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_LANGUAGE: "" },
+    });
+    assert.equal(enStatus.status, 0, enStatus.stderr);
+    assert.equal(JSON.parse(enStatus.stdout).language, "en");
+
+    const jaStatus = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath, "--language", "ja", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_LANGUAGE: "" },
+    });
+    assert.equal(jaStatus.status, 0, jaStatus.stderr);
+    assert.equal(JSON.parse(jaStatus.stdout).language, "ja");
+
+    const missingVal = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath, "--language"], {
+      encoding: "utf8",
+    });
+    assert.equal(missingVal.status, 1);
+    assert.match(missingVal.stderr, /--language requires a non-empty language code/);
+
+    const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+    assert.match(hmNix, /language\s*=\s*cfg\.language;/);
+    assert.match(hmNix, /language\s*=\s*lib\.mkOption\s*\{[\s\S]*default\s*=\s*"zh";/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("DEFAULT_CONFIG and loadConfig define opt-in claude, codex, and cursor targets with expanded paths and zero unknown-key warnings", () => {
+  assert.equal(DEFAULT_CONFIG.targets.claude.enable, false);
+  assert.equal(DEFAULT_CONFIG.targets.codex.enable, false);
+  assert.equal(DEFAULT_CONFIG.targets.cursor.enable, false);
+
+  const root = makeTempDir("agent-memory-new-targets-cfg-");
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        targets: {
+          claude: {
+            enable: true,
+            dir: "~/.claude",
+            claudeFile: "~/.claude/CLAUDE.md",
+            mcpConfigPath: "~/.claude.json",
+            mcpServerName: "agent-memory",
+            injectPrompt: true,
+          },
+          codex: {
+            enable: true,
+            dir: "~/.codex",
+            agentsFile: "~/.codex/AGENTS.md",
+            configPath: "~/.codex/config.toml",
+            mcpServerName: "agent-memory",
+            injectPrompt: false,
+          },
+          cursor: {
+            enable: true,
+            dir: "~/.cursor",
+            mcpConfigPath: "~/.cursor/mcp.json",
+            mcpServerName: "agent-memory",
+          },
+        },
+      }),
+    );
+
+    const loaded = loadConfig({ configPath: cfgPath, strictConfig: true });
+    assert.deepEqual(loaded.configWarnings, []);
+    const home = os.homedir();
+    assert.equal(loaded.targets.claude.dir, path.join(home, ".claude"));
+    assert.equal(loaded.targets.claude.claudeFile, path.join(home, ".claude", "CLAUDE.md"));
+    assert.equal(loaded.targets.claude.mcpConfigPath, path.join(home, ".claude.json"));
+    assert.equal(loaded.targets.codex.dir, path.join(home, ".codex"));
+    assert.equal(loaded.targets.codex.agentsFile, path.join(home, ".codex", "AGENTS.md"));
+    assert.equal(loaded.targets.codex.configPath, path.join(home, ".codex", "config.toml"));
+    assert.equal(loaded.targets.codex.injectPrompt, false);
+    assert.equal(loaded.targets.cursor.dir, path.join(home, ".cursor"));
+    assert.equal(loaded.targets.cursor.mcpConfigPath, path.join(home, ".cursor", "mcp.json"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("getTargetMode and isEnabled handle auto, true, and false target modes compatibly", () => {
   assert.equal(DEFAULT_CONFIG.targets.alma.enable, "auto");
   assert.equal(DEFAULT_CONFIG.targets.pi.enable, "auto");
@@ -11632,6 +12215,146 @@ test("Fresh DB creates external-content single-column messages_fts with no dupli
   }
 });
 
+test("upsertCodexMcpToml and removeCodexMcpToml handle comments, unrelated tables, quoted keys, multiline strings/arrays, permissions, and idempotency", () => {
+  const root = makeTempDir("agent-memory-codex-toml-");
+  try {
+    const tomlPath = path.join(root, ".codex", "config.toml");
+
+    // 1. Create new file from scratch
+    const created = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/usr/local/bin/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(created.changed, true);
+    assert.equal(
+      fs.readFileSync(tomlPath, "utf8"),
+      '[mcp_servers.agent-memory]\ncommand = "/usr/local/bin/agent-memory-mcp"\nargs = []\n',
+    );
+
+    // Idempotent second run
+    const second = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/usr/local/bin/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(second.changed, false);
+
+    // 2. Preserve comments, top-level keys, multiline strings containing fake headers, unrelated tables, and file mode
+    const richToml = [
+      "# Top-level Codex configuration",
+      'model = "gpt-5-codex"',
+      'system_prompt = """',
+      "[mcp_servers.agent-memory]",
+      'command = "fake-inside-multiline"',
+      '"""',
+      "",
+      "[mcp_servers.other-tool] # unrelated server",
+      'command = "other-mcp"',
+      'args = ["--stdio"]',
+      "",
+      '[[projects]]',
+      'path = "/tmp/demo"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, richToml, { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(tomlPath, 0o644);
+    }
+
+    const dry = upsertCodexMcpToml(
+      tomlPath,
+      "agent-memory",
+      { command: "agent-memory-mcp", args: [] },
+      { dryRun: true },
+    );
+    assert.equal(dry.changed, true);
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.action, "update");
+    assert.equal(fs.readFileSync(tomlPath, "utf8"), richToml);
+
+    const appended = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(appended.changed, true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(tomlPath).mode & 0o777, 0o644);
+    }
+    const afterAppend = fs.readFileSync(tomlPath, "utf8");
+    assert.ok(afterAppend.includes("# Top-level Codex configuration"));
+    assert.ok(afterAppend.includes('command = "fake-inside-multiline"'));
+    assert.ok(afterAppend.includes("[mcp_servers.other-tool] # unrelated server"));
+    assert.ok(afterAppend.includes("[[projects]]"));
+    assert.ok(afterAppend.includes('[mcp_servers.agent-memory]\ncommand = "agent-memory-mcp"\nargs = []\n'));
+
+    // 3. Update existing quoted header with multiline args, extra keys, inline comments, and subtable
+    const existingQuoted = [
+      "# Keep header comment",
+      '[mcp_servers."agent-memory"] # existing section',
+      "# Keep section comment",
+      'command = "old-cmd"',
+      "args = [",
+      '  "--legacy",',
+      "]",
+      "startup_timeout_sec = 30",
+      "",
+      "[mcp_servers.agent-memory.env]",
+      'AGENT_MEMORY_DATA_DIR = "/tmp/mem"',
+      "",
+      "[profiles.default]",
+      'approval_policy = "on-request"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, existingQuoted);
+
+    const updated = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/opt/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(updated.changed, true);
+    const afterUpdate = fs.readFileSync(tomlPath, "utf8");
+    assert.ok(afterUpdate.includes('[mcp_servers."agent-memory"] # existing section'));
+    assert.ok(afterUpdate.includes("# Keep section comment"));
+    assert.ok(afterUpdate.includes('command = "/opt/agent-memory-mcp"'));
+    assert.ok(afterUpdate.includes("args = []"));
+    assert.ok(!afterUpdate.includes("--legacy"));
+    assert.ok(afterUpdate.includes("startup_timeout_sec = 30"));
+    assert.ok(afterUpdate.includes("[mcp_servers.agent-memory.env]"));
+    assert.ok(afterUpdate.includes('AGENT_MEMORY_DATA_DIR = "/tmp/mem"'));
+    assert.ok(afterUpdate.includes("[profiles.default]"));
+
+    // Idempotent after update
+    const updatedAgain = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/opt/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(updatedAgain.changed, false);
+
+    // 4. Single-quoted header update & removal
+    const singleQuoted = [
+      "[mcp_servers.'agent-memory']",
+      'command = "stale"',
+      "",
+      "[other]",
+      "enabled = true",
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, singleQuoted);
+    const fixedSingle = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(fixedSingle.changed, true);
+    assert.ok(fs.readFileSync(tomlPath, "utf8").includes('command = "agent-memory-mcp"\nargs = []\n'));
+
+    const removed = removeCodexMcpToml(tomlPath, "agent-memory");
+    assert.equal(removed.changed, true);
+    assert.equal(removed.removed, true);
+    assert.equal(fs.readFileSync(tomlPath, "utf8"), "[other]\nenabled = true\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("default.nix suppresses SQLite ExperimentalWarning and modules/home-manager.nix configures auto targets, fail-fast activation, and Linux/Darwin scheduling", () => {
   const defaultNix = fs.readFileSync(path.resolve("default.nix"), "utf8");
   const warningFlags = defaultNix.match(/--add-flags\s+"--disable-warning=ExperimentalWarning"/g) || [];
@@ -11765,6 +12488,261 @@ test("Legacy contentful messages_fts DB migrates automatically and idempotently 
   }
 });
 
+test("CLI install-targets supports --target (single, comma-separated, repeatable), --detect, --dry-run, and preserves Claude/Cursor/Codex files & permissions", async () => {
+  const root = makeTempDir("agent-memory-cli-targets-");
+  try {
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const dataDir = path.join(root, "state");
+    const almaDir = path.join(root, "alma");
+    const piDir = path.join(root, "pi");
+    const agyDir = path.join(root, "gemini");
+    const claudeDir = path.join(root, ".claude");
+    const claudeMcpPath = path.join(root, ".claude.json");
+    const codexDir = path.join(root, ".codex");
+    const codexConfigPath = path.join(codexDir, "config.toml");
+    const cursorDir = path.join(root, ".cursor");
+    const cursorMcpPath = path.join(cursorDir, "mcp.json");
+
+    // Pre-populate Claude ~/.claude.json with unrelated top-level keys & custom 0o644 mode
+    const initialClaudeJson = {
+      numStartups: 42,
+      theme: "dark",
+      projects: { "/workspace/app": { allowedTools: ["Read"] } },
+      mcpServers: {
+        existing: { command: "existing-mcp", args: ["--flag"] },
+      },
+    };
+    fs.writeFileSync(claudeMcpPath, `${JSON.stringify(initialClaudeJson, null, 2)}\n`, { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(claudeMcpPath, 0o644);
+    }
+
+    // Create only claudeDir and cursorDir (leave codexDir, almaDir, piDir, agyDir absent for --detect test)
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(cursorDir, { recursive: true });
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        targets: {
+          alma: { enable: true, dir: almaDir, memoryFile: path.join(almaDir, "MEMORY.md"), apiUrl: "http://127.0.0.1:1" },
+          pi: { enable: true, dir: piDir, agentsFile: path.join(piDir, "AGENTS.md") },
+          antigravity: {
+            enable: true,
+            geminiFile: path.join(agyDir, "GEMINI.md"),
+            mcpConfigPath: path.join(agyDir, "config", "mcp_config.json"),
+          },
+          claude: {
+            enable: false,
+            dir: claudeDir,
+            claudeFile: path.join(claudeDir, "CLAUDE.md"),
+            mcpConfigPath: claudeMcpPath,
+            mcpServerName: "agent-memory",
+            injectPrompt: true,
+          },
+          codex: {
+            enable: false,
+            dir: codexDir,
+            agentsFile: path.join(codexDir, "AGENTS.md"),
+            configPath: codexConfigPath,
+            mcpServerName: "agent-memory",
+            injectPrompt: true,
+          },
+          cursor: {
+            enable: false,
+            dir: cursorDir,
+            mcpConfigPath: cursorMcpPath,
+            mcpServerName: "agent-memory",
+          },
+        },
+      }),
+    );
+
+    // 1. --dry-run with --target claude,codex,cursor reports planned changes without writing files
+    const dryRun = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--target",
+        "claude,codex,cursor",
+        "--dry-run",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const dryJson = JSON.parse(dryRun.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.claudeMcp.changed, true);
+    assert.equal(dryJson.claudeMcp.action, "update");
+    assert.equal(dryJson.codexMcp.changed, true);
+    assert.equal(dryJson.codexMcp.action, "create");
+    assert.equal(dryJson.cursorMcp.changed, true);
+    assert.equal(dryJson.cursorMcp.action, "create");
+    assert.equal(dryJson.almaMcp, undefined);
+    assert.equal(dryJson.antigravityMcp, undefined);
+    assert.equal(dryJson.piExtension, undefined);
+    assert.equal(fs.existsSync(codexConfigPath), false);
+    assert.equal(fs.existsSync(cursorMcpPath), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(claudeMcpPath, "utf8")), initialClaudeJson);
+
+    // 2. --detect configures only clients whose config dir exists (claude + cursor, NOT codex/alma/pi/antigravity)
+    const detectRun = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--detect",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const detectJson = JSON.parse(detectRun.stdout);
+    assert.equal(detectJson.claudeMcp.changed, true);
+    assert.equal(detectJson.cursorMcp.changed, true);
+    assert.equal(detectJson.codexMcp, undefined);
+    assert.equal(detectJson.almaMcp, undefined);
+    assert.equal(detectJson.piExtension, undefined);
+    assert.equal(detectJson.antigravityMcp, undefined);
+
+    // Verify Claude ~/.claude.json preserved unrelated top-level keys, other servers, and mode 0o644
+    const claudeAfter = JSON.parse(fs.readFileSync(claudeMcpPath, "utf8"));
+    assert.equal(claudeAfter.numStartups, 42);
+    assert.equal(claudeAfter.theme, "dark");
+    assert.deepEqual(claudeAfter.projects, initialClaudeJson.projects);
+    assert.deepEqual(claudeAfter.mcpServers.existing, { command: "existing-mcp", args: ["--flag"] });
+    assert.deepEqual(claudeAfter.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(claudeMcpPath).mode & 0o777, 0o644);
+    }
+
+    // Verify Cursor ~/.cursor/mcp.json was written and is idempotent
+    const cursorAfter = JSON.parse(fs.readFileSync(cursorMcpPath, "utf8"));
+    assert.deepEqual(cursorAfter.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+
+    // 3. Repeatable --target flags configure codex and re-check cursor idempotently
+    const repeatRun = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--target",
+        "codex",
+        "--target",
+        "cursor",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const repeatJson = JSON.parse(repeatRun.stdout);
+    assert.equal(repeatJson.codexMcp.changed, true);
+    assert.equal(repeatJson.cursorMcp.changed, false);
+    assert.equal(
+      fs.readFileSync(codexConfigPath, "utf8"),
+      '[mcp_servers.agent-memory]\ncommand = "/bin/agent-memory-mcp"\nargs = []\n',
+    );
+
+    // 4. Unknown --target exits non-zero with clear error
+    const badTarget = spawnSync(
+      process.execPath,
+      [cliPath, "install-targets", "--target", "vscode", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(badTarget.status, 0);
+    assert.match(badTarget.stderr, /Unknown target "vscode"/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("injectTargets updates Claude CLAUDE.md and Codex AGENTS.md only when enabled and injectPrompt is not false", () => {
+  const root = makeTempDir("agent-memory-inject-claude-codex-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, ".claude");
+    const codexDir = path.join(root, ".codex");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(claudeFile, "# My Claude Rules\n- Always run tests\n", { mode: 0o644 });
+    fs.writeFileSync(codexFile, "# My Codex Rules\n- Keep diffs small\n", { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(claudeFile, 0o644);
+      fs.chmodSync(codexFile, 0o644);
+    }
+
+    const baseCfg = loadConfig({
+      dataDir,
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false, dir: claudeDir, claudeFile, mcpConfigPath: path.join(root, ".claude.json") },
+        codex: { enable: false, dir: codexDir, agentsFile: codexFile, configPath: path.join(codexDir, "config.toml") },
+        cursor: { enable: false, dir: path.join(root, ".cursor"), mcpConfigPath: path.join(root, ".cursor", "mcp.json") },
+      },
+    });
+    fs.mkdirSync(path.dirname(baseCfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(baseCfg.memoryMdPath, "## Profile\n- Prefers Node 24 zero-dependency tools\n");
+
+    // 1. Disabled by default: neither file is modified
+    const resDisabled = injectTargets(baseCfg);
+    assert.deepEqual(resDisabled.results, {});
+    assert.doesNotMatch(fs.readFileSync(claudeFile, "utf8"), /agent-memory:begin/);
+    assert.doesNotMatch(fs.readFileSync(codexFile, "utf8"), /agent-memory:begin/);
+
+    // 2. Enabled with injectPrompt: true (default) updates both files inside markers while preserving user rules & mode
+    const enabledCfg = {
+      ...baseCfg,
+      targets: {
+        ...baseCfg.targets,
+        claude: { ...baseCfg.targets.claude, enable: true },
+        codex: { ...baseCfg.targets.codex, enable: true },
+      },
+    };
+    const resEnabled = injectTargets(enabledCfg);
+    assert.equal(resEnabled.results.claude.changed, true);
+    assert.equal(resEnabled.results.codex.changed, true);
+    const claudeContent = fs.readFileSync(claudeFile, "utf8");
+    const codexContent = fs.readFileSync(codexFile, "utf8");
+    assert.match(claudeContent, /Always run tests/);
+    assert.match(claudeContent, /agent-memory:begin/);
+    assert.match(claudeContent, /Prefers Node 24 zero-dependency tools/);
+    assert.match(codexContent, /Keep diffs small/);
+    assert.match(codexContent, /agent-memory:begin/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(claudeFile).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(codexFile).mode & 0o777, 0o644);
+    }
+
+    // 3. injectPrompt: false skips injection even when target is enabled
+    const noPromptCfg = {
+      ...enabledCfg,
+      targets: {
+        ...enabledCfg.targets,
+        claude: { ...enabledCfg.targets.claude, injectPrompt: false },
+        codex: { ...enabledCfg.targets.codex, injectPrompt: false },
+      },
+    };
+    const resNoPrompt = injectTargets(noPromptCfg);
+    assert.deepEqual(resNoPrompt.results, {});
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Cascading session delete fires messages_fts_ad trigger and passes FTS5 integrity-check", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-delete-"));
   try {
@@ -11836,78 +12814,154 @@ test("Cascading session delete fires messages_fts_ad trigger and passes FTS5 int
   }
 });
 
-test("Declarative command registry stays in parity with CLI handlers and powers --help, -h, help, and per-command help", () => {
+test("Home Manager module mirrors targets.claude, targets.codex, and targets.cursor with opt-in defaults matching DEFAULT_CONFIG", () => {
+  const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+
+  // Verify configJson serialization includes all three targets and their keys
+  for (const needle of [
+    "enable = cfg.targets.claude.enable;",
+    "dir = cfg.targets.claude.dir;",
+    "claudeFile = cfg.targets.claude.claudeFile;",
+    "mcpConfigPath = cfg.targets.claude.mcpConfigPath;",
+    "mcpServerName = cfg.targets.claude.mcpServerName;",
+    "injectPrompt = cfg.targets.claude.injectPrompt;",
+    "enable = cfg.targets.codex.enable;",
+    "dir = cfg.targets.codex.dir;",
+    "agentsFile = cfg.targets.codex.agentsFile;",
+    "configPath = cfg.targets.codex.configPath;",
+    "mcpServerName = cfg.targets.codex.mcpServerName;",
+    "injectPrompt = cfg.targets.codex.injectPrompt;",
+    "enable = cfg.targets.cursor.enable;",
+    "dir = cfg.targets.cursor.dir;",
+    "mcpConfigPath = cfg.targets.cursor.mcpConfigPath;",
+    "mcpServerName = cfg.targets.cursor.mcpServerName;",
+  ]) {
+    assert.ok(hmNix.includes(needle), `modules/home-manager.nix should include: ${needle}`);
+  }
+
+  // Verify option defaults match DEFAULT_CONFIG.targets
+  assert.match(hmNix, /claude\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /claudeFile\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.claude\/CLAUDE\.md";/);
+  assert.match(hmNix, /mcpConfigPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.claude\.json";/);
+  assert.match(hmNix, /codex\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /agentsFile\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codex\/AGENTS\.md";/);
+  assert.match(hmNix, /configPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codex\/config\.toml";/);
+  assert.match(hmNix, /cursor\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /mcpConfigPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.cursor\/mcp\.json";/);
+});
+
+test("claude, codex, and cursor targets support auto presence-gating, force override, and explicit --target selection", async () => {
+  const root = makeTempDir("agent-memory-auto-new-targets-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, ".claude");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const claudeMcp = path.join(root, ".claude.json");
+    const codexDir = path.join(root, ".codex");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    const codexToml = path.join(codexDir, "config.toml");
+    const cursorDir = path.join(root, ".cursor");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: "auto", dir: claudeDir, claudeFile, mcpConfigPath: claudeMcp },
+        codex: { enable: "auto", dir: codexDir, agentsFile: codexFile, configPath: codexToml },
+        cursor: { enable: "auto", dir: cursorDir, mcpConfigPath: cursorMcp },
+      },
+    });
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Uses auto mode\n");
+
+    // 1. With dirs absent in auto mode: installTargetIntegrations and injectTargets skip cleanly
+    const autoMissing = await installTargetIntegrations(cfg, { mcpCommand: "/bin/mock-mcp" });
+    assert.equal(autoMissing.claudeMcp.skipped, true);
+    assert.equal(autoMissing.codexMcp.skipped, true);
+    assert.equal(autoMissing.cursorMcp.skipped, true);
+    assert.equal(fs.existsSync(claudeMcp), false);
+    assert.equal(fs.existsSync(codexToml), false);
+    assert.equal(fs.existsSync(cursorMcp), false);
+
+    const injMissing = injectTargets(cfg);
+    assert.equal(injMissing.results.claude.skipped, true);
+    assert.equal(injMissing.results.codex.skipped, true);
+    assert.equal(fs.existsSync(claudeFile), false);
+    assert.equal(fs.existsSync(codexFile), false);
+
+    // 2. Explicit targets selection installs even when base dir is absent
+    const explicit = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/mock-mcp",
+      targets: ["cursor"],
+    });
+    assert.equal(explicit.cursorMcp.changed, true);
+    assert.equal(fs.existsSync(cursorMcp), true);
+    assert.equal(explicit.claudeMcp, undefined);
+
+    // 3. force: true installs and injects auto-mode claude and codex even when dirs are absent
+    const forced = await installTargetIntegrations(cfg, { mcpCommand: "/bin/mock-mcp", force: true });
+    assert.equal(forced.claudeMcp.changed, true);
+    assert.equal(forced.codexMcp.changed, true);
+    assert.equal(fs.existsSync(claudeMcp), true);
+    assert.equal(fs.existsSync(codexToml), true);
+
+    const injForced = injectTargets(cfg, { force: true });
+    assert.equal(injForced.results.claude.changed, true);
+    assert.equal(injForced.results.codex.changed, true);
+    assert.equal(fs.existsSync(claudeFile), true);
+    assert.equal(fs.existsSync(codexFile), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Unified src/cli.mjs registry stays in parity with COMMAND_HANDLERS and powers config/doctor help", () => {
   const cliPath = path.resolve("bin/agent-memory.mjs");
 
-  // 1. Registry parity with COMMAND_HANDLERS (+ help)
-  const registered = new Set(getRegisteredCommandNames());
-  const handled = new Set([...Object.keys(COMMAND_HANDLERS), "help"]);
+  // 1. Registry parity with COMMAND_HANDLERS
+  const registered = new Set(Object.keys(COMMAND_REGISTRY));
+  const ordered = new Set(COMMAND_ORDER);
+  const handled = new Set(Object.keys(COMMAND_HANDLERS));
   assert.deepEqual(registered, handled);
-  assert.equal(COMMAND_REGISTRY.length, handled.size);
+  assert.deepEqual(ordered, handled);
+  assert.ok(registered.has("config"));
+  assert.ok(registered.has("doctor"));
 
-  // Every registered command has non-empty summary, usage, and renders valid help text
-  for (const name of registered) {
-    const spec = getCommandSpec(name);
-    assert.ok(spec && spec.summary && spec.usage, `Missing spec metadata for ${name}`);
+  // Every registered command has non-empty summary and renders valid help text
+  for (const name of COMMAND_ORDER) {
+    const spec = COMMAND_REGISTRY[name];
+    assert.ok(spec && spec.summary, `Missing spec summary for ${name}`);
     const help = formatCommandHelp(name);
     assert.ok(help && help.includes(`agent-memory ${name}`));
   }
 
-  // 2. parseArgs recognizes -h and --help without consuming subsequent positionals
-  assert.deepEqual(parseArgs(["-h"]), { cmd: "status", hasCommand: false, positional: [], flags: { help: true } });
-  assert.deepEqual(parseArgs(["--help"]), { cmd: "status", hasCommand: false, positional: [], flags: { help: true } });
-  assert.deepEqual(parseArgs(["search", "--help"]), {
-    cmd: "search",
-    hasCommand: true,
-    positional: [],
-    flags: { help: true },
-  });
-  assert.deepEqual(parseArgs(["--help", "search"]), {
-    cmd: "search",
-    hasCommand: true,
-    positional: [],
-    flags: { help: true },
-  });
+  // 2. parseCliArgs handles --help, -h, help, config, and doctor --check-api --json
+  assert.equal(parseCliArgs(["-h"]).action, "help");
+  assert.equal(parseCliArgs(["--help"]).action, "help");
+  assert.equal(parseCliArgs(["help"]).text, formatTopLevelHelp());
+  assert.equal(parseCliArgs(["doctor", "--help"]).text, formatCommandHelp("doctor"));
+  assert.equal(parseCliArgs(["--help", "doctor"]).text, formatCommandHelp("doctor"));
+  const parsedDoctor = parseCliArgs(["doctor", "--check-api", "--json"]);
+  assert.equal(parsedDoctor.action, "run");
+  assert.equal(parsedDoctor.cmd, "doctor");
+  assert.equal(parsedDoctor.flags["check-api"], true);
+  assert.equal(parsedDoctor.flags.json, true);
 
-  // 3. Global help via --help, -h, and help exits 0 before loading config (even with invalid --config)
-  const expectedGlobal = formatGlobalHelp();
+  // 3. Per-command help for doctor lists --check-api and global options
   for (const args of [
-    ["--help"],
-    ["-h"],
-    ["help"],
-    ["--help", "--config", "/nonexistent/does-not-exist.json"],
-  ]) {
-    const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
-    assert.equal(res.status, 0, `Expected exit 0 for ${args.join(" ")}, stderr=${res.stderr}`);
-    assert.equal(res.stdout, expectedGlobal);
-    // Must not fall back to status JSON
-    assert.ok(!res.stdout.trimStart().startsWith("{"));
-    for (const cmdName of registered) {
-      assert.ok(res.stdout.includes(cmdName), `Global help missing command ${cmdName}`);
-    }
-  }
-
-  // 4. Per-command help for search lists all search flags
-  for (const args of [
-    ["search", "--help"],
-    ["search", "-h"],
-    ["help", "search"],
+    ["doctor", "--help"],
+    ["doctor", "-h"],
+    ["help", "doctor"],
   ]) {
     const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
     assert.equal(res.status, 0, `Expected exit 0 for ${args.join(" ")}`);
-    for (const flag of ["--query", "--source", "--project", "--since", "--until", "--limit"]) {
-      assert.ok(res.stdout.includes(flag), `search help missing flag ${flag}`);
-    }
-  }
-
-  // 5. Unknown command in help <unknown> and <unknown> --help exits non-zero cleanly
-  for (const args of [
-    ["help", "no-such-cmd"],
-    ["no-such-cmd", "--help"],
-  ]) {
-    const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
-    assert.equal(res.status, 1);
-    assert.match(res.stderr, /Unknown command: no-such-cmd/);
+    assert.ok(res.stdout.includes("--check-api"), `doctor help missing --check-api`);
+    assert.ok(res.stdout.includes("--json"), `doctor help missing --json`);
+    assert.ok(res.stdout.includes("--language <lang>"), `doctor help missing --language`);
   }
 });
 
@@ -11931,6 +12985,7 @@ test("CLI config subcommand outputs effective resolved config while strictly red
         apiUrl: "https://example.invalid/v1/chat/completions",
         apiKey: secretFromConfig,
         apiKeyFile: keyFile,
+        language: "en",
         dreaming: { model: "custom-dream-model" },
         recommender: { model: "custom-rec-model" },
         extraTypoKey: true,
@@ -11942,8 +12997,9 @@ test("CLI config subcommand outputs effective resolved config while strictly red
     delete baseEnv.AGENT_MEMORY_API_KEY_FILE;
     delete baseEnv.OPENAI_API_KEY;
     delete baseEnv.AGENT_MEMORY_CONFIG;
+    delete baseEnv.AGENT_MEMORY_LANGUAGE;
 
-    // 1. Secret in config.json apiKey is redacted
+    // 1. Secret in config.json apiKey is redacted; all targets including claude/codex/cursor are preserved
     const res1 = spawnSync(process.execPath, [cliPath, "config", "--json", "--config", cfgPath], {
       encoding: "utf8",
       env: baseEnv,
@@ -11958,13 +13014,17 @@ test("CLI config subcommand outputs effective resolved config while strictly red
     assert.equal(parsed1.dataDir, dataDir);
     assert.equal(parsed1.configPath, cfgPath);
     assert.equal(parsed1.configLoaded, true);
+    assert.equal(parsed1.language, "en");
     assert.equal(parsed1.dreaming.model, "custom-dream-model");
     assert.equal(parsed1.recommender.model, "custom-rec-model");
+    assert.ok(parsed1.targets.claude, "config view must preserve claude target");
+    assert.ok(parsed1.targets.codex, "config view must preserve codex target");
+    assert.ok(parsed1.targets.cursor, "config view must preserve cursor target");
     assert.equal(parsed1.warnings.length, 1);
     assert.equal(parsed1.warnings[0].path, "extraTypoKey");
 
-    // 2. Secret in AGENT_MEMORY_API_KEY env var is redacted
-    const res2 = spawnSync(process.execPath, [cliPath, "config", "--config", cfgPath], {
+    // 2. Secret in AGENT_MEMORY_API_KEY env var is redacted and --language override is reflected
+    const res2 = spawnSync(process.execPath, [cliPath, "config", "--config", cfgPath, "--language", "ja"], {
       encoding: "utf8",
       env: { ...baseEnv, AGENT_MEMORY_API_KEY: secretFromEnv },
     });
@@ -11974,6 +13034,7 @@ test("CLI config subcommand outputs effective resolved config while strictly red
     const parsed2 = JSON.parse(res2.stdout);
     assert.equal(parsed2.apiKeyConfigured, true);
     assert.equal(parsed2.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.equal(parsed2.language, "ja");
 
     // 3. Secret in apiKeyFile is redacted when apiKey is omitted from config.json
     fs.writeFileSync(
@@ -11994,13 +13055,16 @@ test("CLI config subcommand outputs effective resolved config while strictly red
     assert.equal(parsed3.apiKeySource, "config:apiKeyFile");
     assert.equal(parsed3.apiKeyFile, keyFile);
 
-    // 4. TTY formatter renders readable sections without leaking secrets
+    // 4. TTY formatter renders readable sections (including new targets and language) without leaking secrets
     const cfgObj = loadConfig({ configPath: cfgPath, apiKey: "sk-direct-override-secret" });
     const view = formatConfigView(cfgObj);
     const ttyText = formatOutput("config", view, { isTTY: true, json: false });
     assert.equal(ttyText, formatConfigTty(view));
     assert.match(ttyText, /Agent Memory Effective Configuration/);
     assert.match(ttyText, /API key:\s+configured \(override\)/);
+    assert.match(ttyText, /claude:/);
+    assert.match(ttyText, /codex:/);
+    assert.match(ttyText, /cursor:/);
     assert.ok(!ttyText.includes("sk-direct-override-secret"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -12008,7 +13072,7 @@ test("CLI config subcommand outputs effective resolved config while strictly red
 });
 
 test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --json, --check-api, and exit codes", async () => {
-  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  const { root, cfg } = makeFixture();
   const cliPath = path.resolve("bin/agent-memory.mjs");
 
   try {
@@ -12205,7 +13269,41 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     assert.equal(netCheck?.status, "fail");
     assert.ok(!netCheck.message.includes(secretVal), "doctor must redact secrets from network error messages");
 
-    // 6. TTY formatter renders [PASS]/[WARN]/[FAIL] and Fix: lines cleanly
+    // 6. Enabled claude, codex, and cursor targets are checked cleanly by doctor
+    const newTargetsDir = path.join(root, "new-targets");
+    const claudeDir = path.join(newTargetsDir, ".claude");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const claudeMcp = path.join(newTargetsDir, ".claude.json");
+    const codexDir = path.join(newTargetsDir, ".codex");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    const codexToml = path.join(codexDir, "config.toml");
+    const cursorDir = path.join(newTargetsDir, ".cursor");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+    const newTargetsCfg = loadConfig({
+      configPath: path.join(newTargetsDir, "nonexistent.json"),
+      dataDir: cfg.dataDir,
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: true, dir: claudeDir, claudeFile, mcpConfigPath: claudeMcp },
+        codex: { enable: true, dir: codexDir, agentsFile: codexFile, configPath: codexToml },
+        cursor: { enable: true, dir: cursorDir, mcpConfigPath: cursorMcp },
+      },
+    });
+    await installTargetIntegrations(newTargetsCfg, { mcpCommand: "/bin/mock-mcp" });
+    injectTargets(newTargetsCfg);
+    const newTargetsReport = await runDoctor({ cfg: newTargetsCfg });
+    assert.equal(newTargetsReport.ok, true);
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.claude.mcp")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.claude.markers")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.codex.mcp")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.codex.markers")?.status, "pass");
+    assert.equal(newTargetsReport.checks.find((c) => c.id === "target.cursor.mcp")?.status, "pass");
+
+    // 7. TTY formatter renders [PASS]/[WARN]/[FAIL] and Fix: lines cleanly
     const ttyDoctor = formatOutput("doctor", failReport, { isTTY: true, json: false });
     assert.equal(ttyDoctor, formatDoctorTty(failReport));
     assert.match(ttyDoctor, /Agent Memory Doctor/);

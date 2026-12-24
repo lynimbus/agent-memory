@@ -1,6 +1,6 @@
 # agent-memory
 
-Shared long-term memory and searchable conversation history for **Alma**, **Pi**, and **Antigravity** (with optional read-only **Obelisk** federation).
+Shared long-term memory and searchable conversation history for **Alma**, **Pi**, **Antigravity**, **Claude Code**, **Codex CLI**, and **Cursor** (with optional read-only **Obelisk** federation).
 
 `agent-memory` keeps your AI coding agents in sync by:
 
@@ -11,7 +11,7 @@ Shared long-term memory and searchable conversation history for **Alma**, **Pi**
 
 ## Prerequisites
 
-- **Node.js 24+** (uses built-in `node:sqlite`)
+- **Node.js 24+** (uses built-in `node:sqlite`, zero external npm dependencies)
 - **Git** (used to version `MEMORY.md` and `INDEX.md` history)
 
 ## Installation
@@ -27,14 +27,19 @@ programs.agent-memory = {
   apiKeyFile = "/run/secrets/openai-api-key"; # recommended cross-platform secret file
   dreaming.model = "gpt-4o-mini";
   recommender.model = "gpt-4o-mini";
+
+  # Optional: opt into Claude Code, Codex CLI, and Cursor integrations
+  targets.claude.enable = true;
+  targets.codex.enable = true;
+  targets.cursor.enable = true;
 };
 ```
 
 > **macOS note:** Never put plaintext API keys in your Nix config (which would copy them into `/nix/store`). Use `apiKeyFile` on both Linux and macOS — `environmentFile` is Linux `systemd`-only.
 
-### Option 2: Non-Nix (local checkout)
+### Option 2: Standalone Quickstart (Non-Nix, Node.js 24, Zero Dependencies)
 
-Clone the repository and run the CLI directly with Node 24+:
+Clone the repository and run the CLI directly with Node 24+ (no `npm install` needed):
 
 ```bash
 git clone https://github.com/lynimbus/agent-memory.git
@@ -42,6 +47,9 @@ cd agent-memory
 
 # Optional: run without SQLite ExperimentalWarning noise
 alias agent-memory='node --disable-warning=ExperimentalWarning /path/to/agent-memory/bin/agent-memory.mjs'
+
+# Check status and paths
+agent-memory status
 ```
 
 ## API Key Setup
@@ -105,83 +113,158 @@ To enable LLM-powered memory synthesis (`dream` / `sync`) and LLM context recomm
 
 ## Target Auto-Detection Modes
 
-Each target under `targets.{alma,pi,antigravity}.enable` (in `config.json` or Home Manager) accepts:
+Each target under `targets.{alma,pi,antigravity,claude,codex,cursor}.enable` (in `config.json` or Home Manager) accepts:
 
-- `"auto"` *(default)* — install and inject only when the agent's base directory exists.
+- `"auto"` *(default for `alma`, `pi`, `antigravity`)* — install and inject only when the agent's base directory exists.
 - `true` — always create and manage target files even if the agent directory does not exist yet.
-- `false` — disable this target completely (also respected by `--force`).
+- `false` *(default for opt-in `claude`, `codex`, `cursor`)* — disable this target unless explicitly selected via `--target` or `--detect` (also respected by `--force`).
+
+### Connecting Claude Code, Codex CLI, and Cursor
+
+Register the `agent-memory` MCP server in **Claude Code**, **Codex CLI**, or **Cursor** in one command (preserving all existing client settings and file permissions):
+
+```bash
+# Preview changes without modifying any files
+agent-memory install-targets --target claude --dry-run
+
+# Configure a single client (pass --mcp-cmd if agent-memory-mcp is not on PATH)
+agent-memory install-targets --target claude --mcp-cmd /path/to/agent-memory-mcp
+agent-memory install-targets --target codex --mcp-cmd /path/to/agent-memory-mcp
+agent-memory install-targets --target cursor --mcp-cmd /path/to/agent-memory-mcp
+
+# Configure multiple clients (repeatable or comma-separated)
+agent-memory install-targets --target claude,codex,cursor
+agent-memory install-targets --target claude --target cursor
+
+# Auto-detect and configure only clients whose config directory already exists
+agent-memory install-targets --detect
+```
+
+To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) into `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` inside `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->` markers, opt in via `~/.config/agent-memory/config.json`:
+
+```json
+{
+  "targets": {
+    "claude": { "enable": true, "injectPrompt": true },
+    "codex": { "enable": true, "injectPrompt": true },
+    "cursor": { "enable": true }
+  }
+}
+```
+
+Then run `agent-memory inject`.
+
+## Manual MCP Configuration
+
+If you prefer configuring MCP clients manually (replace `agent-memory-mcp` with an absolute wrapper path if it is not on your `PATH`):
+
+### Claude Code (`~/.claude.json`)
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "agent-memory-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.agent-memory]
+command = "agent-memory-mcp"
+args = []
+```
+
+### Cursor (`~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "agent-memory-mcp",
+      "args": []
+    }
+  }
+}
+```
 
 ## CLI Commands
 
-Run `agent-memory --help` (or `-h` / `help`) for the full command list, and `agent-memory <command> --help` (or `agent-memory help <command>`) for command-specific flags.
-
-### Core Workflow
+Run `agent-memory --help` (or `-h` / `help`) for the full command list, `agent-memory <command> --help` (or `agent-memory help <command>`) for command-specific flags, and `agent-memory --version` / `-V` for the installed version.
 
 ```bash
-agent-memory status                         # Show storage, models, archive, sources, and targets (default)
-agent-memory archive [--full] [--no-recent] [--no-inject]
-agent-memory recent [--limit N] [--max-chars N] [--max-total-chars N] [--no-filter] [--no-inject] [--dry-run]
-agent-memory dream [--hours N] [--dry-run]  # Offline Dreaming v3 synthesis into Git-versioned MEMORY.md / INDEX.md
-agent-memory sync [--full] [--archive-only] [--hours N] [--dry-run]
+agent-memory status                                              # Config, API key readiness, and detected sources/targets
+agent-memory config [--json]                                     # Inspect effective resolved config (API keys strictly redacted)
+agent-memory doctor [--json] [--check-api]                       # Read-only health check for runtime, storage, sources, and targets
+agent-memory install-targets [--force] [--target ...] [--detect] # Connect detected or explicitly selected agents
+agent-memory uninstall-targets                                   # Remove managed markers, MCP entries, and Pi extension
+agent-memory archive                       # Zero-LLM SQLite archive + Recent Conversations + inject
+agent-memory recent                        # Refresh Recent Conversations (user-only window) + inject
+agent-memory sync                          # Archive + Recent Conversations + Dreaming synthesis + inject
+agent-memory dream                         # Run Dreaming synthesis + inject
+agent-memory recommend --prompt "..."      # Preview context recommendations
+agent-memory search "keyword"              # Search archived conversations
+agent-memory remember "prefer pnpm"        # Save a pinned explicit memory
+agent-memory list                          # List pinned explicit memories
+agent-memory forget <id-or-query>          # Forget a pinned explicit memory
+agent-memory history                       # View Git history of MEMORY.md / INDEX.md
+agent-memory rollback <commit>             # Roll back synthesized memory to a previous commit
 ```
 
-### Query & Recall
+## CLI Reference
 
-```bash
-agent-memory recommend "prompt" [--cwd DIR] [--project PATH|NAME] [--limit N] [--mode auto|llm|heuristic|off]
-agent-memory search "keyword" [--source NAME] [--project PATH|NAME] [--since DATE] [--until DATE] [--limit N]
-agent-memory sessions [--source NAME] [--project PATH|NAME] [--since DATE] [--limit N]
-agent-memory turns <session_id> [--message ID] [--before N] [--after N] [--limit N] [--offset N]
-agent-memory sql "SELECT ..." [--target local|obelisk]
-```
+Running `agent-memory` with no command defaults to `status`. Run `agent-memory --help` or `agent-memory help <command>` (or `<command> --help`) for built-in usage, and `agent-memory --version` / `-V` for the installed version.
 
-### Explicit Memory
+### Global Options
 
-```bash
-agent-memory remember "Always run node --test" [--category NAME] [--project PATH|NAME]
-agent-memory list [--status active|forgotten|all] [--category NAME] [--project PATH|NAME] [--limit N] [--offset N]
-agent-memory forget <id_or_query> [--id ID] [--query TEXT] [--category NAME] [--project PATH|NAME]
-```
+All commands accept these flags before or after the subcommand:
 
-### Target Integration
+- `--config <path>` — Path to `config.json` (overrides `AGENT_MEMORY_CONFIG` and default XDG path)
+- `--language <lang>` — Output language override for prompts and injected memory headers (e.g. `zh`, `en`, `ja`; overrides `AGENT_MEMORY_LANGUAGE` and `config.json`)
+- `--json` — Force JSON output on stdout even when running in an interactive TTY
+- `-h, --help` — Show top-level or per-command help and exit
+- `-V, --version` — Print the `agent-memory` version and exit
 
-```bash
-agent-memory inject [--force] [--dry-run]   # Inject marker blocks into detected/enabled target markdown files
-agent-memory install-targets [--mcp-cmd CMD] [--cli-cmd CMD] [--pi-ext PATH] [--remove-legacy-alma-memory] [--force] [--dry-run]
-agent-memory uninstall-targets [--dry-run]  # Remove marker blocks, MCP entries, and Pi extension
-```
+### Subcommands
 
-### History & Rollback
-
-```bash
-agent-memory history [--limit N]            # Show Git commit history of MEMORY.md and INDEX.md
-agent-memory rollback <commit> [--dry-run]  # Restore a historical memory commit and re-inject targets
-```
-
-### Diagnostics, Configuration & Help
-
-```bash
-agent-memory config [--json]                # Inspect effective resolved config (API keys strictly redacted)
-agent-memory doctor [--json] [--check-api]  # Read-only health check for runtime, storage, sources, and targets
-agent-memory help [command]                 # Show global or per-command usage
-```
-
-### Global Flags
-
-- `--config <path>`: Load configuration from an explicit `config.json` path (overrides `AGENT_MEMORY_CONFIG` and XDG defaults).
-- `--json`: Force structured JSON output even in an interactive TTY (piped stdout is always JSON).
-- `-h, --help`: Print usage text and exit `0` without loading config or running handlers.
+| Command | Usage & Flags | Description |
+| --- | --- | --- |
+| `status` | `agent-memory [status]` | Show config/readiness diagnostics, memory stats, and archive overview (default) |
+| `sync` | `agent-memory sync [--full] [--archive-only] [--hours <n>] [--dry-run]` | Run L2 archive, Recent Conversations, Dreaming v3 synthesis, and target injection |
+| `archive` | `agent-memory archive [--full] [--no-recent] [--no-inject]` | Zero-LLM L2 ingest, Recent Conversations refresh, and target injection |
+| `recent` | `agent-memory recent [--dry-run] [--no-inject] [--limit <n>] [--max-chars <n>] [--max-total-chars <n>] [--no-filter]` | Refresh the Recent Conversations (`RECENT.md`) window and inject targets |
+| `dream` | `agent-memory dream [--hours <n>] [--dry-run]` | Run offline Dreaming v3 synthesis into `MEMORY.md` and `INDEX.md` |
+| `recommend` | `agent-memory recommend [prompt...] [--prompt <text>] [--cwd <path>] [--project <name>] [--limit <n>] [--mode <mode>]` | Recommend relevant memories for a prompt (`mode`: `auto`, `llm`, `heuristic`) |
+| `search` | `agent-memory search [query...] [--query <text>] [--source <name>] [--project <name>] [--since <time>] [--until <time>] [--limit <n>]` | Search archived conversations and explicit memories (default `--limit 15`) |
+| `sessions` | `agent-memory sessions [--source <name>] [--project <name>] [--since <time>] [--limit <n>]` | List archived conversation sessions (default `--limit 25`) |
+| `turns` | `agent-memory turns <session_id> [--session <id>] [--message <id>] [--before <n>] [--after <n>] [--limit <n>] [--offset <n>]` | Read conversation turns for a session (defaults: `--before 3`, `--after 3`, `--limit 30`, `--offset 0`) |
+| `sql` | `agent-memory sql [statement...] [--sql <query>] [--target <local\|obelisk>]` | Run a read-only SQL query against the archive database (default `--target local`) |
+| `inject` | `agent-memory inject [--dry-run] [--force]` | Inject `MEMORY.md`, `RECENT.md`, and explicit memories into configured targets |
+| `install-targets` | `agent-memory install-targets [--mcp-cmd <cmd>] [--cli-cmd <cmd>] [--pi-ext <path>] [--target <name>] [--detect] [--force] [--dry-run] [--remove-legacy-alma-memory]` | Install MCP, Pi extension, and memory markers into configured agent targets |
+| `uninstall-targets` | `agent-memory uninstall-targets [--dry-run]` | Remove `agent-memory` markers and integrations from configured agent targets |
+| `history` | `agent-memory history [--limit <n>]` | Show Git commit history for `MEMORY.md` and `INDEX.md` (default `--limit 15`) |
+| `rollback` | `agent-memory rollback <commit> [--commit <ref>] [--dry-run]` | Roll back `MEMORY.md` and `INDEX.md` to a previous commit and re-inject targets |
+| `remember` | `agent-memory remember <content...> [--content <text>] [--category <name>] [--project <name>]` | Save an explicit memory and refresh targets |
+| `forget` | `agent-memory forget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>]` | Forget explicit memories by ID, query, category, or project and refresh targets |
+| `list` | `agent-memory list [--category <name>] [--project <name>] [--status <active\|forgotten\|all>] [--limit <n>] [--offset <n>]` | List saved explicit memories (defaults: `--status active`, `--limit 100`, `--offset 0`) |
+| `config` | `agent-memory config [--json]` | Inspect effective resolved configuration (with API keys strictly redacted) |
+| `doctor` | `agent-memory doctor [--json] [--check-api]` | Run read-only environment, storage, source, and target health diagnostics |
+| `help` | `agent-memory help [command]` | Show top-level usage or detailed help for a specific command |
 
 ## Troubleshooting (`config` & `doctor`)
 
 Both `agent-memory config` and `agent-memory doctor` are strictly read-only (safe with Nix Home Manager read-only symlinks) and never print raw API keys or bearer tokens.
 
-- Inspect active config paths, models, enabled sources/targets, warnings, and API key source:
+- Inspect active config paths, language, models, enabled sources/targets, warnings, and API key source:
   ```bash
   agent-memory config
   agent-memory config --json
   ```
-- Diagnose missing API keys, unreadable source databases, broken MCP JSON, unmatched marker blocks, unwritable `dataDir`, or stale locks:
+- Diagnose missing API keys, unreadable source databases, broken MCP JSON/TOML, unmatched marker blocks, unwritable `dataDir`, or stale locks:
   ```bash
   agent-memory doctor
   agent-memory doctor --json
@@ -191,12 +274,13 @@ Both `agent-memory config` and `agent-memory doctor` are strictly read-only (saf
 
 ## Environment Variables
 
-Precedence: CLI `--config` / explicit overrides > `AGENT_MEMORY_*` env vars > `config.json` > defaults (`OPENAI_*` used as fallback when API URL/key are unset).
+Precedence: CLI `--config` / `--language` / explicit overrides > `AGENT_MEMORY_*` env vars > `config.json` > defaults (`OPENAI_*` used as fallback when API URL/key are unset).
 
 | Variable | Description |
 | --- | --- |
 | `AGENT_MEMORY_CONFIG` | Path to `config.json` (defaults to `$XDG_CONFIG_HOME/agent-memory/config.json` or `~/.config/agent-memory/config.json`) |
 | `AGENT_MEMORY_DATA_DIR` | State directory for `archive.sqlite` and `memory/` (defaults to `$XDG_STATE_HOME/agent-memory` or `~/.local/state/agent-memory`) |
+| `AGENT_MEMORY_LANGUAGE` | Output language for prompts and injected memory headers (e.g. `zh`, `en`, `ja`) |
 | `AGENT_MEMORY_API_URL` | OpenAI-compatible chat completions endpoint (fallback: `$OPENAI_BASE_URL/chat/completions`) |
 | `AGENT_MEMORY_API_KEY` | API bearer token (fallback: `OPENAI_API_KEY`) |
 | `AGENT_MEMORY_API_KEY_FILE` | Runtime file containing the API bearer token |

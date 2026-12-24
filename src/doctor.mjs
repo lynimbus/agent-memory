@@ -64,6 +64,7 @@ export function formatConfigView(cfg) {
       dreamLockPath: rest.dreamLockPath,
     },
     apiUrl: rest.apiUrl,
+    language: rest.language,
     apiKeyConfigured: Boolean(apiKey),
     apiKeySource: rest.apiKeySource ?? "none",
     apiKeyFile: rest.apiKeyFile ?? null,
@@ -81,34 +82,24 @@ export function formatConfigView(cfg) {
       enabled: isEnabled(rest.recommender, true),
     },
     privacy: rest.privacy,
-    sources: {
-      alma: {
-        ...rest.sources?.alma,
-        enabled: isEnabled(rest.sources?.alma, false),
-      },
-      obelisk: {
-        ...rest.sources?.obelisk,
-        enabled: isEnabled(rest.sources?.obelisk, false),
-      },
-      antigravity: {
-        ...rest.sources?.antigravity,
-        enabled: isEnabled(rest.sources?.antigravity, false),
-      },
-    },
-    targets: {
-      alma: {
-        ...rest.targets?.alma,
-        enabled: isEnabled(rest.targets?.alma, false),
-      },
-      pi: {
-        ...rest.targets?.pi,
-        enabled: isEnabled(rest.targets?.pi, false),
-      },
-      antigravity: {
-        ...rest.targets?.antigravity,
-        enabled: isEnabled(rest.targets?.antigravity, false),
-      },
-    },
+    sources: Object.fromEntries(
+      Object.entries(rest.sources || {}).map(([name, section]) => [
+        name,
+        {
+          ...section,
+          enabled: isEnabled(section, false),
+        },
+      ]),
+    ),
+    targets: Object.fromEntries(
+      Object.entries(rest.targets || {}).map(([name, section]) => [
+        name,
+        {
+          ...section,
+          enabled: isEnabled(section, false),
+        },
+      ]),
+    ),
     warnings: Array.isArray(configWarnings) ? configWarnings : [],
   };
 }
@@ -119,6 +110,7 @@ export function formatConfigTty(data) {
     `  Config file: ${data.configPath} (${data.configLoaded ? "loaded" : "not found, using defaults"})`,
     `  Config dir:  ${data.configDir}`,
     `  Data dir:    ${data.dataDir}`,
+    ...(data.language ? [`  Language:    ${data.language}`] : []),
     "",
     "API & Models:",
     `  Endpoint:          ${data.apiUrl}`,
@@ -128,14 +120,26 @@ export function formatConfigTty(data) {
     `  Recommender model: ${data.recommender?.model ?? "unset"} (mode: ${data.recommender?.mode ?? "?"}, language: ${data.recommender?.language ?? "en"})`,
     "",
     "Sources:",
-    `  alma:        ${data.sources?.alma?.enabled ? "enabled" : "disabled"} (${data.sources?.alma?.dbPath ?? "unset"})`,
-    `  obelisk:     ${data.sources?.obelisk?.enabled ? "enabled" : "disabled"} (${data.sources?.obelisk?.dbPath ?? "unset"})`,
-    `  antigravity: ${data.sources?.antigravity?.enabled ? "enabled" : "disabled"} (${data.sources?.antigravity?.brainDir ?? "unset"})`,
+    ...Object.entries(data.sources || {}).map(([name, src]) => {
+      const label = `${name}:`.padEnd(12);
+      const loc = src?.dbPath ?? src?.brainDir ?? "unset";
+      return `  ${label} ${src?.enabled ? "enabled" : "disabled"} (${loc})`;
+    }),
     "",
     "Targets:",
-    `  alma:        ${data.targets?.alma?.enabled ? "enabled" : "disabled"} (${data.targets?.alma?.memoryFile ?? "unset"})`,
-    `  pi:          ${data.targets?.pi?.enabled ? "enabled" : "disabled"} (${data.targets?.pi?.agentsFile ?? "unset"})`,
-    `  antigravity: ${data.targets?.antigravity?.enabled ? "enabled" : "disabled"} (${data.targets?.antigravity?.geminiFile ?? "unset"})`,
+    ...Object.entries(data.targets || {}).map(([name, tgt]) => {
+      const label = `${name}:`.padEnd(12);
+      const loc =
+        tgt?.memoryFile ??
+        tgt?.agentsFile ??
+        tgt?.claudeFile ??
+        tgt?.geminiFile ??
+        tgt?.mcpConfigPath ??
+        tgt?.configPath ??
+        tgt?.dir ??
+        "unset";
+      return `  ${label} ${tgt?.enabled ? "enabled" : "disabled"} (${loc})`;
+    }),
   ];
 
   const excluded = data.privacy?.excludedProjects || [];
@@ -983,6 +987,74 @@ function checkMarkerFile(id, targetLabel, filePath) {
   );
 }
 
+function checkCodexMcpToml(id, targetLabel, tomlPath, serverName) {
+  if (!tomlPath || !fs.existsSync(tomlPath)) {
+    return makeCheck(
+      id,
+      "targets",
+      "warn",
+      `${targetLabel} MCP config not found: ${tomlPath}`,
+      {
+        path: tomlPath,
+        remediation: "agent-memory install-targets --target codex",
+      },
+    );
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(tomlPath, "utf8");
+  } catch (err) {
+    return makeCheck(
+      id,
+      "targets",
+      "fail",
+      `${targetLabel} MCP config is unreadable: ${err?.message || err}`,
+      {
+        path: tomlPath,
+        remediation: `Check read permissions on "${tomlPath}".`,
+      },
+    );
+  }
+  const escaped = String(serverName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headerRe = new RegExp(`^\\s*\\[\\s*mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\s*\\]\\s*(?:#.*)?$`);
+  const lines = raw.split(/\r?\n/);
+  let inSection = false;
+  let commandValue = null;
+  for (const line of lines) {
+    if (headerRe.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (inSection) {
+      if (/^\s*\[/.test(line)) break;
+      const m = /^\s*command\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
+      if (m) {
+        commandValue = m[1] || m[2] || null;
+        break;
+      }
+    }
+  }
+  if (!inSection || !commandValue) {
+    return makeCheck(
+      id,
+      "targets",
+      "warn",
+      `${targetLabel} MCP server "${serverName}" is not registered in ${tomlPath}`,
+      {
+        path: tomlPath,
+        remediation: "agent-memory install-targets --target codex",
+      },
+    );
+  }
+  return makeCheck(
+    id,
+    "targets",
+    "pass",
+    `${targetLabel} MCP server "${serverName}" registered (${commandValue})`,
+    { path: tomlPath },
+  );
+}
+
 function checkTargets(cfg) {
   const checks = [];
 
@@ -1053,6 +1125,30 @@ function checkTargets(cfg) {
     }
   }
 
+  if (isEnabled(cfg.targets?.claude, false)) {
+    const mcpPath = cfg.targets.claude.mcpConfigPath;
+    const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
+    checks.push(checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName));
+    if (cfg.targets.claude.injectPrompt !== false && cfg.targets.claude.claudeFile) {
+      checks.push(checkMarkerFile("target.claude.markers", "Claude", cfg.targets.claude.claudeFile));
+    }
+  }
+
+  if (isEnabled(cfg.targets?.codex, false)) {
+    const tomlPath = cfg.targets.codex.configPath;
+    const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
+    checks.push(checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName));
+    if (cfg.targets.codex.injectPrompt !== false && cfg.targets.codex.agentsFile) {
+      checks.push(checkMarkerFile("target.codex.markers", "Codex", cfg.targets.codex.agentsFile));
+    }
+  }
+
+  if (isEnabled(cfg.targets?.cursor, false)) {
+    const mcpPath = cfg.targets.cursor.mcpConfigPath;
+    const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
+    checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
+  }
+
   return checks;
 }
 
@@ -1074,6 +1170,7 @@ function summarizeChecks(checks) {
 
 export async function runDoctor({
   configPath = null,
+  language = null,
   cfg = null,
   checkApi = false,
   fetchImpl = fetch,
@@ -1089,7 +1186,15 @@ export async function runDoctor({
   let resolvedCfg = cfg;
   if (!resolvedCfg) {
     try {
-      resolvedCfg = loadConfig(configPath ? { configPath, strictConfig: true } : {});
+      const overrides = {};
+      if (configPath) {
+        overrides.configPath = configPath;
+        overrides.strictConfig = true;
+      }
+      if (language) {
+        overrides.language = language;
+      }
+      resolvedCfg = loadConfig(overrides);
     } catch (err) {
       checks.push(
         makeCheck(
