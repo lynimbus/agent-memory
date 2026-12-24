@@ -38,6 +38,11 @@ export const GLOBAL_FLAGS = Object.freeze({
     valueLabel: "<path>",
     description: "Path to config.json (overrides default XDG/AGENT_MEMORY_CONFIG)",
   }),
+  language: Object.freeze({
+    type: "string",
+    valueLabel: "<lang>",
+    description: "Output language override for prompts and injected memory headers (e.g. zh, en, ja)",
+  }),
   json: Object.freeze({
     type: "boolean",
     description: "Force JSON output on stdout (even in a TTY)",
@@ -649,6 +654,9 @@ function formatMissingOptionError(optName, cmd) {
   if (optName === "--config") {
     return new Error("--config requires a file path");
   }
+  if (optName === "--language") {
+    return new Error("--language requires a non-empty language code");
+  }
   if (optName === "--project") {
     return new Error("--project requires a non-empty project path or name");
   }
@@ -744,6 +752,9 @@ export function parseCliArgs(argv) {
       if (token.name === "config") {
         throw new Error("--config requires a file path");
       }
+      if (token.name === "language") {
+        throw new Error("--language requires a non-empty language code");
+      }
       if (token.name === "project") {
         throw new Error("--project requires a non-empty project path or name");
       }
@@ -756,6 +767,11 @@ export function parseCliArgs(argv) {
   // Validate --config is non-empty when provided
   if (parsed.values.config !== undefined && !String(parsed.values.config).trim()) {
     throw new Error("--config requires a file path");
+  }
+
+  // Validate --language is non-empty when provided
+  if (parsed.values.language !== undefined && !String(parsed.values.language).trim()) {
+    throw new Error("--language requires a non-empty language code");
   }
 
   // Build validated flags object with strict numeric parsing

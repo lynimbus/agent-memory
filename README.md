@@ -220,6 +220,7 @@ Running `agent-memory` with no command defaults to `status`. Run `agent-memory -
 All commands accept these flags before or after the subcommand:
 
 - `--config <path>` — Path to `config.json` (overrides `AGENT_MEMORY_CONFIG` and default XDG path)
+- `--language <lang>` — Output language override for prompts and injected memory headers (e.g. `zh`, `en`, `ja`; overrides `AGENT_MEMORY_LANGUAGE` and `config.json`)
 - `--json` — Force JSON output on stdout even when running in an interactive TTY
 - `-h, --help` — Show top-level or per-command help and exit
 - `-V, --version` — Print the `agent-memory` version and exit
