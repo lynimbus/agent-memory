@@ -132,7 +132,7 @@ export const MCP_TOOLS = [
       "Run a bounded read-only SQL query (SELECT / WITH / EXPLAIN / PRAGMA table_info; no recursive CTEs or multi-statement SQL) against the local L2 archive or Obelisk SQLite DB. " +
       "Local tables: sessions(id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms); " +
       "messages(id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms); " +
-      "messages_fts(message_id, session_id, source, role, title, content, search_text); " +
+      "messages_fts(rowid, search_text); " +
       "ingest_meta(key, value); explicit_memories(id, content, category, project, status, created_at, updated_at). " +
       "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
       "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
