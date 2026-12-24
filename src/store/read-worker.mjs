@@ -58,6 +58,11 @@ function spawnReadWorker() {
       worker.unref();
     }
     if (msg.type === "result") {
+      if (Array.isArray(msg.warnings) && typeof entry.onWarning === "function") {
+        for (const warning of msg.warnings) {
+          entry.onWarning(warning);
+        }
+      }
       entry.resolve(msg.result);
     } else {
       entry.reject(new Error(msg.message || "Read worker query failed"));
@@ -94,11 +99,46 @@ function ensureReadWorker() {
   return spawnReadWorker();
 }
 
+function sanitizeWorkerOpts(op, opts) {
+  if (!opts || typeof opts !== "object") {
+    return { cleanOpts: opts ?? {}, callOnWarning: null };
+  }
+  if (op === "turns") {
+    const rawTurnOpts = opts.turnOpts;
+    if (rawTurnOpts && typeof rawTurnOpts === "object" && "onWarning" in rawTurnOpts) {
+      const { onWarning: callOnWarning, ...restTurnOpts } = rawTurnOpts;
+      return {
+        cleanOpts: { ...opts, turnOpts: restTurnOpts },
+        callOnWarning: typeof callOnWarning === "function" ? callOnWarning : null,
+      };
+    }
+    return { cleanOpts: opts, callOnWarning: null };
+  }
+  if ("onWarning" in opts) {
+    const { onWarning: callOnWarning, ...restOpts } = opts;
+    return {
+      cleanOpts: restOpts,
+      callOnWarning: typeof callOnWarning === "function" ? callOnWarning : null,
+    };
+  }
+  return { cleanOpts: opts, callOnWarning: null };
+}
+
 export function runReadInWorker(op, ctx, opts = {}) {
   const state = ensureReadWorker();
   const id = nextRequestId++;
+  const { cleanOpts, callOnWarning } = sanitizeWorkerOpts(op, opts);
+  const ctxOnWarning = typeof ctx?.onWarning === "function" ? ctx.onWarning : null;
+  const onWarning =
+    ctxOnWarning && callOnWarning
+      ? (msg) => {
+          ctxOnWarning(msg);
+          callOnWarning(msg);
+        }
+      : callOnWarning || ctxOnWarning;
+
   return new Promise((resolve, reject) => {
-    state.pending.set(id, { resolve, reject });
+    state.pending.set(id, { resolve, reject, onWarning });
     state.worker.ref();
     try {
       state.worker.postMessage({
@@ -111,7 +151,7 @@ export function runReadInWorker(op, ctx, opts = {}) {
           excludedProjects: Array.isArray(ctx.excludedProjects) ? ctx.excludedProjects : [],
           stripPrivateTags: ctx.stripPrivateTags !== false,
         },
-        opts,
+        opts: cleanOpts,
       });
     } catch (err) {
       state.pending.delete(id);

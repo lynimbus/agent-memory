@@ -206,18 +206,32 @@ function getOverview({ archiveDbPath, obeliskPath }) {
   };
 }
 
+function resolveWarningHandler(ctxOnWarning, callOnWarning) {
+  const hasCtx = typeof ctxOnWarning === "function";
+  const hasCall = typeof callOnWarning === "function";
+  if (hasCtx && hasCall) {
+    return (msg) => {
+      ctxOnWarning(msg);
+      callOnWarning(msg);
+    };
+  }
+  if (hasCall) return callOnWarning;
+  if (hasCtx) return ctxOnWarning;
+  return null;
+}
+
 const syncReadProviders = {
   withArchiveRead: (archiveDbPath, fn, { fallback = null } = {}) => {
     if (!archiveDbPath || !fs.existsSync(archiveDbPath)) return fallback;
     return withArchiveDb(archiveDbPath, fn);
   },
-  withObeliskRead: (obeliskPath, fn, { fallback = null } = {}) =>
-    withObeliskDb(obeliskPath, fn, { fallback }),
+  withObeliskRead: (obeliskPath, fn, { fallback = null, onWarning = null } = {}) =>
+    withObeliskDb(obeliskPath, fn, { fallback, onWarning }),
 };
 
 export function listSessionsWithProviders(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject },
-  { source = null, since = null, project = null, limit = 25, includeObelisk = true } = {},
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, onWarning: ctxOnWarning = null },
+  { source = null, since = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
   providers = syncReadProviders,
 ) {
   const localRows =
@@ -228,12 +242,13 @@ export function listSessionsWithProviders(
           (db) => queryLocalSessionsDb(db, { source, since, project, limit, excludedProjects }),
           { fallback: [] },
         );
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const obeliskRows =
     includeObelisk && (!source || source.startsWith("obelisk"))
       ? providers.withObeliskRead(
           obeliskPath,
           (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects }),
-          { fallback: [] },
+          { fallback: [], onWarning: warningHandler },
         )
       : [];
   const combined = [...localRows, ...obeliskRows].filter((s) => !isExcludedProject(s.project));
@@ -245,7 +260,7 @@ function listSessions(ctx, opts = {}) {
 }
 
 export function searchArchiveWithProviders(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags },
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags, onWarning: ctxOnWarning = null },
   {
     query = "",
     since = null,
@@ -256,6 +271,7 @@ export function searchArchiveWithProviders(
     limit = 15,
     includeObelisk = true,
     rawFts = false,
+    onWarning = null,
   } = {},
   providers = syncReadProviders,
 ) {
@@ -293,6 +309,7 @@ export function searchArchiveWithProviders(
         { fallback: { explicitHits: [], localHits: [] } },
       )
     : { explicitHits: [], localHits: [] };
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const obHits =
     includeObelisk && source !== "explicit" && (!source || source.startsWith("obelisk"))
       ? providers.withObeliskRead(
@@ -310,7 +327,7 @@ export function searchArchiveWithProviders(
               excludedProjects,
               stripPrivateTags,
             }),
-          { fallback: [] },
+          { fallback: [], onWarning: warningHandler },
         )
       : [];
   return [...explicitHits, ...localHits, ...obHits].filter((hit) => !isExcludedProject(hit.project));
@@ -367,7 +384,7 @@ function getRecentMessages(
 }
 
 export function getTurnsWithProviders(
-  { archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags },
+  { archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags, onWarning: ctxOnWarning = null },
   sessionId,
   opts = {},
   providers = syncReadProviders,
@@ -378,10 +395,11 @@ export function getTurnsWithProviders(
     { fallback: null },
   );
   if (local) return local;
+  const warningHandler = resolveWarningHandler(ctxOnWarning, opts?.onWarning);
   return providers.withObeliskRead(
     obeliskPath,
     (db) => queryObeliskTurnsDb(db, sessionId, { ...opts, excludedProjects, stripPrivateTags }),
-    { fallback: null },
+    { fallback: null, onWarning: warningHandler },
   );
 }
 
@@ -455,7 +473,7 @@ async function runReadonlySqlAsync(
  * row records (`sessions()`, `search()`, `recentMessages()`, `recentUserConversations()`, `turns()`)
  * preserve `snake_case` columns (`session_id`, `created_at_ms`, `last_user_ms`, `message_count`, etc.).
  */
-export function createStoreApi(cfg) {
+export function createStoreApi(cfg, { onWarning = null } = {}) {
   const obeliskEnabled = isEnabled(cfg.sources?.obelisk, false);
   const obeliskPath = obeliskEnabled ? cfg.sources.obelisk.dbPath : null;
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
@@ -467,6 +485,7 @@ export function createStoreApi(cfg) {
     excludedProjects,
     isExcludedProject: compileProjectMatcher(excludedProjects),
     stripPrivateTags,
+    onWarning: typeof onWarning === "function" ? onWarning : null,
   };
 
   return {

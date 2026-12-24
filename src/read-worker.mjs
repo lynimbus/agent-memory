@@ -72,7 +72,7 @@ function runWithSnapshotFallback(resolved, directErr, fn) {
   }
 }
 
-function withCachedReadonlyDb(slot, dbPath, fn, { fallback = null, silentDegrade = false } = {}) {
+function withCachedReadonlyDb(slot, dbPath, fn, { fallback = null, silentDegrade = false, onWarning = null } = {}) {
   if (!dbPath) {
     closeCachedHandle(slot);
     return fallback;
@@ -129,6 +129,9 @@ function withCachedReadonlyDb(slot, dbPath, fn, { fallback = null, silentDegrade
   } catch (err) {
     if (silentDegrade) {
       closeCachedHandle(slot);
+      if (typeof onWarning === "function") {
+        onWarning(`Obelisk database error (${dbPath}): ${err?.message || String(err)}`);
+      }
       return fallback;
     }
     throw err;
@@ -138,11 +141,15 @@ function withCachedReadonlyDb(slot, dbPath, fn, { fallback = null, silentDegrade
 const workerProviders = {
   withArchiveRead: (archiveDbPath, fn, { fallback = null } = {}) =>
     withCachedReadonlyDb("archive", archiveDbPath, fn, { fallback, silentDegrade: false }),
-  withObeliskRead: (obeliskPath, fn, { fallback = null } = {}) =>
-    withCachedReadonlyDb("obelisk", obeliskPath, fn, { fallback, silentDegrade: true }),
+  withObeliskRead: (obeliskPath, fn, { fallback = null, onWarning = null } = {}) =>
+    withCachedReadonlyDb("obelisk", obeliskPath, fn, { fallback, silentDegrade: true, onWarning }),
 };
 
 function handleReadRequest(op, rawCtx, opts = {}) {
+  const warnings = [];
+  const onWarning = (msg) => {
+    if (msg && !warnings.includes(msg)) warnings.push(msg);
+  };
   const excludedProjects = Array.isArray(rawCtx?.excludedProjects) ? rawCtx.excludedProjects : [];
   const ctx = {
     archiveDbPath: rawCtx?.archiveDbPath ?? null,
@@ -150,18 +157,24 @@ function handleReadRequest(op, rawCtx, opts = {}) {
     excludedProjects,
     isExcludedProject: compileProjectMatcher(excludedProjects),
     stripPrivateTags: rawCtx?.stripPrivateTags !== false,
+    onWarning,
   };
 
+  let result;
   switch (op) {
     case "sessions":
-      return listSessionsWithProviders(ctx, opts, workerProviders);
+      result = listSessionsWithProviders(ctx, opts, workerProviders);
+      break;
     case "search":
-      return searchArchiveWithProviders(ctx, opts, workerProviders);
+      result = searchArchiveWithProviders(ctx, opts, workerProviders);
+      break;
     case "turns":
-      return getTurnsWithProviders(ctx, opts.sessionId, opts.turnOpts, workerProviders);
+      result = getTurnsWithProviders(ctx, opts.sessionId, opts.turnOpts, workerProviders);
+      break;
     default:
       throw new Error(`Unknown read worker operation: ${op}`);
   }
+  return { result, warnings };
 }
 
 if (parentPort) {
@@ -176,8 +189,8 @@ if (parentPort) {
 
     const { id, op, ctx, opts } = payload;
     try {
-      const result = handleReadRequest(op, ctx, opts);
-      parentPort.postMessage({ type: "result", id, result });
+      const { result, warnings } = handleReadRequest(op, ctx, opts);
+      parentPort.postMessage({ type: "result", id, result, warnings });
     } catch (err) {
       parentPort.postMessage({ type: "error", id, message: err?.message || String(err) });
     }

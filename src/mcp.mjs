@@ -6,6 +6,7 @@
  *   - L0/L1 Dreaming view (`memory_read` + MCP resources)
  */
 
+import fs from "node:fs";
 import readline from "node:readline";
 
 import { readCurrentMemory } from "./dreaming.mjs";
@@ -18,6 +19,7 @@ import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 import { shutdownReadWorker } from "./store/read-worker.mjs";
+import { parseTimeBoundMs } from "./utils.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const SERVER_INFO = { name: "agent-memory", version: "0.1.0" };
@@ -73,7 +75,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         source: { type: "string", description: "Optional source filter (alma, antigravity, obelisk:pi, etc.)." },
-        since: { type: "string", description: "Optional start date/ISO timestamp." },
+        since: { type: "string", description: "Optional start date (YYYY-MM-DD) or ISO-8601 timestamp." },
         project: { type: "string", maxLength: 500, description: "Optional project path or basename filter." },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
@@ -283,10 +285,28 @@ function parseStringArg(value, name, { required = false, defaultValue = null, en
 }
 
 const MCP_RESOURCE_READERS = Object.freeze({
-  "memory://EXPLICIT.md": (cfg) => readExplicitMemoriesMarkdown(cfg),
-  "memory://MEMORY.md": (cfg) => readCurrentMemory(cfg).memoryMd,
-  "memory://RECENT.md": (cfg) => readRecentConversations(cfg),
-  "memory://INDEX.md": (cfg) => readCurrentMemory(cfg).indexMd,
+  "memory://EXPLICIT.md": (cfg) => {
+    const text = readExplicitMemoriesMarkdown(cfg);
+    return text || "No explicit pinned memories have been saved yet. Use memory_save or `agent-memory remember` to add one.";
+  },
+  "memory://MEMORY.md": (cfg) => {
+    if (!cfg.memoryMdPath || !fs.existsSync(cfg.memoryMdPath)) {
+      return "MEMORY.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.";
+    }
+    return readCurrentMemory(cfg).memoryMd;
+  },
+  "memory://RECENT.md": (cfg) => {
+    if (!cfg.recentMdPath || !fs.existsSync(cfg.recentMdPath)) {
+      return "RECENT.md has not been initialized yet. Run `agent-memory sync` or `agent-memory recent` to generate it.";
+    }
+    return readRecentConversations(cfg);
+  },
+  "memory://INDEX.md": (cfg) => {
+    if (!cfg.indexMdPath || !fs.existsSync(cfg.indexMdPath)) {
+      return "INDEX.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.";
+    }
+    return readCurrentMemory(cfg).indexMd;
+  },
 });
 
 function handleResourceRead(uri, cfg, { ok, fail }) {
@@ -319,18 +339,31 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
   });
 }
 
-async function handleMemorySessions({ store, args }) {
+async function handleMemorySessions({ store, args, warnings }) {
   rejectUnknownKeys(args, new Set(["source", "since", "project", "limit"]));
+  const rawSince = parseStringArg(args.since, "since", { defaultValue: null });
+  let since = null;
+  if (rawSince !== null) {
+    const sinceMs = parseTimeBoundMs(rawSince, { isEnd: false });
+    if (sinceMs === null) {
+      throw new Error("Invalid parameter 'since': expected YYYY-MM-DD or an ISO-8601 timestamp");
+    }
+    since = new Date(sinceMs).toISOString();
+  }
   const sessions = await store.sessionsAsync({
     source: parseStringArg(args.source, "source", { defaultValue: null }),
-    since: parseStringArg(args.since, "since", { defaultValue: null }),
+    since,
     project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
     limit: parseIntArg(args.limit, "limit", { defaultValue: 25, min: 1, max: 100 }),
   });
-  return { count: sessions.length, sessions };
+  return {
+    count: sessions.length,
+    sessions,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
-async function handleMemoryTurns({ store, args }) {
+async function handleMemoryTurns({ store, args, warnings }) {
   rejectUnknownKeys(args, new Set(["session_id", "message_id", "before", "after", "limit", "offset"]));
   const sessionId = parseStringArg(args.session_id, "session_id", { required: true });
   const data = await store.turnsAsync(sessionId, {
@@ -340,7 +373,8 @@ async function handleMemoryTurns({ store, args }) {
     limit: parseIntArg(args.limit, "limit", { defaultValue: 30, min: 1, max: 100 }),
     offset: parseIntArg(args.offset, "offset", { defaultValue: 0, min: 0 }),
   });
-  return data ?? { found: false, session_id: sessionId };
+  const base = data ?? { found: false, session_id: sessionId };
+  return warnings.length > 0 ? { ...base, warnings } : base;
 }
 
 async function handleMemorySql({ store, args, sqlOptions }) {
@@ -372,11 +406,20 @@ async function handleMemorySql({ store, args, sqlOptions }) {
 
 function handleMemoryRead({ cfg, store, args }) {
   rejectUnknownKeys(args, new Set());
+  const missingFiles = [
+    ["MEMORY.md", cfg.memoryMdPath],
+    ["INDEX.md", cfg.indexMdPath],
+    ["RECENT.md", cfg.recentMdPath],
+  ]
+    .filter(([, filePath]) => !filePath || !fs.existsSync(filePath))
+    .map(([name]) => name);
   return {
     ...readCurrentMemory(cfg),
     recentMd: readRecentConversations(cfg),
     explicitMd: readExplicitMemoriesMarkdown(cfg),
     explicitMemories: store.listExplicit({ status: "active", limit: 200 }),
+    initialized: missingFiles.length === 0,
+    missingFiles,
   };
 }
 
@@ -438,9 +481,13 @@ async function handleToolCall(params, { cfg, fetchImpl, sqlOptions }) {
     return { content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true };
   }
   try {
-    const store = createStoreApi(cfg);
+    const warnings = [];
+    const onWarning = (msg) => {
+      if (msg && !warnings.includes(msg)) warnings.push(msg);
+    };
+    const store = createStoreApi(cfg, { onWarning });
     const args = ensureArgsObject(params?.arguments);
-    const data = await handler({ cfg, store, args, fetchImpl, sqlOptions });
+    const data = await handler({ cfg, store, args, fetchImpl, sqlOptions, warnings });
     return toolResult(data);
   } catch (err) {
     return { content: [{ type: "text", text: `Error: ${err?.message || err}` }], isError: true };
@@ -485,16 +532,54 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions
   }
 }
 
-export function startMcpStdioServer(cfg) {
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+export function startMcpStdioServer(
+  cfg,
+  {
+    input = process.stdin,
+    output = process.stdout,
+    onEpipe = () => process.exit(0),
+    handleMessage = handleMcpMessage,
+  } = {},
+) {
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+  let closed = false;
   let inFlightMessages = 0;
   let stdinClosed = false;
 
   const maybeShutdownWorker = () => {
-    if (stdinClosed && inFlightMessages === 0) {
+    if ((stdinClosed || closed) && inFlightMessages === 0) {
       void shutdownReadWorker();
     }
   };
+
+  const closeOnEpipe = () => {
+    if (closed) return;
+    closed = true;
+    rl.close();
+    maybeShutdownWorker();
+    onEpipe();
+  };
+
+  const writeJson = (payload) => {
+    if (closed || output.destroyed || output.writableEnded) return;
+    try {
+      output.write(`${JSON.stringify(payload)}\n`);
+    } catch (err) {
+      if (err?.code === "EPIPE") {
+        closeOnEpipe();
+        return;
+      }
+      throw err;
+    }
+  };
+
+  output.on("error", (err) => {
+    if (err?.code === "EPIPE") {
+      closeOnEpipe();
+      return;
+    }
+    throw err;
+  });
 
   rl.on("close", () => {
     stdinClosed = true;
@@ -508,20 +593,29 @@ export function startMcpStdioServer(cfg) {
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      process.stdout.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
-      );
+      writeJson({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       return;
     }
     inFlightMessages += 1;
     try {
-      const resp = await handleMcpMessage(parsed, { cfg });
+      const resp = await handleMessage(parsed, { cfg });
       if (resp) {
-        process.stdout.write(`${JSON.stringify(resp)}\n`);
+        writeJson(resp);
       }
+    } catch (err) {
+      const id = parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.id !== undefined
+        ? parsed.id
+        : null;
+      writeJson({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32603, message: err?.message || String(err) },
+      });
     } finally {
       inFlightMessages -= 1;
       maybeShutdownWorker();
     }
   });
+
+  return rl;
 }
