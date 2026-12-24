@@ -69,7 +69,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
 
 const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
 
-function openSnapshotDb(resolved, directErr, onTempDir) {
+export function openSnapshotDb(resolved, directErr, onTempDir) {
   const tmpDir = makeTempDir("agent-memory-ro-");
   if (typeof onTempDir === "function") onTempDir(tmpDir);
   const tmpDb = path.join(tmpDir, path.basename(resolved));
@@ -430,6 +430,12 @@ function runLocalRecentFallback(db, { where, params, safeLimit, isExcluded = nul
   ).all(...params, safeLimit);
 }
 
+function hasTable(db, tableName) {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName),
+  );
+}
+
 export function searchLocalDb(
   db,
   {
@@ -444,6 +450,9 @@ export function searchLocalDb(
     excludedProjects = [],
   } = {},
 ) {
+  if (!hasTable(db, "messages") || !hasTable(db, "sessions") || !hasTable(db, "messages_fts")) {
+    return [];
+  }
   const { where, params } = buildLocalSearchWhere({ since, until, source, project, allowAncestor });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
@@ -502,31 +511,39 @@ export function queryLocalOverview(archiveDbPath) {
   });
 }
 
+export function queryLocalSessionsDb(
+  db,
+  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+) {
+  if ((source && source.startsWith("obelisk")) || !hasTable(db, "sessions")) return [];
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const where = [];
+  const params = [];
+  if (source) { where.push("source = ?"); params.push(source); }
+  const sinceMs = parseTimeBoundMs(since, { isEnd: false });
+  if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
+  const projectSql = buildProjectFilterSql("project", project);
+  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  if (isExcluded) {
+    const stmt = db.prepare(
+      `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC`,
+    );
+    return collectFiltered(stmt, params, limit, isExcluded);
+  }
+  return db.prepare(
+    `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC LIMIT ?`,
+  ).all(...params, limit);
+}
+
 export function queryLocalSessions(
   archiveDbPath,
   { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
   if (!fs.existsSync(archiveDbPath) || (source && source.startsWith("obelisk"))) return [];
-  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
-  return withArchiveDb(archiveDbPath, (db) => {
-    const where = [];
-    const params = [];
-    if (source) { where.push("source = ?"); params.push(source); }
-    const sinceMs = parseTimeBoundMs(since, { isEnd: false });
-    if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
-    const projectSql = buildProjectFilterSql("project", project);
-    if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
-    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    if (isExcluded) {
-      const stmt = db.prepare(
-        `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC`,
-      );
-      return collectFiltered(stmt, params, limit, isExcluded);
-    }
-    return db.prepare(
-      `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC LIMIT ?`,
-    ).all(...params, limit);
-  });
+  return withArchiveDb(archiveDbPath, (db) =>
+    queryLocalSessionsDb(db, { source, since, project, limit, excludedProjects }),
+  );
 }
 
 export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit, excludedProjects = [] }) {
@@ -612,65 +629,74 @@ function clampNonNegativeInt(value) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
+export function queryLocalTurnsDb(
+  db,
+  sessionId,
+  { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [] } = {},
+) {
+  if (!hasTable(db, "sessions") || !hasTable(db, "messages")) return null;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const cols = "id, turn_index, source, role, content, created_at";
+  const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
+  if (!session || (isExcluded && isExcluded(session.project))) return null;
+  const totalMessages = Number(
+    db.prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ?").get(sessionId)?.c ?? 0,
+  );
+  const safeLimit = clampNonNegativeInt(limit);
+  const safeOffset = clampNonNegativeInt(offset);
+  const safeBefore = clampNonNegativeInt(before);
+  const safeAfter = clampNonNegativeInt(after);
+  if (messageId) {
+    const anchor = db.prepare("SELECT turn_index FROM messages WHERE session_id = ? AND id = ?").get(sessionId, messageId);
+    if (!anchor) {
+      return {
+        session,
+        messages: [],
+        anchor_found: false,
+        anchor_id: messageId,
+        total_messages: totalMessages,
+        has_more: totalMessages > 0,
+      };
+    }
+    const t = Number(anchor.turn_index);
+    const rows = db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? AND turn_index BETWEEN ? AND ? ORDER BY turn_index ASC`)
+      .all(sessionId, Math.max(0, t - safeBefore), t + safeAfter);
+    const hasMore = rows.length > 0
+      ? Boolean(
+          db.prepare("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND turn_index > ?) AS more")
+            .get(sessionId, Number(rows[rows.length - 1].turn_index))?.more,
+        )
+      : totalMessages > 0;
+    return {
+      session,
+      messages: rows,
+      anchor_found: true,
+      anchor_id: messageId,
+      total_messages: totalMessages,
+      has_more: hasMore,
+    };
+  }
+  const rows = safeLimit === 0
+    ? []
+    : db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? ORDER BY turn_index ASC LIMIT ? OFFSET ?`)
+        .all(sessionId, safeLimit, safeOffset);
+  return {
+    session,
+    messages: rows,
+    total_messages: totalMessages,
+    has_more: safeOffset + rows.length < totalMessages,
+  };
+}
+
 export function queryLocalTurns(
   archiveDbPath,
   sessionId,
   { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [] } = {},
 ) {
   if (!fs.existsSync(archiveDbPath)) return null;
-  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
-  const cols = "id, turn_index, source, role, content, created_at";
-  return withArchiveDb(archiveDbPath, (db) => {
-    const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
-    if (!session || (isExcluded && isExcluded(session.project))) return null;
-    const totalMessages = Number(
-      db.prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ?").get(sessionId)?.c ?? 0,
-    );
-    const safeLimit = clampNonNegativeInt(limit);
-    const safeOffset = clampNonNegativeInt(offset);
-    const safeBefore = clampNonNegativeInt(before);
-    const safeAfter = clampNonNegativeInt(after);
-    if (messageId) {
-      const anchor = db.prepare("SELECT turn_index FROM messages WHERE session_id = ? AND id = ?").get(sessionId, messageId);
-      if (!anchor) {
-        return {
-          session,
-          messages: [],
-          anchor_found: false,
-          anchor_id: messageId,
-          total_messages: totalMessages,
-          has_more: totalMessages > 0,
-        };
-      }
-      const t = Number(anchor.turn_index);
-      const rows = db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? AND turn_index BETWEEN ? AND ? ORDER BY turn_index ASC`)
-        .all(sessionId, Math.max(0, t - safeBefore), t + safeAfter);
-      const hasMore = rows.length > 0
-        ? Boolean(
-            db.prepare("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND turn_index > ?) AS more")
-              .get(sessionId, Number(rows[rows.length - 1].turn_index))?.more,
-          )
-        : totalMessages > 0;
-      return {
-        session,
-        messages: rows,
-        anchor_found: true,
-        anchor_id: messageId,
-        total_messages: totalMessages,
-        has_more: hasMore,
-      };
-    }
-    const rows = safeLimit === 0
-      ? []
-      : db.prepare(`SELECT ${cols} FROM messages WHERE session_id = ? ORDER BY turn_index ASC LIMIT ? OFFSET ?`)
-          .all(sessionId, safeLimit, safeOffset);
-    return {
-      session,
-      messages: rows,
-      total_messages: totalMessages,
-      has_more: safeOffset + rows.length < totalMessages,
-    };
-  });
+  return withArchiveDb(archiveDbPath, (db) =>
+    queryLocalTurnsDb(db, sessionId, { messageId, before, after, limit, offset, excludedProjects }),
+  );
 }
 
 function normalizeOptionalTag(value) {
@@ -884,6 +910,7 @@ export function searchExplicitMemoriesDb(
   } = {},
 ) {
   if (source && source !== "explicit") return [];
+  if (!hasTable(db, "explicit_memories") || !hasTable(db, "explicit_memories_fts")) return [];
 
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;

@@ -16,11 +16,16 @@ import {
   queryObeliskOverview,
   queryObeliskRecentMessages,
   queryObeliskSessions,
+  queryObeliskSessionsDb,
   queryObeliskTurns,
+  queryObeliskTurnsDb,
   queryObeliskUserMessagesForSessions,
   queryObeliskUserSessionMetadata,
   searchObeliskDb,
+  searchObeliskWithDb,
+  withObeliskDb,
 } from "./obelisk.mjs";
+import { runReadInWorker } from "./read-worker.mjs";
 import {
   SQL_LIMITS,
   executeReadonlySql,
@@ -34,7 +39,9 @@ import {
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessions,
+  queryLocalSessionsDb,
   queryLocalTurns,
+  queryLocalTurnsDb,
   queryLocalUserMessagesForSessions,
   queryLocalUserSessionMetadata,
   saveExplicitMemory,
@@ -213,21 +220,47 @@ function resolveWarningHandler(ctxOnWarning, callOnWarning) {
   return null;
 }
 
-function listSessions(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, onWarning: ctxOnWarning },
+const syncReadProviders = {
+  withArchiveRead: (archiveDbPath, fn, { fallback = null } = {}) => {
+    if (!archiveDbPath || !fs.existsSync(archiveDbPath)) return fallback;
+    return withArchiveDb(archiveDbPath, fn);
+  },
+  withObeliskRead: (obeliskPath, fn, { fallback = null, onWarning = null } = {}) =>
+    withObeliskDb(obeliskPath, fn, { fallback, onWarning }),
+};
+
+export function listSessionsWithProviders(
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, onWarning: ctxOnWarning = null },
   { source = null, since = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
+  providers = syncReadProviders,
 ) {
-  const localRows = queryLocalSessions(archiveDbPath, { source, since, project, limit, excludedProjects });
+  const localRows =
+    source && source.startsWith("obelisk")
+      ? []
+      : providers.withArchiveRead(
+          archiveDbPath,
+          (db) => queryLocalSessionsDb(db, { source, since, project, limit, excludedProjects }),
+          { fallback: [] },
+        );
   const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
-  const obeliskRows = includeObelisk
-    ? queryObeliskSessions(obeliskPath, { source, since, project, limit, excludedProjects, onWarning: warningHandler })
-    : [];
+  const obeliskRows =
+    includeObelisk && (!source || source.startsWith("obelisk"))
+      ? providers.withObeliskRead(
+          obeliskPath,
+          (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects }),
+          { fallback: [], onWarning: warningHandler },
+        )
+      : [];
   const combined = [...localRows, ...obeliskRows].filter((s) => !isExcludedProject(s.project));
   return dedupeSessionsPreferLocal(combined, limit);
 }
 
-function searchArchive(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags, onWarning: ctxOnWarning },
+function listSessions(ctx, opts = {}) {
+  return listSessionsWithProviders(ctx, opts, syncReadProviders);
+}
+
+export function searchArchiveWithProviders(
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags, onWarning: ctxOnWarning = null },
   {
     query = "",
     since = null,
@@ -240,27 +273,49 @@ function searchArchive(
     rawFts = false,
     onWarning = null,
   } = {},
+  providers = syncReadProviders,
 ) {
-  const queryLocal = fs.existsSync(archiveDbPath) && (!source || !source.startsWith("obelisk"));
-  let explicitHits = [];
-  let localHits = [];
-  if (queryLocal) {
-    ({ explicitHits, localHits } = withArchiveDb(archiveDbPath, (db) => ({
-      explicitHits: searchExplicitMemoriesDb(db, {
-        query,
-        since,
-        until,
-        source,
-        project,
-        allowAncestor,
-        limit,
-        rawFts,
-        excludedProjects,
-      }),
-      localHits:
-        source === "explicit"
-          ? []
-          : searchLocalDb(db, {
+  const queryLocal = !source || !source.startsWith("obelisk");
+  const { explicitHits, localHits } = queryLocal
+    ? providers.withArchiveRead(
+        archiveDbPath,
+        (db) => ({
+          explicitHits: searchExplicitMemoriesDb(db, {
+            query,
+            since,
+            until,
+            source,
+            project,
+            allowAncestor,
+            limit,
+            rawFts,
+            excludedProjects,
+          }),
+          localHits:
+            source === "explicit"
+              ? []
+              : searchLocalDb(db, {
+                  query,
+                  since,
+                  until,
+                  source,
+                  project,
+                  allowAncestor,
+                  limit,
+                  rawFts,
+                  excludedProjects,
+                }),
+        }),
+        { fallback: { explicitHits: [], localHits: [] } },
+      )
+    : { explicitHits: [], localHits: [] };
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
+  const obHits =
+    includeObelisk && source !== "explicit" && (!source || source.startsWith("obelisk"))
+      ? providers.withObeliskRead(
+          obeliskPath,
+          (db) =>
+            searchObeliskWithDb(db, {
               query,
               since,
               until,
@@ -270,27 +325,16 @@ function searchArchive(
               limit,
               rawFts,
               excludedProjects,
+              stripPrivateTags,
             }),
-    })));
-  }
-  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
-  const obHits =
-    includeObelisk && source !== "explicit"
-      ? searchObeliskDb(obeliskPath, {
-          query,
-          since,
-          until,
-          source,
-          project,
-          allowAncestor,
-          limit,
-          rawFts,
-          excludedProjects,
-          stripPrivateTags,
-          onWarning: warningHandler,
-        })
+          { fallback: [], onWarning: warningHandler },
+        )
       : [];
   return [...explicitHits, ...localHits, ...obHits].filter((hit) => !isExcludedProject(hit.project));
+}
+
+function searchArchive(ctx, opts = {}) {
+  return searchArchiveWithProviders(ctx, opts, syncReadProviders);
 }
 
 function saveExplicit({ archiveDbPath }, opts = {}) {
@@ -339,16 +383,28 @@ function getRecentMessages(
     .slice(-limit);
 }
 
-function getTurns({ archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags, onWarning: ctxOnWarning }, sessionId, opts = {}) {
-  const local = queryLocalTurns(archiveDbPath, sessionId, { ...opts, excludedProjects });
+export function getTurnsWithProviders(
+  { archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags, onWarning: ctxOnWarning = null },
+  sessionId,
+  opts = {},
+  providers = syncReadProviders,
+) {
+  const local = providers.withArchiveRead(
+    archiveDbPath,
+    (db) => queryLocalTurnsDb(db, sessionId, { ...opts, excludedProjects }),
+    { fallback: null },
+  );
   if (local) return local;
   const warningHandler = resolveWarningHandler(ctxOnWarning, opts?.onWarning);
-  return queryObeliskTurns(obeliskPath, sessionId, {
-    ...opts,
-    excludedProjects,
-    stripPrivateTags,
-    onWarning: warningHandler,
-  });
+  return providers.withObeliskRead(
+    obeliskPath,
+    (db) => queryObeliskTurnsDb(db, sessionId, { ...opts, excludedProjects, stripPrivateTags }),
+    { fallback: null, onWarning: warningHandler },
+  );
+}
+
+function getTurns(ctx, sessionId, opts = {}) {
+  return getTurnsWithProviders(ctx, sessionId, opts, syncReadProviders);
 }
 
 function resolveSqlTargetPath({ archiveDbPath, obeliskPath, obeliskEnabled }, target) {
@@ -435,12 +491,15 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
   return {
     overview: () => getOverview(ctx),
     sessions: (opts) => listSessions(ctx, opts),
+    sessionsAsync: (opts) => runReadInWorker("sessions", ctx, opts),
     search: (opts) => searchArchive(ctx, opts),
+    searchAsync: (opts) => runReadInWorker("search", ctx, opts),
     recentMessages: (opts) => getRecentMessages(ctx, opts),
     recentUserSessionMetadata: (opts) => getRecentUserSessionMetadata(ctx, opts),
     loadUserMessagesForSessions: (sessionMetas, opts) => loadUserMessagesForSessions(ctx, sessionMetas, opts),
     recentUserConversations: (opts) => getRecentUserConversations(ctx, opts),
     turns: (sessionId, opts) => getTurns(ctx, sessionId, opts),
+    turnsAsync: (sessionId, opts) => runReadInWorker("turns", ctx, { sessionId, turnOpts: opts }),
     saveExplicit: (opts) => saveExplicit(ctx, opts),
     listExplicit: (opts) => listExplicit(ctx, opts),
     forgetExplicit: (opts) => forgetExplicit(ctx, opts),

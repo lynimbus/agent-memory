@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -78,6 +79,11 @@ import {
   setSqlWorkerIdleTimeoutMs,
   shutdownSqlWorker,
 } from "../src/store/sql.mjs";
+import {
+  getReadWorkerThreadId,
+  shutdownReadWorker,
+  terminateReadWorker,
+} from "../src/store/read-worker.mjs";
 import { queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
 import { queryLocalSessions, saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
 import {
@@ -9274,6 +9280,152 @@ test("openArchiveDb adds idx_messages_source to pre-existing databases that lack
   }
 });
 
+test("MCP stdio server keeps ping responsive during concurrent memory_search, memory_sessions, and memory_turns bursts and exits cleanly on stdin close", async () => {
+  const { root, cfg } = makeFixture();
+  const cfgPath = path.join(root, "mcp-cfg.json");
+  try {
+    const db = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const baseMs = Date.UTC(2026, 3, 1, 10, 0, 0);
+      const sessions = [];
+      const messages = [];
+      for (let s = 0; s < 25; s += 1) {
+        const sid = `burst-session-${s}`;
+        sessions.push({
+          id: sid,
+          source: "alma",
+          title: `Worker latency test session ${s}`,
+          project: "/tmp/proj-burst",
+          created_at_ms: baseMs + s * 60_000,
+          updated_at_ms: baseMs + s * 60_000 + 30_000,
+        });
+        for (let m = 0; m < 20; m += 1) {
+          messages.push({
+            id: `${sid}-m-${m}`,
+            session_id: sid,
+            source: "alma",
+            role: m % 2 === 0 ? "user" : "assistant",
+            content: `Concurrent worker benchmark payload hyperion-signal-${s}-${m} with searchable diagnostics text and context padding ${"x".repeat(200)}`,
+            created_at_ms: baseMs + s * 60_000 + m * 1000,
+          });
+        }
+      }
+      ingestBatch(db, { sessions, messages });
+    } finally {
+      db.close();
+    }
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...cfg,
+        recommender: { ...cfg.recommender, mode: "heuristic" },
+      }),
+    );
+
+    const mcpBin = path.resolve("bin/agent-memory-mcp.mjs");
+    const child = spawn(process.execPath, [mcpBin], {
+      env: { ...process.env, AGENT_MEMORY_CONFIG: cfgPath },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const pending = new Map();
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      const msg = JSON.parse(line);
+      const entry = pending.get(msg.id);
+      if (entry) {
+        pending.delete(msg.id);
+        entry.resolve({ msg, elapsedMs: performance.now() - entry.startedAt });
+      }
+    });
+
+    const sendRpc = (id, method, params = {}) =>
+      new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject, startedAt: performance.now() });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+
+    try {
+      const initRes = await sendRpc(1, "initialize", {});
+      assert.equal(initRes.msg.result.serverInfo.name, SERVER_INFO.name);
+
+      // Warm up the lazy read worker once
+      const warmRes = await sendRpc(2, "tools/call", {
+        name: "memory_sessions",
+        arguments: { limit: 5 },
+      });
+      assert.equal(warmRes.msg.result.isError, undefined);
+      assert.equal(warmRes.msg.result.structuredContent.count, 5);
+
+      // Fire concurrent read calls alongside interleaved ping requests
+      const search1 = sendRpc(10, "tools/call", {
+        name: "memory_search",
+        arguments: { query: "hyperion-signal diagnostics", mode: "heuristic", limit: 5 },
+      });
+      const search2 = sendRpc(11, "tools/call", {
+        name: "memory_search",
+        arguments: { query: "benchmark payload searchable", mode: "heuristic", limit: 5 },
+      });
+      const sessionsCall = sendRpc(12, "tools/call", {
+        name: "memory_sessions",
+        arguments: { project: "/tmp/proj-burst", limit: 10 },
+      });
+      const turnsCall = sendRpc(13, "tools/call", {
+        name: "memory_turns",
+        arguments: { session_id: "burst-session-0", message_id: "burst-session-0-m-5", before: 2, after: 2 },
+      });
+      const ping1 = sendRpc(14, "ping");
+      const ping2 = sendRpc(15, "ping");
+      const ping3 = sendRpc(16, "ping");
+
+      const [rS1, rS2, rSess, rTurns, rP1, rP2, rP3] = await Promise.all([
+        search1,
+        search2,
+        sessionsCall,
+        turnsCall,
+        ping1,
+        ping2,
+        ping3,
+      ]);
+
+      for (const p of [rP1, rP2, rP3]) {
+        assert.deepEqual(p.msg.result, {});
+        assert.ok(p.elapsedMs < 200, `Expected ping to stay responsive under concurrent reads (took ${p.elapsedMs.toFixed(1)}ms)`);
+      }
+
+      assert.equal(rS1.msg.result.isError, undefined);
+      assert.ok(rS1.msg.result.structuredContent.memories.length >= 1);
+      assert.equal(rS2.msg.result.isError, undefined);
+      assert.ok(rS2.msg.result.structuredContent.memories.length >= 1);
+      assert.equal(rSess.msg.result.isError, undefined);
+      assert.equal(rSess.msg.result.structuredContent.count, 10);
+      assert.equal(rTurns.msg.result.isError, undefined);
+      assert.equal(rTurns.msg.result.structuredContent.anchor_found, true);
+      assert.equal(rTurns.msg.result.structuredContent.messages.length, 5);
+
+      // Closing stdin must drain cleanly and exit the MCP process without hanging
+      const exitCode = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("MCP stdio process did not exit cleanly after stdin close"));
+        }, 4000);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+        child.stdin.end();
+      });
+      assert.equal(exitCode, 0);
+    } finally {
+      rl.close();
+      if (child.exitCode === null && !child.killed) child.kill("SIGKILL");
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function createMinimalObeliskDb(dbPath, { sessions = [], messages = [] } = {}) {
   const db = new DatabaseSync(dbPath);
   try {
@@ -10328,6 +10480,355 @@ test("recommendContext preserves candidateCount parity across modes, caps LLM ma
     assert.equal(llmRes.memories.length, 1);
     assert.equal(llmRes.memories[0].reason, "top local hit");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP read tools do not execute DDL writes or fail when archive.sqlite is read-only, missing, or uninitialized", async () => {
+  const { root, cfg } = makeFixture();
+  const roDir = path.join(root, "ro-archive-dir");
+  fs.mkdirSync(roDir, { recursive: true });
+  const missingPath = path.join(root, "does-not-exist", "archive.sqlite");
+  const emptyPath = path.join(root, "empty.sqlite");
+  const roDbPath = path.join(roDir, "archive.sqlite");
+
+  try {
+    await shutdownReadWorker();
+
+    // 1. Missing archive.sqlite degrades cleanly without creating the file
+    const missingCfg = {
+      ...cfg,
+      archiveDbPath: missingPath,
+      sources: { ...cfg.sources, obelisk: { enabled: false } },
+      recommender: { ...cfg.recommender, mode: "heuristic" },
+    };
+    const missSessions = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+      { cfg: missingCfg },
+    );
+    assert.equal(missSessions.result.isError, undefined);
+    assert.equal(missSessions.result.structuredContent.count, 0);
+    assert.equal(fs.existsSync(missingPath), false, "Missing archive.sqlite must not be created on read");
+
+    // 2. Empty 0-byte read-only archive.sqlite degrades cleanly without DDL writes
+    fs.writeFileSync(emptyPath, "");
+    fs.chmodSync(emptyPath, 0o444);
+    const emptyCfg = {
+      ...cfg,
+      archiveDbPath: emptyPath,
+      sources: { ...cfg.sources, obelisk: { enabled: false } },
+      recommender: { ...cfg.recommender, mode: "heuristic" },
+    };
+    const emptySearch = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_search", arguments: { query: "anything", mode: "heuristic" } } },
+      { cfg: emptyCfg },
+    );
+    const emptySessions = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+      { cfg: emptyCfg },
+    );
+    const emptyTurns = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "s1" } } },
+      { cfg: emptyCfg },
+    );
+    assert.equal(emptySearch.result.isError, undefined);
+    assert.deepEqual(emptySearch.result.structuredContent.memories, []);
+    assert.equal(emptySessions.result.isError, undefined);
+    assert.equal(emptySessions.result.structuredContent.count, 0);
+    assert.equal(emptyTurns.result.isError, undefined);
+    assert.equal(emptyTurns.result.structuredContent.found, false);
+    assert.equal(fs.statSync(emptyPath).size, 0, "Uninitialized archive.sqlite must remain 0 bytes (no DDL)");
+    assert.equal(fs.statSync(emptyPath).mode & 0o777, 0o444, "Read path must not mutate file mode via chmodSync");
+
+    // 3. Populated read-only archive.sqlite (0o444 file in 0o555 dir) succeeds without DDL or chmod
+    const seedDb = openArchiveDb(roDbPath);
+    try {
+      const ts = Date.UTC(2026, 3, 2, 12, 0, 0);
+      ingestBatch(seedDb, {
+        sessions: [{ id: "ro-s1", source: "alma", title: "Readonly Session", project: "/tmp/ro-proj", created_at_ms: ts, updated_at_ms: ts }],
+        messages: [{ id: "ro-m1", session_id: "ro-s1", source: "alma", role: "user", content: "Immutable readonlyarchive-token payload", created_at_ms: ts }],
+      });
+      seedDb.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
+    } finally {
+      seedDb.close();
+    }
+    fs.chmodSync(roDbPath, 0o444);
+    fs.chmodSync(roDir, 0o555);
+
+    const roCfg = {
+      ...cfg,
+      archiveDbPath: roDbPath,
+      sources: { ...cfg.sources, obelisk: { enabled: false } },
+      recommender: { ...cfg.recommender, mode: "heuristic" },
+    };
+
+    const roSessions = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+      { cfg: roCfg },
+    );
+    const roSearch = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_search", arguments: { query: "readonlyarchive-token", mode: "heuristic" } } },
+      { cfg: roCfg },
+    );
+    const roTurns = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "ro-s1" } } },
+      { cfg: roCfg },
+    );
+
+    assert.equal(roSessions.result.isError, undefined);
+    assert.equal(roSessions.result.structuredContent.count, 1);
+    assert.equal(roSessions.result.structuredContent.sessions[0].id, "ro-s1");
+    assert.equal(roSearch.result.isError, undefined);
+    assert.equal(roSearch.result.structuredContent.memories.length, 1);
+    assert.equal(roTurns.result.isError, undefined);
+    assert.equal(roTurns.result.structuredContent.messages.length, 1);
+    assert.equal(fs.statSync(roDbPath).mode & 0o777, 0o444, "Read-only archive.sqlite permissions must not be changed");
+  } finally {
+    try { fs.chmodSync(roDir, 0o755); } catch {}
+    try { fs.chmodSync(roDbPath, 0o600); } catch {}
+    try { fs.chmodSync(emptyPath, 0o600); } catch {}
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP read worker sees newly ingested WAL data after startup and reopens handles on archive file replacement", async () => {
+  const { root, cfg } = makeFixture();
+  const mcpCfg = {
+    ...cfg,
+    sources: { ...cfg.sources, obelisk: { enabled: false } },
+    recommender: { ...cfg.recommender, mode: "heuristic" },
+  };
+  try {
+    await shutdownReadWorker();
+    assert.equal(getReadWorkerThreadId(), null, "Read worker must start lazily");
+
+    const t1 = Date.UTC(2026, 3, 3, 9, 0, 0);
+    const db1 = openArchiveDb(cfg.archiveDbPath);
+    try {
+      ingestBatch(db1, {
+        sessions: [{ id: "wal-s1", source: "alma", title: "Initial WAL Session", project: "/tmp/wal", created_at_ms: t1, updated_at_ms: t1 }],
+        messages: [{ id: "wal-m1", session_id: "wal-s1", source: "alma", role: "user", content: "Alpha walvisibility-initial record", created_at_ms: t1 }],
+      });
+    } finally {
+      db1.close();
+    }
+
+    // First MCP read lazily starts the worker and caches the read-only handle
+    const sBefore = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+      { cfg: mcpCfg },
+    );
+    assert.equal(sBefore.result.structuredContent.count, 1);
+    const tid1 = getReadWorkerThreadId();
+    assert.ok(Number.isInteger(tid1) && tid1 > 0, "Expected active read worker threadId after first MCP read");
+
+    // Ingest new session/message into archive.sqlite in WAL mode while worker stays running
+    const t2 = Date.UTC(2026, 3, 3, 10, 0, 0);
+    const db2 = openArchiveDb(cfg.archiveDbPath);
+    try {
+      ingestBatch(db2, {
+        sessions: [{ id: "wal-s2", source: "alma", title: "Fresh WAL Session", project: "/tmp/wal", created_at_ms: t2, updated_at_ms: t2 }],
+        messages: [{ id: "wal-m2", session_id: "wal-s2", source: "alma", role: "user", content: "Beta walvisibility-fresh record", created_at_ms: t2 }],
+      });
+    } finally {
+      db2.close();
+    }
+
+    const [afterSessions, afterSearch, afterTurns] = await Promise.all([
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+        { cfg: mcpCfg },
+      ),
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_search", arguments: { query: "walvisibility-fresh", mode: "heuristic" } } },
+        { cfg: mcpCfg },
+      ),
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "wal-s2" } } },
+        { cfg: mcpCfg },
+      ),
+    ]);
+
+    assert.equal(getReadWorkerThreadId(), tid1, "Subsequent reads must reuse the same persistent worker thread");
+    assert.equal(afterSessions.result.structuredContent.count, 2);
+    assert.equal(afterSessions.result.structuredContent.sessions[0].id, "wal-s2");
+    assert.equal(afterSearch.result.structuredContent.memories.length, 1);
+    assert.equal(afterSearch.result.structuredContent.memories[0].session_id, "wal-s2");
+    assert.equal(afterTurns.result.structuredContent.messages.length, 1);
+    assert.equal(afterTurns.result.structuredContent.messages[0].id, "wal-m2");
+
+    // Atomically replace archive.sqlite with a brand new file (different inode)
+    const replacementPath = path.join(root, "replacement-archive.sqlite");
+    const t3 = Date.UTC(2026, 3, 3, 11, 0, 0);
+    const repDb = openArchiveDb(replacementPath);
+    try {
+      ingestBatch(repDb, {
+        sessions: [{ id: "replaced-s1", source: "alma", title: "Replaced Archive Session", project: "/tmp/rep", created_at_ms: t3, updated_at_ms: t3 }],
+        messages: [{ id: "replaced-m1", session_id: "replaced-s1", source: "alma", role: "user", content: "Gamma inode-replacement-token record", created_at_ms: t3 }],
+      });
+      repDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } finally {
+      repDb.close();
+    }
+    fs.rmSync(`${cfg.archiveDbPath}-wal`, { force: true });
+    fs.rmSync(`${cfg.archiveDbPath}-shm`, { force: true });
+    fs.renameSync(replacementPath, cfg.archiveDbPath);
+
+    const [repSessions, repSearch, repTurns] = await Promise.all([
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+        { cfg: mcpCfg },
+      ),
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_search", arguments: { query: "inode-replacement-token", mode: "heuristic" } } },
+        { cfg: mcpCfg },
+      ),
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "replaced-s1" } } },
+        { cfg: mcpCfg },
+      ),
+    ]);
+
+    assert.equal(repSessions.result.structuredContent.count, 1);
+    assert.equal(repSessions.result.structuredContent.sessions[0].id, "replaced-s1");
+    assert.equal(repSearch.result.structuredContent.memories.length, 1);
+    assert.equal(repSearch.result.structuredContent.memories[0].session_id, "replaced-s1");
+    assert.equal(repTurns.result.structuredContent.messages.length, 1);
+    assert.equal(repTurns.result.structuredContent.messages[0].id, "replaced-m1");
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP read worker runs Obelisk snapshot lock fallback inside worker and cleans up temporary snapshot directories", async () => {
+  const { root, cfg } = makeFixture();
+  const obDir = path.join(root, "ro-obelisk-dir");
+  fs.mkdirSync(obDir, { recursive: true });
+  const obDbPath = path.join(obDir, "obelisk.sqlite");
+
+  try {
+    await shutdownReadWorker();
+
+    // Seed an Obelisk DB with an uncheckpointed WAL inside a 0o555 dir (no -shm),
+    // forcing openSnapshotDb fallback on read.
+    const odb = new DatabaseSync(obDbPath);
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          source TEXT,
+          title TEXT,
+          project_path TEXT,
+          started_at TEXT,
+          ended_at TEXT,
+          message_count INTEGER
+        );
+        CREATE TABLE messages (
+          uuid TEXT PRIMARY KEY,
+          session_id TEXT,
+          role TEXT,
+          text TEXT,
+          timestamp TEXT,
+          visibility TEXT,
+          is_meta INTEGER
+        );
+        CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+      `);
+      odb.prepare(
+        "INSERT INTO sessions (id, source, title, project_path, started_at, ended_at, message_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run("ob-snap-1", "pi", "Snapshot Obelisk Session", "/tmp/ob-snap", "2026-04-04T10:00:00.000Z", "2026-04-04T10:05:00.000Z", 1);
+      odb.exec("PRAGMA wal_autocheckpoint = 0;");
+      odb.prepare(
+        "INSERT INTO messages (uuid, session_id, role, text, timestamp, visibility, is_meta) VALUES (?, ?, ?, ?, ?, 'visible', 0)",
+      ).run("ob-snap-m1", "ob-snap-1", "user", "Obelisk snapshotfallback-token message", "2026-04-04T10:01:00.000Z");
+      odb.exec("INSERT INTO messages_fts (rowid, text) SELECT rowid, text FROM messages;");
+      const savedWal = fs.existsSync(`${obDbPath}-wal`) ? fs.readFileSync(`${obDbPath}-wal`) : null;
+      odb.close();
+      if (savedWal && savedWal.length > 0) {
+        fs.writeFileSync(`${obDbPath}-wal`, savedWal);
+      }
+    } catch (err) {
+      try { odb.close(); } catch {}
+      throw err;
+    }
+    fs.rmSync(`${obDbPath}-shm`, { force: true });
+    fs.chmodSync(obDir, 0o555);
+
+    const obCfg = {
+      ...cfg,
+      archiveDbPath: path.join(root, "no-local-archive.sqlite"),
+      sources: { ...cfg.sources, obelisk: { enabled: true, dbPath: obDbPath } },
+      recommender: { ...cfg.recommender, mode: "heuristic" },
+    };
+
+    const beforeDirs = new Set(
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("agent-memory-ro-")),
+    );
+
+    const [sessRes, searchRes, turnsRes] = await Promise.all([
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_sessions", arguments: { source: "obelisk:pi" } } },
+        { cfg: obCfg },
+      ),
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_search", arguments: { query: "snapshotfallback-token", mode: "heuristic" } } },
+        { cfg: obCfg },
+      ),
+      handleMcpMessage(
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_turns", arguments: { session_id: "ob-snap-1" } } },
+        { cfg: obCfg },
+      ),
+    ]);
+
+    assert.equal(sessRes.result.isError, undefined);
+    assert.equal(sessRes.result.structuredContent.count, 1);
+    assert.equal(sessRes.result.structuredContent.sessions[0].id, "ob-snap-1");
+    assert.equal(searchRes.result.isError, undefined);
+    assert.equal(searchRes.result.structuredContent.memories.length, 1);
+    assert.equal(turnsRes.result.isError, undefined);
+    assert.equal(turnsRes.result.structuredContent.messages.length, 1);
+    assert.equal(turnsRes.result.structuredContent.messages[0].id, "ob-snap-m1");
+
+    const leakedDirs = fs
+      .readdirSync(os.tmpdir())
+      .filter((name) => name.startsWith("agent-memory-ro-") && !beforeDirs.has(name));
+    assert.deepEqual(leakedDirs, [], "All agent-memory-ro-* temp snapshot directories must be cleaned up");
+  } finally {
+    try { fs.chmodSync(obDir, 0o755); } catch {}
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP read worker auto-restarts on unexpected exit while rejecting only in-flight requests with clear errors", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    await shutdownReadWorker();
+
+    const store = createStoreApi(cfg);
+    const first = await store.sessionsAsync({ limit: 5 });
+    assert.ok(first.length >= 1);
+    const tid1 = getReadWorkerThreadId();
+    assert.ok(Number.isInteger(tid1) && tid1 > 0);
+
+    // Queue an in-flight request and immediately terminate the worker unexpectedly
+    const inFlight = store.sessionsAsync({ limit: 5 });
+    await terminateReadWorker();
+    await assert.rejects(() => inFlight, /Read worker exited unexpectedly/i);
+    assert.equal(getReadWorkerThreadId(), null);
+
+    // Next read call must auto-restart the worker on a new threadId and succeed
+    const recovered = await store.sessionsAsync({ limit: 5 });
+    assert.ok(recovered.length >= 1);
+    const tid2 = getReadWorkerThreadId();
+    assert.ok(Number.isInteger(tid2) && tid2 > 0);
+    assert.notEqual(tid2, tid1, "Auto-restarted read worker must have a new threadId");
+  } finally {
+    await shutdownReadWorker();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

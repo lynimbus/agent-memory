@@ -18,6 +18,7 @@ import {
 import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
+import { shutdownReadWorker } from "./store/read-worker.mjs";
 import { parseTimeBoundMs } from "./utils.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -316,7 +317,7 @@ function handleResourceRead(uri, cfg, { ok, fail }) {
   return ok({ contents: [{ uri, mimeType: "text/markdown", text: reader(cfg) }] });
 }
 
-function handleMemorySearch({ cfg, args, fetchImpl }) {
+function handleMemorySearch({ cfg, store, args, fetchImpl }) {
   rejectUnknownKeys(args, new Set(["query", "cwd", "project", "limit", "mode"]));
   return recommendContext(cfg, {
     prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
@@ -333,10 +334,12 @@ function handleMemorySearch({ cfg, args, fetchImpl }) {
     }),
     fetchImpl,
     explicit: true,
+    store,
+    useReadWorker: true,
   });
 }
 
-function handleMemorySessions({ store, args, warnings }) {
+async function handleMemorySessions({ store, args, warnings }) {
   rejectUnknownKeys(args, new Set(["source", "since", "project", "limit"]));
   const rawSince = parseStringArg(args.since, "since", { defaultValue: null });
   let since = null;
@@ -347,7 +350,7 @@ function handleMemorySessions({ store, args, warnings }) {
     }
     since = new Date(sinceMs).toISOString();
   }
-  const sessions = store.sessions({
+  const sessions = await store.sessionsAsync({
     source: parseStringArg(args.source, "source", { defaultValue: null }),
     since,
     project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
@@ -360,10 +363,10 @@ function handleMemorySessions({ store, args, warnings }) {
   };
 }
 
-function handleMemoryTurns({ store, args, warnings }) {
+async function handleMemoryTurns({ store, args, warnings }) {
   rejectUnknownKeys(args, new Set(["session_id", "message_id", "before", "after", "limit", "offset"]));
   const sessionId = parseStringArg(args.session_id, "session_id", { required: true });
-  const data = store.turns(sessionId, {
+  const data = await store.turnsAsync(sessionId, {
     messageId: parseStringArg(args.message_id, "message_id", { defaultValue: null }),
     before: parseIntArg(args.before, "before", { defaultValue: 3, min: 0, max: 100 }),
     after: parseIntArg(args.after, "after", { defaultValue: 3, min: 0, max: 100 }),
@@ -540,11 +543,20 @@ export function startMcpStdioServer(
 ) {
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   let closed = false;
+  let inFlightMessages = 0;
+  let stdinClosed = false;
+
+  const maybeShutdownWorker = () => {
+    if ((stdinClosed || closed) && inFlightMessages === 0) {
+      void shutdownReadWorker();
+    }
+  };
 
   const closeOnEpipe = () => {
     if (closed) return;
     closed = true;
     rl.close();
+    maybeShutdownWorker();
     onEpipe();
   };
 
@@ -569,6 +581,11 @@ export function startMcpStdioServer(
     throw err;
   });
 
+  rl.on("close", () => {
+    stdinClosed = true;
+    maybeShutdownWorker();
+  });
+
   rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -579,6 +596,7 @@ export function startMcpStdioServer(
       writeJson({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       return;
     }
+    inFlightMessages += 1;
     try {
       const resp = await handleMessage(parsed, { cfg });
       if (resp) {
@@ -593,6 +611,9 @@ export function startMcpStdioServer(
         id,
         error: { code: -32603, message: err?.message || String(err) },
       });
+    } finally {
+      inFlightMessages -= 1;
+      maybeShutdownWorker();
     }
   });
 
