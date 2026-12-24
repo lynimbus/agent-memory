@@ -906,6 +906,44 @@ test("MCP handleMcpMessage dispatches all 8 tools, 4 resources, notifications, a
     assert.equal(badRes.error.code, -32602);
     assert.match(badRes.error.message, /Unknown resource URI: memory:\/\/MISSING\.md/);
 
+    // tools/list exposes accurate MCP annotations for all read-only and mutating tools
+    const listToolsRes = await handleMcpMessage({ jsonrpc: "2.0", id: 19, method: "tools/list", params: {} }, { cfg });
+    const listedTools = listToolsRes.result.tools;
+    assert.equal(listedTools.length, MCP_TOOLS.length);
+    const toolsByName = new Map(listedTools.map((t) => [t.name, t]));
+    const expectedReadOnlyAnnotations = {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    };
+    for (const toolName of [
+      "memory_search",
+      "memory_sessions",
+      "memory_turns",
+      "memory_sql",
+      "memory_read",
+      "memory_list",
+    ]) {
+      assert.deepEqual(
+        toolsByName.get(toolName)?.annotations,
+        expectedReadOnlyAnnotations,
+        `Expected read-only annotations on ${toolName}`,
+      );
+    }
+    assert.deepEqual(toolsByName.get("memory_save")?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+    assert.deepEqual(toolsByName.get("memory_forget")?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+
     // All 5 tools
     const searchRes = await handleMcpMessage(
       { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "memory_search", arguments: { query: "valgrind", mode: "heuristic" } } },
