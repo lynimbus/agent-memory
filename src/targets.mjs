@@ -890,7 +890,6 @@ export async function installTargetIntegrations(
   cfg,
   {
     mcpCommand = "agent-memory-mcp",
-    cliCommand = "agent-memory",
     piExtensionSrc = null,
     fetchImpl = fetch,
     dryRun = false,
@@ -964,7 +963,6 @@ export async function installTargetIntegrations(
       out.piExtension = runTargetStep(extDest, () => {
         const raw = fs
           .readFileSync(piExtensionSrc, "utf8")
-          .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
           .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
           .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
         const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
