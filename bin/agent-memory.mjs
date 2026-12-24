@@ -3,8 +3,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  formatCommandHelp,
+  formatGlobalHelp,
+  getBooleanFlagNames,
+} from "../src/cli-registry.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { isEnabled, loadConfig } from "../src/config.mjs";
+import {
+  formatConfigTty,
+  formatConfigView,
+  formatDoctorTty,
+  runDoctor,
+} from "../src/doctor.mjs";
 import {
   commitDreaming,
   getHeadCommit,
@@ -25,23 +36,16 @@ import { withLock } from "../src/utils.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PI_EXT = path.resolve(__dirname, "../extensions/pi-agent-memory.ts");
 
-const BOOLEAN_FLAGS = new Set([
-  "full",
-  "no-recent",
-  "no-inject",
-  "dry-run",
-  "no-filter",
-  "archive-only",
-  "remove-legacy-alma-memory",
-  "json",
-]);
+const BOOLEAN_FLAGS = getBooleanFlagNames();
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const positional = [];
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a.startsWith("--")) {
+    if (a === "-h") {
+      flags.help = true;
+    } else if (a.startsWith("--")) {
       const key = a.slice(2);
       const next = argv[i + 1];
       if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
@@ -54,7 +58,12 @@ function parseArgs(argv) {
       positional.push(a);
     }
   }
-  return { cmd: positional[0] || "status", positional: positional.slice(1), flags };
+  return {
+    cmd: positional[0] || "status",
+    hasCommand: positional.length > 0,
+    positional: positional.slice(1),
+    flags,
+  };
 }
 
 function formatSignedDelta(n) {
@@ -307,6 +316,10 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
     case "install-targets":
     case "uninstall-targets":
       return formatTargetsCommandTty(cmd, data);
+    case "config":
+      return formatConfigTty(data);
+    case "doctor":
+      return formatDoctorTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -837,7 +850,18 @@ function handleStatus({ cfg }) {
   };
 }
 
-const COMMAND_HANDLERS = Object.freeze({
+function handleConfig({ cfg }) {
+  return formatConfigView(cfg);
+}
+
+function handleDoctor({ configPath, flags }) {
+  return runDoctor({
+    configPath,
+    checkApi: optBool(flags, "check-api"),
+  });
+}
+
+export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
   dream: handleDream,
@@ -856,19 +880,67 @@ const COMMAND_HANDLERS = Object.freeze({
   forget: handleForget,
   list: handleList,
   status: handleStatus,
+  config: handleConfig,
+  doctor: handleDoctor,
 });
 
 async function main() {
-  const { cmd, positional, flags } = parseArgs(process.argv.slice(2));
+  const { cmd, hasCommand, positional, flags } = parseArgs(process.argv.slice(2));
+
+  if (hasCommand && cmd === "help") {
+    if (flags.help) {
+      process.stdout.write(formatCommandHelp("help"));
+      return;
+    }
+    if (positional.length === 0) {
+      process.stdout.write(formatGlobalHelp());
+      return;
+    }
+    const target = positional[0];
+    const helpText = formatCommandHelp(target);
+    if (!helpText) {
+      throw new Error(
+        `Unknown command: ${target}. Run \`agent-memory --help\` to see available commands.`,
+      );
+    }
+    process.stdout.write(helpText);
+    return;
+  }
+
+  if (flags.help) {
+    if (!hasCommand) {
+      process.stdout.write(formatGlobalHelp());
+      return;
+    }
+    const helpText = formatCommandHelp(cmd);
+    if (!helpText) {
+      throw new Error(
+        `Unknown command: ${cmd}. Run \`agent-memory --help\` to see available commands.`,
+      );
+    }
+    process.stdout.write(helpText);
+    return;
+  }
+
   if (flags.config === true || (typeof flags.config === "string" && !flags.config.trim())) {
     throw new Error("--config requires a file path");
   }
   const configPath = typeof flags.config === "string" ? flags.config.trim() : null;
+
+  if (cmd === "doctor") {
+    const report = await handleDoctor({ configPath, flags });
+    out("doctor", report, flags);
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   const cfg = loadConfig(configPath ? { configPath, strictConfig: true } : {});
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(
-      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | uninstall-targets | status | history | rollback | remember | forget | list`,
+      `Unknown command: ${cmd}. Use: sync | archive | recent | dream | recommend | search | sessions | turns | sql | inject | install-targets | uninstall-targets | status | history | rollback | remember | forget | list | config | doctor | help`,
     );
   }
   emitConfigWarnings(cfg);
