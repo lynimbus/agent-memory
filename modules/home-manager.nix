@@ -103,7 +103,8 @@ in
 
     dataDir = lib.mkOption {
       type = lib.types.str;
-      default = "~/.local/state/agent-memory";
+      default = "${config.xdg.stateHome}/agent-memory";
+      defaultText = lib.literalExpression ''"${config.xdg.stateHome}/agent-memory"'';
       description = "Directory storing archive.sqlite and Git-versioned L0/L1 markdown.";
     };
 
@@ -347,7 +348,7 @@ in
     xdg.configFile."agent-memory/config.json".text = configJson;
 
     home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-      if ! $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
+      if ! XDG_CONFIG_HOME="${config.xdg.configHome}" XDG_STATE_HOME="${config.xdg.stateHome}" $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
         --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
         --cli-cmd "${pkg}/bin/agent-memory" \
         >/dev/null; then
@@ -360,6 +361,10 @@ in
       Service = {
         Type = "oneshot";
         UMask = "0077";
+        Environment = [
+          "XDG_CONFIG_HOME=${config.xdg.configHome}"
+          "XDG_STATE_HOME=${config.xdg.stateHome}"
+        ];
         ExecStart = "${pkg}/bin/agent-memory archive";
       }
       // lib.optionalAttrs (cfg.environmentFile != null) {
@@ -381,6 +386,10 @@ in
       Service = {
         Type = "oneshot";
         UMask = "0077";
+        Environment = [
+          "XDG_CONFIG_HOME=${config.xdg.configHome}"
+          "XDG_STATE_HOME=${config.xdg.stateHome}"
+        ];
         ExecStart = "${pkg}/bin/agent-memory sync";
       }
       // lib.optionalAttrs (cfg.environmentFile != null) {
