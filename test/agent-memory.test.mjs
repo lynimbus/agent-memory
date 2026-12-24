@@ -7583,6 +7583,328 @@ test("installTargetIntegrations propagates recommender.timeoutMs with >= 2500ms 
   }
 });
 
+test("collectAlma fingerprints DB and -wal stats to skip unchanged runs, detect WAL/checkpoint/symlink changes, upgrade legacy cursors, and honor full rescans", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-alma-fp-"));
+
+  const installMetaWriteTracker = (archiveDbPath) =>
+    withArchiveDb(archiveDbPath, (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS test_meta_writes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          meta_key TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_test_meta_insert
+        AFTER INSERT ON ingest_meta
+        BEGIN
+          INSERT INTO test_meta_writes (meta_key) VALUES (NEW.key);
+        END;
+      `);
+    });
+
+  const countCursorWrites = (archiveDbPath) =>
+    withArchiveDb(archiveDbPath, (db) =>
+      Number(db.prepare("SELECT COUNT(*) AS c FROM test_meta_writes WHERE meta_key = 'cursor:alma'").get().c),
+    );
+
+  const makeAlmaCfg = (name, dbPath) =>
+    loadConfig({
+      dataDir: path.join(root, `state-${name}`),
+      sources: {
+        alma: { enable: true, dbPath },
+        obelisk: { enable: false, dbPath: path.join(root, "missing.sqlite") },
+        antigravity: { enable: false, brainDir: path.join(root, "missing-brain") },
+      },
+    });
+
+  const initAlmaSchema = (db) => {
+    db.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+  };
+
+  let walWriter = null;
+  let symWriter = null;
+  let lockedDbPath = null;
+
+  try {
+    // 1. Unchanged DB skip + zero setMeta writes + legacy cursor upgrade + full: true rescan
+    const basicDbPath = path.join(root, "basic.db");
+    const basicDb = new DatabaseSync(basicDbPath);
+    initAlmaSchema(basicDb);
+    basicDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run(
+      "t1",
+      "Fingerprint Thread",
+      "2026-12-23T01:00:00.000Z",
+      "2026-12-23T01:02:00.000Z",
+    );
+    basicDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m1",
+      "t1",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "first fingerprint message" }] }),
+      "2026-12-23T01:00:00.000Z",
+    );
+    basicDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m2",
+      "t1",
+      JSON.stringify({ role: "assistant", parts: [{ type: "text", text: "second fingerprint message" }] }),
+      "2026-12-23T01:01:00.000Z",
+    );
+    basicDb.close();
+
+    const basicCfg = makeAlmaCfg("basic", basicDbPath);
+    const first = collectAlma(basicCfg);
+    assert.equal(first.ok, true);
+    assert.equal(first.skipped, false);
+    assert.equal(first.messagesInserted, 2);
+
+    const storedAfterFirst = withArchiveDb(basicCfg.archiveDbPath, (db) => getMeta(db, "cursor:alma"));
+    assert.equal(storedAfterFirst.id, "m2");
+    assert.equal(storedAfterFirst.created_at, "2026-12-23T01:01:00.000Z");
+    assert.equal(typeof storedAfterFirst.dbStat?.ino, "number");
+    assert.equal(typeof storedAfterFirst.dbStat?.size, "number");
+    assert.equal(typeof storedAfterFirst.dbStat?.mtimeMs, "number");
+    assert.equal(storedAfterFirst.walStat, null);
+
+    installMetaWriteTracker(basicCfg.archiveDbPath);
+
+    // Make DB unreadable (chmod does not alter mtimeMs/size/ino) when non-root to prove withReadonlyDb is skipped
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      fs.chmodSync(basicDbPath, 0o000);
+      lockedDbPath = basicDbPath;
+    }
+    const unchanged = collectAlma(basicCfg);
+    if (lockedDbPath) {
+      fs.chmodSync(lockedDbPath, 0o600);
+      lockedDbPath = null;
+    }
+    assert.deepEqual(unchanged, {
+      ok: true,
+      skipped: false,
+      error: null,
+      sessionsUpserted: 0,
+      messagesInserted: 0,
+      parseErrors: 0,
+      skippedRows: 0,
+      errorSamples: [],
+    });
+    assert.equal(countCursorWrites(basicCfg.archiveDbPath), 0);
+
+    // 2. Legacy { created_at, id } cursor upgrade: falls through once, upgrades in place, then skips
+    withArchiveDb(basicCfg.archiveDbPath, (db) => {
+      setMeta(db, "cursor:alma", { created_at: "2026-12-23T01:01:00.000Z", id: "m2" });
+    });
+    const writesAfterLegacySeed = countCursorWrites(basicCfg.archiveDbPath);
+
+    const legacyUpgradeRes = collectAlma(basicCfg);
+    assert.equal(legacyUpgradeRes.ok, true);
+    assert.equal(legacyUpgradeRes.skipped, false);
+    assert.equal(legacyUpgradeRes.messagesInserted, 0);
+    assert.equal(countCursorWrites(basicCfg.archiveDbPath), writesAfterLegacySeed + 1);
+
+    const upgradedCursor = withArchiveDb(basicCfg.archiveDbPath, (db) => getMeta(db, "cursor:alma"));
+    assert.equal(upgradedCursor.id, "m2");
+    assert.equal(upgradedCursor.created_at, "2026-12-23T01:01:00.000Z");
+    assert.ok(upgradedCursor.dbStat && typeof upgradedCursor.dbStat.ino === "number");
+    assert.equal(upgradedCursor.walStat, null);
+
+    const postUpgradeSkip = collectAlma(basicCfg);
+    assert.equal(postUpgradeSkip.messagesInserted, 0);
+    assert.equal(countCursorWrites(basicCfg.archiveDbPath), writesAfterLegacySeed + 1);
+
+    // 3. full: true rescan bypasses fingerprint short-circuit and re-ingests missing archive rows
+    withArchiveDb(basicCfg.archiveDbPath, (db) => {
+      db.prepare("DELETE FROM messages WHERE id = 'alma:m2'").run();
+    });
+    const writesBeforeFull = countCursorWrites(basicCfg.archiveDbPath);
+    const fullRes = collectAlma(basicCfg, { full: true });
+    assert.equal(fullRes.ok, true);
+    assert.equal(fullRes.skipped, false);
+    assert.equal(fullRes.messagesInserted, 1);
+    assert.equal(countCursorWrites(basicCfg.archiveDbPath), writesBeforeFull + 1);
+
+    const postFullSkip = collectAlma(basicCfg);
+    assert.equal(postFullSkip.messagesInserted, 0);
+    assert.equal(countCursorWrites(basicCfg.archiveDbPath), writesBeforeFull + 1);
+
+    // 4. WAL mode: detect -wal mutation without main DB change, then detect WAL removal after checkpoint
+    const walDbPath = path.join(root, "wal.db");
+    walWriter = new DatabaseSync(walDbPath);
+    walWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    initAlmaSchema(walWriter);
+    walWriter.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run(
+      "tw1",
+      "WAL Thread",
+      "2026-12-23T02:00:00.000Z",
+      "2026-12-23T02:00:00.000Z",
+    );
+    walWriter.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "mw1",
+      "tw1",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "wal initial message" }] }),
+      "2026-12-23T02:00:00.000Z",
+    );
+
+    const walCfg = makeAlmaCfg("wal", walDbPath);
+    const walFirst = collectAlma(walCfg);
+    assert.equal(walFirst.messagesInserted, 1);
+    installMetaWriteTracker(walCfg.archiveDbPath);
+
+    const walCursor1 = withArchiveDb(walCfg.archiveDbPath, (db) => getMeta(db, "cursor:alma"));
+    assert.ok(walCursor1.walStat && typeof walCursor1.walStat.size === "number");
+
+    // Unchanged WAL run skips with zero writes
+    const walUnchanged = collectAlma(walCfg);
+    assert.equal(walUnchanged.messagesInserted, 0);
+    assert.equal(countCursorWrites(walCfg.archiveDbPath), 0);
+
+    // Mutate only -wal (no checkpoint)
+    const mainStatBeforeWalWrite = fs.statSync(walDbPath);
+    walWriter.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "mw2",
+      "tw1",
+      JSON.stringify({ role: "assistant", parts: [{ type: "text", text: "wal appended message" }] }),
+      "2026-12-23T02:05:00.000Z",
+    );
+    const mainStatAfterWalWrite = fs.statSync(walDbPath);
+    assert.equal(mainStatAfterWalWrite.size, mainStatBeforeWalWrite.size);
+    assert.equal(mainStatAfterWalWrite.mtimeMs, mainStatBeforeWalWrite.mtimeMs);
+
+    const walSecond = collectAlma(walCfg);
+    assert.equal(walSecond.messagesInserted, 1);
+    assert.equal(countCursorWrites(walCfg.archiveDbPath), 1);
+
+    // Unchanged after WAL ingest skips with zero writes
+    const walSecondSkip = collectAlma(walCfg);
+    assert.equal(walSecondSkip.messagesInserted, 0);
+    assert.equal(countCursorWrites(walCfg.archiveDbPath), 1);
+
+    // Checkpoint and remove -wal by switching back to DELETE mode and closing writer
+    walWriter.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
+    walWriter.close();
+    walWriter = null;
+    assert.equal(fs.existsSync(`${walDbPath}-wal`), false);
+
+    const walAfterCheckpoint = collectAlma(walCfg);
+    assert.equal(walAfterCheckpoint.messagesInserted, 0);
+    assert.equal(countCursorWrites(walCfg.archiveDbPath), 2);
+    const walCursorAfterCheckpoint = withArchiveDb(walCfg.archiveDbPath, (db) => getMeta(db, "cursor:alma"));
+    assert.equal(walCursorAfterCheckpoint.id, "mw2");
+    assert.equal(walCursorAfterCheckpoint.created_at, "2026-12-23T02:05:00.000Z");
+    assert.equal(walCursorAfterCheckpoint.walStat, null);
+
+    // Subsequent run skips with zero writes
+    const walPostCheckpointSkip = collectAlma(walCfg);
+    assert.equal(walPostCheckpointSkip.messagesInserted, 0);
+    assert.equal(countCursorWrites(walCfg.archiveDbPath), 2);
+
+    // 5. Empty database skip (optional created_at/id, zero setMeta writes on second run)
+    const emptyDbPath = path.join(root, "empty.db");
+    const emptyDb = new DatabaseSync(emptyDbPath);
+    initAlmaSchema(emptyDb);
+    emptyDb.close();
+
+    const emptyCfg = makeAlmaCfg("empty", emptyDbPath);
+    const emptyFirst = collectAlma(emptyCfg);
+    assert.equal(emptyFirst.ok, true);
+    assert.equal(emptyFirst.skipped, false);
+    assert.equal(emptyFirst.messagesInserted, 0);
+
+    const emptyCursor = withArchiveDb(emptyCfg.archiveDbPath, (db) => getMeta(db, "cursor:alma"));
+    assert.equal(emptyCursor.created_at, undefined);
+    assert.equal(emptyCursor.id, undefined);
+    assert.ok(emptyCursor.dbStat && typeof emptyCursor.dbStat.ino === "number");
+    assert.equal(emptyCursor.walStat, null);
+
+    installMetaWriteTracker(emptyCfg.archiveDbPath);
+    const emptySecond = collectAlma(emptyCfg);
+    assert.equal(emptySecond.messagesInserted, 0);
+    assert.equal(countCursorWrites(emptyCfg.archiveDbPath), 0);
+
+    // 6. Symlinked database path resolves realpath for both DB and -wal and detects repointing
+    const realDir = path.join(root, "real-alma");
+    const linkDir = path.join(root, "link-alma");
+    fs.mkdirSync(realDir, { recursive: true });
+    fs.mkdirSync(linkDir, { recursive: true });
+
+    const realDbPath1 = path.join(realDir, "chat_threads_1.db");
+    symWriter = new DatabaseSync(realDbPath1);
+    symWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    initAlmaSchema(symWriter);
+    symWriter.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run(
+      "ts1",
+      "Symlink Thread",
+      "2026-12-23T03:00:00.000Z",
+      "2026-12-23T03:00:00.000Z",
+    );
+    symWriter.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "ms1",
+      "ts1",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "symlink initial message" }] }),
+      "2026-12-23T03:00:00.000Z",
+    );
+
+    const symlinkDbPath = path.join(linkDir, "chat_threads.db");
+    fs.symlinkSync(realDbPath1, symlinkDbPath);
+
+    const symCfg = makeAlmaCfg("symlink", symlinkDbPath);
+    const symFirst = collectAlma(symCfg);
+    assert.equal(symFirst.messagesInserted, 1);
+    installMetaWriteTracker(symCfg.archiveDbPath);
+
+    // Unchanged symlinked DB skips
+    const symSkip = collectAlma(symCfg);
+    assert.equal(symSkip.messagesInserted, 0);
+    assert.equal(countCursorWrites(symCfg.archiveDbPath), 0);
+
+    // WAL mutation on real target is detected through symlink
+    symWriter.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "ms2",
+      "ts1",
+      JSON.stringify({ role: "assistant", parts: [{ type: "text", text: "symlink wal message" }] }),
+      "2026-12-23T03:05:00.000Z",
+    );
+    const symWalRes = collectAlma(symCfg);
+    assert.equal(symWalRes.messagesInserted, 1);
+    assert.equal(countCursorWrites(symCfg.archiveDbPath), 1);
+
+    symWriter.close();
+    symWriter = null;
+
+    // Repoint symlink to a different DB file with a newer message
+    const realDbPath2 = path.join(realDir, "chat_threads_2.db");
+    const realDb2 = new DatabaseSync(realDbPath2);
+    initAlmaSchema(realDb2);
+    realDb2.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run(
+      "ts2",
+      "Symlink Repointed",
+      "2026-12-23T04:00:00.000Z",
+      "2026-12-23T04:00:00.000Z",
+    );
+    realDb2.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "ms3",
+      "ts2",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "repointed symlink message" }] }),
+      "2026-12-23T04:00:00.000Z",
+    );
+    realDb2.close();
+
+    fs.unlinkSync(symlinkDbPath);
+    fs.symlinkSync(realDbPath2, symlinkDbPath);
+
+    const symRepointRes = collectAlma(symCfg);
+    assert.equal(symRepointRes.messagesInserted, 1);
+    assert.equal(countCursorWrites(symCfg.archiveDbPath), 2);
+  } finally {
+    if (lockedDbPath && fs.existsSync(lockedDbPath)) {
+      fs.chmodSync(lockedDbPath, 0o600);
+    }
+    if (walWriter) try { walWriter.close(); } catch {}
+    if (symWriter) try { symWriter.close(); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("messages(source) covering index, query plan, and store.overview().local accuracy", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-msg-source-idx-"));
   try {
