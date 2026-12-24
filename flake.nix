@@ -18,11 +18,13 @@
     {
       packages = forAllSystems (pkgs: rec {
         agent-memory = pkgs.callPackage ./default.nix { };
+        agent-memory-backup = pkgs.callPackage ./pkgs/agent-memory-backup { };
         default = agent-memory;
       });
 
       checks = forAllSystems (pkgs: {
         agent-memory = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-memory;
+        agent-memory-backup = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-memory-backup;
       });
 
       homeManagerModules = {

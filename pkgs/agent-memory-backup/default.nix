@@ -1,0 +1,31 @@
+{
+  lib,
+  stdenv,
+  writeShellApplication,
+  coreutils,
+  flock,
+  git,
+  gnugrep,
+  openssh,
+  rsync,
+  sqlite,
+  util-linux,
+}:
+writeShellApplication {
+  name = "agent-memory-backup";
+  runtimeInputs = [
+    coreutils
+    git
+    gnugrep
+    openssh
+    rsync
+    sqlite
+  ]
+  ++ (if stdenv.hostPlatform.isLinux then [ util-linux ] else [ flock ]);
+  text = builtins.readFile ./agent-memory-backup.sh;
+  meta = {
+    description = "Hot-backup agent-memory SQLite archive and L0/L1 Markdown state to a Git repository";
+    mainProgram = "agent-memory-backup";
+    platforms = lib.platforms.unix;
+  };
+}

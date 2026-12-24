@@ -32,6 +32,15 @@ programs.agent-memory = {
   targets.claude.enable = true;
   targets.codex.enable = true;
   targets.cursor.enable = true;
+
+  # Optional: periodic SQLite + Markdown hot backup to a Git repo subdir
+  backup = {
+    enable = true;
+    repo = "git@github.com:your-user/backup.git";
+    subdir = "agent-memory"; # only this subdir is synced via sparse-checkout
+    branch = "main";
+    calendar = "daily";
+  };
 };
 ```
 
@@ -288,3 +297,12 @@ Precedence: CLI `--config` / `--language` / explicit overrides > `AGENT_MEMORY_*
 | `AGENT_MEMORY_REC_MODEL` | Override `recommender.model` |
 | `AGENT_MEMORY_EXCLUDED_PROJECTS` | Comma-separated project paths or glob patterns to exclude |
 | `XDG_CONFIG_HOME` / `XDG_STATE_HOME` | XDG base directories used when explicit config/data paths are unset |
+
+## Hot Backup (`programs.agent-memory.backup`)
+
+Enable `programs.agent-memory.backup` in Home Manager (or run `agent-memory-backup` directly) to periodically back up your memory store to a Git repository subdirectory:
+
+- Uses `sqlite3 .backup` + `PRAGMA quick_check` to safely hot-backup `archive.sqlite` without copying live WAL/SHM files.
+- Syncs `memory/` (`MEMORY.md`, `INDEX.md`, excluding nested `.git` and lock/temp files) along with `RECENT.md` and `state.json` (if present).
+- Uses `git sparse-checkout` and `git add -A -- <subdir>` inside a reusable local cache (`~/.cache/agent-memory-backup`) guarded by `flock`, so sibling directories in a shared backup repo (e.g. `alma/`) are never touched.
+- Commits and pushes only when changes exist, with automatic fetch + rebase retries on non-fast-forward pushes.
