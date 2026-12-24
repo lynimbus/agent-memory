@@ -19,9 +19,9 @@ import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
 const USAGE_NOTE =
   "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然融入，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。`Recent Conversations` 仅含近期用户原话且长消息以 `…` 截断，切勿替截断处补全或猜测精确数字/细节；需要完整原文、命令或报错时，请调用 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。";
 
-export function buildSharedMemoryBlock(cfg) {
+export function buildSharedMemoryBlock(cfg, { memoryOverride = null } = {}) {
   const explicitMd = isEnabled(cfg.explicitMemories, true) ? readExplicitMemoriesMarkdown(cfg) : "";
-  const { memoryMd, indexMd } = readCurrentMemory(cfg);
+  const { memoryMd, indexMd } = memoryOverride ?? readCurrentMemory(cfg);
   const recentMd = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
   if (!explicitMd && !memoryMd && !recentMd && !indexMd) return "";
 
@@ -90,8 +90,8 @@ function enabledMarkerTargets(cfg) {
   return list;
 }
 
-export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false } = {}) {
-  const shared = buildSharedMemoryBlock(cfg);
+export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false, memoryOverride = null } = {}) {
+  const shared = buildSharedMemoryBlock(cfg, { memoryOverride });
   const results = {};
   const targets = enabledMarkerTargets(cfg);
 
