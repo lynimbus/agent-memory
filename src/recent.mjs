@@ -46,7 +46,7 @@ function isRedundantTitle(title, firstMessage) {
 
 function formatTimestampUtc(iso) {
   const s = String(iso || "");
-  if (s.length >= 16) return `${s.slice(0, 10)} ${s.slice(11, 16)}`;
+  if (s.length >= 16) return `${s.slice(0, 10)} ${s.slice(11, 16)} UTC`;
   return s.slice(0, 10) || "unknown";
 }
 
@@ -68,14 +68,25 @@ function cleanUserMessages(rawMessages, { filterNoise }) {
 
 function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
   const cleaned = cleanUserMessages(rawMessages, { filterNoise });
-  if (cleaned.length === 0) return [];
+  if (cleaned.length === 0) return { parts: [], turnCount: 0 };
 
-  let chosen = cleaned;
   if (cleaned.length > maxMsgsPerSession) {
-    // Keep the opening turn (topic anchor) plus the most recent turns.
-    chosen = [cleaned[0], ...cleaned.slice(-(maxMsgsPerSession - 1))];
+    if (maxMsgsPerSession <= 1) {
+      const head = truncateText(cleaned[0], maxMsgChars);
+      return head ? { parts: [head], turnCount: 1 } : { parts: [], turnCount: 0 };
+    }
+    // Keep the opening turn (topic anchor) plus the most recent turns, marking omitted middle turns.
+    const omittedCount = cleaned.length - maxMsgsPerSession;
+    const head = truncateText(cleaned[0], maxMsgChars);
+    const tail = cleaned
+      .slice(-(maxMsgsPerSession - 1))
+      .map((line) => truncateText(line, maxMsgChars))
+      .filter(Boolean);
+    const parts = [head, `[... ${omittedCount} omitted ...]`, ...tail].filter(Boolean);
+    return { parts, turnCount: (head ? 1 : 0) + tail.length };
   }
-  return chosen.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
+  const parts = cleaned.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
+  return { parts, turnCount: parts.length };
 }
 
 export function buildRecentConversations(
@@ -118,6 +129,7 @@ export function buildRecentConversations(
       }
 
       let userTurns = null;
+      let turnCount = 0;
       if (loaded.truncated) {
         const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
         const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
@@ -131,8 +143,13 @@ export function buildRecentConversations(
           if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
             continue;
           }
-          const chosen = [headCleaned[0], ...tailCleaned.slice(-(maxMsgsPerSession - 1))];
-          userTurns = chosen.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
+          const head = truncateText(headCleaned[0], maxMsgChars);
+          const tail = tailCleaned
+            .slice(-(maxMsgsPerSession - 1))
+            .map((line) => truncateText(line, maxMsgChars))
+            .filter(Boolean);
+          userTurns = [head, "[...]", ...tail].filter(Boolean);
+          turnCount = (head ? 1 : 0) + tail.length;
         } else {
           // Fall back to full session query when windowed filtering leaves too few turns.
           const fullBatch = store.loadUserMessagesForSessions([conv]);
@@ -146,11 +163,13 @@ export function buildRecentConversations(
         if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
           continue;
         }
-        userTurns = selectSessionUserMessages(loaded.messages, {
+        const selected = selectSessionUserMessages(loaded.messages, {
           maxMsgChars,
           maxMsgsPerSession,
           filterNoise,
         });
+        userTurns = selected.parts;
+        turnCount = selected.turnCount;
       }
 
       if (userTurns.length === 0) continue;
@@ -176,7 +195,7 @@ export function buildRecentConversations(
         source: conv.source,
         title,
         last_user_at: conv.last_user_at,
-        turn_count: userTurns.length,
+        turn_count: turnCount,
       });
     }
   }

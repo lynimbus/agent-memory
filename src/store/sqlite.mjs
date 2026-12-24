@@ -9,7 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 
 import { compileProjectMatcher } from "../config.mjs";
 import {
-  buildSafeFtsQuery, extractQueryTerms, formatFtsTerms, makeTempDir, parseTimeBoundMs, safeChmodSync,
+  buildSafeFtsQuery, escapeSqlLike, extractQueryTerms, formatFtsTerms, hasSymbolBearingTerms,
+  hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
   sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
 
@@ -219,7 +220,7 @@ function ensureMessageSession(m, stmts, state) {
 
 function ingestMessage(m, stmts, state, { stripPrivateTags = true } = {}) {
   if (stmts.msgExists.get(m.id)) return;
-  const cleanContent = stripSystemWrappers(m.content, { stripPrivateTags });
+  const cleanContent = stripSystemWrappers(m.content, { source: m.source, role: m.role, stripPrivateTags });
   if (!cleanContent) return;
 
   ensureMessageSession(m, stmts, state);
@@ -349,6 +350,68 @@ function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded = 
   return rows;
 }
 
+export const LITERAL_FALLBACK_SCAN_LIMIT = 5000;
+
+export function buildLiteralMatchClause(terms, columns) {
+  const parts = [];
+  const params = [];
+  for (const term of terms) {
+    const pattern = `%${escapeSqlLike(String(term).toLowerCase())}%`;
+    const colChecks = columns.map((col) => `LOWER(COALESCE(${col}, '')) LIKE ? ESCAPE '\\'`);
+    parts.push(`(${colChecks.join(" OR ")})`);
+    for (let i = 0; i < columns.length; i += 1) params.push(pattern);
+  }
+  return { clause: parts.join(" AND "), params };
+}
+
+function runLocalLiteralPhase(
+  db,
+  literalTerms,
+  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null },
+) {
+  const filterWhereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  if (isExcluded) {
+    const stmt = db.prepare(
+      `WITH recent_window AS (
+         SELECT ${LOCAL_SEARCH_COLS}
+         FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+         ${filterWhereSql}
+         ORDER BY m.created_at_ms DESC LIMIT ?
+       )
+       SELECT *, 0 AS rank FROM recent_window
+       WHERE ${litClause}
+       ORDER BY created_at_ms DESC`,
+    );
+    return collectFiltered(stmt, [...params, scanLimit, ...litParams], safeLimit, isExcluded);
+  }
+  return db.prepare(
+    `WITH recent_window AS (
+       SELECT ${LOCAL_SEARCH_COLS}
+       FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+       ${filterWhereSql}
+       ORDER BY m.created_at_ms DESC LIMIT ?
+     )
+     SELECT *, 0 AS rank FROM recent_window
+     WHERE ${litClause}
+     ORDER BY created_at_ms DESC LIMIT ?`,
+  ).all(...params, scanLimit, ...litParams, safeLimit);
+}
+
+function runLocalLiteralFallback(db, cleanQuery, literalTerms, opts) {
+  const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
+  const primaryRows = runLocalLiteralPhase(db, effectiveTerms, opts);
+  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
+    return primaryRows;
+  }
+  const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
+  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
+    const fallbackRows = runLocalLiteralPhase(db, symbolTerms, opts);
+    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
+  }
+  return primaryRows;
+}
+
 function runLocalRecentFallback(db, { where, params, safeLimit, isExcluded = null }) {
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
   if (isExcluded) {
@@ -378,18 +441,26 @@ export function searchLocalDb(
       ? runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded })
       : runLocalRecentFallback(db, { where, params, safeLimit, isExcluded });
   } else {
-    const terms = extractQueryTerms(query);
-    if (terms.length === 0) {
+    const cleanQuery = sanitizeSingleLine(query);
+    if (!cleanQuery) {
       rows = runLocalRecentFallback(db, { where, params, safeLimit, isExcluded });
-    } else if (terms.length === 1) {
-      rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
+    } else if (isStopwordOnlyQuery(cleanQuery)) {
+      rows = [];
     } else {
-      const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), { where, params, safeLimit, isExcluded });
-      if (andRows.length >= safeLimit) {
-        rows = andRows;
+      const literalTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
+      const terms = extractQueryTerms(cleanQuery);
+      if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
+        rows = runLocalLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit, isExcluded });
+      } else if (terms.length === 1) {
+        rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
       } else {
-        const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
-        rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+        const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), { where, params, safeLimit, isExcluded });
+        if (andRows.length >= safeLimit) {
+          rows = andRows;
+        } else {
+          const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
+          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+        }
       }
     }
   }
@@ -549,10 +620,6 @@ function normalizeOptionalTag(value) {
   return trimmed || null;
 }
 
-function escapeSqlLike(value) {
-  return String(value ?? "").replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
 function formatExplicitRow(r) {
   return {
     id: r.id,
@@ -577,13 +644,13 @@ export function saveExplicitMemory(
   db,
   { content, category = null, project = null, source = "explicit", id = null, now = new Date() } = {},
 ) {
-  const cleanContent = stripSystemWrappers(String(content ?? "")).trim();
+  const cleanSource = normalizeOptionalTag(source) || "explicit";
+  const cleanContent = stripSystemWrappers(String(content ?? ""), { source: cleanSource, role: "explicit" }).trim();
   if (!cleanContent) {
     throw new Error("Explicit memory content must be a non-empty string");
   }
   const cleanCategory = normalizeOptionalTag(category);
   const cleanProject = normalizeOptionalTag(project);
-  const cleanSource = normalizeOptionalTag(source) || "explicit";
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
   const memId = id ? sanitizeSingleLine(id) : `mem_${crypto.randomBytes(6).toString("hex")}`;
   const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));
@@ -751,7 +818,6 @@ export function searchExplicitMemoriesDb(
 
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
-  const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
   const where = ["e.status = 'active'"];
   const params = [];
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
@@ -759,8 +825,27 @@ export function searchExplicitMemoriesDb(
   if (sinceMs !== null) { where.push("e.updated_at_ms >= ?"); params.push(sinceMs); }
   if (untilMs !== null) { where.push("e.updated_at_ms <= ?"); params.push(untilMs); }
 
-  let rows;
-  if (ftsExpr) {
+  const runRecent = () => {
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+                e.updated_at, e.updated_at_ms, 0 AS rank
+         FROM explicit_memories e
+         WHERE ${where.join(" AND ")}
+         ORDER BY e.updated_at_ms DESC, e.id DESC`,
+      );
+      return collectFiltered(stmt, params, safeLimit, isExcluded);
+    }
+    return db.prepare(
+      `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+              e.updated_at, e.updated_at_ms, 0 AS rank
+       FROM explicit_memories e
+       WHERE ${where.join(" AND ")}
+       ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?`,
+    ).all(...params, safeLimit);
+  };
+
+  const runFts = (ftsExpr) => {
     if (isExcluded) {
       const stmt = db.prepare(
         `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
@@ -770,35 +855,78 @@ export function searchExplicitMemoriesDb(
          WHERE explicit_memories_fts MATCH ? AND ${where.join(" AND ")}
          ORDER BY rank ASC, e.updated_at_ms DESC`,
       );
-      rows = collectFiltered(stmt, [ftsExpr, ...params], safeLimit, isExcluded);
-    } else {
-      rows = db.prepare(
-        `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
-                e.updated_at, e.updated_at_ms, bm25(explicit_memories_fts) AS rank
-         FROM explicit_memories_fts
-         JOIN explicit_memories e ON e.id = explicit_memories_fts.memory_id
-         WHERE explicit_memories_fts MATCH ? AND ${where.join(" AND ")}
-         ORDER BY rank ASC, e.updated_at_ms DESC LIMIT ?`,
-      ).all(ftsExpr, ...params, safeLimit);
+      return collectFiltered(stmt, [ftsExpr, ...params], safeLimit, isExcluded);
     }
-  } else {
+    return db.prepare(
+      `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+              e.updated_at, e.updated_at_ms, bm25(explicit_memories_fts) AS rank
+       FROM explicit_memories_fts
+       JOIN explicit_memories e ON e.id = explicit_memories_fts.memory_id
+       WHERE explicit_memories_fts MATCH ? AND ${where.join(" AND ")}
+       ORDER BY rank ASC, e.updated_at_ms DESC LIMIT ?`,
+    ).all(ftsExpr, ...params, safeLimit);
+  };
+
+  const runLiteralPhase = (literalTerms) => {
+    const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, [
+      "content",
+      "category",
+      "project",
+    ]);
     if (isExcluded) {
       const stmt = db.prepare(
-        `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
-                e.updated_at, e.updated_at_ms, 0 AS rank
-         FROM explicit_memories e
-         WHERE ${where.join(" AND ")}
-         ORDER BY e.updated_at_ms DESC, e.id DESC`,
+        `WITH recent_window AS (
+           SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+                  e.updated_at, e.updated_at_ms
+           FROM explicit_memories e
+           WHERE ${where.join(" AND ")}
+           ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?
+         )
+         SELECT *, 0 AS rank FROM recent_window
+         WHERE ${litClause}
+         ORDER BY updated_at_ms DESC, id DESC`,
       );
-      rows = collectFiltered(stmt, params, safeLimit, isExcluded);
-    } else {
-      rows = db.prepare(
-        `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
-                e.updated_at, e.updated_at_ms, 0 AS rank
+      return collectFiltered(stmt, [...params, LITERAL_FALLBACK_SCAN_LIMIT, ...litParams], safeLimit, isExcluded);
+    }
+    return db.prepare(
+      `WITH recent_window AS (
+         SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+                e.updated_at, e.updated_at_ms
          FROM explicit_memories e
          WHERE ${where.join(" AND ")}
-         ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?`,
-      ).all(...params, safeLimit);
+         ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?
+       )
+       SELECT *, 0 AS rank FROM recent_window
+       WHERE ${litClause}
+       ORDER BY updated_at_ms DESC, id DESC LIMIT ?`,
+    ).all(...params, LITERAL_FALLBACK_SCAN_LIMIT, ...litParams, safeLimit);
+  };
+
+  let rows;
+  if (rawFts) {
+    const ftsExpr = String(query || "").trim();
+    rows = ftsExpr ? runFts(ftsExpr) : runRecent();
+  } else {
+    const cleanQuery = sanitizeSingleLine(query);
+    if (!cleanQuery) {
+      rows = runRecent();
+    } else if (isStopwordOnlyQuery(cleanQuery)) {
+      rows = [];
+    } else {
+      const literalTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
+      const terms = extractQueryTerms(cleanQuery);
+      if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
+        const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
+        const primaryRows = runLiteralPhase(effectiveTerms);
+        const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
+        if (primaryRows.length < safeLimit && symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
+          rows = mergeFtsPhaseRows(primaryRows, runLiteralPhase(symbolTerms), safeLimit);
+        } else {
+          rows = primaryRows;
+        }
+      } else {
+        rows = runFts(formatFtsTerms(terms, "or"));
+      }
     }
   }
 

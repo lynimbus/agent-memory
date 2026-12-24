@@ -63,7 +63,11 @@ function dedupeSessionsPreferLocal(sessions, limit) {
   return deduped.slice(0, limit).map(({ updated_at_ms, ...rest }) => rest);
 }
 
-function appendLoadedUserMessages(result, msgRows, { useWindow, edgeTurnLimit, fromObelisk, stripPrivateTags = true }) {
+function appendLoadedUserMessages(
+  result,
+  msgRows,
+  { useWindow, edgeTurnLimit, fromObelisk, sourceBySession, stripPrivateTags = true },
+) {
   for (const m of msgRows) {
     let entry = result.get(m.session_id);
     if (!entry) {
@@ -73,7 +77,8 @@ function appendLoadedUserMessages(result, msgRows, { useWindow, edgeTurnLimit, f
     if (useWindow && Number(m.rn_asc) + Number(m.rn_desc) - 1 > edgeTurnLimit * 2) {
       entry.truncated = true;
     }
-    const clean = stripSystemWrappers(m.content, { stripPrivateTags });
+    const source = m.source ?? sourceBySession?.get(m.session_id) ?? (fromObelisk ? "obelisk:unknown" : null);
+    const clean = stripSystemWrappers(m.content, { source, role: "user", stripPrivateTags });
     if (!clean) continue;
     const msg = fromObelisk
       ? (() => {
@@ -139,8 +144,10 @@ function loadUserMessagesForSessions(
 
   const archiveIds = [];
   const obeliskIds = [];
+  const sourceBySession = new Map();
   for (const meta of sessionMetas) {
     if (isExcludedProject(meta.project)) continue;
+    sourceBySession.set(meta.session_id, meta.source);
     const isObelisk = meta.origin === "obelisk" || String(meta.source || "").startsWith("obelisk:");
     if (isObelisk) obeliskIds.push(meta.session_id);
     else archiveIds.push(meta.session_id);
@@ -149,11 +156,23 @@ function loadUserMessagesForSessions(
   const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
   if (archiveIds.length > 0) {
     const rows = queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit });
-    appendLoadedUserMessages(result, rows, { useWindow, edgeTurnLimit, fromObelisk: false, stripPrivateTags });
+    appendLoadedUserMessages(result, rows, {
+      useWindow,
+      edgeTurnLimit,
+      fromObelisk: false,
+      sourceBySession,
+      stripPrivateTags,
+    });
   }
   if (obeliskIds.length > 0) {
     const rows = queryObeliskUserMessagesForSessions(obeliskPath, obeliskIds, { edgeTurnLimit });
-    appendLoadedUserMessages(result, rows, { useWindow, edgeTurnLimit, fromObelisk: true, stripPrivateTags });
+    appendLoadedUserMessages(result, rows, {
+      useWindow,
+      edgeTurnLimit,
+      fromObelisk: true,
+      sourceBySession,
+      stripPrivateTags,
+    });
   }
   return result;
 }

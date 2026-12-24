@@ -18,7 +18,6 @@ function isLowInformationQuery(query: string): boolean {
   const clean = String(query ?? "").replace(/\s+/g, " ").trim().toLowerCase();
   if (!clean) return true;
   if (LOW_INFO_EXACT.has(clean)) return true;
-  if (clean.length <= 2 && !/[\p{Script=Han}]/u.test(clean)) return true;
   return false;
 }
 

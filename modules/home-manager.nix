@@ -347,10 +347,12 @@ in
     xdg.configFile."agent-memory/config.json".text = configJson;
 
     home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-      $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
+      if ! $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
         --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
         --cli-cmd "${pkg}/bin/agent-memory" \
-        >/dev/null || true
+        >/dev/null; then
+        echo "agent-memory: warning: target setup failed during Home Manager activation" >&2
+      fi
     '';
 
     systemd.user.services.agent-memory-archive = {

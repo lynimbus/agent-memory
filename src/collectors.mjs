@@ -13,6 +13,17 @@ import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./
 import { sanitizeSingleLine, stripPrivateTags, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
 const ALMA_PROJECT_COLUMNS = ["project_path", "project", "workspace_path", "cwd"];
+const MAX_ERROR_SAMPLES = 10;
+
+function pushErrorSample(samples, entry) {
+  if (samples.length < MAX_ERROR_SAMPLES) {
+    samples.push(entry);
+  }
+}
+
+function formatErrorMessage(err, fallback = "Unknown error") {
+  return err instanceof Error ? err.message : String(err || fallback);
+}
 
 function detectAlmaProjectColumn(roDb) {
   try {
@@ -31,12 +42,12 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
   let parsed;
   try {
     parsed = JSON.parse(rawJson);
-  } catch {
-    return null;
+  } catch (err) {
+    return { status: "parse_error", error: formatErrorMessage(err, "Invalid JSON") };
   }
-  if (!parsed || typeof parsed !== "object") return null;
+  if (!parsed || typeof parsed !== "object") return { status: "skipped" };
   const role = parsed.role;
-  if (role !== "user" && role !== "assistant") return null;
+  if (role !== "user" && role !== "assistant") return { status: "skipped" };
 
   const parts = [];
   if (Array.isArray(parsed.parts)) {
@@ -57,15 +68,30 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
       }
     }
   }
-  const text = stripSystemWrappers(parts.join("\n"), { stripPrivateTags: shouldStripPrivate });
-  if (!text) return null;
-  return { role, content: text, model: parsed.model || parsed.metadata?.model || null };
+  const text = stripSystemWrappers(parts.join("\n"), {
+    source: "alma",
+    role,
+    stripPrivateTags: shouldStripPrivate,
+  });
+  if (!text) return { status: "skipped" };
+  return { status: "ok", message: { role, content: text, model: parsed.model || parsed.metadata?.model || null } };
 }
 
 export function collectAlma(cfg, { full = false } = {}) {
-  if (!isEnabled(cfg.sources?.alma, false)) return { skipped: true, reason: "disabled" };
+  const emptyTelemetry = {
+    sessionsUpserted: 0,
+    messagesInserted: 0,
+    parseErrors: 0,
+    skippedRows: 0,
+    errorSamples: [],
+  };
+  if (!isEnabled(cfg.sources?.alma, false)) {
+    return { ok: true, skipped: true, reason: "disabled", error: null, ...emptyTelemetry };
+  }
   const dbPath = cfg.sources.alma.dbPath;
-  if (!dbPath || !fs.existsSync(dbPath)) return { skipped: true, reason: `not found: ${dbPath}` };
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return { ok: true, skipped: true, reason: `not found: ${dbPath}`, error: null, ...emptyTelemetry };
+  }
 
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
@@ -73,7 +99,7 @@ export function collectAlma(cfg, { full = false } = {}) {
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
     const cursor = full ? null : getMeta(archiveDb, "cursor:alma");
 
-    const { sessions, messages, newCursor } = withReadonlyDb(dbPath, (roDb) => {
+    const { sessions, messages, newCursor, parseErrors, skippedRows, errorSamples } = withReadonlyDb(dbPath, (roDb) => {
       const projectCol = detectAlmaProjectColumn(roDb);
       const projectSelect = projectCol ? `t.${projectCol} AS thread_project` : "NULL AS thread_project";
       const where = [];
@@ -97,16 +123,36 @@ export function collectAlma(cfg, { full = false } = {}) {
 
       const sessionMap = new Map();
       const outMsgs = [];
+      const samples = [];
+      let parseErrCount = 0;
+      let skippedRowCount = 0;
       let lastCursor = cursor;
 
       for (const r of rows) {
         lastCursor = { created_at: r.created_at, id: r.id };
         const threadProject =
           typeof r.thread_project === "string" && r.thread_project.trim() ? r.thread_project.trim() : null;
-        if (threadProject && isExcluded(threadProject)) continue;
+        if (threadProject && isExcluded(threadProject)) {
+          skippedRowCount += 1;
+          continue;
+        }
 
         const extracted = extractAlmaMessage(r.message, { stripPrivateTags: shouldStripPrivate });
-        if (!extracted) continue;
+        if (extracted.status === "parse_error") {
+          parseErrCount += 1;
+          pushErrorSample(samples, {
+            type: "parse_error",
+            id: r.id,
+            threadId: r.thread_id,
+            error: extracted.error,
+          });
+          continue;
+        }
+        if (extracted.status !== "ok") {
+          skippedRowCount += 1;
+          continue;
+        }
+        const msg = extracted.message;
         const ts = toIsoAndMs(r.created_at);
 
         if (!sessionMap.has(r.thread_id)) {
@@ -129,22 +175,37 @@ export function collectAlma(cfg, { full = false } = {}) {
           id: `alma:${r.id}`,
           session_id: `alma:${r.thread_id}`,
           source: "alma",
-          role: extracted.role,
-          content: extracted.content,
-          model: extracted.model,
+          role: msg.role,
+          content: msg.content,
+          model: msg.model,
           created_at: ts.iso,
           created_at_ms: ts.ms,
         });
       }
 
-      return { sessions: [...sessionMap.values()], messages: outMsgs, newCursor: lastCursor };
+      return {
+        sessions: [...sessionMap.values()],
+        messages: outMsgs,
+        newCursor: lastCursor,
+        parseErrors: parseErrCount,
+        skippedRows: skippedRowCount,
+        errorSamples: samples,
+      };
     });
 
     const stats = ingestBatch(archiveDb, { sessions, messages }, { stripPrivateTags: shouldStripPrivate });
     if (newCursor) {
       setMeta(archiveDb, "cursor:alma", newCursor);
     }
-    return { skipped: false, ...stats };
+    return {
+      ok: true,
+      skipped: false,
+      error: null,
+      ...stats,
+      parseErrors,
+      skippedRows,
+      errorSamples,
+    };
   });
 }
 
@@ -163,7 +224,11 @@ function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPriva
   const ts = toIsoAndMs(obj.created_at);
 
   if (obj.type === "USER_INPUT" && typeof obj.content === "string") {
-    const text = stripSystemWrappers(obj.content, { stripPrivateTags: shouldStripPrivate });
+    const text = stripSystemWrappers(obj.content, {
+      source: "antigravity",
+      role: "user",
+      stripPrivateTags: shouldStripPrivate,
+    });
     if (!text) return null;
     return {
       id: `agy:${convId}:${step}`,
@@ -194,7 +259,11 @@ function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPriva
         parts.push(`[tool:${name}] ${argStr}`);
       }
     }
-    const text = stripSystemWrappers(parts.join("\n"), { stripPrivateTags: shouldStripPrivate });
+    const text = stripSystemWrappers(parts.join("\n"), {
+      source: "antigravity",
+      role: "assistant",
+      stripPrivateTags: shouldStripPrivate,
+    });
     if (!text) return null;
     return {
       id: `agy:${convId}:${step}`,
@@ -229,9 +298,21 @@ function readRangeSync(filePath, startOffset, length) {
 }
 
 export function collectAntigravity(cfg, { full = false } = {}) {
-  if (!isEnabled(cfg.sources?.antigravity, false)) return { skipped: true, reason: "disabled" };
+  const emptyTelemetry = {
+    filesScanned: 0,
+    sessionsUpserted: 0,
+    messagesInserted: 0,
+    ioErrors: 0,
+    parseErrors: 0,
+    errorSamples: [],
+  };
+  if (!isEnabled(cfg.sources?.antigravity, false)) {
+    return { ok: true, skipped: true, reason: "disabled", error: null, ...emptyTelemetry };
+  }
   const brainDir = cfg.sources.antigravity.brainDir;
-  if (!brainDir || !fs.existsSync(brainDir)) return { skipped: true, reason: `not found: ${brainDir}` };
+  if (!brainDir || !fs.existsSync(brainDir)) {
+    return { ok: true, skipped: true, reason: `not found: ${brainDir}`, error: null, ...emptyTelemetry };
+  }
 
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
@@ -242,18 +323,29 @@ export function collectAntigravity(cfg, { full = false } = {}) {
     const entries = fs.readdirSync(brainDir, { withFileTypes: true });
     const pendingSessions = [];
     const pendingMessages = [];
+    const errorSamples = [];
     let filesScanned = 0;
+    let ioErrors = 0;
+    let parseErrors = 0;
 
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const convId = ent.name;
       const transcriptPath = path.join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
-      if (!fs.existsSync(transcriptPath)) continue;
 
       let stat;
       try {
         stat = fs.statSync(transcriptPath);
-      } catch {
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+        ioErrors += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "stat",
+          convId,
+          path: transcriptPath,
+          error: formatErrorMessage(err, "statSync failed"),
+        });
         continue;
       }
 
@@ -281,7 +373,16 @@ export function collectAntigravity(cfg, { full = false } = {}) {
       let chunk;
       try {
         chunk = readRangeSync(transcriptPath, startOffset, bytesToRead);
-      } catch {
+      } catch (err) {
+        ioErrors += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "read",
+          convId,
+          path: transcriptPath,
+          offset: startOffset,
+          error: formatErrorMessage(err, "readRangeSync failed"),
+        });
         continue;
       }
 
@@ -326,12 +427,21 @@ export function collectAntigravity(cfg, { full = false } = {}) {
           const completeText = chunk.subarray(0, lastNewlineIdx + 1).toString("utf8");
           nextOffset = startOffset + lastNewlineIdx + 1;
           const lines = completeText.split(/\r?\n/);
-          for (const line of lines) {
+          for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+            const line = lines[lineIdx];
             if (!line.trim()) continue;
             let obj;
             try {
               obj = JSON.parse(line);
-            } catch {
+            } catch (err) {
+              parseErrors += 1;
+              pushErrorSample(errorSamples, {
+                type: "parse_error",
+                convId,
+                path: transcriptPath,
+                lineIndex: lineIdx,
+                error: formatErrorMessage(err, "Invalid JSONL line"),
+              });
               continue;
             }
             pushParsedObj(obj);
@@ -393,17 +503,48 @@ export function collectAntigravity(cfg, { full = false } = {}) {
     }
 
     return {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned,
       sessionsUpserted: stats.sessionsUpserted,
       messagesInserted: stats.messagesInserted,
+      ioErrors,
+      parseErrors,
+      errorSamples,
     };
   });
 }
 
+function runCollectorSafely(fn, fallbackTelemetry) {
+  try {
+    const res = fn();
+    return {
+      ok: true,
+      skipped: false,
+      error: null,
+      ...fallbackTelemetry,
+      ...res,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      error: formatErrorMessage(err, "Unknown collector error"),
+      ...fallbackTelemetry,
+    };
+  }
+}
+
 export function collectAll(cfg, { full = false } = {}) {
   return {
-    alma: collectAlma(cfg, { full }),
-    antigravity: collectAntigravity(cfg, { full }),
+    alma: runCollectorSafely(
+      () => collectAlma(cfg, { full }),
+      { sessionsUpserted: 0, messagesInserted: 0, parseErrors: 0, skippedRows: 0, errorSamples: [] },
+    ),
+    antigravity: runCollectorSafely(
+      () => collectAntigravity(cfg, { full }),
+      { filesScanned: 0, sessionsUpserted: 0, messagesInserted: 0, ioErrors: 0, parseErrors: 0, errorSamples: [] },
+    ),
   };
 }

@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 import {
   runArchiveCommand,
@@ -17,7 +21,7 @@ import {
   runRollbackCommand,
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
-import { collectAll, collectAntigravity } from "../src/collectors.mjs";
+import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, isProjectExcluded, loadConfig, normalizeExcludedProjects } from "../src/config.mjs";
 import {
   callDreamingLlm,
@@ -59,9 +63,19 @@ import {
   withArchiveDb,
   withReadonlyDb,
 } from "../src/store.mjs";
+import {
+  getSqlWorkerPid,
+  setSqlWorkerIdleTimeoutMs,
+  shutdownSqlWorker,
+} from "../src/store/sql.mjs";
 import { searchObeliskDb } from "../src/store/obelisk.mjs";
-import { searchLocalDb } from "../src/store/sqlite.mjs";
-import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
+import { saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
+import {
+  buildSharedMemoryBlock,
+  injectTargets,
+  installTargetIntegrations,
+  uninstallTargetIntegrations,
+} from "../src/targets.mjs";
 import * as textSearch from "../src/text-search.mjs";
 import * as utils from "../src/utils.mjs";
 import {
@@ -577,14 +591,14 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
     const lines = built.markdown.split("\n");
     assert.equal(lines.length, 3);
     // Reverse chronological order: 2026-12-23 (antigravity) -> 2026-12-21 (obelisk:pi) -> 2026-12-20 (alma)
-    assert.match(lines[0], /^-\s+\[2026-12-23 05:05 \| antigravity\]/);
+    assert.match(lines[0], /^-\s+\[2026-12-23 05:05 UTC \| antigravity\]/);
     assert.match(lines[0], /Udaipur 游船时间表 \|\|\|\| City Palace 那个码头排队久吗$/);
     assert.doesNotMatch(lines[0], /paseo-message|finished\. Server:|ASSISTANT_BOAT|OBELISK_DUPLICATE/);
 
-    assert.match(lines[1], /^-\s+\[2026-12-21 10:00 \| obelisk:pi \| umbriel 圆角 shader\]/);
+    assert.match(lines[1], /^-\s+\[2026-12-21 10:00 UTC \| obelisk:pi \| umbriel 圆角 shader\]/);
     assert.doesNotMatch(lines[1], /PI_ASSISTANT_IGNORED/);
 
-    assert.match(lines[2], /^-\s+\[2026-12-20 08:10 \| alma \| Skoda Slavia 保养咨询\]/);
+    assert.match(lines[2], /^-\s+\[2026-12-20 08:10 UTC \| alma \| Skoda Slavia 保养咨询\]/);
     assert.match(lines[2], /Skoda Slavia 1\.5 TSI.* \|\|\|\| 能加 E20 汽油吗？.*…$/);
     assert.doesNotMatch(lines[2], /SECRET_ASSISTANT_REPLY|好的/);
     assert.doesNotMatch(built.markdown, /Check in on the user|Generate a title/);
@@ -761,13 +775,19 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
     const lines = fullBuilt.markdown.split("\n");
     assert.equal(fullBuilt.sessionCount, 24); // noisy-head, noisy-tail, shared-uuid-1, ob-1, plus 20 batch sessions (all-noise excluded)
 
-    // Line 0: noisy-head must anchor on TRUE_HEAD_ANCHOR_IN_MIDDLE + last 3 tail turns
+    // Line 0: noisy-head must anchor on TRUE_HEAD_ANCHOR_IN_MIDDLE + omission marker + last 3 tail turns
     assert.match(lines[0], /Noisy Head Session/);
-    assert.match(lines[0], /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/);
+    assert.match(
+      lines[0],
+      /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/,
+    );
 
-    // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + last 3 valid middle turns
+    // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + omission marker + last 3 valid middle turns
     assert.match(lines[1], /Noisy Tail Session/);
-    assert.match(lines[1], /OPENING_ANCHOR_TURN \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/);
+    assert.match(
+      lines[1],
+      /OPENING_ANCHOR_TURN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/,
+    );
 
     // Line 2: legacy archive session stripped & archive took precedence over Obelisk duplicate
     assert.match(lines[2], /Legacy Wrapper Session/);
@@ -979,7 +999,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| status \| history \| rollback \| remember \| forget \| list\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list\n$/,
       );
     }
     assert.equal(failed, true);
@@ -1834,12 +1854,12 @@ test("loadConfig loads apiKey from apiKeyFile with trimming, ~ expansion, preced
 function withEnv(vars, fn) {
   const keys = [
     "AGENT_MEMORY_CONFIG",
+    "AGENT_MEMORY_EXCLUDED_PROJECTS",
     "AGENT_MEMORY_DATA_DIR",
     "AGENT_MEMORY_API_URL",
     "AGENT_MEMORY_API_KEY",
     "AGENT_MEMORY_DREAM_MODEL",
     "AGENT_MEMORY_REC_MODEL",
-    "AGENT_MEMORY_EXCLUDED_PROJECTS",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
   ];
@@ -2069,7 +2089,7 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const prevUmask = process.umask(0o022);
-    const { root, cfg, piDir, agyDir } = makeFixture();
+    const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
     const perm = (p) => fs.statSync(p).mode & 0o777;
     try {
       // Lock file and state dir created under umask 0022 must be owner-only
@@ -2113,13 +2133,19 @@ test(
       assert.equal(perm(cfg.indexMdPath), 0o600);
 
       // Existing external target files preserve their permissions when injected
+      const almaMemoryPath = path.join(almaDir, "MEMORY.md");
       const piAgentsPath = path.join(piDir, "AGENTS.md");
       const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+      fs.writeFileSync(almaMemoryPath, "# Personal Alma Notes\n- Keep my personal instructions.\n");
+      fs.chmodSync(almaMemoryPath, 0o644);
       fs.chmodSync(piAgentsPath, 0o644);
       fs.chmodSync(agyGeminiPath, 0o644);
       injectTargets(cfg);
+      assert.equal(perm(almaMemoryPath), 0o644);
       assert.equal(perm(piAgentsPath), 0o644);
       assert.equal(perm(agyGeminiPath), 0o644);
+      assert.match(fs.readFileSync(almaMemoryPath, "utf8"), /Keep my personal instructions\./);
+      assert.match(fs.readFileSync(almaMemoryPath, "utf8"), /agent-memory:begin/);
 
       // atomicWriteText respects explicit mode override
       const customPath = path.join(root, "custom-mode.txt");
@@ -2473,10 +2499,15 @@ test("collectAntigravity incremental append tails from byte offset and preserves
 
     const r1 = collectAntigravity(cfg);
     assert.deepEqual(r1, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 1,
       sessionsUpserted: 1,
       messagesInserted: 2,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     const stat1 = fs.statSync(fp);
@@ -2490,10 +2521,15 @@ test("collectAntigravity incremental append tails from byte offset and preserves
     // Unchanged run skips completely
     const rSkip = collectAntigravity(cfg);
     assert.deepEqual(rSkip, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 0,
       sessionsUpserted: 0,
       messagesInserted: 0,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     // Append 5 new events (with later timestamps)
@@ -2513,10 +2549,15 @@ test("collectAntigravity incremental append tails from byte offset and preserves
 
     const r2 = collectAntigravity(cfg);
     assert.deepEqual(r2, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 1,
       sessionsUpserted: 1,
       messagesInserted: 5,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     const stat2 = fs.statSync(fp);
@@ -2700,10 +2741,15 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
 
     const rInit = collectAntigravity(cfg);
     assert.deepEqual(rInit, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 3,
       sessionsUpserted: 3,
       messagesInserted: 3,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     const cursorBefore = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
@@ -2741,10 +2787,15 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
     });
     const rRetry = collectAntigravity(cfg);
     assert.deepEqual(rRetry, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 3,
       sessionsUpserted: 3,
       messagesInserted: 3,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
     const finalCount = withArchiveDb(cfg.archiveDbPath, (db) =>
       Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
@@ -4735,10 +4786,15 @@ test("searchLocalDb runs AND-first FTS5 pass, skips OR when satisfied, backfills
       assert.equal(singleTermHits.length, 3);
       assert.deepEqual(spyFtsExprs, ['"alpha"']);
 
-      // 5. Empty / stopword-only query skips FTS entirely and returns recent messages
+      // 5. Blank query skips FTS and returns recent messages; stopword-only query returns []
       spyFtsExprs.length = 0;
-      const emptyHits = searchLocalDb(spiedDb, { query: "the and for", source: "alma", limit: 2 });
-      assert.equal(emptyHits.length, 2);
+      const blankHits = searchLocalDb(spiedDb, { query: "   ", source: "alma", limit: 2 });
+      assert.equal(blankHits.length, 2);
+      assert.deepEqual(spyFtsExprs, []);
+
+      spyFtsExprs.length = 0;
+      const stopwordHits = searchLocalDb(spiedDb, { query: "the and for", source: "alma", limit: 2 });
+      assert.deepEqual(stopwordHits, []);
       assert.deepEqual(spyFtsExprs, []);
     });
   } finally {
@@ -5146,6 +5202,1291 @@ test("rollbackMemory validates commitRef with git rev-parse --verify and returns
         return true;
       },
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isLowInformationQuery and extractQueryTerms preserve short technical terms and symbol-bearing tokens", () => {
+  // Short technical queries are NOT low-information
+  for (const q of ["pi", "go", "db", "ci", "pr", "C#", "C++", "@scope", "$PATH"]) {
+    assert.equal(textSearch.isLowInformationQuery(q), false, `expected '${q}' not to be low-information`);
+  }
+  // Empty strings and chatter remain low-information
+  for (const q of ["", "   ", "hi", "ok", "OK", "yes", "no", "thanks", "好的", "好", "嗯", "继续"]) {
+    assert.equal(textSearch.isLowInformationQuery(q), true, `expected '${q}' to be low-information`);
+  }
+
+  assert.deepEqual(textSearch.extractQueryTerms("pi go db ci pr"), ["pi", "go", "db", "ci", "pr"]);
+  assert.deepEqual(textSearch.extractQueryTerms("C++"), ["c++"]);
+  assert.deepEqual(textSearch.extractQueryTerms("C#"), ["c#"]);
+  assert.deepEqual(textSearch.extractQueryTerms("@scope"), ["@scope"]);
+  assert.deepEqual(textSearch.extractQueryTerms("@scope/pkg"), ["@scope/pkg"]);
+  assert.deepEqual(textSearch.extractQueryTerms("$PATH"), ["$path"]);
+  assert.deepEqual(
+    textSearch.extractQueryTerms("Debug C++, C#, @scope, and $PATH."),
+    ["debug", "c++", "c#", "@scope", "$path"],
+  );
+  assert.equal(textSearch.hasSymbolBearingTerms(["c++"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["c#"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["@scope"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["$path"]), true);
+  assert.equal(textSearch.hasSymbolBearingTerms(["sing-box", "sqlite"]), false);
+  assert.equal(textSearch.isStopwordOnlyQuery("the and for"), true);
+  assert.equal(textSearch.isStopwordOnlyQuery("请问 什么"), true);
+  assert.equal(textSearch.isStopwordOnlyQuery("C++"), false);
+  assert.equal(textSearch.isStopwordOnlyQuery("->"), false);
+  assert.equal(textSearch.isStopwordOnlyQuery(""), false);
+});
+
+test("searchLocalDb, searchObeliskDb, and searchExplicitMemoriesDb use bounded literal fallback for symbols and return [] for stopwords", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-literal-fallback-"));
+  try {
+    const archiveDbPath = path.join(root, "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    withArchiveDb(archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-c", source: "alma", title: "Plain C notes", created_at: "2026-12-20T00:00:00.000Z" },
+          { id: "s-cpp", source: "alma", title: "C++ Build", created_at: "2026-12-20T01:00:00.000Z" },
+          { id: "s-cs", source: "alma", title: "Dotnet C# Service", created_at: "2026-12-20T02:00:00.000Z" },
+          { id: "s-scope", source: "alma", title: "NPM Registry", created_at: "2026-12-20T03:00:00.000Z" },
+          { id: "s-path", source: "alma", title: "Shell Env", created_at: "2026-12-20T04:00:00.000Z" },
+        ],
+        messages: [
+          { id: "m-c", session_id: "s-c", source: "alma", role: "user", content: "Compiling plain C code with gcc -c flag", created_at: "2026-12-20T00:00:01.000Z" },
+          { id: "m-cpp", session_id: "s-cpp", source: "alma", role: "user", content: "Fix C++ template linker error in clang", created_at: "2026-12-20T01:00:01.000Z" },
+          { id: "m-cs", session_id: "s-cs", source: "alma", role: "user", content: "Migrate C# async handler to .NET 9", created_at: "2026-12-20T02:00:01.000Z" },
+          { id: "m-scope", session_id: "s-scope", source: "alma", role: "user", content: "Publish @scope/pkg to internal registry", created_at: "2026-12-20T03:00:01.000Z" },
+          { id: "m-path", session_id: "s-path", source: "alma", role: "user", content: "Prepend nix bin directory to $PATH", created_at: "2026-12-20T04:00:01.000Z" },
+        ],
+      });
+
+      saveExplicitMemory(db, { id: "mem_cpp", content: "Use C++20 for native modules", category: "convention" });
+      saveExplicitMemory(db, { id: "mem_plain_c", content: "Legacy C driver stays on C99", category: "convention" });
+
+      // C++ matches ONLY C++ row, not plain C or C#
+      assert.deepEqual(searchLocalDb(db, { query: "C++" }).map((r) => r.id), ["m-cpp"]);
+      assert.deepEqual(searchLocalDb(db, { query: "c++" }).map((r) => r.id), ["m-cpp"]);
+      assert.deepEqual(searchLocalDb(db, { query: "C#" }).map((r) => r.id), ["m-cs"]);
+      assert.deepEqual(searchLocalDb(db, { query: "@scope" }).map((r) => r.id), ["m-scope"]);
+      assert.deepEqual(searchLocalDb(db, { query: "$PATH" }).map((r) => r.id), ["m-path"]);
+      // Absent symbol query returns [] instead of recent messages
+      assert.deepEqual(searchLocalDb(db, { query: "F#" }), []);
+      // Stopword-only queries return [] instead of recent messages
+      assert.deepEqual(searchLocalDb(db, { query: "the and for" }), []);
+      assert.deepEqual(searchLocalDb(db, { query: "请问 什么" }), []);
+      // Blank query still returns recent messages
+      assert.equal(searchLocalDb(db, { query: "", limit: 2 }).length, 2);
+
+      // Explicit memories mirror the same rules
+      assert.deepEqual(searchExplicitMemoriesDb(db, { query: "C++" }).map((r) => r.id), ["mem_cpp"]);
+      assert.deepEqual(searchExplicitMemoriesDb(db, { query: "F#" }), []);
+      assert.deepEqual(searchExplicitMemoriesDb(db, { query: "the and for" }), []);
+      assert.equal(searchExplicitMemoriesDb(db, { query: "" }).length, 2);
+    });
+
+    // Obelisk DB mirrors the exact same behavior
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const t0 = "2026-12-20T00:00:00.000Z";
+      obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run("ob-s1", "pi", "Obelisk Languages", "/repo", t0, t0, 4);
+      const ins = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const insFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) VALUES (?, ?)");
+      const add = (uuid, text, ts, visibility = "visible") => {
+        const res = ins.run(uuid, "ob-s1", "user", text, ts, visibility, 0);
+        insFts.run(res.lastInsertRowid, text);
+      };
+      add("ob-c", "Plain C header file macro", "2026-12-20T00:00:01.000Z");
+      add("ob-cpp", "Investigate C++ move semantics bug", "2026-12-20T00:00:02.000Z");
+      add("ob-cpp-hidden", "Hidden C++ internal note", "2026-12-20T00:00:03.000Z", "hidden");
+      add("ob-cs", "Debug C# nullable reference warning", "2026-12-20T00:00:04.000Z");
+    } finally {
+      obDb.close();
+    }
+
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "C++" }).map((r) => r.id), ["ob-cpp"]);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "C#" }).map((r) => r.id), ["ob-cs"]);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "F#" }), []);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "the and for" }), []);
+    assert.deepEqual(searchObeliskDb(obeliskDbPath, { query: "请问 什么" }), []);
+    assert.equal(searchObeliskDb(obeliskDbPath, { query: "", limit: 2 }).length, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP explicit memory_search handles short terms/symbols, exposes skipReason, skips LLM on zero candidates, and honors limit=20", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const authedCfg = {
+      ...cfg,
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      apiKey: "test-key",
+    };
+
+    withArchiveDb(authedCfg.archiveDbPath, (db) => {
+      const sessions = [
+        { id: "s-pi", source: "alma", title: "Pi extension", created_at: "2026-12-21T00:00:00.000Z" },
+        { id: "s-go", source: "alma", title: "Go tooling", created_at: "2026-12-21T00:01:00.000Z" },
+        { id: "s-db", source: "alma", title: "DB tuning", created_at: "2026-12-21T00:02:00.000Z" },
+        { id: "s-ci", source: "alma", title: "CI pipeline", created_at: "2026-12-21T00:03:00.000Z" },
+        { id: "s-pr", source: "alma", title: "PR review", created_at: "2026-12-21T00:04:00.000Z" },
+        { id: "s-cs", source: "alma", title: "C# API", created_at: "2026-12-21T00:05:00.000Z" },
+        { id: "s-cpp", source: "alma", title: "C++ Build", created_at: "2026-12-21T00:06:00.000Z" },
+      ];
+      const messages = [
+        { id: "m-pi", session_id: "s-pi", source: "alma", role: "user", content: "Configure pi extension worker timeout", created_at: "2026-12-21T00:00:01.000Z" },
+        { id: "m-go", session_id: "s-go", source: "alma", role: "user", content: "Upgrade go toolchain to 1.24", created_at: "2026-12-21T00:01:01.000Z" },
+        { id: "m-db", session_id: "s-db", source: "alma", role: "user", content: "Optimize db WAL checkpoint interval", created_at: "2026-12-21T00:02:01.000Z" },
+        { id: "m-ci", session_id: "s-ci", source: "alma", role: "user", content: "Fix ci flake in nix sandbox", created_at: "2026-12-21T00:03:01.000Z" },
+        { id: "m-pr", session_id: "s-pr", source: "alma", role: "user", content: "Check pr diff before merge", created_at: "2026-12-21T00:04:01.000Z" },
+        { id: "m-cs", session_id: "s-cs", source: "alma", role: "user", content: "Benchmark C# minimal API throughput", created_at: "2026-12-21T00:05:01.000Z" },
+        { id: "m-cpp", session_id: "s-cpp", source: "alma", role: "user", content: "Resolve C++ constexpr compile error", created_at: "2026-12-21T00:06:01.000Z" },
+      ];
+      // Seed 24 distinct sessions for limit=20 testing
+      for (let i = 1; i <= 24; i += 1) {
+        const ts = `2026-12-22T00:${String(i).padStart(2, "0")}:00.000Z`;
+        sessions.push({ id: `s-scale-${i}`, source: "alma", title: `Scale Topic ${i}`, created_at: ts });
+        messages.push({
+          id: `m-scale-${i}`,
+          session_id: `s-scale-${i}`,
+          source: "alma",
+          role: "user",
+          content: `scaletoken architecture note number ${i}`,
+          created_at: ts,
+        });
+      }
+      ingestBatch(db, { sessions, messages });
+    });
+
+    // 1. Short technical terms and symbol queries execute retrieval via MCP memory_search
+    for (const q of ["pi", "go", "db", "ci", "pr", "C#", "C++"]) {
+      const resp = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `q-${q}`,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: q, mode: "heuristic" } },
+        },
+        { cfg: authedCfg },
+      );
+      const sc = resp.result.structuredContent;
+      assert.equal(sc.mode, "heuristic", `query '${q}' should run heuristic retrieval, not skip`);
+      assert.ok(sc.memories.length >= 1, `query '${q}' should return at least 1 match`);
+      const item = sc.memories[0];
+      for (const field of ["id", "content", "source", "session_id", "message_id", "timestamp", "score", "reason"]) {
+        assert.ok(Object.hasOwn(item, field), `memory item missing field '${field}'`);
+      }
+    }
+
+    // 2. Explicit skipReason checks for automatic recall vs disabled / mode_off / empty_query
+    const skipChatter = await recommendContext(authedCfg, { prompt: "好的", mode: "heuristic" });
+    assert.equal(skipChatter.mode, "skipped");
+    assert.equal(skipChatter.skipReason, "low_information");
+
+    const skipDisabled = await recommendContext(
+      { ...authedCfg, recommender: { ...authedCfg.recommender, enabled: false } },
+      { prompt: "scaletoken", mode: "heuristic" },
+    );
+    assert.equal(skipDisabled.mode, "skipped");
+    assert.equal(skipDisabled.skipReason, "disabled");
+
+    const skipOff = await recommendContext(authedCfg, { prompt: "scaletoken", mode: "off" });
+    assert.equal(skipOff.mode, "skipped");
+    assert.equal(skipOff.skipReason, "mode_off");
+
+    const skipEmpty = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "empty",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "   ", mode: "heuristic" } },
+      },
+      { cfg: authedCfg },
+    );
+    assert.equal(skipEmpty.result.structuredContent.mode, "skipped");
+    assert.equal(skipEmpty.result.structuredContent.skipReason, "empty_query");
+
+    // 3. Zero-candidate queries skip side-model LLM call completely
+    let llmCalls = 0;
+    const failIfCalledFetch = async () => {
+      llmCalls += 1;
+      throw new Error("LLM should not be called on zero candidates");
+    };
+    for (const q of ["the and for", "F#", "zzznonexistenttokenzzz"]) {
+      const res = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `zero-${q}`,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: q, mode: "llm" } },
+        },
+        { cfg: authedCfg, fetchImpl: failIfCalledFetch },
+      );
+      const sc = res.result.structuredContent;
+      assert.deepEqual(sc.memories, []);
+      assert.equal(sc.candidateCount, 0);
+      assert.equal(sc.skipReason, "no_candidates");
+    }
+    assert.equal(llmCalls, 0);
+
+    // 4. limit: 20 in heuristic mode returns 20 items (exceeding default maxCandidates=14)
+    const heur20 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "heur-20",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "scaletoken", limit: 20, mode: "heuristic" } },
+      },
+      { cfg: authedCfg },
+    );
+    assert.equal(heur20.result.structuredContent.memories.length, 20);
+    assert.ok(heur20.result.structuredContent.candidateCount >= 20);
+
+    // 5. limit: 20 in LLM mode sends >14 candidates and dynamic 0~20 system & user prompts
+    let capturedBody = null;
+    const llm20 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "llm-20",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "scaletoken", limit: 20, mode: "llm" } },
+      },
+      {
+        cfg: authedCfg,
+        fetchImpl: async (_url, init) => {
+          capturedBody = JSON.parse(init.body);
+          const selected = Array.from({ length: 20 }, (_, idx) => ({
+            idx,
+            reason: `relevant-${idx}`,
+            summary: `summary-${idx}`,
+          }));
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ selected }) } }] }),
+          };
+        },
+      },
+    );
+    assert.ok(capturedBody, "LLM should have been invoked for limit=20");
+    assert.match(capturedBody.messages[0].content, /0~20 条记录/);
+    assert.doesNotMatch(capturedBody.messages[0].content, /0~3 条记录/);
+    assert.match(capturedBody.messages[1].content, /最多选择 20 条/);
+    assert.equal(llm20.result.structuredContent.mode, "llm");
+    assert.equal(llm20.result.structuredContent.memories.length, 20);
+    assert.ok(llm20.result.structuredContent.candidateCount >= 20);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== "ESRCH";
+  }
+}
+
+async function waitForCondition(predicate, timeoutMs = 2000, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return predicate();
+}
+
+test("SQL worker reuses one persistent PID across sequential and concurrent queries until idle expiry", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    shutdownSqlWorker();
+    const store = createStoreApi(cfg);
+
+    const first = await store.sqlAsync("SELECT COUNT(*) AS c FROM sessions");
+    assert.ok(Number(first.rows[0].c) >= 1);
+    const pid1 = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pid1) && pid1 > 0, "Expected persistent SQL worker PID after first query");
+
+    const second = await store.sqlAsync("SELECT COUNT(*) AS c FROM messages");
+    assert.ok(Number(second.rows[0].c) >= 1);
+    assert.equal(getSqlWorkerPid(), pid1, "Consecutive queries must reuse the same worker PID");
+
+    // Normal SQL errors should reject the caller without killing the healthy worker
+    await assert.rejects(
+      () => store.sqlAsync("SELECT * FROM nonexistent_table_for_worker_test"),
+      /no such table/i,
+    );
+    assert.equal(getSqlWorkerPid(), pid1, "SQL errors must keep the persistent worker alive");
+
+    // Concurrent calls are serialized through FIFO queue with matching request IDs
+    const concurrent = await Promise.all([
+      store.sqlAsync("SELECT ? AS tag", ["q1"]),
+      store.sqlAsync("SELECT ? AS tag", ["q2"]),
+      store.sqlAsync("SELECT ? AS tag", ["q3"]),
+      store.sqlAsync("SELECT ? AS tag", ["q4"]),
+    ]);
+    assert.deepEqual(
+      concurrent.map((r) => r.rows[0].tag),
+      ["q1", "q2", "q3", "q4"],
+    );
+    assert.equal(getSqlWorkerPid(), pid1, "Concurrent queued queries must reuse the same worker PID");
+
+    // Idle expiry terminates the worker cleanly and next query spawns a fresh PID
+    setSqlWorkerIdleTimeoutMs(100);
+    const expired = await waitForCondition(() => getSqlWorkerPid() === null && !isProcessAlive(pid1), 2000);
+    assert.equal(expired, true, "Idle SQL worker should exit after idle timeout");
+
+    const afterIdle = await store.sqlAsync("SELECT 1 AS ok");
+    assert.equal(Number(afterIdle.rows[0].ok), 1);
+    const pid2 = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pid2) && pid2 > 0);
+    assert.notEqual(pid2, pid1, "Query after idle expiry must spawn a new worker PID");
+  } finally {
+    setSqlWorkerIdleTimeoutMs(30_000);
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL worker recovers from timeout on a newly spawned PID and cleans up snapshot temp dirs", async () => {
+  const { root, cfg } = makeFixture();
+  const roDir = path.join(root, "ro-timeout-db");
+  fs.mkdirSync(roDir, { recursive: true });
+  const roDbPath = path.join(roDir, "spin.sqlite");
+
+  try {
+    collectAll(cfg);
+    shutdownSqlWorker();
+
+    // Seed a WAL database with a spin table and an uncheckpointed WAL inside a 0555 dir
+    // so withReadonlyDb uses snapshot fallback (creating an agent-memory-ro-* temp dir).
+    const wdb = new DatabaseSync(roDbPath);
+    wdb.exec("PRAGMA journal_mode = WAL; CREATE TABLE spin (id INTEGER PRIMARY KEY);");
+    const ins = wdb.prepare("INSERT INTO spin VALUES (?)");
+    for (let i = 1; i <= 120; i += 1) {
+      ins.run(i);
+    }
+    wdb.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO spin VALUES (121);");
+    const savedWal = fs.existsSync(`${roDbPath}-wal`) ? fs.readFileSync(`${roDbPath}-wal`) : null;
+    wdb.close();
+    if (savedWal && savedWal.length > 0) {
+      fs.writeFileSync(`${roDbPath}-wal`, savedWal);
+    }
+    fs.rmSync(`${roDbPath}-shm`, { force: true });
+    fs.chmodSync(roDir, 0o555);
+
+    const store = createStoreApi({ ...cfg, archiveDbPath: roDbPath });
+
+    const beforeDirs = new Set(
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("agent-memory-ro-")),
+    );
+
+    const warm = await store.sqlAsync("SELECT COUNT(*) AS c FROM spin");
+    assert.ok(Number(warm.rows[0].c) >= 120);
+    const pidBefore = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pidBefore) && pidBefore > 0);
+
+    // Trigger a timeout while queuing a follow-up query behind it
+    const heavyPromise = store.sqlAsync(
+      "SELECT COUNT(*) AS total FROM spin a, spin b, spin c, spin d",
+      [],
+      { timeoutMs: 200 },
+    );
+    const followupPromise = store.sqlAsync("SELECT COUNT(*) AS c FROM spin");
+
+    await assert.rejects(() => heavyPromise, /timed out/i);
+
+    const followup = await followupPromise;
+    assert.ok(Number(followup.rows[0].c) >= 120);
+    const pidAfter = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pidAfter) && pidAfter > 0);
+    assert.notEqual(pidAfter, pidBefore, "Query after timeout must run on a newly spawned worker PID");
+
+    const oldExited = await waitForCondition(() => !isProcessAlive(pidBefore), 2000);
+    assert.equal(oldExited, true, "Timed-out worker process must be terminated via SIGKILL");
+
+    const leakedDirs = fs
+      .readdirSync(os.tmpdir())
+      .filter((name) => name.startsWith("agent-memory-ro-") && !beforeDirs.has(name));
+    assert.deepEqual(leakedDirs, [], "No leftover agent-memory-ro- temp directories should remain after timeout");
+  } finally {
+    fs.chmodSync(roDir, 0o755);
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL worker allows parent process to exit cleanly without hanging or leaving orphaned worker", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const storeUrl = pathToFileURL(path.resolve("src/store.mjs")).href;
+    const sqlUrl = pathToFileURL(path.resolve("src/store/sql.mjs")).href;
+    const script = `
+      import { createStoreApi } from ${JSON.stringify(storeUrl)};
+      import { getSqlWorkerPid } from ${JSON.stringify(sqlUrl)};
+      const store = createStoreApi({ archiveDbPath: ${JSON.stringify(cfg.archiveDbPath)}, sources: {} });
+      const res = await store.sqlAsync("SELECT COUNT(*) AS c FROM sessions");
+      const workerPid = getSqlWorkerPid();
+      process.stdout.write(JSON.stringify({ count: Number(res.rows[0].c), workerPid }));
+    `;
+
+    const startedAt = Date.now();
+    const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    const parsed = JSON.parse(stdout.trim());
+    assert.ok(parsed.count >= 1);
+    assert.ok(Number.isInteger(parsed.workerPid) && parsed.workerPid > 0);
+    assert.ok(elapsedMs < 5000, `Parent process should exit promptly without waiting on idle worker (took ${elapsedMs}ms)`);
+
+    const workerExited = await waitForCondition(() => !isProcessAlive(parsed.workerPid), 2000);
+    assert.equal(workerExited, true, `Idle SQL worker (pid=${parsed.workerPid}) must exit when parent exits`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("injectTargets preserves Alma MEMORY.md user notes and mode 0o644, and clears stale blocks when shared memory is empty", () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+    const piAgentsPath = path.join(piDir, "AGENTS.md");
+    const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+
+    const almaUserNotes = "# My Alma Notes\n- Always explain NixOS options clearly.\n";
+    fs.writeFileSync(almaMemoryPath, almaUserNotes);
+    if (process.platform !== "win32") {
+      fs.chmodSync(almaMemoryPath, 0o644);
+      fs.chmodSync(piAgentsPath, 0o644);
+      fs.chmodSync(agyGeminiPath, 0o644);
+    }
+
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Shared memory v1\n");
+
+    const inj = injectTargets(cfg);
+    assert.equal(inj.skipped, false);
+    assert.equal(inj.results.alma.changed, true);
+    assert.equal(inj.results.pi.changed, true);
+    assert.equal(inj.results.antigravity.changed, true);
+
+    const almaAfter = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.match(almaAfter, /Always explain NixOS options clearly\./);
+    assert.match(almaAfter, /<!-- agent-memory:begin -->/);
+    assert.match(almaAfter, /Shared memory v1/);
+    assert.match(almaAfter, /<!-- agent-memory:end -->/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(almaMemoryPath).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(piAgentsPath).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(agyGeminiPath).mode & 0o777, 0o644);
+    }
+
+    // Remove all shared memory sources and re-run injectTargets: stale blocks must be cleared while user text remains
+    fs.unlinkSync(cfg.memoryMdPath);
+    const cleared = injectTargets(cfg);
+    assert.equal(cleared.skipped, false);
+    assert.equal(cleared.cleared, true);
+    assert.equal(cleared.results.alma.changed, true);
+    assert.equal(cleared.results.pi.changed, true);
+    assert.equal(cleared.results.antigravity.changed, true);
+
+    const almaCleared = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.match(almaCleared, /Always explain NixOS options clearly\./);
+    assert.doesNotMatch(almaCleared, /agent-memory:begin/);
+    assert.doesNotMatch(almaCleared, /Shared memory v1/);
+
+    const piCleared = fs.readFileSync(piAgentsPath, "utf8");
+    assert.match(piCleared, /magpie:begin/);
+    assert.doesNotMatch(piCleared, /agent-memory:begin/);
+
+    const agyCleared = fs.readFileSync(agyGeminiPath, "utf8");
+    assert.match(agyCleared, /magpie:begin/);
+    assert.doesNotMatch(agyCleared, /agent-memory:begin/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(almaMemoryPath).mode & 0o777, 0o644);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAll isolates collector exceptions so healthy collectors, RECENT.md, and target injection still succeed", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  try {
+    // Corrupt the Alma SQLite file so collectAlma throws when opening/querying it
+    fs.writeFileSync(cfg.sources.alma.dbPath, "not a valid sqlite database file");
+
+    const archiveRes = await runArchiveCommand(cfg);
+    assert.equal(archiveRes.archive.alma.ok, false);
+    assert.equal(archiveRes.archive.alma.skipped, false);
+    assert.equal(typeof archiveRes.archive.alma.error, "string");
+    assert.ok(archiveRes.archive.alma.error.length > 0);
+    assert.equal(archiveRes.archive.alma.parseErrors, 0);
+    assert.equal(archiveRes.archive.alma.skippedRows, 0);
+    assert.deepEqual(archiveRes.archive.alma.errorSamples, []);
+
+    // Antigravity collector still succeeded despite Alma throwing
+    assert.equal(archiveRes.archive.antigravity.ok, true);
+    assert.equal(archiveRes.archive.antigravity.skipped, false);
+    assert.equal(archiveRes.archive.antigravity.error, null);
+    assert.equal(archiveRes.archive.antigravity.messagesInserted, 2);
+
+    // Downstream refreshRecentConversations and injectTargets still ran
+    assert.equal(archiveRes.recent.skipped, false);
+    assert.equal(archiveRes.recent.sessionCount, 1);
+    assert.equal(archiveRes.inject.skipped, false);
+    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Magpie/);
+
+    // Also verify runSyncCommand isolates Alma errors and continues
+    const syncRes = await runSyncCommand(cfg, { archiveOnly: true });
+    assert.equal(syncRes.archive.alma.ok, false);
+    assert.equal(syncRes.archive.antigravity.ok, true);
+    assert.equal(syncRes.recent.skipped, false);
+    assert.equal(syncRes.inject.skipped, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("upsertMarkerBlock rejects unmatched begin marker without duplicating, and injectTargets isolates the error", () => {
+  const broken = "# Header\n\n<!-- agent-memory:begin -->\nstale content without end marker\n";
+  assert.throws(
+    () => upsertMarkerBlock(broken, "new body"),
+    (err) => {
+      assert.match(err.message, /Unmatched marker block/i);
+      assert.match(err.message, /agent-memory:begin/);
+      assert.match(err.message, /agent-memory:end/);
+      return true;
+    },
+  );
+
+  // Even when an end marker appears BEFORE the begin marker, it is still unmatched
+  const reversed = "<!-- agent-memory:end -->\n<!-- agent-memory:begin -->\norphan\n";
+  assert.throws(() => upsertMarkerBlock(reversed, "new body"), /Unmatched marker block/i);
+
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+    fs.writeFileSync(almaMemoryPath, broken);
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Isolated sync check\n");
+
+    const inj = injectTargets(cfg);
+    assert.equal(inj.skipped, false);
+    assert.equal(inj.results.alma.path, almaMemoryPath);
+    assert.equal(inj.results.alma.changed, false);
+    assert.match(inj.results.alma.error, /Unmatched marker block/i);
+    // Alma file was not modified and has zero duplicate begin markers
+    const almaAfter = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.equal(almaAfter, broken);
+    assert.equal(almaAfter.match(/agent-memory:begin/gi)?.length, 1);
+
+    // Remaining targets still synced successfully
+    assert.equal(inj.results.pi.changed, true);
+    assert.equal(inj.results.antigravity.changed, true);
+    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Isolated sync check/);
+    assert.match(fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8"), /Isolated sync check/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAlma separates parseErrors from skippedRows and caps errorSamples at 10 entries", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const almaDb = new DatabaseSync(cfg.sources.alma.dbPath);
+    const insMsg = almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)");
+    const baseMs = Date.parse("2026-12-23T06:00:00.000Z");
+
+    // 15 malformed JSON rows (should increment parseErrors by 15, cap errorSamples at 10)
+    for (let i = 0; i < 15; i += 1) {
+      insMsg.run(`bad-json-${i}`, "t1", `{"role":"user", broken ${i}`, baseMs + i * 1000);
+    }
+    // 3 expected non-message rows (system role, non-object JSON, empty content)
+    insMsg.run("skip-system", "t1", JSON.stringify({ role: "system", content: "system prompt" }), baseMs + 20_000);
+    insMsg.run("skip-primitive", "t1", JSON.stringify("just a string"), baseMs + 21_000);
+    insMsg.run(
+      "skip-empty",
+      "t1",
+      JSON.stringify({ role: "user", content: "<system-reminder>only noise</system-reminder>" }),
+      baseMs + 22_000,
+    );
+    // 1 additional valid row after the corrupt rows
+    insMsg.run(
+      "valid-after-bad",
+      "t1",
+      JSON.stringify({ role: "user", content: "Valid message after corrupt rows" }),
+      baseMs + 23_000,
+    );
+    almaDb.close();
+
+    const res = collectAlma(cfg);
+    assert.equal(res.ok, true);
+    assert.equal(res.skipped, false);
+    assert.equal(res.error, null);
+    assert.equal(res.messagesInserted, 3); // 2 fixture messages + 1 new valid message
+    assert.equal(res.parseErrors, 15);
+    assert.equal(res.skippedRows, 3);
+    assert.equal(res.errorSamples.length, 10);
+    assert.equal(res.errorSamples[0].type, "parse_error");
+    assert.equal(res.errorSamples[0].id, "bad-json-0");
+    assert.equal(res.errorSamples[0].threadId, "t1");
+    assert.ok(res.errorSamples[0].error.length > 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installTargetIntegrations isolates malformed Alma mcp.json with file path and preserves alma-memory by default", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const almaMcpPath = path.join(almaDir, "mcp.json");
+    const brokenJson = '{ "mcpServers": { // invalid json comment\n';
+    fs.writeFileSync(almaMcpPath, brokenJson);
+
+    const installedBroken = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/agent-memory-mcp",
+      cliCommand: "/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+
+    assert.equal(installedBroken.almaMcp.path, almaMcpPath);
+    assert.equal(installedBroken.almaMcp.changed, false);
+    assert.match(installedBroken.almaMcp.error, /Failed to parse MCP JSON/);
+    assert.ok(installedBroken.almaMcp.error.includes(almaMcpPath));
+    // Broken file was not overwritten
+    assert.equal(fs.readFileSync(almaMcpPath, "utf8"), brokenJson);
+
+    // Antigravity MCP and Pi extension still completed
+    assert.equal(installedBroken.antigravityMcp.changed, true);
+    assert.equal(installedBroken.piExtension.changed, true);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf8")).mcpServers["agent-memory"]);
+    assert.equal(fs.existsSync(path.join(piDir, "extensions", "agent-memory.ts")), true);
+
+    // Valid Alma mcp.json with existing "alma-memory" and third-party server is preserved by default
+    fs.writeFileSync(
+      almaMcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "alma-memory": { command: "legacy-alma-memory", args: [] },
+            "custom-tool": { command: "custom-mcp", args: ["--flag"] },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    const installedDefault = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/agent-memory-mcp",
+      cliCommand: "/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(installedDefault.almaMcp.changed, true);
+    const docDefault = JSON.parse(fs.readFileSync(almaMcpPath, "utf8"));
+    assert.deepEqual(docDefault.mcpServers["alma-memory"], { command: "legacy-alma-memory", args: [] });
+    assert.deepEqual(docDefault.mcpServers["custom-tool"], { command: "custom-mcp", args: ["--flag"] });
+    assert.deepEqual(docDefault.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+
+    // Explicit opt-in removes legacy "alma-memory" while keeping third-party "custom-tool"
+    const installedOptIn = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/agent-memory-mcp",
+      cliCommand: "/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+      removeLegacyAlmaMemory: true,
+    });
+    assert.equal(installedOptIn.almaMcp.changed, true);
+    assert.deepEqual(installedOptIn.almaMcp.removedKeys, ["alma-memory"]);
+    const docOptIn = JSON.parse(fs.readFileSync(almaMcpPath, "utf8"));
+    assert.equal("alma-memory" in docOptIn.mcpServers, false);
+    assert.deepEqual(docOptIn.mcpServers["custom-tool"], { command: "custom-mcp", args: ["--flag"] });
+    assert.deepEqual(docOptIn.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets preview and reverse all target mutations including Alma settings snapshot", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+
+  let almaSettingsState = {
+    theme: "dark",
+    memory: {
+      enabled: false,
+      source: "builtin",
+      mcpServer: "legacy",
+      autoRetrieve: false,
+      autoSummarize: true,
+      maxRetrievedMemories: 3,
+    },
+  };
+  const httpLog = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      httpLog.push({ method: req.method, url: req.url, body: bodyStr ? JSON.parse(bodyStr) : null });
+      if (req.url === "/api/settings" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(almaSettingsState));
+        return;
+      }
+      if (req.url === "/api/settings" && req.method === "PUT") {
+        almaSettingsState = JSON.parse(bodyStr);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(almaSettingsState));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const apiUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+    const piAgentsPath = path.join(piDir, "AGENTS.md");
+    const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+    const almaMcpPath = path.join(almaDir, "mcp.json");
+    const agyMcpPath = path.join(agyDir, "mcp_config.json");
+    const piExtPath = path.join(piDir, "extensions", "agent-memory.ts");
+
+    fs.writeFileSync(almaMemoryPath, "# Alma User Notes\n- Keep me safe\n");
+    fs.writeFileSync(
+      almaMcpPath,
+      JSON.stringify({ mcpServers: { "other-server": { command: "other", args: [] } } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      agyMcpPath,
+      JSON.stringify({ mcpServers: { "keep-me": { command: "keep", args: [] } } }, null, 2) + "\n",
+    );
+
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Dry-run and uninstall test memory\n");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: {
+          ...cfg.targets,
+          alma: { ...cfg.targets.alma, apiUrl },
+        },
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // 1. inject --dry-run reports planned changes without touching target files
+    const beforeAlmaMem = fs.readFileSync(almaMemoryPath, "utf8");
+    const beforePiAgents = fs.readFileSync(piAgentsPath, "utf8");
+    const beforeAgyGemini = fs.readFileSync(agyGeminiPath, "utf8");
+
+    const { stdout: injectDryOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "inject", "--dry-run", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const injectDry = JSON.parse(injectDryOut);
+    assert.equal(injectDry.dryRun, true);
+    assert.equal(injectDry.results.alma.changed, true);
+    assert.equal(injectDry.results.alma.action, "update");
+    assert.equal(injectDry.results.pi.changed, true);
+    assert.equal(injectDry.results.antigravity.changed, true);
+    assert.equal(fs.readFileSync(almaMemoryPath, "utf8"), beforeAlmaMem);
+    assert.equal(fs.readFileSync(piAgentsPath, "utf8"), beforePiAgents);
+    assert.equal(fs.readFileSync(agyGeminiPath, "utf8"), beforeAgyGemini);
+
+    // 2. install-targets --dry-run reports planned actions without writing files or calling PUT /api/settings
+    const beforeAlmaMcp = fs.readFileSync(almaMcpPath, "utf8");
+    const beforeAgyMcp = fs.readFileSync(agyMcpPath, "utf8");
+
+    const { stdout: installDryOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "install-targets", "--dry-run", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const installDry = JSON.parse(installDryOut);
+    assert.equal(installDry.dryRun, true);
+    assert.equal(installDry.almaMcp.changed, true);
+    assert.equal(installDry.almaMcp.action, "update");
+    assert.equal(installDry.antigravityMcp.changed, true);
+    assert.equal(installDry.piExtension.changed, true);
+    assert.equal(installDry.piExtension.action, "create");
+    assert.equal(installDry.almaSettings.changed, true);
+    assert.equal(installDry.almaSettings.action, "update");
+    assert.equal(fs.readFileSync(almaMcpPath, "utf8"), beforeAlmaMcp);
+    assert.equal(fs.readFileSync(agyMcpPath, "utf8"), beforeAgyMcp);
+    assert.equal(fs.existsSync(piExtPath), false);
+    assert.equal(fs.existsSync(path.join(cfg.dataDir, "alma-settings-snapshot.json")), false);
+    assert.equal(httpLog.filter((r) => r.method === "PUT").length, 0);
+
+    // 3. Apply inject and install-targets for real
+    await execFileAsync(process.execPath, [cliPath, "inject", "--config", cfgPath], { encoding: "utf8" });
+    const { stdout: installedOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const installed = JSON.parse(installedOut);
+    assert.equal(installed.almaSettings.changed, true);
+    assert.equal(installed.almaSettings.snapshotSaved, true);
+    const snapshotPath = path.join(cfg.dataDir, "alma-settings-snapshot.json");
+    assert.equal(fs.existsSync(snapshotPath), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(snapshotPath).mode & 0o777, 0o600);
+    }
+    assert.equal(almaSettingsState.memory.source, "mcp");
+    assert.equal(almaSettingsState.memory.autoSummarize, false);
+    assert.equal(fs.existsSync(piExtPath), true);
+
+    // 4. uninstall-targets --dry-run previews removal without mutating anything
+    const { stdout: uninstallDryOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--dry-run", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const uninstallDry = JSON.parse(uninstallDryOut);
+    assert.equal(uninstallDry.dryRun, true);
+    assert.equal(uninstallDry.markers.alma.action, "clear");
+    assert.equal(uninstallDry.almaMcp.action, "remove");
+    assert.equal(uninstallDry.antigravityMcp.action, "remove");
+    assert.equal(uninstallDry.piExtension.action, "remove");
+    assert.equal(uninstallDry.almaSettings.action, "restore");
+    assert.equal(fs.existsSync(piExtPath), true);
+    assert.equal(almaSettingsState.memory.source, "mcp");
+
+    // 5. uninstall-targets removes marker blocks, agent-memory MCP entries, Pi extension, and restores Alma settings
+    const { stdout: uninstalledOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const uninstalled = JSON.parse(uninstalledOut);
+    assert.equal(uninstalled.markers.alma.changed, true);
+    assert.equal(uninstalled.markers.pi.changed, true);
+    assert.equal(uninstalled.markers.antigravity.changed, true);
+    assert.equal(uninstalled.almaMcp.removed, true);
+    assert.equal(uninstalled.antigravityMcp.removed, true);
+    assert.equal(uninstalled.piExtension.removed, true);
+    assert.equal(uninstalled.almaSettings.restored, true);
+
+    // User notes and third-party MCP servers are intact; managed content is gone
+    const almaMemAfter = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.match(almaMemAfter, /Keep me safe/);
+    assert.doesNotMatch(almaMemAfter, /agent-memory:begin/);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /agent-memory:begin/);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /magpie:begin/);
+    assert.doesNotMatch(fs.readFileSync(agyGeminiPath, "utf8"), /agent-memory:begin/);
+    assert.match(fs.readFileSync(agyGeminiPath, "utf8"), /magpie:begin/);
+
+    const almaMcpAfter = JSON.parse(fs.readFileSync(almaMcpPath, "utf8"));
+    assert.equal("agent-memory" in almaMcpAfter.mcpServers, false);
+    assert.deepEqual(almaMcpAfter.mcpServers["other-server"], { command: "other", args: [] });
+
+    const agyMcpAfter = JSON.parse(fs.readFileSync(agyMcpPath, "utf8"));
+    assert.equal("agent-memory" in agyMcpAfter.mcpServers, false);
+    assert.deepEqual(agyMcpAfter.mcpServers["keep-me"], { command: "keep", args: [] });
+
+    assert.equal(fs.existsSync(piExtPath), false);
+    assert.equal(fs.existsSync(snapshotPath), false);
+    assert.deepEqual(almaSettingsState.memory, {
+      enabled: false,
+      source: "builtin",
+      mcpServer: "legacy",
+      autoRetrieve: false,
+      autoSummarize: true,
+      maxRetrievedMemories: 3,
+    });
+    assert.equal(almaSettingsState.theme, "dark");
+
+    // 6. Verify CLI surfaces malformed JSON warning on stderr while still finishing other targets
+    fs.writeFileSync(almaMcpPath, "{ broken json");
+    const warnRun = await execFileAsync(
+      process.execPath,
+      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.match(warnRun.stderr, /agent-memory: warning:/);
+    assert.ok(warnRun.stderr.includes(almaMcpPath));
+    const warnOut = JSON.parse(warnRun.stdout);
+    assert.ok(warnOut.almaMcp.error.includes(almaMcpPath));
+    assert.equal(warnOut.antigravityMcp.changed, true);
+
+    // 7. Verify Home Manager activation hook surfaces warnings on stderr instead of silent `|| true`
+    const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+    assert.doesNotMatch(hmNix, />\/dev\/null\s*\|\|\s*true/);
+    assert.match(hmNix, />&2/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity reports parseErrors and ioErrors with bounded samples and preserves offset on IO failures", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-corrupt", "conv-read-err", "conv-stat-err"]);
+  const readErrPath = transcriptPaths["conv-read-err"];
+  const statErrLogsDir = path.dirname(transcriptPaths["conv-stat-err"]);
+  try {
+    // 1. Seed conv-corrupt with 15 malformed JSONL lines + 1 valid line
+    const corruptLines = [];
+    for (let i = 0; i < 15; i += 1) {
+      corruptLines.push(`{malformed-json-line-${i}`);
+    }
+    corruptLines.push(
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-12-23T07:00:00.000Z",
+        content: "Valid line alongside malformed JSONL",
+      }),
+    );
+    fs.writeFileSync(transcriptPaths["conv-corrupt"], `${corruptLines.join("\n")}\n`);
+
+    // 2. Seed conv-read-err and conv-stat-err with valid initial lines so both get saved offsets
+    const initLine = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-23T07:01:00.000Z",
+      content: "Initial readable turn",
+    }) + "\n";
+    fs.writeFileSync(readErrPath, initLine);
+    fs.writeFileSync(transcriptPaths["conv-stat-err"], initLine);
+
+    const r1 = collectAntigravity(cfg);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.parseErrors, 15);
+    assert.equal(r1.ioErrors, 0);
+    assert.equal(r1.errorSamples.length, 10);
+    assert.equal(r1.errorSamples[0].type, "parse_error");
+    assert.equal(r1.errorSamples[0].convId, "conv-corrupt");
+    assert.equal(r1.messagesInserted, 3);
+
+    const cursorBeforeIoErr = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const expectedReadErrOffset = cursorBeforeIoErr["conv-read-err"].offset;
+    const expectedStatErrOffset = cursorBeforeIoErr["conv-stat-err"].offset;
+
+    // 3. Append new data to conv-read-err then make it unreadable (readRangeSync EACCES),
+    //    and remove execute permission on conv-stat-err/logs (statSync EACCES)
+    const followUpLine = JSON.stringify({
+      step_index: 1,
+      type: "USER_INPUT",
+      created_at: "2026-12-23T07:02:00.000Z",
+      content: "Follow-up after temporary IO error",
+    }) + "\n";
+    fs.appendFileSync(readErrPath, followUpLine);
+    fs.chmodSync(readErrPath, 0o000);
+    fs.chmodSync(statErrLogsDir, 0o000);
+
+    const r2 = collectAntigravity(cfg);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.ioErrors, 2);
+    assert.equal(r2.parseErrors, 0);
+    assert.equal(r2.errorSamples.length, 2);
+    assert.deepEqual(
+      r2.errorSamples.map((s) => s.op).sort(),
+      ["read", "stat"],
+    );
+
+    // Offsets must remain unadvanced after IO errors
+    const cursorAfterIoErr = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cursorAfterIoErr["conv-read-err"].offset, expectedReadErrOffset);
+    assert.equal(cursorAfterIoErr["conv-stat-err"].offset, expectedStatErrOffset);
+
+    // Restore permissions and verify conv-read-err resumes from preserved offset without losing the follow-up turn
+    fs.chmodSync(readErrPath, 0o600);
+    fs.chmodSync(statErrLogsDir, 0o700);
+
+    const r3 = collectAntigravity(cfg);
+    assert.equal(r3.ok, true);
+    assert.equal(r3.ioErrors, 0);
+    assert.equal(r3.messagesInserted, 1);
+    const store = createStoreApi(cfg);
+    const hits = store.search({ query: "Follow-up after temporary IO error" });
+    assert.equal(hits.length, 1);
+  } finally {
+    try { fs.chmodSync(readErrPath, 0o600); } catch {}
+    try { fs.chmodSync(statErrLogsDir, 0o700); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stripSystemWrappers scopes <USER_REQUEST> extraction to Antigravity user inputs across collectors and stores", () => {
+  const sample = "Before context <USER_REQUEST>\ninner prompt\n</USER_REQUEST> after context";
+
+  // Single-arg call stays backward-compatible
+  assert.equal(stripSystemWrappers(sample), "inner prompt");
+  // Explicit extractUserRequest override
+  assert.equal(stripSystemWrappers(sample, { extractUserRequest: true }), "inner prompt");
+  assert.equal(stripSystemWrappers(sample, { extractUserRequest: false }), sample);
+  // Scoped by { source, role }
+  assert.equal(stripSystemWrappers(sample, { source: "antigravity", role: "user" }), "inner prompt");
+  assert.equal(stripSystemWrappers(sample, { source: "antigravity", role: "assistant" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "alma", role: "user" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "alma", role: "assistant" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "obelisk:pi", role: "user" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "obelisk:claude", role: "assistant" }), sample);
+
+  // Other wrappers are still stripped even when <USER_REQUEST> extraction is disabled
+  assert.equal(
+    stripSystemWrappers("Explain <USER_REQUEST>tag</USER_REQUEST> <system-reminder>drop</system-reminder> clearly", {
+      source: "alma",
+      role: "assistant",
+    }),
+    "Explain <USER_REQUEST>tag</USER_REQUEST>  clearly",
+  );
+
+  // End-to-end across Alma, Antigravity USER_INPUT vs PLANNER_RESPONSE, Obelisk, and explicit memories
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-scoped-clean-"));
+  try {
+    const almaDbPath = path.join(root, "alma.db");
+    const obeliskDbPath = path.join(root, "obelisk.db");
+    const brainDir = path.join(root, "brain");
+    const convLogs = path.join(brainDir, "conv-scoped", ".system_generated", "logs");
+    fs.mkdirSync(convLogs, { recursive: true });
+
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at INTEGER);
+    `);
+    const tMs = Date.parse("2026-12-23T08:00:00.000Z");
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run("t-tags", "Prompt Tag Discussion", tMs, tMs + 2000);
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-u",
+      "t-tags",
+      JSON.stringify({ role: "user", content: "Alma user discussing <USER_REQUEST>demo</USER_REQUEST> syntax" }),
+      tMs,
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-a",
+      "t-tags",
+      JSON.stringify({ role: "assistant", content: "Alma reply explaining <USER_REQUEST>demo</USER_REQUEST> behavior" }),
+      tMs + 1000,
+    );
+    almaDb.close();
+
+    fs.writeFileSync(
+      path.join(convLogs, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-23T08:01:00.000Z",
+          content: "system preamble <USER_REQUEST>\nActual Antigravity user prompt\n</USER_REQUEST> trailing metadata",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-23T08:01:10.000Z",
+          content: "Planner explaining <USER_REQUEST>wrapper</USER_REQUEST> without losing context",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "pi:s-tags",
+      "pi",
+      "Obelisk Tag Session",
+      "/repo",
+      "2026-12-23T08:02:00.000Z",
+      "2026-12-23T08:02:10.000Z",
+      2,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-u",
+      "pi:s-tags",
+      "user",
+      "Obelisk user quoting <USER_REQUEST>example</USER_REQUEST> end",
+      "2026-12-23T08:02:00.000Z",
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-a",
+      "pi:s-tags",
+      "assistant",
+      "Obelisk assistant quoting <USER_REQUEST>example</USER_REQUEST> end",
+      "2026-12-23T08:02:10.000Z",
+    );
+    obDb.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');");
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        antigravity: { enable: true, brainDir },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    const collected = collectAll(cfg);
+    assert.equal(collected.alma.ok, true);
+    assert.equal(collected.antigravity.ok, true);
+
+    const store = createStoreApi(cfg);
+    const almaTurns = store.turns("alma:t-tags").messages;
+    assert.equal(almaTurns[0].content, "Alma user discussing <USER_REQUEST>demo</USER_REQUEST> syntax");
+    assert.equal(almaTurns[1].content, "Alma reply explaining <USER_REQUEST>demo</USER_REQUEST> behavior");
+
+    const agyTurns = store.turns("agy:conv-scoped").messages;
+    assert.equal(agyTurns[0].content, "Actual Antigravity user prompt");
+    assert.equal(agyTurns[1].content, "Planner explaining <USER_REQUEST>wrapper</USER_REQUEST> without losing context");
+
+    const obTurns = store.turns("pi:s-tags").messages;
+    assert.equal(obTurns[0].content, "Obelisk user quoting <USER_REQUEST>example</USER_REQUEST> end");
+    assert.equal(obTurns[1].content, "Obelisk assistant quoting <USER_REQUEST>example</USER_REQUEST> end");
+
+    // Recent user conversations also preserve full text for Alma/Obelisk and extracted text for Antigravity
+    const recent = buildRecentConversations(cfg);
+    assert.match(recent.markdown, /Alma user discussing <USER_REQUEST>demo<\/USER_REQUEST> syntax/);
+    assert.match(recent.markdown, /Obelisk user quoting <USER_REQUEST>example<\/USER_REQUEST> end/);
+    assert.match(recent.markdown, /Actual Antigravity user prompt/);
+    assert.doesNotMatch(recent.markdown, /system preamble|trailing metadata/);
+
+    // Explicit memories also preserve text around <USER_REQUEST>
+    const saved = store.saveExplicit({
+      content: "Note: keep <USER_REQUEST>examples</USER_REQUEST> intact",
+      category: "convention",
+    });
+    assert.equal(saved.content, "Note: keep <USER_REQUEST>examples</USER_REQUEST> intact");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildRecentConversations renders UTC labels and omission markers for both full and windowed truncation within maxTotalChars", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-recent-gaps-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const db = openArchiveDb(archiveDbPath);
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertMsg = db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `);
+
+    const addSession = (sid, source, title, startMs, turns) => {
+      const endMs = startMs + turns.length * 1000;
+      const lastUserMs = startMs + (turns.length - 1) * 1000;
+      insertSession.run(
+        sid,
+        source,
+        title,
+        null,
+        new Date(startMs).toISOString(),
+        startMs,
+        new Date(endMs).toISOString(),
+        endMs,
+        turns.length,
+        lastUserMs,
+      );
+      for (let i = 0; i < turns.length; i += 1) {
+        const ms = startMs + i * 1000;
+        insertMsg.run(`${sid}-m${i}`, sid, i, source, "user", turns[i], turns[i], new Date(ms).toISOString(), ms);
+      }
+    };
+
+    const baseMs = Date.parse("2026-12-23T09:00:00.000Z");
+
+    // 1. Windowed truncated session: 20 clean turns, maxMsgsPerSession=4 -> edgeTurnLimit=8 (20 > 16 => loaded.truncated=true)
+    addSession(
+      "alma:windowed-truncated",
+      "alma",
+      "Windowed Truncated Session",
+      baseMs + 3 * 3_600_000,
+      Array.from({ length: 20 }, (_, i) => `window turn ${i + 1}`),
+    );
+
+    // 2. Full-path truncated session: 7 clean turns, maxMsgsPerSession=4 -> 7 <= 16 (loaded.truncated=false, 3 omitted)
+    addSession(
+      "alma:exact-truncated",
+      "alma",
+      "Exact Truncated Session",
+      baseMs + 2 * 3_600_000,
+      Array.from({ length: 7 }, (_, i) => `exact turn ${i + 1}`),
+    );
+
+    // 3. Short non-truncated session: 3 clean turns, maxMsgsPerSession=4 -> no omission marker
+    addSession(
+      "alma:short-session",
+      "alma",
+      "Short Session",
+      baseMs + 1 * 3_600_000,
+      ["short turn 1", "short turn 2", "short turn 3"],
+    );
+    db.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: false },
+      },
+    });
+
+    const built = buildRecentConversations(cfg, {
+      maxSessions: 10,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 10_000,
+      filterNoise: true,
+    });
+    assert.equal(built.sessionCount, 3);
+    const lines = built.markdown.split("\n");
+
+    // Windowed path uses compact [...] marker and UTC label
+    assert.match(lines[0], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Windowed Truncated Session\]/);
+    assert.match(lines[0], /window turn 1 \|\|\|\| \[\.\.\.\] \|\|\|\| window turn 18 \|\|\|\| window turn 19 \|\|\|\| window turn 20$/);
+    assert.equal(built.entries[0].turn_count, 4);
+
+    // Full path uses exact [... N omitted ...] marker and UTC label
+    assert.match(lines[1], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Exact Truncated Session\]/);
+    assert.match(lines[1], /exact turn 1 \|\|\|\| \[\.\.\. 3 omitted \.\.\.\] \|\|\|\| exact turn 5 \|\|\|\| exact turn 6 \|\|\|\| exact turn 7$/);
+    assert.equal(built.entries[1].turn_count, 4);
+
+    // Short session has UTC label and no omission marker
+    assert.match(lines[2], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Short Session\]/);
+    assert.match(lines[2], /short turn 1 \|\|\|\| short turn 2 \|\|\|\| short turn 3$/);
+    assert.doesNotMatch(lines[2], /\[\.\.\./);
+    assert.equal(built.entries[2].turn_count, 3);
+
+    // Budget enforcement stays within maxTotalChars including UTC labels and omission markers
+    const budget = lines[0].length + 1 + lines[1].length;
+    const bounded = buildRecentConversations(cfg, {
+      maxSessions: 10,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: budget,
+      filterNoise: true,
+    });
+    assert.equal(bounded.sessionCount, 2);
+    assert.ok(bounded.totalChars <= budget);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

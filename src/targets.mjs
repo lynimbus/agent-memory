@@ -48,103 +48,186 @@ function existingFileMode(filePath) {
   }
 }
 
-function syncMarkerFile(filePath, innerBody) {
-  const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+function syncMarkerFile(filePath, innerBody, { dryRun = false } = {}) {
+  const exists = fs.existsSync(filePath);
+  const prev = exists ? fs.readFileSync(filePath, "utf8") : "";
   const next = upsertMarkerBlock(prev, innerBody);
-  if (next === prev) return { path: filePath, changed: false };
+  if (next === prev) {
+    return { path: filePath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    const action = !exists ? "create" : innerBody ? "update" : "clear";
+    return { path: filePath, changed: true, dryRun: true, action };
+  }
   const mode = existingFileMode(filePath);
   atomicWriteText(filePath, next, mode !== undefined ? { mode } : undefined);
   return { path: filePath, changed: true };
 }
 
-export function injectTargets(cfg, { clearIfEmpty = false } = {}) {
+function runTargetStep(filePath, fn) {
+  try {
+    return fn();
+  } catch (err) {
+    return {
+      path: filePath,
+      changed: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function enabledMarkerTargets(cfg) {
+  const list = [];
+  if (isEnabled(cfg.targets?.alma, false) && cfg.targets?.alma?.memoryFile) {
+    list.push(["alma", cfg.targets.alma.memoryFile]);
+  }
+  if (isEnabled(cfg.targets?.pi, false) && cfg.targets?.pi?.agentsFile) {
+    list.push(["pi", cfg.targets.pi.agentsFile]);
+  }
+  if (isEnabled(cfg.targets?.antigravity, false) && cfg.targets?.antigravity?.geminiFile) {
+    list.push(["antigravity", cfg.targets.antigravity.geminiFile]);
+  }
+  return list;
+}
+
+export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false } = {}) {
   const shared = buildSharedMemoryBlock(cfg);
   const results = {};
+  const targets = enabledMarkerTargets(cfg);
 
   if (!shared) {
     if (!clearIfEmpty) {
-      return { skipped: true, reason: "no explicit memories, MEMORY.md, RECENT.md, or INDEX.md yet", results };
+      return {
+        skipped: true,
+        reason: "no explicit memories, MEMORY.md, RECENT.md, or INDEX.md yet",
+        ...(dryRun ? { dryRun: true } : {}),
+        results,
+      };
     }
-    if (isEnabled(cfg.targets?.alma, false)) {
-      const target = cfg.targets.alma.memoryFile;
-      if (fs.existsSync(target)) {
-        const prev = fs.readFileSync(target, "utf8");
-        if (prev !== "") {
-          atomicWriteText(target, "");
-          results.alma = { path: target, changed: true };
-        } else {
-          results.alma = { path: target, changed: false };
-        }
+    for (const [name, targetPath] of targets) {
+      if (fs.existsSync(targetPath)) {
+        results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, "", { dryRun }));
       }
     }
-    if (isEnabled(cfg.targets?.pi, false) && fs.existsSync(cfg.targets.pi.agentsFile)) {
-      results.pi = syncMarkerFile(cfg.targets.pi.agentsFile, "");
-    }
-    if (isEnabled(cfg.targets?.antigravity, false) && fs.existsSync(cfg.targets.antigravity.geminiFile)) {
-      results.antigravity = syncMarkerFile(cfg.targets.antigravity.geminiFile, "");
-    }
-    return { skipped: false, cleared: true, results };
+    return {
+      skipped: false,
+      cleared: true,
+      ...(dryRun ? { dryRun: true } : {}),
+      results,
+    };
   }
 
-  if (isEnabled(cfg.targets?.alma, false)) {
-    const target = cfg.targets.alma.memoryFile;
-    const prev = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
-    const next = `${shared}\n`;
-    if (prev !== next) {
-      atomicWriteText(target, next);
-      results.alma = { path: target, changed: true };
-    } else {
-      results.alma = { path: target, changed: false };
-    }
+  for (const [name, targetPath] of targets) {
+    results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, shared, { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.pi, false)) {
-    results.pi = syncMarkerFile(cfg.targets.pi.agentsFile, shared);
-  }
-
-  if (isEnabled(cfg.targets?.antigravity, false)) {
-    results.antigravity = syncMarkerFile(cfg.targets.antigravity.geminiFile, shared);
-  }
-
-  return { skipped: false, results };
+  return {
+    skipped: false,
+    ...(dryRun ? { dryRun: true } : {}),
+    results,
+  };
 }
 
-function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [] } = {}) {
-  let doc = { mcpServers: {} };
-  if (fs.existsSync(jsonPath)) {
-    const raw = fs.readFileSync(jsonPath, "utf8").trim();
-    if (raw) {
-      doc = JSON.parse(raw);
-    }
+function readMcpJson(jsonPath) {
+  if (!fs.existsSync(jsonPath)) return { mcpServers: {} };
+  const raw = fs.readFileSync(jsonPath, "utf8").trim();
+  if (!raw) return { mcpServers: {} };
+  let doc;
+  try {
+    doc = JSON.parse(raw);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    const wrapped = new Error(`Failed to parse MCP JSON at ${jsonPath}: ${reason}`, { cause: err });
+    wrapped.code = "ERR_INVALID_MCP_JSON";
+    wrapped.filePath = jsonPath;
+    wrapped.reason = reason;
+    throw wrapped;
   }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    const reason = "root JSON value must be an object";
+    const wrapped = new Error(`Failed to parse MCP JSON at ${jsonPath}: ${reason}`);
+    wrapped.code = "ERR_INVALID_MCP_JSON";
+    wrapped.filePath = jsonPath;
+    wrapped.reason = reason;
+    throw wrapped;
+  }
+  return doc;
+}
+
+function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [], dryRun = false } = {}) {
+  const exists = fs.existsSync(jsonPath);
+  const doc = readMcpJson(jsonPath);
   const servers =
     doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
       ? { ...doc.mcpServers }
       : {};
-  let removedAny = false;
+  const removedKeys = [];
   for (const key of removeKeys) {
     if (key !== serverName && Object.prototype.hasOwnProperty.call(servers, key)) {
       delete servers[key];
-      removedAny = true;
+      removedKeys.push(key);
     }
   }
   const prev = servers[serverName];
-  if (!removedAny && JSON.stringify(prev) === JSON.stringify(entry)) {
-    return { path: jsonPath, changed: false };
+  if (removedKeys.length === 0 && JSON.stringify(prev) === JSON.stringify(entry)) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    return {
+      path: jsonPath,
+      changed: true,
+      dryRun: true,
+      action: exists ? "update" : "create",
+      serverName,
+      ...(removedKeys.length > 0 ? { removedKeys } : {}),
+    };
   }
   servers[serverName] = entry;
   doc.mcpServers = servers;
   const mode = existingFileMode(jsonPath);
   atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
-  return { path: jsonPath, changed: true };
+  return { path: jsonPath, changed: true, ...(removedKeys.length > 0 ? { removedKeys } : {}) };
 }
 
-async function configureAlmaAutoRetrieve(almaCfg, { fetchImpl = fetch } = {}) {
+function removeMcpJsonEntry(jsonPath, serverName, { dryRun = false } = {}) {
+  if (!fs.existsSync(jsonPath)) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
+  }
+  const doc = readMcpJson(jsonPath);
+  if (
+    !doc.mcpServers ||
+    typeof doc.mcpServers !== "object" ||
+    Array.isArray(doc.mcpServers) ||
+    !Object.prototype.hasOwnProperty.call(doc.mcpServers, serverName)
+  ) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    return { path: jsonPath, changed: true, dryRun: true, action: "remove", serverName };
+  }
+  const servers = { ...doc.mcpServers };
+  delete servers[serverName];
+  doc.mcpServers = servers;
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  return { path: jsonPath, changed: true, removed: true };
+}
+
+function resolveAlmaSnapshotPath(cfg) {
+  if (cfg?.almaSettingsSnapshotPath) return cfg.almaSettingsSnapshotPath;
+  if (cfg?.dataDir) return path.join(cfg.dataDir, "alma-settings-snapshot.json");
+  return null;
+}
+
+async function configureAlmaAutoRetrieve(
+  almaCfg,
+  { fetchImpl = fetch, snapshotPath = null, dryRun = false } = {},
+) {
   const baseUrl = String(almaCfg.apiUrl || "http://127.0.0.1:23001").replace(/\/+$/, "");
   const settingsUrl = `${baseUrl}/api/settings`;
   try {
     const res = await fetchImpl(settingsUrl, { method: "GET", signal: AbortSignal.timeout(2500) });
-    if (!res.ok) return { skipped: true, reason: `HTTP ${res.status}` };
+    if (!res.ok) return { skipped: true, ...(dryRun ? { dryRun: true } : {}), reason: `HTTP ${res.status}` };
     const current = await res.json();
     const prevMem = current?.memory && typeof current.memory === "object" ? current.memory : {};
     const desired = {
@@ -164,7 +247,32 @@ async function configureAlmaAutoRetrieve(almaCfg, { fetchImpl = fetch } = {}) {
       prevMem.autoSummarize === desired.autoSummarize &&
       prevMem.maxRetrievedMemories === desired.maxRetrievedMemories
     ) {
-      return { skipped: false, changed: false };
+      return { skipped: false, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+    }
+    if (dryRun) {
+      return {
+        skipped: false,
+        changed: true,
+        dryRun: true,
+        action: "update",
+        url: settingsUrl,
+        desired,
+        ...(snapshotPath ? { snapshotPath, wouldSaveSnapshot: !fs.existsSync(snapshotPath) } : {}),
+      };
+    }
+    let snapshotSaved = false;
+    if (snapshotPath && !fs.existsSync(snapshotPath)) {
+      const snapshot = {
+        savedAt: new Date().toISOString(),
+        apiUrl: baseUrl,
+        hadMemory: Object.prototype.hasOwnProperty.call(current ?? {}, "memory"),
+        memory: current?.memory ?? null,
+      };
+      atomicWriteText(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`, {
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+      snapshotSaved = true;
     }
     const put = await fetchImpl(settingsUrl, {
       method: "PUT",
@@ -173,9 +281,79 @@ async function configureAlmaAutoRetrieve(almaCfg, { fetchImpl = fetch } = {}) {
       signal: AbortSignal.timeout(2500),
     });
     if (!put.ok) return { skipped: true, reason: `PUT HTTP ${put.status}` };
-    return { skipped: false, changed: true };
+    return {
+      skipped: false,
+      changed: true,
+      ...(snapshotPath ? { snapshotPath, snapshotSaved } : {}),
+    };
   } catch (err) {
-    return { skipped: true, reason: `Alma offline (${err?.message || err})` };
+    return {
+      skipped: true,
+      ...(dryRun ? { dryRun: true } : {}),
+      reason: `Alma offline (${err?.message || err})`,
+    };
+  }
+}
+
+async function restoreAlmaSettingsSnapshot(
+  almaCfg,
+  { fetchImpl = fetch, snapshotPath = null, dryRun = false } = {},
+) {
+  if (!snapshotPath || !fs.existsSync(snapshotPath)) {
+    return {
+      skipped: true,
+      ...(dryRun ? { dryRun: true } : {}),
+      reason: "no saved Alma settings snapshot",
+    };
+  }
+  let snapshot;
+  try {
+    snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return {
+      path: snapshotPath,
+      changed: false,
+      error: `Failed to parse Alma settings snapshot at ${snapshotPath}: ${reason}`,
+    };
+  }
+  const baseUrl = String(almaCfg.apiUrl || snapshot.apiUrl || "http://127.0.0.1:23001").replace(/\/+$/, "");
+  const settingsUrl = `${baseUrl}/api/settings`;
+  try {
+    const res = await fetchImpl(settingsUrl, { method: "GET", signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return { skipped: true, ...(dryRun ? { dryRun: true } : {}), reason: `HTTP ${res.status}` };
+    const current = await res.json();
+    if (dryRun) {
+      return {
+        skipped: false,
+        changed: true,
+        dryRun: true,
+        action: "restore",
+        url: settingsUrl,
+        snapshotPath,
+      };
+    }
+    const restored = { ...(current && typeof current === "object" ? current : {}) };
+    if (snapshot.hadMemory === false) {
+      delete restored.memory;
+    } else {
+      restored.memory = snapshot.memory;
+    }
+    const put = await fetchImpl(settingsUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(restored),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!put.ok) return { skipped: true, reason: `PUT HTTP ${put.status}` };
+    fs.unlinkSync(snapshotPath);
+    return { skipped: false, changed: true, restored: true, snapshotPath };
+  } catch (err) {
+    return {
+      skipped: true,
+      ...(dryRun ? { dryRun: true } : {}),
+      reason: `Alma offline (${err?.message || err})`,
+    };
   }
 }
 
@@ -186,37 +364,95 @@ export async function installTargetIntegrations(
     cliCommand = "agent-memory",
     piExtensionSrc = null,
     fetchImpl = fetch,
+    dryRun = false,
+    removeLegacyAlmaMemory = false,
   } = {},
 ) {
-  const out = {};
+  const out = dryRun ? { dryRun: true } : {};
   const mcpEntry = { command: mcpCommand, args: [] };
+  const snapshotPath = resolveAlmaSnapshotPath(cfg);
 
   if (isEnabled(cfg.targets?.alma, false)) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    out.almaMcp = upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys: ["alma-memory"] });
-    out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl });
+    const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
+    out.almaMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys, dryRun }));
+    out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
   }
 
   if (isEnabled(cfg.targets?.antigravity, false)) {
+    const mcpPath = cfg.targets.antigravity.mcpConfigPath;
     const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-    out.antigravityMcp = upsertMcpJson(cfg.targets.antigravity.mcpConfigPath, serverName, mcpEntry);
+    out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
   }
 
   if (isEnabled(cfg.targets?.pi, false) && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    const raw = fs
-      .readFileSync(piExtensionSrc, "utf8")
-      .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
-      .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand);
-    const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
-    if (prev !== raw) {
+    out.piExtension = runTargetStep(extDest, () => {
+      const raw = fs
+        .readFileSync(piExtensionSrc, "utf8")
+        .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
+        .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand);
+      const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
+      if (prev === raw) {
+        return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+      }
+      if (dryRun) {
+        return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
+      }
       const mode = existingFileMode(extDest);
       atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
-      out.piExtension = { path: extDest, changed: true };
-    } else {
-      out.piExtension = { path: extDest, changed: false };
+      return { path: extDest, changed: true };
+    });
+  }
+
+  return out;
+}
+
+export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryRun = false } = {}) {
+  const out = {
+    ...(dryRun ? { dryRun: true } : {}),
+    markers: {},
+  };
+  const snapshotPath = resolveAlmaSnapshotPath(cfg);
+
+  for (const [name, targetPath] of enabledMarkerTargets(cfg)) {
+    if (!fs.existsSync(targetPath)) {
+      out.markers[name] = {
+        path: targetPath,
+        changed: false,
+        ...(dryRun ? { dryRun: true, action: "absent" } : {}),
+      };
+      continue;
     }
+    out.markers[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, "", { dryRun }));
+  }
+
+  if (isEnabled(cfg.targets?.alma, false)) {
+    const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
+    const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
+    out.almaMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
+    out.almaSettings = await restoreAlmaSettingsSnapshot(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
+  }
+
+  if (isEnabled(cfg.targets?.antigravity, false)) {
+    const mcpPath = cfg.targets.antigravity.mcpConfigPath;
+    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
+    out.antigravityMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
+  }
+
+  if (isEnabled(cfg.targets?.pi, false)) {
+    const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
+    out.piExtension = runTargetStep(extDest, () => {
+      if (!fs.existsSync(extDest)) {
+        return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
+      }
+      if (dryRun) {
+        return { path: extDest, changed: true, dryRun: true, action: "remove" };
+      }
+      fs.unlinkSync(extDest);
+      return { path: extDest, changed: true, removed: true };
+    });
   }
 
   return out;

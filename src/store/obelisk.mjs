@@ -10,11 +10,20 @@ import {
   canonicalSessionKey,
   extractQueryTerms,
   formatFtsTerms,
+  hasSymbolBearingTerms,
+  hasSymbolToken,
+  isStopwordOnlyQuery,
   sanitizeSingleLine,
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
-import { ftsReachedCandidateCap, mergeFtsPhaseRows, withReadonlyDb } from "./sqlite.mjs";
+import {
+  buildLiteralMatchClause,
+  ftsReachedCandidateCap,
+  LITERAL_FALLBACK_SCAN_LIMIT,
+  mergeFtsPhaseRows,
+  withReadonlyDb,
+} from "./sqlite.mjs";
 
 export const OBELISK_VISIBLE_MESSAGE_FILTER =
   "m.visibility = 'visible' AND m.is_meta = 0 AND m.text IS NOT NULL AND m.text != ''";
@@ -48,12 +57,14 @@ function normalizeObeliskSession(row) {
 
 function normalizeObeliskMessage(row, { stripPrivateTags = true } = {}) {
   const ts = toIsoAndMs(row.created_at);
+  const source = `obelisk:${row.ob_source || "unknown"}`;
+  const role = row.role || "assistant";
   return {
     id: row.id,
     session_id: row.session_id,
-    source: `obelisk:${row.ob_source || "unknown"}`,
-    role: row.role || "assistant",
-    content: stripSystemWrappers(row.content, { stripPrivateTags }),
+    source,
+    role,
+    content: stripSystemWrappers(row.content, { source, role, stripPrivateTags }),
     created_at: ts.iso,
     created_at_ms: ts.ms,
     session_title: sanitizeSingleLine(row.session_title || "(untitled)"),
@@ -182,6 +193,44 @@ function runObeliskFtsPhase(db, ftsExpr, { where, params, safeLimit, candidateLi
   return rows;
 }
 
+function runObeliskLiteralPhase(
+  db,
+  literalTerms,
+  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null, stripPrivateTags = true },
+) {
+  const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  const stmt = db.prepare(
+    `WITH recent_window AS (
+       SELECT ${OBELISK_SEARCH_COLS}
+       FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE ${where.join(" AND ")}
+       ORDER BY m.timestamp DESC LIMIT ?
+     )
+     SELECT *, 0 AS rank FROM recent_window
+     WHERE ${litClause}
+     ORDER BY created_at DESC`,
+  );
+  return normalizeAndFilterObeliskSearchRows(stmt.iterate(...params, scanLimit, ...litParams), {
+    isExcluded,
+    stripPrivateTags,
+    safeLimit,
+  });
+}
+
+function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
+  const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
+  const primaryRows = runObeliskLiteralPhase(db, effectiveTerms, opts);
+  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
+    return primaryRows;
+  }
+  const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
+  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
+    const fallbackRows = runObeliskLiteralPhase(db, symbolTerms, opts);
+    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
+  }
+  return primaryRows;
+}
+
 export function searchObeliskDb(
   obeliskDbPath,
   {
@@ -204,16 +253,26 @@ export function searchObeliskDb(
 
   let andExpr = "";
   let orExpr = "";
+  let useLiteralFallback = false;
+  let literalTerms = [];
+  const cleanQuery = sanitizeSingleLine(query);
+
   if (rawFts) {
     orExpr = String(query || "").trim();
-  } else {
-    const andTerms = extractQueryTerms(query, { includeCjkBigrams: false });
-    const orTerms = extractQueryTerms(query, { includeCjkBigrams: true });
-    if (andTerms.length >= 2) {
-      andExpr = formatFtsTerms(andTerms, "and");
-    }
-    if (orTerms.length > 0) {
-      orExpr = formatFtsTerms(orTerms, "or");
+  } else if (cleanQuery) {
+    if (isStopwordOnlyQuery(cleanQuery)) return [];
+    const andTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
+    const orTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: true });
+    if (orTerms.length === 0 || hasSymbolBearingTerms(orTerms)) {
+      useLiteralFallback = true;
+      literalTerms = andTerms;
+    } else {
+      if (andTerms.length >= 2) {
+        andExpr = formatFtsTerms(andTerms, "and");
+      }
+      if (orTerms.length > 0) {
+        orExpr = formatFtsTerms(orTerms, "or");
+      }
     }
   }
 
@@ -221,6 +280,11 @@ export function searchObeliskDb(
     obeliskDbPath,
     (db) => {
       const { where, params } = buildObeliskSearchWhere({ since, until, subSource });
+      if (useLiteralFallback) {
+        return runObeliskLiteralFallback(db, cleanQuery, literalTerms, {
+          where, params, safeLimit, isExcluded, stripPrivateTags,
+        });
+      }
       if (andExpr) {
         const andRows = runObeliskFtsPhase(db, andExpr, {
           where, params, safeLimit, candidateLimit, isExcluded, stripPrivateTags,
@@ -425,7 +489,7 @@ export function queryObeliskTurns(
             turn_index: i + safeOffset,
             source,
             role: r.role,
-            content: stripSystemWrappers(r.content, { stripPrivateTags }),
+            content: stripSystemWrappers(r.content, { source, role: r.role, stripPrivateTags }),
             created_at: r.created_at,
           }))
           .filter((m) => Boolean(m.content)),
