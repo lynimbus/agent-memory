@@ -7,7 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
-  buildSafeFtsQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
+  extractQueryTerms, formatFtsTerms, makeTempDir, parseTimeBoundMs, safeChmodSync,
   sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
 
@@ -266,28 +266,66 @@ function buildLocalSearchWhere({ since, until, source }) {
   return { where, params };
 }
 
+export function mergeFtsPhaseRows(primaryRows, fallbackRows, safeLimit) {
+  if (primaryRows.length === 0) return fallbackRows.slice(0, safeLimit);
+  const merged = primaryRows.slice(0, safeLimit);
+  if (merged.length >= safeLimit) return merged;
+  const seen = new Set(merged.map((r) => r.id));
+  for (const row of fallbackRows) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    merged.push(row);
+    if (merged.length >= safeLimit) break;
+  }
+  return merged;
+}
+
+function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit }) {
+  const hasFilters = where.length > 0;
+  const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
+  let rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+  if (hasFilters && rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+    rows = db.prepare(
+      `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
+       FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
+    ).all(ftsExpr, ...params, safeLimit);
+  }
+  return rows;
+}
+
+function runLocalRecentFallback(db, { where, params, safeLimit }) {
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  return db.prepare(
+    `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
+     ORDER BY m.created_at_ms DESC LIMIT ?`,
+  ).all(...params, safeLimit);
+}
+
 export function searchLocalDb(db, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
-  const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
   const { where, params } = buildLocalSearchWhere({ since, until, source });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   let rows;
-  if (ftsExpr) {
-    const hasFilters = where.length > 0;
-    const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
-    rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
-    if (hasFilters && rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
-      rows = db.prepare(
-        `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
-         FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
-         WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
-      ).all(ftsExpr, ...params, safeLimit);
-    }
+  if (rawFts) {
+    const ftsExpr = String(query || "").trim();
+    rows = ftsExpr
+      ? runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit })
+      : runLocalRecentFallback(db, { where, params, safeLimit });
   } else {
-    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    rows = db.prepare(
-      `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
-       ORDER BY m.created_at_ms DESC LIMIT ?`,
-    ).all(...params, safeLimit);
+    const terms = extractQueryTerms(query);
+    if (terms.length === 0) {
+      rows = runLocalRecentFallback(db, { where, params, safeLimit });
+    } else if (terms.length === 1) {
+      rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit });
+    } else {
+      const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), { where, params, safeLimit });
+      if (andRows.length >= safeLimit) {
+        rows = andRows;
+      } else {
+        const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit });
+        rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+      }
+    }
   }
   return rows.map((r) => ({
     id: r.id, session_id: r.session_id, session_title: r.session_title || "(untitled)",

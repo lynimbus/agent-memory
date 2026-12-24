@@ -177,6 +177,7 @@ export {
   buildSafeFtsQuery,
   extractFocusedSnippet,
   extractQueryTerms,
+  formatFtsTerms,
   isLowInformationQuery,
   segmentForFts,
 } from "./text-search.mjs";

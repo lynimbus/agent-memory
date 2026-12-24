@@ -6,13 +6,14 @@
 import fs from "node:fs";
 
 import {
-  buildSafeFtsQuery,
   canonicalSessionKey,
+  extractQueryTerms,
+  formatFtsTerms,
   sanitizeSingleLine,
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
-import { ftsReachedCandidateCap, withReadonlyDb } from "./sqlite.mjs";
+import { ftsReachedCandidateCap, mergeFtsPhaseRows, withReadonlyDb } from "./sqlite.mjs";
 
 export const OBELISK_VISIBLE_MESSAGE_FILTER =
   "m.visibility = 'visible' AND m.is_meta = 0 AND m.text IS NOT NULL AND m.text != ''";
@@ -133,28 +134,55 @@ function buildObeliskSearchWhere({ since, until, subSource }) {
   return { where, params };
 }
 
+function runObeliskFtsPhase(db, ftsExpr, { where, params, safeLimit, candidateLimit }) {
+  let rows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+  if (rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+    rows = db.prepare(
+      `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
+       FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
+    ).all(ftsExpr, ...params, safeLimit);
+  }
+  return rows;
+}
+
 export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
   if (source && !source.startsWith("obelisk")) return [];
   const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
-  const ftsExpr = rawFts ? String(query || "").trim() : buildSafeFtsQuery(query, { mode: "or" });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const hasUserFilters = Boolean(since || until || subSource);
+  const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
+
+  let andExpr = "";
+  let orExpr = "";
+  if (rawFts) {
+    orExpr = String(query || "").trim();
+  } else {
+    const andTerms = extractQueryTerms(query, { includeCjkBigrams: false });
+    const orTerms = extractQueryTerms(query, { includeCjkBigrams: true });
+    if (andTerms.length >= 2) {
+      andExpr = formatFtsTerms(andTerms, "and");
+    }
+    if (orTerms.length > 0) {
+      orExpr = formatFtsTerms(orTerms, "or");
+    }
+  }
 
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
       const { where, params } = buildObeliskSearchWhere({ since, until, subSource });
       let rows;
-      if (ftsExpr) {
-        const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
-        rows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
-        if (rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
-          rows = db.prepare(
-            `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
-             FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
-             WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
-          ).all(ftsExpr, ...params, safeLimit);
+      if (andExpr) {
+        const andRows = runObeliskFtsPhase(db, andExpr, { where, params, safeLimit, candidateLimit });
+        if (andRows.length >= safeLimit || !orExpr) {
+          rows = andRows;
+        } else {
+          const orRows = runObeliskFtsPhase(db, orExpr, { where, params, safeLimit, candidateLimit });
+          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
         }
+      } else if (orExpr) {
+        rows = runObeliskFtsPhase(db, orExpr, { where, params, safeLimit, candidateLimit });
       } else {
         rows = db.prepare(
           `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
