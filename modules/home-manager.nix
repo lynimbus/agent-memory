@@ -9,6 +9,7 @@ self:
 let
   cfg = config.programs.agent-memory;
   pkg = cfg.package;
+  targetEnableType = lib.types.either lib.types.bool (lib.types.enum [ "auto" ]);
 
   configJson = builtins.toJSON {
     dataDir = cfg.dataDir;
@@ -151,7 +152,33 @@ in
     archiveInterval = lib.mkOption {
       type = lib.types.str;
       default = "*:0/15";
-      description = "systemd OnCalendar schedule for zero-LLM L2 archive collection.";
+      description = "systemd OnCalendar schedule for zero-LLM L2 archive collection (Linux).";
+    };
+
+    launchd = {
+      archiveStartInterval = lib.mkOption {
+        type = lib.types.int;
+        default = 900;
+        description = "macOS launchd StartInterval (in seconds) for zero-LLM L2 archive collection.";
+      };
+      dreamStartCalendarInterval = lib.mkOption {
+        type = lib.types.listOf (lib.types.attrsOf lib.types.int);
+        default = [
+          {
+            Hour = 4;
+            Minute = 0;
+          }
+          {
+            Hour = 12;
+            Minute = 0;
+          }
+          {
+            Hour = 20;
+            Minute = 0;
+          }
+        ];
+        description = "macOS launchd StartCalendarInterval entries for offline Dreaming v3 synthesis.";
+      };
     };
 
     dreaming = {
@@ -301,8 +328,9 @@ in
     targets = {
       alma = {
         enable = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
+          type = targetEnableType;
+          default = "auto";
+          description = ''Target integration mode: "auto" (only when agent directory exists), true (always create), or false (disabled).'';
         };
         dir = lib.mkOption {
           type = lib.types.str;
@@ -331,8 +359,9 @@ in
       };
       pi = {
         enable = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
+          type = targetEnableType;
+          default = "auto";
+          description = ''Target integration mode: "auto" (only when agent directory exists), true (always create), or false (disabled).'';
         };
         dir = lib.mkOption {
           type = lib.types.str;
@@ -345,8 +374,9 @@ in
       };
       antigravity = {
         enable = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
+          type = targetEnableType;
+          default = "auto";
+          description = ''Target integration mode: "auto" (only when agent directory exists), true (always create), or false (disabled).'';
         };
         geminiFile = lib.mkOption {
           type = lib.types.str;
@@ -363,8 +393,9 @@ in
       };
       claude = {
         enable = lib.mkOption {
-          type = lib.types.bool;
+          type = targetEnableType;
           default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
         };
         dir = lib.mkOption {
           type = lib.types.str;
@@ -389,8 +420,9 @@ in
       };
       codex = {
         enable = lib.mkOption {
-          type = lib.types.bool;
+          type = targetEnableType;
           default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
         };
         dir = lib.mkOption {
           type = lib.types.str;
@@ -415,8 +447,9 @@ in
       };
       cursor = {
         enable = lib.mkOption {
-          type = lib.types.bool;
+          type = targetEnableType;
           default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
         };
         dir = lib.mkOption {
           type = lib.types.str;
@@ -439,64 +472,108 @@ in
 
     xdg.configFile."agent-memory/config.json".text = configJson;
 
+    warnings = lib.optional (pkgs.stdenv.isDarwin && cfg.environmentFile != null) ''
+      programs.agent-memory.environmentFile is only used by systemd user services on Linux.
+      On macOS (launchd), use programs.agent-memory.apiKeyFile to load your API key from a runtime file.
+    '';
+
     home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
       if ! XDG_CONFIG_HOME="${config.xdg.configHome}" XDG_STATE_HOME="${config.xdg.stateHome}" $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
         --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
         --cli-cmd "${pkg}/bin/agent-memory" \
         >/dev/null; then
-        echo "agent-memory: warning: target setup failed during Home Manager activation" >&2
+        echo "agent-memory: error: target setup failed during Home Manager activation" >&2
+        exit 1
       fi
     '';
 
-    systemd.user.services.agent-memory-archive = {
-      Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
-      Service = {
-        Type = "oneshot";
-        UMask = "0077";
-        Environment = [
-          "XDG_CONFIG_HOME=${config.xdg.configHome}"
-          "XDG_STATE_HOME=${config.xdg.stateHome}"
-        ];
-        ExecStart = "${pkg}/bin/agent-memory archive";
-      }
-      // lib.optionalAttrs (cfg.environmentFile != null) {
-        EnvironmentFile = cfg.environmentFile;
+    systemd.user.services = lib.mkIf pkgs.stdenv.isLinux {
+      agent-memory-archive = {
+        Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
+        Service = {
+          Type = "oneshot";
+          UMask = "0077";
+          Environment = [
+            "XDG_CONFIG_HOME=${config.xdg.configHome}"
+            "XDG_STATE_HOME=${config.xdg.stateHome}"
+          ];
+          ExecStart = "${pkg}/bin/agent-memory archive";
+        }
+        // lib.optionalAttrs (cfg.environmentFile != null) {
+          EnvironmentFile = cfg.environmentFile;
+        };
+      };
+
+      agent-memory-dream = {
+        Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
+        Service = {
+          Type = "oneshot";
+          UMask = "0077";
+          Environment = [
+            "XDG_CONFIG_HOME=${config.xdg.configHome}"
+            "XDG_STATE_HOME=${config.xdg.stateHome}"
+          ];
+          ExecStart = "${pkg}/bin/agent-memory sync";
+        }
+        // lib.optionalAttrs (cfg.environmentFile != null) {
+          EnvironmentFile = cfg.environmentFile;
+        };
       };
     };
 
-    systemd.user.timers.agent-memory-archive = {
-      Unit.Description = "Periodic lossless L2 conversation archiving";
-      Timer = {
-        OnCalendar = cfg.archiveInterval;
-        Persistent = true;
+    systemd.user.timers = lib.mkIf pkgs.stdenv.isLinux {
+      agent-memory-archive = {
+        Unit.Description = "Periodic lossless L2 conversation archiving";
+        Timer = {
+          OnCalendar = cfg.archiveInterval;
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
       };
-      Install.WantedBy = [ "timers.target" ];
-    };
 
-    systemd.user.services.agent-memory-dream = {
-      Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
-      Service = {
-        Type = "oneshot";
-        UMask = "0077";
-        Environment = [
-          "XDG_CONFIG_HOME=${config.xdg.configHome}"
-          "XDG_STATE_HOME=${config.xdg.stateHome}"
-        ];
-        ExecStart = "${pkg}/bin/agent-memory sync";
-      }
-      // lib.optionalAttrs (cfg.environmentFile != null) {
-        EnvironmentFile = cfg.environmentFile;
+      agent-memory-dream = {
+        Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
+        Timer = {
+          OnCalendar = cfg.dreaming.interval;
+          RandomizedDelaySec = "5m";
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
       };
     };
 
-    systemd.user.timers.agent-memory-dream = {
-      Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
-      Timer = {
-        OnCalendar = cfg.dreaming.interval;
-        RandomizedDelaySec = "5m";
-        Persistent = true;
+    launchd.agents = lib.mkIf pkgs.stdenv.isDarwin {
+      agent-memory-archive = {
+        enable = true;
+        config = {
+          ProgramArguments = [
+            "${pkg}/bin/agent-memory"
+            "archive"
+          ];
+          EnvironmentVariables = {
+            XDG_CONFIG_HOME = config.xdg.configHome;
+            XDG_STATE_HOME = config.xdg.stateHome;
+          };
+          StartInterval = cfg.launchd.archiveStartInterval;
+          ProcessType = "Background";
+        };
       };
-      Install.WantedBy = [ "timers.target" ];
+
+      agent-memory-dream = {
+        enable = true;
+        config = {
+          ProgramArguments = [
+            "${pkg}/bin/agent-memory"
+            "sync"
+          ];
+          EnvironmentVariables = {
+            XDG_CONFIG_HOME = config.xdg.configHome;
+            XDG_STATE_HOME = config.xdg.stateHome;
+          };
+          StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
+          ProcessType = "Background";
+        };
+      };
     };
   };
 }

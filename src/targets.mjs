@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { isEnabled } from "./config.mjs";
+import { getTargetMode, isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
 import { readRecentConversations } from "./recent.mjs";
@@ -111,7 +111,7 @@ export function normalizeTargetSelection(rawTargets) {
   return out;
 }
 
-function isExistingDir(dirPath) {
+function dirExists(dirPath) {
   if (!dirPath || typeof dirPath !== "string") return false;
   try {
     return fs.statSync(dirPath).isDirectory();
@@ -123,9 +123,9 @@ function isExistingDir(dirPath) {
 export function isTargetConfigDirDetected(cfg, targetName) {
   switch (targetName) {
     case "alma":
-      return isExistingDir(cfg.targets?.alma?.dir);
+      return dirExists(cfg.targets?.alma?.dir);
     case "pi":
-      return isExistingDir(cfg.targets?.pi?.dir);
+      return dirExists(cfg.targets?.pi?.dir);
     case "antigravity": {
       const mcpDir = cfg.targets?.antigravity?.mcpConfigPath
         ? path.dirname(cfg.targets.antigravity.mcpConfigPath)
@@ -133,48 +133,87 @@ export function isTargetConfigDirDetected(cfg, targetName) {
       const geminiDir = cfg.targets?.antigravity?.geminiFile
         ? path.dirname(cfg.targets.antigravity.geminiFile)
         : null;
-      return isExistingDir(mcpDir) || isExistingDir(geminiDir);
+      return dirExists(mcpDir) || dirExists(geminiDir);
     }
     case "claude":
-      return isExistingDir(cfg.targets?.claude?.dir);
+      return dirExists(cfg.targets?.claude?.dir);
     case "codex":
-      return isExistingDir(cfg.targets?.codex?.dir);
+      return dirExists(cfg.targets?.codex?.dir);
     case "cursor":
-      return isExistingDir(cfg.targets?.cursor?.dir);
+      return dirExists(cfg.targets?.cursor?.dir);
     default:
       return false;
   }
 }
 
+function resolveTargetBaseDir(name, targetCfg) {
+  if (!targetCfg || typeof targetCfg !== "object") return null;
+  if (targetCfg.dir) return targetCfg.dir;
+  if (name === "alma" && targetCfg.memoryFile) return path.dirname(targetCfg.memoryFile);
+  if (name === "pi" && targetCfg.agentsFile) return path.dirname(targetCfg.agentsFile);
+  if (name === "antigravity") {
+    if (targetCfg.geminiFile) return path.dirname(targetCfg.geminiFile);
+    if (targetCfg.mcpConfigPath) {
+      const parent = path.dirname(targetCfg.mcpConfigPath);
+      return path.basename(parent) === "config" ? path.dirname(parent) : parent;
+    }
+  }
+  if (name === "claude" && targetCfg.claudeFile) return path.dirname(targetCfg.claudeFile);
+  if (name === "codex") {
+    if (targetCfg.agentsFile) return path.dirname(targetCfg.agentsFile);
+    if (targetCfg.configPath) return path.dirname(targetCfg.configPath);
+  }
+  if (name === "cursor" && targetCfg.mcpConfigPath) return path.dirname(targetCfg.mcpConfigPath);
+  return null;
+}
+
+function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
+  const mode = getTargetMode(targetCfg, false);
+  if (mode === false) return { disabled: true, skip: true, reason: "disabled", baseDir: null };
+  const baseDir = resolveTargetBaseDir(name, targetCfg);
+  if (mode === "auto" && !force && !dirExists(baseDir)) {
+    return {
+      disabled: false,
+      skip: true,
+      baseDir,
+      reason: `agent directory not found (${baseDir}); pass --force or set targets.${name}.enable = true to create`,
+    };
+  }
+  return { disabled: false, skip: false, baseDir, reason: null };
+}
+
 function enabledMarkerTargets(cfg) {
   const list = [];
   if (isEnabled(cfg.targets?.alma, false) && cfg.targets?.alma?.memoryFile) {
-    list.push(["alma", cfg.targets.alma.memoryFile]);
+    list.push(["alma", cfg.targets.alma.memoryFile, cfg.targets.alma]);
   }
   if (isEnabled(cfg.targets?.pi, false) && cfg.targets?.pi?.agentsFile) {
-    list.push(["pi", cfg.targets.pi.agentsFile]);
+    list.push(["pi", cfg.targets.pi.agentsFile, cfg.targets.pi]);
   }
   if (isEnabled(cfg.targets?.antigravity, false) && cfg.targets?.antigravity?.geminiFile) {
-    list.push(["antigravity", cfg.targets.antigravity.geminiFile]);
+    list.push(["antigravity", cfg.targets.antigravity.geminiFile, cfg.targets.antigravity]);
   }
   if (
     isEnabled(cfg.targets?.claude, false) &&
     cfg.targets?.claude?.injectPrompt !== false &&
     cfg.targets?.claude?.claudeFile
   ) {
-    list.push(["claude", cfg.targets.claude.claudeFile]);
+    list.push(["claude", cfg.targets.claude.claudeFile, cfg.targets.claude]);
   }
   if (
     isEnabled(cfg.targets?.codex, false) &&
     cfg.targets?.codex?.injectPrompt !== false &&
     cfg.targets?.codex?.agentsFile
   ) {
-    list.push(["codex", cfg.targets.codex.agentsFile]);
+    list.push(["codex", cfg.targets.codex.agentsFile, cfg.targets.codex]);
   }
   return list;
 }
 
-export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false, memoryOverride = null } = {}) {
+export function injectTargets(
+  cfg,
+  { clearIfEmpty = true, dryRun = false, memoryOverride = null, force = false } = {},
+) {
   const shared = buildSharedMemoryBlock(cfg, { memoryOverride });
   const results = {};
   const targets = enabledMarkerTargets(cfg);
@@ -201,7 +240,18 @@ export function injectTargets(cfg, { clearIfEmpty = true, dryRun = false, memory
     };
   }
 
-  for (const [name, targetPath] of targets) {
+  for (const [name, targetPath, targetCfg] of targets) {
+    const check = shouldSkipMissingTarget(name, targetCfg, { force });
+    if (check.skip) {
+      results[name] = {
+        path: targetPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      continue;
+    }
     results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, shared, { dryRun }));
   }
 
@@ -822,12 +872,21 @@ export function derivePiExtensionTimeoutMs(cfg) {
 function resolveInstallTargetSet(cfg, { targets = null, detect = false } = {}) {
   const requested = normalizeTargetSelection(targets);
   if (requested && requested.length > 0) {
-    return new Set(detect ? requested.filter((t) => isTargetConfigDirDetected(cfg, t)) : requested);
+    return {
+      selected: new Set(detect ? requested.filter((t) => isTargetConfigDirDetected(cfg, t)) : requested),
+      explicitlySelected: true,
+    };
   }
   if (detect) {
-    return new Set(KNOWN_TARGETS.filter((t) => isTargetConfigDirDetected(cfg, t)));
+    return {
+      selected: new Set(KNOWN_TARGETS.filter((t) => isTargetConfigDirDetected(cfg, t))),
+      explicitlySelected: true,
+    };
   }
-  return new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false)));
+  return {
+    selected: new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false))),
+    explicitlySelected: false,
+  };
 }
 
 export async function installTargetIntegrations(
@@ -838,6 +897,7 @@ export async function installTargetIntegrations(
     piExtensionSrc = null,
     fetchImpl = fetch,
     dryRun = false,
+    force = false,
     removeLegacyAlmaMemory = false,
     targets = null,
     detect = false,
@@ -846,60 +906,133 @@ export async function installTargetIntegrations(
   const out = dryRun ? { dryRun: true } : {};
   const mcpEntry = { command: mcpCommand, args: [] };
   const snapshotPath = resolveAlmaSnapshotPath(cfg);
-  const selected = resolveInstallTargetSet(cfg, { targets, detect });
+  const { selected, explicitlySelected } = resolveInstallTargetSet(cfg, { targets, detect });
 
   if (selected.has("alma") && cfg.targets?.alma) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
-    const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
-    out.almaMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys, dryRun }));
-    out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
+    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("alma", cfg.targets.alma, { force });
+    if (check.skip) {
+      out.almaMcp = {
+        path: mcpPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+      out.almaSettings = {
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
+      const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
+      out.almaMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys, dryRun }));
+      out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
+    }
   }
 
   if (selected.has("antigravity") && cfg.targets?.antigravity) {
     const mcpPath = cfg.targets.antigravity.mcpConfigPath;
-    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-    out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    const check = explicitlySelected
+      ? { skip: false }
+      : shouldSkipMissingTarget("antigravity", cfg.targets.antigravity, { force });
+    if (check.skip) {
+      out.antigravityMcp = {
+        path: mcpPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
+      out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    }
   }
 
   if (selected.has("pi") && cfg.targets?.pi && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
-    out.piExtension = runTargetStep(extDest, () => {
-      const raw = fs
-        .readFileSync(piExtensionSrc, "utf8")
-        .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
-        .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
-        .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
-      const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
-      if (prev === raw) {
-        return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
-      }
-      if (dryRun) {
-        return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
-      }
-      const mode = existingFileMode(extDest);
-      atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
-      return { path: extDest, changed: true };
-    });
+    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("pi", cfg.targets.pi, { force });
+    if (check.skip) {
+      out.piExtension = {
+        path: extDest,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
+      out.piExtension = runTargetStep(extDest, () => {
+        const raw = fs
+          .readFileSync(piExtensionSrc, "utf8")
+          .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
+          .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
+          .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
+        const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
+        if (prev === raw) {
+          return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+        }
+        if (dryRun) {
+          return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
+        }
+        const mode = existingFileMode(extDest);
+        atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
+        return { path: extDest, changed: true };
+      });
+    }
   }
 
   if (selected.has("claude") && cfg.targets?.claude) {
     const mcpPath = cfg.targets.claude.mcpConfigPath;
-    const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
-    out.claudeMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("claude", cfg.targets.claude, { force });
+    if (check.skip) {
+      out.claudeMcp = {
+        path: mcpPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
+      out.claudeMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    }
   }
 
   if (selected.has("codex") && cfg.targets?.codex) {
     const tomlPath = cfg.targets.codex.configPath;
-    const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
-    out.codexMcp = runTargetStep(tomlPath, () => upsertCodexMcpToml(tomlPath, serverName, mcpEntry, { dryRun }));
+    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("codex", cfg.targets.codex, { force });
+    if (check.skip) {
+      out.codexMcp = {
+        path: tomlPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
+      out.codexMcp = runTargetStep(tomlPath, () => upsertCodexMcpToml(tomlPath, serverName, mcpEntry, { dryRun }));
+    }
   }
 
   if (selected.has("cursor") && cfg.targets?.cursor) {
     const mcpPath = cfg.targets.cursor.mcpConfigPath;
-    const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
-    out.cursorMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("cursor", cfg.targets.cursor, { force });
+    if (check.skip) {
+      out.cursorMcp = {
+        path: mcpPath,
+        changed: false,
+        skipped: true,
+        reason: check.reason,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    } else {
+      const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
+      out.cursorMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    }
   }
 
   return out;

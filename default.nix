@@ -23,10 +23,12 @@ stdenvNoCC.mkDerivation {
     cp -r bin src extensions "$out/lib/agent-memory/"
 
     makeWrapper "${lib.getExe nodejs_24}" "$out/bin/agent-memory" \
+      --add-flags "--disable-warning=ExperimentalWarning" \
       --add-flags "$out/lib/agent-memory/bin/agent-memory.mjs" \
       --prefix PATH : "${lib.makeBinPath [ git ]}"
 
     makeWrapper "${lib.getExe nodejs_24}" "$out/bin/agent-memory-mcp" \
+      --add-flags "--disable-warning=ExperimentalWarning" \
       --add-flags "$out/lib/agent-memory/bin/agent-memory-mcp.mjs" \
       --prefix PATH : "${lib.makeBinPath [ git ]}"
 

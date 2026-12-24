@@ -40,6 +40,7 @@ const BOOLEAN_FLAGS = new Set([
   "archive-only",
   "remove-legacy-alma-memory",
   "detect",
+  "force",
   "json",
 ]);
 
@@ -715,7 +716,10 @@ function warnTargetErrors(obj, prefix = "") {
 }
 
 function handleInject({ cfg, flags }) {
-  const res = injectTargets(cfg, { dryRun: optBool(flags, "dry-run") });
+  const res = injectTargets(cfg, {
+    dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
+  });
   warnTargetErrors(res.results);
   return res;
 }
@@ -742,6 +746,7 @@ async function handleInstallTargets({ cfg, flags }) {
     cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
     dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
     removeLegacyAlmaMemory: optBool(flags, "remove-legacy-alma-memory"),
     targets,
     detect: optBool(flags, "detect"),
