@@ -14,29 +14,26 @@ import path from "node:path";
 import { getTargetMode, isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
+import { getTargetMemoryTemplates } from "./i18n.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
 
-const USAGE_NOTE =
-  "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然融入，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。`Recent Conversations` 仅含近期用户原话且长消息以 `…` 截断，切勿替截断处补全或猜测精确数字/细节；需要完整原文、命令或报错时，请调用 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。";
-
-export function buildSharedMemoryBlock(cfg, { memoryOverride = null } = {}) {
+export function buildSharedMemoryBlock(cfg, { memoryOverride = null, language = cfg?.language } = {}) {
   const explicitMd = isEnabled(cfg.explicitMemories, true) ? readExplicitMemoriesMarkdown(cfg) : "";
   const { memoryMd, indexMd } = memoryOverride ?? readCurrentMemory(cfg);
   const recentMd = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
   if (!explicitMd && !memoryMd && !recentMd && !indexMd) return "";
 
-  const parts = ["# Agent Memory (Unified L0/L1)", USAGE_NOTE];
+  const t = getTargetMemoryTemplates(language);
+  const parts = [t.title, t.usageNote];
   if (explicitMd) {
-    parts.push(`## 置顶显式记忆 (Pinned Explicit Memories)\n\n${explicitMd}`);
+    parts.push(`${t.explicitHeading}\n\n${explicitMd}`);
   }
   if (memoryMd) parts.push(memoryMd);
   if (recentMd) {
-    parts.push(
-      `## 近期会话原文 (Recent Conversations · 仅用户消息，倒序，|||| 分隔)\n\n${recentMd}`,
-    );
+    parts.push(`${t.recentHeading}\n\n${recentMd}`);
   }
-  if (indexMd) parts.push(`## 近期历史目录 (L1 Index)\n\n${indexMd}`);
+  if (indexMd) parts.push(`${t.indexHeading}\n\n${indexMd}`);
   return parts.join("\n\n");
 }
 

@@ -830,6 +830,7 @@ function handleStatus({ cfg }) {
     configLoaded: Boolean(cfg.configLoaded),
     dataDir: cfg.dataDir,
     apiUrl: cfg.apiUrl,
+    language: cfg.language,
     apiKeyConfigured: Boolean(cfg.apiKey),
     apiKeySource: cfg.apiKeySource ?? null,
     warnings: cfg.configWarnings ?? [],
@@ -911,8 +912,20 @@ async function main() {
   if (flags.config === true || (typeof flags.config === "string" && !flags.config.trim())) {
     throw new Error("--config requires a file path");
   }
+  if (flags.language === true || (typeof flags.language === "string" && !flags.language.trim())) {
+    throw new Error("--language requires a non-empty language code");
+  }
   const configPath = typeof flags.config === "string" ? flags.config.trim() : null;
-  const cfg = loadConfig(configPath ? { configPath, strictConfig: true } : {});
+  const language = typeof flags.language === "string" ? flags.language.trim() : null;
+  const overrides = {};
+  if (configPath) {
+    overrides.configPath = configPath;
+    overrides.strictConfig = true;
+  }
+  if (language) {
+    overrides.language = language;
+  }
+  const cfg = loadConfig(overrides);
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(

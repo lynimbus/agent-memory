@@ -43,6 +43,7 @@ import {
   previewRollbackMemory,
   rollbackMemory,
   runDreaming,
+  synthesizeDreaming,
 } from "../src/dreaming.mjs";
 import {
   forgetExplicitMemoryAndRefresh,
@@ -50,6 +51,12 @@ import {
   renderExplicitMemoriesMarkdown,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
+import {
+  getDreamingSystemPrompt,
+  getRecommenderSystemPrompt,
+  normalizeLanguage,
+  resolveLocale,
+} from "../src/i18n.mjs";
 import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
 import {
   MCP_PROTOCOL_VERSION,
@@ -62,7 +69,7 @@ import {
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
-import { recommendContext, scoreHeuristic } from "../src/recommender.mjs";
+import { callRecommenderLlm, recommendContext, renderRecalledBlock, scoreHeuristic } from "../src/recommender.mjs";
 import {
   SQL_LIMITS,
   buildLocalFtsSearchSql,
@@ -11304,6 +11311,307 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
     assert.equal(mcpReply.jsonrpc, "2.0");
     assert.equal(mcpReply.id, 1);
     assert.equal(mcpReply.result.serverInfo.name, "agent-memory");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig resolves language with precedence (override > env > config > default) and falls back to 'zh' on invalid values", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-cfg-"));
+  const prevEnvLang = process.env.AGENT_MEMORY_LANGUAGE;
+  try {
+    delete process.env.AGENT_MEMORY_LANGUAGE;
+    const missingCfgPath = path.join(root, "nonexistent.json");
+
+    // 1. Default is "zh" while recommender.language retains its PR #36 default "en"
+    assert.equal(DEFAULT_CONFIG.language, "zh");
+    const defCfg = loadConfig({ configPath: missingCfgPath, dataDir: path.join(root, "data") });
+    assert.equal(defCfg.language, "zh");
+    assert.equal(defCfg.recommender.language, "en");
+
+    // 2. Config file language sets both top-level and recommender.language without unknown-key warnings
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ language: "en-US" }), "utf8");
+    const fileCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.equal(fileCfg.language, "en");
+    assert.equal(fileCfg.recommender.language, "en");
+    assert.equal(
+      fileCfg.configWarnings.some((w) => w.path === "language"),
+      false,
+    );
+
+    // 3. AGENT_MEMORY_LANGUAGE overrides config file
+    process.env.AGENT_MEMORY_LANGUAGE = "zh_TW";
+    const envCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.equal(envCfg.language, "zh");
+    assert.equal(envCfg.recommender.language, "zh");
+
+    // 4. Explicit override beats AGENT_MEMORY_LANGUAGE and config file
+    const overrideCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data"), language: "ja" });
+    assert.equal(overrideCfg.language, "ja");
+    assert.equal(overrideCfg.recommender.language, "ja");
+
+    // 5. Empty, whitespace-only, or non-string language values fall back to "zh"
+    delete process.env.AGENT_MEMORY_LANGUAGE;
+    for (const invalid of ["", "   ", "\t\n", null, 123, false, {}]) {
+      const fallbackCfg = loadConfig({ configPath: missingCfgPath, dataDir: path.join(root, "data"), language: invalid });
+      assert.equal(fallbackCfg.language, "zh");
+    }
+
+    // Whitespace-only AGENT_MEMORY_LANGUAGE is ignored rather than overriding config file
+    process.env.AGENT_MEMORY_LANGUAGE = "   ";
+    const wsEnvCfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.equal(wsEnvCfg.language, "en");
+  } finally {
+    if (prevEnvLang === undefined) {
+      delete process.env.AGENT_MEMORY_LANGUAGE;
+    } else {
+      process.env.AGENT_MEMORY_LANGUAGE = prevEnvLang;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("i18n normalizes locale tags and adds explicit output-language directive for custom languages", () => {
+  // zh and en variants (case-insensitive, hyphen or underscore)
+  for (const tag of ["zh", "ZH", "zh-CN", "zh_TW", "Zh-Hans"]) {
+    assert.equal(normalizeLanguage(tag), "zh");
+    const loc = resolveLocale(tag);
+    assert.equal(loc.templateKey, "zh");
+    assert.equal(loc.outputLanguageDirective, null);
+  }
+  for (const tag of ["en", "EN", "en-US", "en_GB", "En-Au"]) {
+    assert.equal(normalizeLanguage(tag), "en");
+    const loc = resolveLocale(tag);
+    assert.equal(loc.templateKey, "en");
+    assert.equal(loc.outputLanguageDirective, null);
+  }
+
+  // Empty / whitespace / non-string fall back to "zh"
+  for (const invalid of [undefined, null, "", "   ", 42, []]) {
+    assert.equal(normalizeLanguage(invalid), "zh");
+    assert.equal(resolveLocale(invalid).templateKey, "zh");
+  }
+
+  // Custom languages map to English template with explicit output-language directive
+  for (const [raw, expected] of [
+    ["ja", "ja"],
+    ["FR", "fr"],
+    ["de", "de"],
+    ["es", "es"],
+    ["pt_BR", "pt-BR"],
+  ]) {
+    const loc = resolveLocale(raw);
+    assert.equal(loc.language, expected);
+    assert.equal(loc.templateKey, "en");
+    assert.ok(loc.outputLanguageDirective);
+    assert.ok(loc.outputLanguageDirective.includes(expected));
+  }
+
+  // Prompt builders include directive for custom languages
+  const jaDreamSys = getDreamingSystemPrompt("ja");
+  assert.match(jaDreamSys, /offline "Dreaming" synthesizer/i);
+  assert.match(jaDreamSys, /\bja\b/);
+
+  const frRecSys = getRecommenderSystemPrompt(3, "fr");
+  assert.match(frRecSys, /real-time memory recommender/i);
+  assert.match(frRecSys, /\bfr\b/);
+});
+
+test("Dreaming and Recommender render localized zh/en/custom prompts and keep 'zh' default for direct callers", async () => {
+  const captured = [];
+  const makeMockFetch = (replyObj) => async (_url, init) => {
+    captured.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(replyObj) } }],
+        }),
+    };
+  };
+
+  // 1. callDreamingLlm defaults to "zh" when language is omitted
+  const dreamReply = { memory_md: "## Profile\n- ok", index_md: "- [2026-12-24 | alma | s1] test", summary: "ok" };
+  await callDreamingLlm(
+    {
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hello",
+      explicitMemories: [{ id: "mem_1", category: "pref", content: "Use Nix" }],
+      forgottenMemories: [{ id: "mem_2", content: "Old fact", forgotten_at: "2026-12-20T00:00:00Z" }],
+      nowIso: "2026-12-24T00:00:00Z",
+      maxMemoryChars: 2600,
+      maxIndexChars: 1600,
+    },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(dreamReply) },
+  );
+  assert.match(captured[0].messages[0].content, /离线「Dreaming」合成器/);
+  assert.match(captured[0].messages[1].content, /当前时间（UTC）/);
+  assert.match(captured[0].messages[1].content, /置顶显式记忆/);
+  assert.match(captured[0].messages[1].content, /近期已遗忘条目/);
+
+  // 2. callDreamingLlm with "en-US" emits English system and user prompts
+  await callDreamingLlm(
+    {
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hello",
+      explicitMemories: [{ id: "mem_1", category: "pref", content: "Use Nix" }],
+      forgottenMemories: [{ id: "mem_2", content: "Old fact", forgotten_at: "2026-12-20T00:00:00Z" }],
+      nowIso: "2026-12-24T00:00:00Z",
+      maxMemoryChars: 2600,
+      maxIndexChars: 1600,
+      language: "en-US",
+    },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(dreamReply) },
+  );
+  assert.match(captured[1].messages[0].content, /offline "Dreaming" synthesizer/i);
+  assert.match(captured[1].messages[1].content, /Current time \(UTC\):/);
+  assert.match(captured[1].messages[1].content, /Pinned Explicit Memories/);
+  assert.match(captured[1].messages[1].content, /Recently Forgotten Entries/);
+
+  // 3. synthesizeDreaming passes cfg.language through to callApi
+  let forwardedLang = null;
+  await synthesizeDreaming(
+    loadConfig({ language: "ja", apiKey: "k" }),
+    {
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hi",
+      nowIso: "2026-12-24T00:00:00Z",
+      explicitMemories: [],
+      forgottenMemories: [],
+    },
+    {
+      callApi: async (input) => {
+        forwardedLang = input.language;
+        return dreamReply;
+      },
+    },
+  );
+  assert.equal(forwardedLang, "ja");
+
+  // 4. Direct callers of scoreHeuristic, renderRecalledBlock, and callRecommenderLlm default to "zh"
+  const hits = [
+    {
+      id: "m1",
+      session_id: "s1",
+      source: "alma",
+      session_title: "Webpack config",
+      content: "Fix webpack timeout in production",
+      created_at: "2026-12-23T00:00:00Z",
+      created_at_ms: Date.parse("2026-12-23T00:00:00Z"),
+    },
+  ];
+  const heurDefault = scoreHeuristic(hits, "webpack timeout");
+  assert.equal(heurDefault.length, 1);
+  assert.match(heurDefault[0].reason, /命中 \d+ 个关键词（alma）/);
+
+  const heurEn = scoreHeuristic(hits, "webpack timeout", { language: "en-GB" });
+  assert.match(heurEn[0].reason, /^Matched \d+ keywords? \(alma\)$/);
+
+  const recallDefault = renderRecalledBlock([{ content: "item 1" }]);
+  assert.match(recallDefault, /以下为系统根据当前提问自动召回的历史上下文/);
+  const recallEn = renderRecalledBlock([{ content: "item 1" }], { language: "en" });
+  assert.match(recallEn, /automatically recalled for the current request/i);
+
+  const recReply = { selected: [{ idx: 0, reason: "ok", summary: "sum" }] };
+  await callRecommenderLlm(
+    { prompt: "webpack timeout", manifest: [{ idx: 0, snippet: "webpack" }], maxSelected: 3 },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(recReply) },
+  );
+  assert.match(captured[2].messages[0].content, /实时记忆推荐器/);
+  assert.match(captured[2].messages[1].content, /当前提问：/);
+
+  await callRecommenderLlm(
+    { prompt: "webpack timeout", manifest: [{ idx: 0, snippet: "webpack" }], maxSelected: 3, language: "fr" },
+    { apiUrl: "https://example.invalid", apiKey: "k", model: "m", fetchImpl: makeMockFetch(recReply) },
+  );
+  assert.match(captured[3].messages[0].content, /real-time memory recommender/i);
+  assert.match(captured[3].messages[0].content, /\bfr\b/);
+  assert.match(captured[3].messages[1].content, /Current prompt:/);
+});
+
+test("buildSharedMemoryBlock localizes USAGE_NOTE and section headings for zh and en", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-targets-"));
+  try {
+    const baseCfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    fs.mkdirSync(baseCfg.repoDir, { recursive: true });
+    fs.writeFileSync(baseCfg.memoryMdPath, "## Profile\n- Test user\n", "utf8");
+    fs.writeFileSync(baseCfg.indexMdPath, "- [2026-12-24 | alma | s1] Topic\n", "utf8");
+    fs.writeFileSync(baseCfg.recentMdPath, "- [2026-12-24 00:00 UTC | alma] Hello\n", "utf8");
+    withArchiveDb(baseCfg.archiveDbPath, (db) => {
+      saveExplicitMemory(db, { content: "Prefer concise replies", category: "preference" });
+    });
+
+    // Default ("zh") emits Chinese USAGE_NOTE and Chinese section headings
+    const zhBlock = buildSharedMemoryBlock(baseCfg);
+    assert.match(zhBlock, /跨 Agent 统一记忆（自动合成）/);
+    assert.match(zhBlock, /## 置顶显式记忆 \(Pinned Explicit Memories\)/);
+    assert.match(zhBlock, /## 近期会话原文 \(Recent Conversations · 仅用户消息，倒序，\|\|\|\| 分隔\)/);
+    assert.match(zhBlock, /## 近期历史目录 \(L1 Index\)/);
+
+    // "en" emits English USAGE_NOTE and English section headings
+    const enCfg = { ...baseCfg, language: "en" };
+    const enBlock = buildSharedMemoryBlock(enCfg);
+    assert.match(enBlock, /Unified cross-agent memory \(auto-synthesized\)/);
+    assert.match(enBlock, /## Pinned Explicit Memories/);
+    assert.match(enBlock, /## Recent Conversations \(User messages only, reverse chronological, separated by \|\|\|\|\)/);
+    assert.match(enBlock, /## Recent History Index \(L1 Index\)/);
+    assert.doesNotMatch(enBlock, /跨 Agent 统一记忆/);
+
+    // Omitted language on a minimal cfg object falls back to "zh"
+    const { language: _omitted, ...noLangCfg } = baseCfg;
+    const fallbackBlock = buildSharedMemoryBlock(noLangCfg);
+    assert.equal(fallbackBlock, zhBlock);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI --language flag overrides config language and modules/home-manager.nix exposes language option", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-cli-"));
+  try {
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: path.join(root, "state"),
+        language: "zh",
+        sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+      }),
+      "utf8",
+    );
+
+    const enStatus = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath, "--language", "en-US", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_LANGUAGE: "" },
+    });
+    assert.equal(enStatus.status, 0, enStatus.stderr);
+    assert.equal(JSON.parse(enStatus.stdout).language, "en");
+
+    const jaStatus = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath, "--language", "ja", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_LANGUAGE: "" },
+    });
+    assert.equal(jaStatus.status, 0, jaStatus.stderr);
+    assert.equal(JSON.parse(jaStatus.stdout).language, "ja");
+
+    const missingVal = spawnSync(process.execPath, [cliPath, "status", "--config", cfgPath, "--language"], {
+      encoding: "utf8",
+    });
+    assert.equal(missingVal.status, 1);
+    assert.match(missingVal.stderr, /--language requires a non-empty language code/);
+
+    const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+    assert.match(hmNix, /language\s*=\s*cfg\.language;/);
+    assert.match(hmNix, /language\s*=\s*lib\.mkOption\s*\{[\s\S]*default\s*=\s*"zh";/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

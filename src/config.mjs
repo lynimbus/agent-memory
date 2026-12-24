@@ -8,6 +8,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { DEFAULT_LANGUAGE, normalizeLanguage } from "./i18n.mjs";
+
+export { normalizeLanguage };
+
 export function expandHome(p) {
   if (!p || typeof p !== "string") return p;
   if (p === "~") return os.homedir();
@@ -179,7 +183,11 @@ export function buildProjectFilterSql(columnSql, filterProject, { allowAncestor 
  * an explicit `false` on either key disables the section.
  */
 export function normalizeRecommenderLanguage(raw) {
-  return String(raw ?? "").trim().toLowerCase() === "zh" ? "zh" : "en";
+  return normalizeLanguage(raw, "en") === "zh" ? "zh" : "en";
+}
+
+function hasExplicitLanguage(raw) {
+  return typeof raw === "string" && raw.trim().length > 0;
 }
 
 function parseSwitchValue(val) {
@@ -224,6 +232,7 @@ export const DEFAULT_CONFIG = {
   apiUrl: "https://api.openai.com/v1/chat/completions",
   apiKey: null,
   apiKeyFile: null,
+  language: DEFAULT_LANGUAGE,
   dreaming: {
     model: "gpt-4o-mini",
     timeoutMs: 120_000,
@@ -480,6 +489,12 @@ export function loadConfig(overrides = {}) {
 
   const envOverrides = {};
   if (process.env.AGENT_MEMORY_DATA_DIR) envOverrides.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
+  const envLanguage = hasExplicitLanguage(process.env.AGENT_MEMORY_LANGUAGE)
+    ? process.env.AGENT_MEMORY_LANGUAGE.trim()
+    : null;
+  if (envLanguage) {
+    envOverrides.language = envLanguage;
+  }
   if (process.env.AGENT_MEMORY_API_URL) {
     envOverrides.apiUrl = process.env.AGENT_MEMORY_API_URL;
   } else if (!fileCfg.apiUrl && process.env.OPENAI_BASE_URL) {
@@ -575,9 +590,23 @@ export function loadConfig(overrides = {}) {
 
   const dataDir = expandHome(cfg.dataDir);
   const configDir = expandHome(cfg.configDir);
+  const resolvedLanguage = normalizeLanguage(cfg.language, DEFAULT_LANGUAGE);
+  const rawRecommenderLanguage = hasExplicitLanguage(restOverrides.recommender?.language)
+    ? restOverrides.recommender.language
+    : hasExplicitLanguage(restOverrides.language)
+      ? restOverrides.language
+      : envLanguage
+        ? envLanguage
+        : hasExplicitLanguage(fileCfg.recommender?.language)
+          ? fileCfg.recommender.language
+          : hasExplicitLanguage(fileCfg.language)
+            ? fileCfg.language
+            : DEFAULT_CONFIG.recommender.language;
+  const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, "en");
 
   return {
     ...cfg,
+    language: resolvedLanguage,
     configPath,
     configLoaded,
     configWarnings,
@@ -595,7 +624,7 @@ export function loadConfig(overrides = {}) {
     dreamLockPath: path.join(dataDir, "dream.lock"),
     recommender: {
       ...cfg.recommender,
-      language: normalizeRecommenderLanguage(cfg.recommender?.language),
+      language: resolvedRecommenderLanguage,
     },
     privacy: {
       stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,
