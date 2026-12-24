@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { compileProjectMatcher } from "../config.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractQueryTerms, formatFtsTerms, hasSymbolBearingTerms,
   hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
@@ -217,9 +218,9 @@ function ensureMessageSession(m, stmts, state) {
   state.sessionsUpserted += 1;
 }
 
-function ingestMessage(m, stmts, state) {
+function ingestMessage(m, stmts, state, { stripPrivateTags = true } = {}) {
   if (stmts.msgExists.get(m.id)) return;
-  const cleanContent = stripSystemWrappers(m.content, { source: m.source, role: m.role });
+  const cleanContent = stripSystemWrappers(m.content, { source: m.source, role: m.role, stripPrivateTags });
   if (!cleanContent) return;
 
   ensureMessageSession(m, stmts, state);
@@ -241,7 +242,7 @@ function ingestMessage(m, stmts, state) {
 }
 
 /** Losslessly ingest sessions and messages into local archive.sqlite (idempotent on message.id). */
-export function ingestBatch(db, { sessions = [], messages = [] }) {
+export function ingestBatch(db, { sessions = [], messages = [] }, { stripPrivateTags = true } = {}) {
   if (sessions.length === 0 && messages.length === 0) return { sessionsUpserted: 0, messagesInserted: 0 };
   const stmts = prepareIngestStatements(db);
   const state = {
@@ -258,7 +259,7 @@ export function ingestBatch(db, { sessions = [], messages = [] }) {
       state.titleMap.set(s.id, title);
       state.sessionsUpserted += 1;
     }
-    for (const m of messages) ingestMessage(m, stmts, state);
+    for (const m of messages) ingestMessage(m, stmts, state, { stripPrivateTags });
     for (const sid of state.touched) stmts.refreshCount.run(sid);
     for (const [sid, ms] of state.lastUserMsBySession) stmts.updateLastUserAt.run(ms, ms, sid);
   });
@@ -311,16 +312,40 @@ export function mergeFtsPhaseRows(primaryRows, fallbackRows, safeLimit) {
   return merged;
 }
 
-function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit }) {
-  const hasFilters = where.length > 0;
+function collectFiltered(stmt, params, limit, isExcluded) {
+  const out = [];
+  for (const row of stmt.iterate(...params)) {
+    if (isExcluded(row.project)) continue;
+    out.push(row);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded = null }) {
+  const hasFilters = where.length > 0 || Boolean(isExcluded);
   const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
-  let rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+  const fetchLimit = isExcluded ? candidateLimit : safeLimit;
+  let rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, fetchLimit);
+  if (isExcluded) {
+    rows = rows.filter((r) => !isExcluded(r.project)).slice(0, safeLimit);
+  }
   if (hasFilters && rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
-    rows = db.prepare(
-      `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
-       FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
-       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
-    ).all(ftsExpr, ...params, safeLimit);
+    const fallbackWhere = where.length > 0 ? ` AND ${where.join(" AND ")}` : "";
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
+         FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC`,
+      );
+      rows = collectFiltered(stmt, [ftsExpr, ...params], safeLimit, isExcluded);
+    } else {
+      rows = db.prepare(
+        `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
+         FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
+      ).all(ftsExpr, ...params, safeLimit);
+    }
   }
   return rows;
 }
@@ -339,9 +364,27 @@ export function buildLiteralMatchClause(terms, columns) {
   return { clause: parts.join(" AND "), params };
 }
 
-function runLocalLiteralPhase(db, literalTerms, { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT }) {
+function runLocalLiteralPhase(
+  db,
+  literalTerms,
+  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null },
+) {
   const filterWhereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  if (isExcluded) {
+    const stmt = db.prepare(
+      `WITH recent_window AS (
+         SELECT ${LOCAL_SEARCH_COLS}
+         FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+         ${filterWhereSql}
+         ORDER BY m.created_at_ms DESC LIMIT ?
+       )
+       SELECT *, 0 AS rank FROM recent_window
+       WHERE ${litClause}
+       ORDER BY created_at_ms DESC`,
+    );
+    return collectFiltered(stmt, [...params, scanLimit, ...litParams], safeLimit, isExcluded);
+  }
   return db.prepare(
     `WITH recent_window AS (
        SELECT ${LOCAL_SEARCH_COLS}
@@ -369,42 +412,53 @@ function runLocalLiteralFallback(db, cleanQuery, literalTerms, opts) {
   return primaryRows;
 }
 
-function runLocalRecentFallback(db, { where, params, safeLimit }) {
+function runLocalRecentFallback(db, { where, params, safeLimit, isExcluded = null }) {
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  if (isExcluded) {
+    const stmt = db.prepare(
+      `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
+       ORDER BY m.created_at_ms DESC`,
+    );
+    return collectFiltered(stmt, params, safeLimit, isExcluded);
+  }
   return db.prepare(
     `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id ${clause}
      ORDER BY m.created_at_ms DESC LIMIT ?`,
   ).all(...params, safeLimit);
 }
 
-export function searchLocalDb(db, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
+export function searchLocalDb(
+  db,
+  { query = "", since = null, until = null, source = null, limit = 15, rawFts = false, excludedProjects = [] } = {},
+) {
   const { where, params } = buildLocalSearchWhere({ since, until, source });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   let rows;
   if (rawFts) {
     const ftsExpr = String(query || "").trim();
     rows = ftsExpr
-      ? runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit })
-      : runLocalRecentFallback(db, { where, params, safeLimit });
+      ? runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded })
+      : runLocalRecentFallback(db, { where, params, safeLimit, isExcluded });
   } else {
     const cleanQuery = sanitizeSingleLine(query);
     if (!cleanQuery) {
-      rows = runLocalRecentFallback(db, { where, params, safeLimit });
+      rows = runLocalRecentFallback(db, { where, params, safeLimit, isExcluded });
     } else if (isStopwordOnlyQuery(cleanQuery)) {
       rows = [];
     } else {
       const literalTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
       const terms = extractQueryTerms(cleanQuery);
       if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
-        rows = runLocalLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit });
+        rows = runLocalLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit, isExcluded });
       } else if (terms.length === 1) {
-        rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit });
+        rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
       } else {
-        const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), { where, params, safeLimit });
+        const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), { where, params, safeLimit, isExcluded });
         if (andRows.length >= safeLimit) {
           rows = andRows;
         } else {
-          const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit });
+          const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
           rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
         }
       }
@@ -435,8 +489,9 @@ export function queryLocalOverview(archiveDbPath) {
   });
 }
 
-export function queryLocalSessions(archiveDbPath, { source = null, since = null, limit = 25 } = {}) {
+export function queryLocalSessions(archiveDbPath, { source = null, since = null, limit = 25, excludedProjects = [] } = {}) {
   if (!fs.existsSync(archiveDbPath) || (source && source.startsWith("obelisk"))) return [];
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withArchiveDb(archiveDbPath, (db) => {
     const where = [];
     const params = [];
@@ -444,14 +499,28 @@ export function queryLocalSessions(archiveDbPath, { source = null, since = null,
     const sinceMs = parseTimeBoundMs(since, { isEnd: false });
     if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC`,
+      );
+      return collectFiltered(stmt, params, limit, isExcluded);
+    }
     return db.prepare(
       `SELECT id, source, title, project, created_at, updated_at, updated_at_ms, message_count FROM sessions ${clause} ORDER BY updated_at_ms DESC LIMIT ?`,
     ).all(...params, limit);
   });
 }
 
-export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit }) {
+export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit, excludedProjects = [] }) {
   if (!fs.existsSync(archiveDbPath)) return [];
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  if (isExcluded) {
+    const sql = `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+                        s.title AS session_title, s.project
+                 FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+                 WHERE m.created_at_ms >= ? ORDER BY m.created_at_ms DESC`;
+    return withArchiveDb(archiveDbPath, (db) => collectFiltered(db.prepare(sql), [sinceMs], limit, isExcluded).reverse());
+  }
   const sql = `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at, m.created_at_ms,
                       s.title AS session_title, s.project
                FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
@@ -459,14 +528,22 @@ export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit }) {
   return withArchiveDb(archiveDbPath, (db) => db.prepare(sql).all(sinceMs, limit).reverse());
 }
 
-export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit) {
+export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects = [] } = {}) {
   if (!fs.existsSync(archiveDbPath)) return [];
-  return withArchiveDb(archiveDbPath, (db) =>
-    db.prepare(
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  return withArchiveDb(archiveDbPath, (db) => {
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `SELECT id, source, title, project, last_user_at_ms AS last_user_ms
+         FROM sessions WHERE last_user_at_ms IS NOT NULL ORDER BY last_user_at_ms DESC`,
+      );
+      return collectFiltered(stmt, [], fetchLimit, isExcluded);
+    }
+    return db.prepare(
       `SELECT id, source, title, project, last_user_at_ms AS last_user_ms
        FROM sessions WHERE last_user_at_ms IS NOT NULL ORDER BY last_user_at_ms DESC LIMIT ?`,
-    ).all(fetchLimit),
-  );
+    ).all(fetchLimit);
+  });
 }
 
 export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit = null } = {}) {
@@ -512,12 +589,17 @@ export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
   };
 }
 
-export function queryLocalTurns(archiveDbPath, sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {
+export function queryLocalTurns(
+  archiveDbPath,
+  sessionId,
+  { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [] } = {},
+) {
   if (!fs.existsSync(archiveDbPath)) return null;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const cols = "id, turn_index, source, role, content, created_at";
   return withArchiveDb(archiveDbPath, (db) => {
     const session = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
-    if (!session) return null;
+    if (!session || (isExcluded && isExcluded(session.project))) return null;
     if (messageId) {
       const anchor = db.prepare("SELECT turn_index FROM messages WHERE session_id = ? AND id = ?").get(sessionId, messageId);
       if (!anchor) return null;
@@ -730,11 +812,12 @@ export function forgetExplicitMemory(
 
 export function searchExplicitMemoriesDb(
   db,
-  { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {},
+  { query = "", since = null, until = null, source = null, limit = 15, rawFts = false, excludedProjects = [] } = {},
 ) {
   if (source && source !== "explicit") return [];
 
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const where = ["e.status = 'active'"];
   const params = [];
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
@@ -742,17 +825,39 @@ export function searchExplicitMemoriesDb(
   if (sinceMs !== null) { where.push("e.updated_at_ms >= ?"); params.push(sinceMs); }
   if (untilMs !== null) { where.push("e.updated_at_ms <= ?"); params.push(untilMs); }
 
-  const runRecent = () =>
-    db.prepare(
+  const runRecent = () => {
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+                e.updated_at, e.updated_at_ms, 0 AS rank
+         FROM explicit_memories e
+         WHERE ${where.join(" AND ")}
+         ORDER BY e.updated_at_ms DESC, e.id DESC`,
+      );
+      return collectFiltered(stmt, params, safeLimit, isExcluded);
+    }
+    return db.prepare(
       `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
               e.updated_at, e.updated_at_ms, 0 AS rank
        FROM explicit_memories e
        WHERE ${where.join(" AND ")}
        ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?`,
     ).all(...params, safeLimit);
+  };
 
-  const runFts = (ftsExpr) =>
-    db.prepare(
+  const runFts = (ftsExpr) => {
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+                e.updated_at, e.updated_at_ms, bm25(explicit_memories_fts) AS rank
+         FROM explicit_memories_fts
+         JOIN explicit_memories e ON e.id = explicit_memories_fts.memory_id
+         WHERE explicit_memories_fts MATCH ? AND ${where.join(" AND ")}
+         ORDER BY rank ASC, e.updated_at_ms DESC`,
+      );
+      return collectFiltered(stmt, [ftsExpr, ...params], safeLimit, isExcluded);
+    }
+    return db.prepare(
       `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
               e.updated_at, e.updated_at_ms, bm25(explicit_memories_fts) AS rank
        FROM explicit_memories_fts
@@ -760,6 +865,7 @@ export function searchExplicitMemoriesDb(
        WHERE explicit_memories_fts MATCH ? AND ${where.join(" AND ")}
        ORDER BY rank ASC, e.updated_at_ms DESC LIMIT ?`,
     ).all(ftsExpr, ...params, safeLimit);
+  };
 
   const runLiteralPhase = (literalTerms) => {
     const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, [
@@ -767,6 +873,21 @@ export function searchExplicitMemoriesDb(
       "category",
       "project",
     ]);
+    if (isExcluded) {
+      const stmt = db.prepare(
+        `WITH recent_window AS (
+           SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+                  e.updated_at, e.updated_at_ms
+           FROM explicit_memories e
+           WHERE ${where.join(" AND ")}
+           ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?
+         )
+         SELECT *, 0 AS rank FROM recent_window
+         WHERE ${litClause}
+         ORDER BY updated_at_ms DESC, id DESC`,
+      );
+      return collectFiltered(stmt, [...params, LITERAL_FALLBACK_SCAN_LIMIT, ...litParams], safeLimit, isExcluded);
+    }
     return db.prepare(
       `WITH recent_window AS (
          SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,

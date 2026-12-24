@@ -80,6 +80,102 @@ export function stripMemoryMarkers(raw) {
   return text;
 }
 
+function isPrivateTagBoundary(ch) {
+  return ch === ">" || ch === "/" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+/**
+ * Strip case-insensitive `<private>...</private>` blocks (including multiline,
+ * nested, multiple, and unclosed blocks) in strict O(n) linear time without
+ * regex backtracking. Unclosed `<private>` blocks redact through end-of-string.
+ */
+export function stripPrivateTags(raw) {
+  const text = String(raw ?? "");
+  if (!text || !text.includes("<")) return text;
+
+  const lower = text.toLowerCase();
+  const len = text.length;
+  const out = [];
+  let depth = 0;
+  let lastEmit = 0;
+  let pos = 0;
+
+  while (pos < len) {
+    const lt = lower.indexOf("<", pos);
+    if (lt === -1) break;
+
+    let isClose = false;
+    let nameEnd = -1;
+    if (lower.startsWith("<private", lt)) {
+      nameEnd = lt + 8;
+    } else if (lower.startsWith("</private", lt)) {
+      isClose = true;
+      nameEnd = lt + 9;
+    } else {
+      pos = lt + 1;
+      continue;
+    }
+
+    if (nameEnd >= len || !isPrivateTagBoundary(lower[nameEnd])) {
+      pos = lt + 1;
+      continue;
+    }
+
+    const gt = lower.indexOf(">", nameEnd);
+    if (gt === -1) {
+      // No closing '>' remains in the string; no further valid tags can exist.
+      break;
+    }
+
+    if (isClose) {
+      // Closing tag must only have whitespace before '>'.
+      if (lower.slice(nameEnd, gt).trim() !== "") {
+        pos = lt + 1;
+        continue;
+      }
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) {
+          lastEmit = gt + 1;
+        }
+      } else {
+        // Strip stray unmatched </private> tag while keeping surrounding text.
+        out.push(text.slice(lastEmit, lt));
+        lastEmit = gt + 1;
+      }
+      pos = gt + 1;
+      continue;
+    }
+
+    // Check for self-closing <private/> or <private .../>
+    let k = gt - 1;
+    while (k >= nameEnd && (lower[k] === " " || lower[k] === "\t" || lower[k] === "\n" || lower[k] === "\r" || lower[k] === "\f")) {
+      k -= 1;
+    }
+    const isSelfClosing = k >= nameEnd && lower[k] === "/";
+
+    if (isSelfClosing) {
+      if (depth === 0) {
+        out.push(text.slice(lastEmit, lt));
+        lastEmit = gt + 1;
+      }
+      pos = gt + 1;
+      continue;
+    }
+
+    if (depth === 0) {
+      out.push(text.slice(lastEmit, lt));
+    }
+    depth += 1;
+    pos = gt + 1;
+  }
+
+  if (depth === 0) {
+    out.push(text.slice(lastEmit));
+  }
+  return out.join("");
+}
+
 function shouldExtractUserRequest(options) {
   if (!options || typeof options !== "object") return true;
   if (typeof options.extractUserRequest === "boolean") return options.extractUserRequest;
@@ -98,6 +194,7 @@ function shouldExtractUserRequest(options) {
  * and `role === "user"`) unless overridden by `extractUserRequest`.
  */
 export function stripSystemWrappers(raw, options) {
+  const shouldStripPrivate = options?.stripPrivateTags !== false;
   let text = String(raw ?? "");
   if (!text) return "";
   if (!text.includes("<")) return text.trim();
@@ -107,6 +204,9 @@ export function stripSystemWrappers(raw, options) {
     if (userReq) {
       text = userReq[1];
     }
+  }
+  if (shouldStripPrivate) {
+    text = stripPrivateTags(text);
   }
   text = text
     .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")

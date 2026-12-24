@@ -9,7 +9,7 @@
  *      ranking on timeout or network error.
  */
 
-import { isEnabled } from "./config.mjs";
+import { isEnabled, isProjectExcluded, normalizeExcludedProjects } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
@@ -20,6 +20,7 @@ import {
   isLowInformationQuery,
   isStopwordOnlyQuery,
   sanitizeSingleLine,
+  stripPrivateTags,
 } from "./utils.mjs";
 
 const MAX_CANDIDATE_CAP = 60;
@@ -295,9 +296,14 @@ export async function recommendContext(
     explicit = false,
   } = {},
 ) {
-  const cleanPrompt = sanitizeSingleLine(prompt);
+  const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const sanitizedPrompt = shouldStripPrivate ? stripPrivateTags(prompt) : String(prompt ?? "");
+  const cleanPrompt = sanitizeSingleLine(sanitizedPrompt);
   let skipReason = null;
-  if (!isEnabled(cfg.recommender)) {
+  if (cwd && isProjectExcluded(cwd, excludedProjects)) {
+    skipReason = "excluded_project";
+  } else if (!isEnabled(cfg.recommender)) {
     skipReason = "disabled";
   } else if (mode === "off") {
     skipReason = "mode_off";

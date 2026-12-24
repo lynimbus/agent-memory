@@ -15,6 +15,82 @@ export function expandHome(p) {
   return p;
 }
 
+export function normalizeProjectPath(raw) {
+  if (typeof raw !== "string") return "";
+  let s = expandHome(raw.trim()).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  if (s.length > 1 && s.endsWith("/")) {
+    s = s.replace(/\/+$/, "");
+  }
+  return s;
+}
+
+export function normalizeExcludedProjects(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const normalized = normalizeProjectPath(item);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function globPatternToRegExp(pattern) {
+  if (pattern === "/") return /^\//;
+  let re = "";
+  for (let i = 0; i < pattern.length; ) {
+    if (pattern.startsWith("**/", i)) {
+      re += "(?:.*\\/)?";
+      i += 3;
+    } else if (pattern.startsWith("/**", i) && i + 3 === pattern.length) {
+      re += "(?:\\/.*)?";
+      i += 3;
+    } else if (pattern.startsWith("**", i)) {
+      re += ".*";
+      i += 2;
+    } else if (pattern[i] === "*") {
+      re += "[^/]*";
+      i += 1;
+    } else if (pattern[i] === "?") {
+      re += "[^/]";
+      i += 1;
+    } else {
+      re += pattern[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  const suffix = re.endsWith("(?:\\/.*)?") ? "$" : "(?:\\/.*)?$";
+  if (pattern.startsWith("/") || pattern.startsWith("**/")) {
+    return new RegExp(`^${re}${suffix}`);
+  }
+  return new RegExp(`(?:^|\\/)${re}${suffix}`);
+}
+
+export function compileProjectMatcher(excludedProjects = []) {
+  const patterns = normalizeExcludedProjects(excludedProjects);
+  if (patterns.length === 0) return () => false;
+  const regexes = patterns.map(globPatternToRegExp);
+  return (projectPath) => {
+    const normalized = normalizeProjectPath(projectPath);
+    if (!normalized) return false;
+    for (const re of regexes) {
+      if (re.test(normalized)) return true;
+    }
+    return false;
+  };
+}
+
+export function isProjectExcluded(projectPath, excludedProjects = []) {
+  if (!projectPath || !excludedProjects || excludedProjects.length === 0) return false;
+  return compileProjectMatcher(excludedProjects)(projectPath);
+}
+
 /**
  * Compatible boolean switch reader for config sections.
  * Accepts both `enabled` (recentConversations, recommender) and `enable` (sources.*, targets.*)
@@ -78,6 +154,10 @@ export const DEFAULT_CONFIG = {
     maxSelected: 3,
     minScore: 0.28,
     snippetChars: 240,
+  },
+  privacy: {
+    stripPrivateTags: true,
+    excludedProjects: [],
   },
   sources: {
     alma: {
@@ -169,6 +249,11 @@ export function loadConfig(overrides = {}) {
   if (process.env.AGENT_MEMORY_REC_MODEL) {
     envOverrides.recommender = { model: process.env.AGENT_MEMORY_REC_MODEL };
   }
+  if (process.env.AGENT_MEMORY_EXCLUDED_PROJECTS !== undefined && process.env.AGENT_MEMORY_EXCLUDED_PROJECTS.trim()) {
+    envOverrides.privacy = {
+      excludedProjects: normalizeExcludedProjects(process.env.AGENT_MEMORY_EXCLUDED_PROJECTS),
+    };
+  }
 
   cfg = deepMerge(cfg, envOverrides);
   cfg = deepMerge(cfg, overrides);
@@ -219,6 +304,10 @@ export function loadConfig(overrides = {}) {
     almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
+    privacy: {
+      stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,
+      excludedProjects: normalizeExcludedProjects(cfg.privacy?.excludedProjects),
+    },
     sources: {
       alma: {
         ...cfg.sources.alma,

@@ -5,6 +5,7 @@
 
 import fs from "node:fs";
 
+import { compileProjectMatcher } from "../config.mjs";
 import {
   canonicalSessionKey,
   extractQueryTerms,
@@ -54,7 +55,7 @@ function normalizeObeliskSession(row) {
   };
 }
 
-function normalizeObeliskMessage(row) {
+function normalizeObeliskMessage(row, { stripPrivateTags = true } = {}) {
   const ts = toIsoAndMs(row.created_at);
   const source = `obelisk:${row.ob_source || "unknown"}`;
   const role = row.role || "assistant";
@@ -63,7 +64,7 @@ function normalizeObeliskMessage(row) {
     session_id: row.session_id,
     source,
     role,
-    content: stripSystemWrappers(row.content, { source, role }),
+    content: stripSystemWrappers(row.content, { source, role, stripPrivateTags }),
     created_at: ts.iso,
     created_at_ms: ts.ms,
     session_title: sanitizeSingleLine(row.session_title || "(untitled)"),
@@ -111,8 +112,12 @@ export function queryObeliskOverview(obeliskDbPath) {
   );
 }
 
-export function queryObeliskSessions(obeliskDbPath, { source = null, since = null, limit = 25 } = {}) {
+export function queryObeliskSessions(
+  obeliskDbPath,
+  { source = null, since = null, limit = 25, excludedProjects = [] } = {},
+) {
   if (source && !source.startsWith("obelisk")) return [];
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
@@ -127,6 +132,18 @@ export function queryObeliskSessions(obeliskDbPath, { source = null, since = nul
         params.push(since);
       }
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+      if (isExcluded) {
+        const stmt = db.prepare(
+          `SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC`,
+        );
+        const rows = [];
+        for (const r of stmt.iterate(...params)) {
+          if (isExcluded(r.project)) continue;
+          rows.push(normalizeObeliskSession(r));
+          if (rows.length >= limit) break;
+        }
+        return rows;
+      }
       const rows = db
         .prepare(`SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC LIMIT ?`)
         .all(...params, limit);
@@ -145,21 +162,44 @@ function buildObeliskSearchWhere({ since, until, subSource }) {
   return { where, params };
 }
 
-function runObeliskFtsPhase(db, ftsExpr, { where, params, safeLimit, candidateLimit }) {
-  let rows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTags, safeLimit }) {
+  const out = [];
+  for (const r of rows) {
+    if (isExcluded && isExcluded(r.project)) continue;
+    const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
+    if (!normalized.content) continue;
+    out.push({ ...normalized, turn_index: 0, rank: Number(r.rank ?? 0) });
+    if (out.length >= safeLimit) break;
+  }
+  return out;
+}
+
+function runObeliskFtsPhase(db, ftsExpr, { where, params, safeLimit, candidateLimit, isExcluded = null, stripPrivateTags = true }) {
+  const fetchLimit = isExcluded ? candidateLimit : safeLimit;
+  const rawRows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, fetchLimit);
+  let rows = normalizeAndFilterObeliskSearchRows(rawRows, { isExcluded, stripPrivateTags, safeLimit });
   if (rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
-    rows = db.prepare(
+    const stmt = db.prepare(
       `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
        FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
-       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
-    ).all(ftsExpr, ...params, safeLimit);
+       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC`,
+    );
+    rows = normalizeAndFilterObeliskSearchRows(stmt.iterate(ftsExpr, ...params), {
+      isExcluded,
+      stripPrivateTags,
+      safeLimit,
+    });
   }
   return rows;
 }
 
-function runObeliskLiteralPhase(db, literalTerms, { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT }) {
+function runObeliskLiteralPhase(
+  db,
+  literalTerms,
+  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null, stripPrivateTags = true },
+) {
   const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
-  return db.prepare(
+  const stmt = db.prepare(
     `WITH recent_window AS (
        SELECT ${OBELISK_SEARCH_COLS}
        FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
@@ -168,8 +208,13 @@ function runObeliskLiteralPhase(db, literalTerms, { where, params, safeLimit, sc
      )
      SELECT *, 0 AS rank FROM recent_window
      WHERE ${litClause}
-     ORDER BY created_at DESC LIMIT ?`,
-  ).all(...params, scanLimit, ...litParams, safeLimit);
+     ORDER BY created_at DESC`,
+  );
+  return normalizeAndFilterObeliskSearchRows(stmt.iterate(...params, scanLimit, ...litParams), {
+    isExcluded,
+    stripPrivateTags,
+    safeLimit,
+  });
 }
 
 function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
@@ -186,11 +231,24 @@ function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
   return primaryRows;
 }
 
-export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
+export function searchObeliskDb(
+  obeliskDbPath,
+  {
+    query = "",
+    since = null,
+    until = null,
+    source = null,
+    limit = 15,
+    rawFts = false,
+    excludedProjects = [],
+    stripPrivateTags = true,
+  } = {},
+) {
   if (source && !source.startsWith("obelisk")) return [];
   const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
-  const hasUserFilters = Boolean(since || until || subSource);
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const hasUserFilters = Boolean(since || until || subSource || isExcluded);
   const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
 
   let andExpr = "";
@@ -222,64 +280,98 @@ export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until
     obeliskDbPath,
     (db) => {
       const { where, params } = buildObeliskSearchWhere({ since, until, subSource });
-      let rows;
       if (useLiteralFallback) {
-        rows = runObeliskLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit });
-      } else if (andExpr) {
-        const andRows = runObeliskFtsPhase(db, andExpr, { where, params, safeLimit, candidateLimit });
-        if (andRows.length >= safeLimit || !orExpr) {
-          rows = andRows;
-        } else {
-          const orRows = runObeliskFtsPhase(db, orExpr, { where, params, safeLimit, candidateLimit });
-          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
-        }
-      } else if (orExpr) {
-        rows = runObeliskFtsPhase(db, orExpr, { where, params, safeLimit, candidateLimit });
-      } else {
-        rows = db.prepare(
-          `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
-           WHERE ${where.join(" AND ")} ORDER BY m.timestamp DESC LIMIT ?`,
-        ).all(...params, safeLimit);
+        return runObeliskLiteralFallback(db, cleanQuery, literalTerms, {
+          where, params, safeLimit, isExcluded, stripPrivateTags,
+        });
       }
-      return rows.map((r) => ({ ...normalizeObeliskMessage(r), turn_index: 0, rank: Number(r.rank ?? 0) }));
+      if (andExpr) {
+        const andRows = runObeliskFtsPhase(db, andExpr, {
+          where, params, safeLimit, candidateLimit, isExcluded, stripPrivateTags,
+        });
+        if (andRows.length >= safeLimit || !orExpr) {
+          return andRows;
+        }
+        const orRows = runObeliskFtsPhase(db, orExpr, {
+          where, params, safeLimit, candidateLimit, isExcluded, stripPrivateTags,
+        });
+        return mergeFtsPhaseRows(andRows, orRows, safeLimit);
+      }
+      if (orExpr) {
+        return runObeliskFtsPhase(db, orExpr, {
+          where, params, safeLimit, candidateLimit, isExcluded, stripPrivateTags,
+        });
+      }
+      const stmt = db.prepare(
+        `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE ${where.join(" AND ")} ORDER BY m.timestamp DESC`,
+      );
+      return normalizeAndFilterObeliskSearchRows(stmt.iterate(...params), {
+        isExcluded,
+        stripPrivateTags,
+        safeLimit,
+      });
     },
     { fallback: [] },
   );
 }
 
-export function queryObeliskRecentMessages(obeliskDbPath, { sinceMs, limit, excludedSessionKeys }) {
+export function queryObeliskRecentMessages(
+  obeliskDbPath,
+  { sinceMs, limit, excludedSessionKeys, excludedProjects = [], stripPrivateTags = true },
+) {
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
-      const rows = db
-        .prepare(`SELECT ${OBELISK_SEARCH_COLS}
-                  FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
-                  WHERE ${OBELISK_VISIBLE_MESSAGE_FILTER} AND m.timestamp >= ?
-                  ORDER BY m.timestamp DESC LIMIT ?`)
-        .all(new Date(sinceMs).toISOString(), limit)
-        .reverse();
+      const stmt = db.prepare(
+        `SELECT ${OBELISK_SEARCH_COLS}
+         FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE ${OBELISK_VISIBLE_MESSAGE_FILTER} AND m.timestamp >= ?
+         ORDER BY m.timestamp DESC`,
+      );
       const results = [];
-      for (const r of rows) {
-        if (excludedSessionKeys.has(canonicalSessionKey(r.session_id))) continue;
-        const normalized = normalizeObeliskMessage(r);
-        if (normalized.content) results.push(normalized);
+      for (const r of stmt.iterate(new Date(sinceMs).toISOString())) {
+        if (excludedSessionKeys?.has(canonicalSessionKey(r.session_id))) continue;
+        if (isExcluded && isExcluded(r.project)) continue;
+        const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
+        if (!normalized.content) continue;
+        results.push(normalized);
+        if (results.length >= limit) break;
       }
-      return results;
+      return results.reverse();
     },
     { fallback: [] },
   );
 }
 
-export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit) {
+export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { excludedProjects = [] } = {}) {
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
     obeliskDbPath,
-    (db) =>
-      db.prepare(
+    (db) => {
+      if (isExcluded) {
+        const stmt = db.prepare(
+          `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
+           FROM messages m JOIN sessions s ON s.id = m.session_id
+           WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+           GROUP BY m.session_id ORDER BY last_user_at DESC`,
+        );
+        const rows = [];
+        for (const r of stmt.iterate()) {
+          if (isExcluded(r.project)) continue;
+          rows.push(r);
+          if (rows.length >= fetchLimit) break;
+        }
+        return rows;
+      }
+      return db.prepare(
         `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
          FROM messages m JOIN sessions s ON s.id = m.session_id
          WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
          GROUP BY m.session_id ORDER BY last_user_at DESC LIMIT ?`,
-      ).all(fetchLimit),
+      ).all(fetchLimit);
+    },
     { fallback: [] },
   );
 }
@@ -322,8 +414,11 @@ export function queryObeliskUserMessagesForSessions(obeliskDbPath, obeliskIds, {
   );
 }
 
-export function queryObeliskUserConversations(obeliskDbPath, { fetchLimit, existingSessionKeys }) {
-  const sessRows = queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit);
+export function queryObeliskUserConversations(
+  obeliskDbPath,
+  { fetchLimit, existingSessionKeys, excludedProjects = [] },
+) {
+  const sessRows = queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { excludedProjects });
   const needed = sessRows.filter((s) => !existingSessionKeys.has(canonicalSessionKey(s.id)));
   if (needed.length === 0) return { sessions: [], messages: [] };
   const msgRows = queryObeliskUserMessagesForSessions(obeliskDbPath, needed.map((r) => r.id));
@@ -357,14 +452,19 @@ function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter
   return [...beforeRows, anchor, ...afterRows];
 }
 
-export function queryObeliskTurns(obeliskDbPath, sessionId, { messageId = null, before = 3, after = 3, limit = 30, offset = 0 } = {}) {
+export function queryObeliskTurns(
+  obeliskDbPath,
+  sessionId,
+  { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [], stripPrivateTags = true } = {},
+) {
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
       const session = db
         .prepare("SELECT id, source, title, project_path AS project, started_at AS created_at, ended_at AS updated_at, message_count FROM sessions WHERE id = ?")
         .get(sessionId);
-      if (!session) return null;
+      if (!session || (isExcluded && isExcluded(session.project))) return null;
       const safeLimit = clampNonNegativeInt(limit);
       const safeOffset = clampNonNegativeInt(offset);
       const safeBefore = clampNonNegativeInt(before);
@@ -383,10 +483,16 @@ export function queryObeliskTurns(obeliskDbPath, sessionId, { messageId = null, 
       return {
         session: { ...session, source },
         // Obelisk messages table has no persisted turn_index column; synthesize from slice position.
-        messages: slice.map((r, i) => ({
-          id: r.id, turn_index: i + safeOffset, source, role: r.role,
-          content: stripSystemWrappers(r.content, { source, role: r.role }), created_at: r.created_at,
-        })),
+        messages: slice
+          .map((r, i) => ({
+            id: r.id,
+            turn_index: i + safeOffset,
+            source,
+            role: r.role,
+            content: stripSystemWrappers(r.content, { source, role: r.role, stripPrivateTags }),
+            created_at: r.created_at,
+          }))
+          .filter((m) => Boolean(m.content)),
       };
     },
     { fallback: null },
