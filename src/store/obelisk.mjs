@@ -449,20 +449,6 @@ export function queryObeliskUserMessagesForSessions(obeliskDbPath, obeliskIds, {
   );
 }
 
-export function queryObeliskUserConversations(
-  obeliskDbPath,
-  { fetchLimit, existingSessionKeys, excludedProjects = [] },
-) {
-  const sessRows = queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { excludedProjects });
-  const needed = sessRows.filter((s) => !existingSessionKeys.has(canonicalSessionKey(s.id)));
-  if (needed.length === 0) return { sessions: [], messages: [] };
-  const msgRows = queryObeliskUserMessagesForSessions(obeliskDbPath, needed.map((r) => r.id));
-  const sessions = needed.map((s) => ({
-    id: s.id, source: `obelisk:${s.source || "unknown"}`, title: s.title, project: s.project, last_user_at: s.last_user_at,
-  }));
-  return { sessions, messages: msgRows };
-}
-
 function clampNonNegativeInt(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;

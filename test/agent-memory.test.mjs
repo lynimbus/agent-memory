@@ -85,6 +85,7 @@ import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
 import { callRecommenderLlm, recommendContext, renderRecalledBlock, scoreHeuristic } from "../src/recommender.mjs";
+import * as storeMod from "../src/store.mjs";
 import {
   SQL_LIMITS,
   buildLocalFtsSearchSql,
@@ -107,7 +108,9 @@ import {
   shutdownReadWorker,
   terminateReadWorker,
 } from "../src/store/read-worker.mjs";
+import * as obeliskStoreMod from "../src/store/obelisk.mjs";
 import { queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
+import * as sqliteStoreMod from "../src/store/sqlite.mjs";
 import { queryLocalSessions, saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
 import {
   buildSharedMemoryBlock,
@@ -1716,6 +1719,19 @@ test("store.mjs facade exports all 7 primitives and handles meta, readonly, and 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("store modules do not export removed conversation helpers or unused validateReadonlySql facade re-export", () => {
+  assert.equal("queryLocalUserConversations" in sqliteStoreMod, false);
+  assert.equal("queryObeliskUserConversations" in obeliskStoreMod, false);
+  assert.equal("validateReadonlySql" in storeMod, false);
+
+  assert.equal("SQL_LIMITS" in storeMod, true);
+  assert.equal("executeReadonlySql" in storeMod, true);
+  assert.equal("queryLocalUserSessionMetadata" in sqliteStoreMod, true);
+  assert.equal("queryLocalUserMessagesForSessions" in sqliteStoreMod, true);
+  assert.equal("queryObeliskUserSessionMetadata" in obeliskStoreMod, true);
+  assert.equal("queryObeliskUserMessagesForSessions" in obeliskStoreMod, true);
 });
 
 test("store overview, sessions, search, recentMessages, recentUserConversations, and turns handle Obelisk federation and degradation", () => {

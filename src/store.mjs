@@ -5,7 +5,7 @@
 
 export { createStoreApi } from "./store/index.mjs";
 export { buildObeliskFtsSearchSql } from "./store/obelisk.mjs";
-export { SQL_LIMITS, executeReadonlySql, validateReadonlySql } from "./store/sql.mjs";
+export { SQL_LIMITS, executeReadonlySql } from "./store/sql.mjs";
 export {
   buildLocalFtsSearchSql,
   forgetExplicitMemory,

@@ -670,16 +670,6 @@ export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { e
   });
 }
 
-export function queryLocalUserConversations(archiveDbPath, fetchLimit) {
-  const sessRows = queryLocalUserSessionMetadata(archiveDbPath, fetchLimit);
-  if (sessRows.length === 0) return { sessions: [], messages: [] };
-  const msgRows = queryLocalUserMessagesForSessions(archiveDbPath, sessRows.map((r) => r.id));
-  return {
-    sessions: sessRows.map((s) => ({ id: s.id, source: s.source, title: s.title, project: s.project, last_user_at: Number(s.last_user_ms) })),
-    messages: msgRows,
-  };
-}
-
 function clampNonNegativeInt(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
