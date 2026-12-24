@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { isEnabled, loadConfig } from "../src/config.mjs";
 import {
@@ -30,53 +31,6 @@ import { withLock } from "../src/utils.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PI_EXT = path.resolve(__dirname, "../extensions/pi-agent-memory.ts");
-
-const BOOLEAN_FLAGS = new Set([
-  "full",
-  "no-recent",
-  "no-inject",
-  "dry-run",
-  "no-filter",
-  "archive-only",
-  "remove-legacy-alma-memory",
-  "detect",
-  "force",
-  "json",
-]);
-
-const REPEATABLE_FLAGS = new Set(["target"]);
-
-function parseArgs(argv) {
-  const positional = [];
-  const flags = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a.startsWith("--")) {
-      const eqIdx = a.indexOf("=");
-      const key = eqIdx === -1 ? a.slice(2) : a.slice(2, eqIdx);
-      const inlineVal = eqIdx === -1 ? undefined : a.slice(eqIdx + 1);
-      const next = argv[i + 1];
-      let val;
-      if (inlineVal !== undefined) {
-        val = inlineVal;
-      } else if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
-        val = next;
-        i += 1;
-      } else {
-        val = true;
-      }
-      if (REPEATABLE_FLAGS.has(key)) {
-        if (!Array.isArray(flags[key])) flags[key] = [];
-        flags[key].push(val);
-      } else {
-        flags[key] = val;
-      }
-    } else {
-      positional.push(a);
-    }
-  }
-  return { cmd: positional[0] || "status", positional: positional.slice(1), flags };
-}
 
 function formatSignedDelta(n) {
   if (!Number.isFinite(n) || n === 0) return "0";
@@ -352,7 +306,7 @@ function optStr(flags, key, fallback = null) {
 }
 
 function optNum(flags, key, fallback) {
-  return flags[key] ? Number(flags[key]) : fallback;
+  return flags[key] !== undefined ? Number(flags[key]) : fallback;
 }
 
 function optBool(flags, key) {
@@ -908,10 +862,12 @@ const COMMAND_HANDLERS = Object.freeze({
 });
 
 async function main() {
-  const { cmd, positional, flags } = parseArgs(process.argv.slice(2));
-  if (flags.config === true || (typeof flags.config === "string" && !flags.config.trim())) {
-    throw new Error("--config requires a file path");
+  const parsed = parseCliArgs(process.argv.slice(2));
+  if (parsed.action === "help" || parsed.action === "version") {
+    process.stdout.write(parsed.text);
+    return;
   }
+  const { cmd, positional, flags } = parsed;
   if (flags.language === true || (typeof flags.language === "string" && !flags.language.trim())) {
     throw new Error("--language requires a non-empty language code");
   }
