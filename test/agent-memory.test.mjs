@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 import {
+  formatOutput,
   runArchiveCommand,
   runDreamCommand,
   runForgetCommand,
@@ -36,6 +37,7 @@ import {
   getHeadCommit,
   getHistory,
   prepareDreaming,
+  previewRollbackMemory,
   rollbackMemory,
   runDreaming,
 } from "../src/dreaming.mjs";
@@ -9271,6 +9273,623 @@ test("openArchiveDb adds idx_messages_source to pre-existing databases that lack
   }
 });
 
+test("CLI rollback on empty state directory exits 1, leaves no memory/.git, and suggests agent-memory history", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    assert.equal(fs.existsSync(path.join(cfg.repoDir, ".git")), false);
+
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [cliPath, "rollback", "HEAD~1", "--config", cfgPath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      failed = true;
+      assert.equal(err.status, 1);
+      assert.match(err.stderr, /HEAD~1/);
+      assert.match(err.stderr, /agent-memory history/);
+      assert.doesNotMatch(err.stderr, /Command failed: git/i);
+    }
+    assert.equal(failed, true);
+    assert.equal(fs.existsSync(path.join(cfg.repoDir, ".git")), false);
+    assert.equal(fs.existsSync(cfg.repoDir), false);
+
+    // Dry-run on empty state directory also fails cleanly without creating memory/.git
+    assert.throws(
+      () => previewRollbackMemory(cfg.repoDir, "HEAD~1"),
+      (err) => {
+        assert.match(err.message, /HEAD~1/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
+    assert.equal(fs.existsSync(path.join(cfg.repoDir, ".git")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollbackMemory and previewRollbackMemory reject commits that lack MEMORY.md and INDEX.md without modifying disk", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    ensureMemoryRepo(cfg.repoDir);
+    fs.writeFileSync(path.join(cfg.repoDir, "README.txt"), "not memory\n", "utf8");
+    execFileSync("git", ["-C", cfg.repoDir, "add", "README.txt"]);
+    execFileSync("git", ["-C", cfg.repoDir, "commit", "-q", "-m", "chore: unrelated file"]);
+    const unrelatedHead = getHeadCommit(cfg.repoDir);
+
+    assert.throws(
+      () => previewRollbackMemory(cfg.repoDir, unrelatedHead),
+      (err) => {
+        assert.match(err.message, /does not contain MEMORY\.md or INDEX\.md/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
+
+    assert.throws(
+      () => rollbackMemory(cfg.repoDir, unrelatedHead),
+      (err) => {
+        assert.match(err.message, /does not contain MEMORY\.md or INDEX\.md/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
+    assert.equal(getHeadCommit(cfg.repoDir), unrelatedHead);
+    assert.equal(fs.existsSync(cfg.memoryMdPath), false);
+    assert.equal(fs.existsSync(cfg.indexMdPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback --dry-run succeeds while cfg.lockPath is held and previews commit, memory diff, and target changes without modifying disk", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    collectAll(cfg);
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- version one baseline",
+        index_md: "- [2026-12-23 | alma | alma:t1] version one",
+        summary: "v1 baseline",
+      }),
+    });
+    const r2 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- version two updated\n- extra line",
+        index_md: "- [2026-12-23 | alma | alma:t1] version two",
+        summary: "v2 update",
+      }),
+    });
+    injectTargets(cfg);
+
+    const headBefore = getHeadCommit(cfg.repoDir);
+    const memBefore = fs.readFileSync(cfg.memoryMdPath, "utf8");
+    const idxBefore = fs.readFileSync(cfg.indexMdPath, "utf8");
+    const almaBefore = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
+    const piBefore = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    const agyBefore = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // Even while cfg.lockPath is actively held, rollback --dry-run succeeds
+    await withLock(cfg.lockPath, async () => {
+      const preview = await runRollbackCommand(cfg, r1.git.head, { dryRun: true });
+      assert.equal(preview.dryRun, true);
+      assert.equal(preview.commit.hash, r1.git.head);
+      assert.equal(preview.commit.shortHash, r1.git.head.slice(0, 7));
+      assert.match(preview.commit.subject, /v1 baseline/);
+      assert.equal(preview.memory.changed, true);
+      assert.equal(preview.memory.files["MEMORY.md"].changed, true);
+      assert.equal(preview.memory.files["INDEX.md"].changed, true);
+      assert.ok(preview.memory.files["MEMORY.md"].addedLines >= 1);
+      assert.ok(preview.memory.files["MEMORY.md"].removedLines >= 1);
+      assert.ok(preview.targets.length >= 3);
+      assert.deepEqual(
+        preview.targets.map((t) => t.target).sort(),
+        ["alma", "antigravity", "pi"],
+      );
+      for (const t of preview.targets) {
+        assert.equal(t.action, "update");
+        assert.ok(typeof t.path === "string" && t.path.length > 0);
+      }
+
+      // CLI invocation with --dry-run also succeeds while lock is held
+      const cliOut = execFileSync(
+        process.execPath,
+        [cliPath, "rollback", r1.git.head, "--dry-run", "--config", cfgPath],
+        { encoding: "utf8" },
+      );
+      const parsed = JSON.parse(cliOut);
+      assert.equal(parsed.dryRun, true);
+      assert.equal(parsed.commit.hash, r1.git.head);
+      assert.equal(parsed.memory.changed, true);
+      assert.equal(parsed.targets.length, 3);
+    });
+
+    // Disk state, git HEAD, and all target files are completely untouched
+    assert.equal(getHeadCommit(cfg.repoDir), headBefore);
+    assert.equal(headBefore, r2.git.head);
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), memBefore);
+    assert.equal(fs.readFileSync(cfg.indexMdPath, "utf8"), idxBefore);
+    assert.equal(fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8"), almaBefore);
+    assert.equal(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), piBefore);
+    assert.equal(fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8"), agyBefore);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("withLock recovers dead PIDs within staleMs, preserves EPERM cross-user locks, and reports holder PID, age, and path on live contention", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- lock test",
+        index_md: "- [2026-12-23 | alma | alma:t1] lock test",
+        summary: "lock test",
+      }),
+    });
+
+    // 1. Dead PID inside the 15-minute staleMs window is reclaimed automatically
+    fs.mkdirSync(path.dirname(cfg.lockPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: 999_999, at: new Date().toISOString() }),
+      { mode: 0o600 },
+    );
+    let ranAfterDeadPid = false;
+    await withLock(
+      cfg.lockPath,
+      () => {
+        ranAfterDeadPid = true;
+        const current = JSON.parse(fs.readFileSync(cfg.lockPath, "utf8"));
+        assert.equal(current.pid, process.pid);
+      },
+      { staleMs: 15 * 60_000 },
+    );
+    assert.equal(ranAfterDeadPid, true);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // 2. EPERM from process.kill(pid, 0) is treated as a live process and NOT evicted
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: 424242, at: new Date(Date.now() - 5000).toISOString() }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () =>
+        withLock(
+          cfg.lockPath,
+          () => {
+            throw new Error("should not execute");
+          },
+          {
+            staleMs: 15 * 60_000,
+            killFn: () => {
+              const e = new Error("Operation not permitted");
+              e.code = "EPERM";
+              throw e;
+            },
+          },
+        ),
+      (err) => {
+        assert.match(err.message, /agent-memory lock is held/);
+        assert.match(err.message, /PID 424242/);
+        assert.match(err.message, /\d+[smh]/);
+        assert.ok(err.message.includes(cfg.lockPath));
+        return true;
+      },
+    );
+    // Lock file is still intact on disk
+    assert.equal(fs.existsSync(cfg.lockPath), true);
+    fs.unlinkSync(cfg.lockPath);
+
+    // 3. Stale lock exceeding staleMs is reclaimed even if PID check returns alive
+    fs.writeFileSync(
+      cfg.lockPath,
+      JSON.stringify({ pid: process.pid, at: new Date(Date.now() - 20 * 60_000).toISOString() }),
+      { mode: 0o600 },
+    );
+    let ranAfterStaleAge = false;
+    await withLock(
+      cfg.lockPath,
+      () => {
+        ranAfterStaleAge = true;
+      },
+      { staleMs: 15 * 60_000 },
+    );
+    assert.equal(ranAfterStaleAge, true);
+
+    // 4. Holding cfg.lockPath with a live process rejects concurrent runRollbackCommand with PID, age, and path
+    await withLock(cfg.lockPath, async () => {
+      await assert.rejects(
+        () => runRollbackCommand(cfg, r1.git.head),
+        (err) => {
+          assert.match(err.message, /agent-memory lock is held/);
+          assert.match(err.message, new RegExp(`PID ${process.pid}`));
+          assert.match(err.message, /\d+s/);
+          assert.ok(err.message.includes(cfg.lockPath));
+          return true;
+        },
+      );
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("formatOutput and CLI status render plain-language labels in TTY mode while preserving JSON in piped and --json modes", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // 1. Piped stdout (non-TTY) preserves exact JSON contract
+    const pipedOut = execFileSync(process.execPath, [cliPath, "status", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    const statusData = JSON.parse(pipedOut);
+    assert.equal(typeof statusData.l0MemoryChars, "number");
+    assert.equal(typeof statusData.l1IndexChars, "number");
+    assert.equal(typeof statusData.l2, "object");
+
+    // 2. --json flag preserves exact JSON contract even when isTTY is true
+    const explicitJsonOut = execFileSync(
+      process.execPath,
+      [cliPath, "status", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.deepEqual(JSON.parse(explicitJsonOut), statusData);
+    assert.deepEqual(
+      JSON.parse(formatOutput("status", statusData, { isTTY: true, json: true })),
+      statusData,
+    );
+
+    // 3. TTY mode prints plain-language labels without internal keys
+    const ttyStatus = formatOutput("status", statusData, { isTTY: true, json: false });
+    assert.match(ttyStatus, /Agent Memory Status/);
+    assert.match(ttyStatus, /Core memory \(MEMORY\.md\):/);
+    assert.match(ttyStatus, /Topic index \(INDEX\.md\):/);
+    assert.match(ttyStatus, /Archive database:/);
+    assert.match(ttyStatus, /Local archive:/);
+    assert.doesNotMatch(ttyStatus, /\bl0MemoryChars\b/);
+    assert.doesNotMatch(ttyStatus, /\bl1IndexChars\b/);
+    assert.doesNotMatch(ttyStatus, /\bl2\b/);
+    assert.doesNotMatch(ttyStatus, /\[object Object\]/);
+
+    // 4. Rollback dry-run TTY summary is readable and human-friendly
+    const ttyRollbackPreview = formatOutput(
+      "rollback",
+      {
+        dryRun: true,
+        ref: "HEAD~1",
+        commit: { hash: "abcdef1234567", shortHash: "abcdef1", date: "2026-12-23T00:00:00Z", subject: "v1" },
+        memory: {
+          changed: true,
+          files: {
+            "MEMORY.md": { changed: true, currentChars: 120, targetChars: 100, charDelta: -20, addedLines: 2, removedLines: 3 },
+            "INDEX.md": { changed: false, currentChars: 50, targetChars: 50, charDelta: 0, addedLines: 0, removedLines: 0 },
+          },
+        },
+        targets: [{ target: "pi", path: "/tmp/AGENTS.md", action: "update" }],
+      },
+      { isTTY: true, json: false },
+    );
+    assert.match(ttyRollbackPreview, /Rollback preview \(dry-run/);
+    assert.match(ttyRollbackPreview, /abcdef1/);
+    assert.match(ttyRollbackPreview, /MEMORY\.md: update \(\+2\/-3 lines/);
+    assert.match(ttyRollbackPreview, /pi: update \(\/tmp\/AGENTS\.md\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext preserves candidateCount parity across modes, caps LLM manifest at maxCandidates, and scores full rawHits on auto fallback", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-manifest-cap-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      recommender: {
+        maxCandidates: 5,
+        maxSelected: 2,
+      },
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    // Seed 5 unique sessions in local SQLite (including agy:shared-conv with 2 messages)
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const sessions = [
+        { id: "agy:shared-conv", source: "antigravity", title: "Local Shared Session", project: "/work/shared", created_at_ms: baseMs, updated_at_ms: baseMs },
+      ];
+      const messages = [
+        { id: "loc-shared-1", session_id: "agy:shared-conv", source: "antigravity", role: "user", content: "Investigate quantumcache eviction latency spike", created_at_ms: baseMs },
+        { id: "loc-shared-2", session_id: "agy:shared-conv", source: "antigravity", role: "assistant", content: "Second turn in same session about quantumcache eviction", created_at_ms: baseMs + 1000 },
+      ];
+      for (let i = 1; i <= 4; i += 1) {
+        const ts = baseMs + i * 60_000;
+        sessions.push({
+          id: `local-s-${i}`,
+          source: "alma",
+          title: `Local Session ${i}`,
+          project: `/work/local-${i}`,
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        });
+        messages.push({
+          id: `local-m-${i}`,
+          session_id: `local-s-${i}`,
+          source: "alma",
+          role: "user",
+          content: `Notes on quantumcache eviction behavior in local-${i}`,
+          created_at_ms: ts,
+        });
+      }
+      ingestBatch(db, { sessions, messages });
+    });
+
+    // Seed Obelisk DB with a duplicate canonicalSessionKey (antigravity-cli:shared-conv) + 4 distinct sessions.
+    // With maxCandidates=5, local returns 5 messages (2 in agy:shared-conv + 3 others = 4 unique sessions)
+    // and Obelisk returns 5 messages (1 canonical dup + 4 distinct sessions), yielding 10 raw hits -> 8 unique candidates (> 5).
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    const insertObFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+
+    const dupTs = new Date(baseMs + 5000).toISOString();
+    insertObSess.run("antigravity-cli:shared-conv", "antigravity-cli", "Obelisk Dup Copy", "/work/obelisk-dup", dupTs, dupTs, 1);
+    insertObMsg.run("ob-dup-1", "antigravity-cli:shared-conv", "user", "Obelisk duplicate quantumcache eviction note", dupTs);
+    insertObFts.run("ob-dup-1");
+
+    for (let i = 1; i <= 4; i += 1) {
+      const ts = new Date(baseMs + (10 + i) * 60_000).toISOString();
+      const isStrongest = i === 4;
+      insertObSess.run(
+        `ob-s-${i}`,
+        "pi",
+        isStrongest ? "quantumcache eviction tuning" : `Obelisk Session ${i}`,
+        isStrongest ? "/work/target-repo" : `/work/ob-${i}`,
+        ts,
+        ts,
+        1,
+      );
+      insertObMsg.run(
+        `ob-m-${i}`,
+        `ob-s-${i}`,
+        "user",
+        isStrongest
+          ? "Root cause of quantumcache eviction tuning latency spike fixed by raising slab watermark"
+          : `Discussion about quantumcache eviction in ob-${i}`,
+        ts,
+      );
+      insertObFts.run(`ob-m-${i}`);
+    }
+    obDb.close();
+
+    // 1. Heuristic mode skips manifest building yet returns exact deduplicated candidateCount (8)
+    const heurRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(heurRes.mode, "heuristic");
+    assert.equal(heurRes.fallback, false);
+    assert.equal(heurRes.candidateCount, 8);
+    assert.equal(heurRes.memories.length, 2);
+    // ob-s-4 sits beyond maxCandidates=5 in rawHits but has title + all terms match so heuristic selects it #1
+    assert.equal(heurRes.memories[0].session_id, "ob-s-4");
+
+    // 2. Auto fallback to heuristic produces identical memories, rendered block, and candidateCount (8)
+    const autoFbRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "auto",
+      explicit: true,
+      fetchImpl: async () => {
+        throw new Error("simulated timeout");
+      },
+    });
+    assert.equal(autoFbRes.mode, "heuristic");
+    assert.equal(autoFbRes.fallback, true);
+    assert.match(autoFbRes.fallbackReason, /simulated timeout/);
+    assert.equal(autoFbRes.candidateCount, heurRes.candidateCount);
+    assert.deepEqual(autoFbRes.memories, heurRes.memories);
+    assert.equal(autoFbRes.rendered, heurRes.rendered);
+
+    // 3. LLM mode caps manifest at maxCandidates=5 with contiguous idx 0..4 while preserving full candidateCount=8
+    let capturedManifest = null;
+    const llmRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "llm",
+      explicit: true,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const userContent = body.messages[1].content;
+        const jsonStart = userContent.indexOf("[");
+        capturedManifest = JSON.parse(userContent.slice(jsonStart));
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      selected: [
+                        { idx: 0, reason: "top local hit", summary: "picked idx 0" },
+                        { idx: 5, reason: "out of range hallucination", summary: "should be ignored" },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+        };
+      },
+    });
+
+    assert.ok(Array.isArray(capturedManifest), "Expected parsed JSON manifest in LLM user prompt");
+    assert.equal(capturedManifest.length, 5);
+    assert.deepEqual(
+      capturedManifest.map((entry) => entry.idx),
+      [0, 1, 2, 3, 4],
+    );
+    assert.ok(
+      capturedManifest.every((entry) => typeof entry.project === "string" && entry.project.startsWith("/work/")),
+      "All capped manifest entries must preserve project labels",
+    );
+    assert.equal(llmRes.mode, "llm");
+    assert.equal(llmRes.candidateCount, 8);
+    assert.equal(llmRes.memories.length, 1);
+    assert.equal(llmRes.memories[0].reason, "top local hit");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scoreHeuristic defers snippet extraction to selected items, avoids unnecessary content reads, and preserves category/project/terms parity", () => {
+  const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+  // 1. Content-only match: non-selected hits read content once (scoring), selected hits read content twice (scoring + snippet)
+  const contentReads = new Map();
+  const contentHits = Array.from({ length: 10 }, (_, i) => {
+    const id = `m-${i}`;
+    const rawContent = `${"filler ".repeat(80)}alpha beta gamma payload for hit ${i}`;
+    contentReads.set(id, 0);
+    return {
+      id,
+      session_id: `sess-${i}`,
+      session_title: `Unrelated Title ${i}`,
+      source: "alma",
+      role: "user",
+      created_at_ms: baseMs + i * 60_000,
+      get content() {
+        contentReads.set(id, contentReads.get(id) + 1);
+        return rawContent;
+      },
+    };
+  });
+
+  const selectedContent = scoreHeuristic(contentHits, "alpha beta gamma", {
+    maxSelected: 3,
+    nowMs: baseMs + 3_600_000,
+  });
+  assert.equal(selectedContent.length, 3);
+  const selectedIds = new Set(selectedContent.map((s) => s.hit.id));
+  for (const h of contentHits) {
+    if (selectedIds.has(h.id)) {
+      assert.equal(contentReads.get(h.id), 2, `Selected hit ${h.id} should read content twice (scoring + snippet)`);
+    } else {
+      assert.equal(contentReads.get(h.id), 1, `Non-selected hit ${h.id} must not trigger snippet extraction`);
+    }
+  }
+
+  // 2. Title-only match: non-selected hits never read content at all; selected hits read content once (for snippet only)
+  const titleReads = new Map();
+  const titleHits = Array.from({ length: 10 }, (_, i) => {
+    const id = `tm-${i}`;
+    const rawContent = `${"body text ".repeat(80)}details for title hit ${i}`;
+    titleReads.set(id, 0);
+    return {
+      id,
+      session_id: `tsess-${i}`,
+      session_title: `Alpha Beta Guide ${i}`,
+      source: "alma",
+      role: "user",
+      created_at_ms: baseMs + i * 60_000,
+      get content() {
+        titleReads.set(id, titleReads.get(id) + 1);
+        return rawContent;
+      },
+    };
+  });
+
+  const selectedTitle = scoreHeuristic(titleHits, "alpha beta", {
+    maxSelected: 3,
+    nowMs: baseMs + 3_600_000,
+  });
+  assert.equal(selectedTitle.length, 3);
+  const selectedTitleIds = new Set(selectedTitle.map((s) => s.hit.id));
+  for (const h of titleHits) {
+    if (selectedTitleIds.has(h.id)) {
+      assert.equal(titleReads.get(h.id), 1, `Selected title-matched hit ${h.id} should read content once for snippet`);
+    } else {
+      assert.equal(titleReads.get(h.id), 0, `Non-selected title-matched hit ${h.id} should avoid reading content`);
+    }
+  }
+
+  // 3. Category, project, and precomputed terms parity
+  const metaHits = [
+    {
+      id: "cat-1",
+      session_id: "s-cat",
+      session_title: "General",
+      category: "architecture",
+      project: "/work/my-service",
+      source: "explicit",
+      role: "user",
+      content: "no matching keywords in body",
+      created_at_ms: baseMs,
+    },
+  ];
+  const viaQuery = scoreHeuristic(metaHits, "architecture my-service", { nowMs: baseMs });
+  const viaPrecomputed = scoreHeuristic(metaHits, "", {
+    nowMs: baseMs,
+    terms: ["architecture", "my-service"],
+  });
+  assert.equal(viaQuery.length, 1);
+  assert.deepEqual(viaPrecomputed, viaQuery);
+});
+
 test("loadConfig resolves default configDir, configPath, and dataDir from XDG_CONFIG_HOME and XDG_STATE_HOME", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-xdg-"));
   const savedEnv = {
@@ -9637,278 +10256,3 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("recommendContext preserves candidateCount parity across modes, caps LLM manifest at maxCandidates, and scores full rawHits on auto fallback", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-manifest-cap-"));
-  try {
-    const dataDir = path.join(root, "state");
-    const obeliskDbPath = path.join(root, "obelisk.sqlite");
-    const cfg = loadConfig({
-      configPath: path.join(root, "none.json"),
-      dataDir,
-      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
-      apiKey: "test-key",
-      recommender: {
-        maxCandidates: 5,
-        maxSelected: 2,
-      },
-      sources: {
-        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
-        obelisk: { enable: true, dbPath: obeliskDbPath },
-        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
-      },
-    });
-
-    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
-    // Seed 5 unique sessions in local SQLite (including agy:shared-conv with 2 messages)
-    withArchiveDb(cfg.archiveDbPath, (db) => {
-      const sessions = [
-        { id: "agy:shared-conv", source: "antigravity", title: "Local Shared Session", project: "/work/shared", created_at_ms: baseMs, updated_at_ms: baseMs },
-      ];
-      const messages = [
-        { id: "loc-shared-1", session_id: "agy:shared-conv", source: "antigravity", role: "user", content: "Investigate quantumcache eviction latency spike", created_at_ms: baseMs },
-        { id: "loc-shared-2", session_id: "agy:shared-conv", source: "antigravity", role: "assistant", content: "Second turn in same session about quantumcache eviction", created_at_ms: baseMs + 1000 },
-      ];
-      for (let i = 1; i <= 4; i += 1) {
-        const ts = baseMs + i * 60_000;
-        sessions.push({
-          id: `local-s-${i}`,
-          source: "alma",
-          title: `Local Session ${i}`,
-          project: `/work/local-${i}`,
-          created_at_ms: ts,
-          updated_at_ms: ts,
-        });
-        messages.push({
-          id: `local-m-${i}`,
-          session_id: `local-s-${i}`,
-          source: "alma",
-          role: "user",
-          content: `Notes on quantumcache eviction behavior in local-${i}`,
-          created_at_ms: ts,
-        });
-      }
-      ingestBatch(db, { sessions, messages });
-    });
-
-    // Seed Obelisk DB with a duplicate canonicalSessionKey (antigravity-cli:shared-conv) + 4 distinct sessions.
-    // With maxCandidates=5, local returns 5 messages (2 in agy:shared-conv + 3 others = 4 unique sessions)
-    // and Obelisk returns 5 messages (1 canonical dup + 4 distinct sessions), yielding 10 raw hits -> 8 unique candidates (> 5).
-    const obDb = new DatabaseSync(obeliskDbPath);
-    obDb.exec(`
-      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
-      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
-      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
-    `);
-    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
-    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
-    const insertObFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
-
-    const dupTs = new Date(baseMs + 5000).toISOString();
-    insertObSess.run("antigravity-cli:shared-conv", "antigravity-cli", "Obelisk Dup Copy", "/work/obelisk-dup", dupTs, dupTs, 1);
-    insertObMsg.run("ob-dup-1", "antigravity-cli:shared-conv", "user", "Obelisk duplicate quantumcache eviction note", dupTs);
-    insertObFts.run("ob-dup-1");
-
-    for (let i = 1; i <= 4; i += 1) {
-      const ts = new Date(baseMs + (10 + i) * 60_000).toISOString();
-      const isStrongest = i === 4;
-      insertObSess.run(
-        `ob-s-${i}`,
-        "pi",
-        isStrongest ? "quantumcache eviction tuning" : `Obelisk Session ${i}`,
-        isStrongest ? "/work/target-repo" : `/work/ob-${i}`,
-        ts,
-        ts,
-        1,
-      );
-      insertObMsg.run(
-        `ob-m-${i}`,
-        `ob-s-${i}`,
-        "user",
-        isStrongest
-          ? "Root cause of quantumcache eviction tuning latency spike fixed by raising slab watermark"
-          : `Discussion about quantumcache eviction in ob-${i}`,
-        ts,
-      );
-      insertObFts.run(`ob-m-${i}`);
-    }
-    obDb.close();
-
-    // 1. Heuristic mode skips manifest building yet returns exact deduplicated candidateCount (8)
-    const heurRes = await recommendContext(cfg, {
-      prompt: "quantumcache eviction tuning",
-      limit: 2,
-      mode: "heuristic",
-      explicit: true,
-    });
-    assert.equal(heurRes.mode, "heuristic");
-    assert.equal(heurRes.fallback, false);
-    assert.equal(heurRes.candidateCount, 8);
-    assert.equal(heurRes.memories.length, 2);
-    // ob-s-4 sits beyond maxCandidates=5 in rawHits but has title + all terms match so heuristic selects it #1
-    assert.equal(heurRes.memories[0].session_id, "ob-s-4");
-
-    // 2. Auto fallback to heuristic produces identical memories, rendered block, and candidateCount (8)
-    const autoFbRes = await recommendContext(cfg, {
-      prompt: "quantumcache eviction tuning",
-      limit: 2,
-      mode: "auto",
-      explicit: true,
-      fetchImpl: async () => {
-        throw new Error("simulated timeout");
-      },
-    });
-    assert.equal(autoFbRes.mode, "heuristic");
-    assert.equal(autoFbRes.fallback, true);
-    assert.match(autoFbRes.fallbackReason, /simulated timeout/);
-    assert.equal(autoFbRes.candidateCount, heurRes.candidateCount);
-    assert.deepEqual(autoFbRes.memories, heurRes.memories);
-    assert.equal(autoFbRes.rendered, heurRes.rendered);
-
-    // 3. LLM mode caps manifest at maxCandidates=5 with contiguous idx 0..4 while preserving full candidateCount=8
-    let capturedManifest = null;
-    const llmRes = await recommendContext(cfg, {
-      prompt: "quantumcache eviction tuning",
-      limit: 2,
-      mode: "llm",
-      explicit: true,
-      fetchImpl: async (_url, init) => {
-        const body = JSON.parse(init.body);
-        const userContent = body.messages[1].content;
-        const jsonStart = userContent.indexOf("[");
-        capturedManifest = JSON.parse(userContent.slice(jsonStart));
-        return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      selected: [
-                        { idx: 0, reason: "top local hit", summary: "picked idx 0" },
-                        { idx: 5, reason: "out of range hallucination", summary: "should be ignored" },
-                      ],
-                    }),
-                  },
-                },
-              ],
-            }),
-        };
-      },
-    });
-
-    assert.ok(Array.isArray(capturedManifest), "Expected parsed JSON manifest in LLM user prompt");
-    assert.equal(capturedManifest.length, 5);
-    assert.deepEqual(
-      capturedManifest.map((entry) => entry.idx),
-      [0, 1, 2, 3, 4],
-    );
-    assert.ok(
-      capturedManifest.every((entry) => typeof entry.project === "string" && entry.project.startsWith("/work/")),
-      "All capped manifest entries must preserve project labels",
-    );
-    assert.equal(llmRes.mode, "llm");
-    assert.equal(llmRes.candidateCount, 8);
-    assert.equal(llmRes.memories.length, 1);
-    assert.equal(llmRes.memories[0].reason, "top local hit");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("scoreHeuristic defers snippet extraction to selected items, avoids unnecessary content reads, and preserves category/project/terms parity", () => {
-  const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
-
-  // 1. Content-only match: non-selected hits read content once (scoring), selected hits read content twice (scoring + snippet)
-  const contentReads = new Map();
-  const contentHits = Array.from({ length: 10 }, (_, i) => {
-    const id = `m-${i}`;
-    const rawContent = `${"filler ".repeat(80)}alpha beta gamma payload for hit ${i}`;
-    contentReads.set(id, 0);
-    return {
-      id,
-      session_id: `sess-${i}`,
-      session_title: `Unrelated Title ${i}`,
-      source: "alma",
-      role: "user",
-      created_at_ms: baseMs + i * 60_000,
-      get content() {
-        contentReads.set(id, contentReads.get(id) + 1);
-        return rawContent;
-      },
-    };
-  });
-
-  const selectedContent = scoreHeuristic(contentHits, "alpha beta gamma", {
-    maxSelected: 3,
-    nowMs: baseMs + 3_600_000,
-  });
-  assert.equal(selectedContent.length, 3);
-  const selectedIds = new Set(selectedContent.map((s) => s.hit.id));
-  for (const h of contentHits) {
-    if (selectedIds.has(h.id)) {
-      assert.equal(contentReads.get(h.id), 2, `Selected hit ${h.id} should read content twice (scoring + snippet)`);
-    } else {
-      assert.equal(contentReads.get(h.id), 1, `Non-selected hit ${h.id} must not trigger snippet extraction`);
-    }
-  }
-
-  // 2. Title-only match: non-selected hits never read content at all; selected hits read content once (for snippet only)
-  const titleReads = new Map();
-  const titleHits = Array.from({ length: 10 }, (_, i) => {
-    const id = `tm-${i}`;
-    const rawContent = `${"body text ".repeat(80)}details for title hit ${i}`;
-    titleReads.set(id, 0);
-    return {
-      id,
-      session_id: `tsess-${i}`,
-      session_title: `Alpha Beta Guide ${i}`,
-      source: "alma",
-      role: "user",
-      created_at_ms: baseMs + i * 60_000,
-      get content() {
-        titleReads.set(id, titleReads.get(id) + 1);
-        return rawContent;
-      },
-    };
-  });
-
-  const selectedTitle = scoreHeuristic(titleHits, "alpha beta", {
-    maxSelected: 3,
-    nowMs: baseMs + 3_600_000,
-  });
-  assert.equal(selectedTitle.length, 3);
-  const selectedTitleIds = new Set(selectedTitle.map((s) => s.hit.id));
-  for (const h of titleHits) {
-    if (selectedTitleIds.has(h.id)) {
-      assert.equal(titleReads.get(h.id), 1, `Selected title-matched hit ${h.id} should read content once for snippet`);
-    } else {
-      assert.equal(titleReads.get(h.id), 0, `Non-selected title-matched hit ${h.id} should avoid reading content`);
-    }
-  }
-
-  // 3. Category, project, and precomputed terms parity
-  const metaHits = [
-    {
-      id: "cat-1",
-      session_id: "s-cat",
-      session_title: "General",
-      category: "architecture",
-      project: "/work/my-service",
-      source: "explicit",
-      role: "user",
-      content: "no matching keywords in body",
-      created_at_ms: baseMs,
-    },
-  ];
-  const viaQuery = scoreHeuristic(metaHits, "architecture my-service", { nowMs: baseMs });
-  const viaPrecomputed = scoreHeuristic(metaHits, "", {
-    nowMs: baseMs,
-    terms: ["architecture", "my-service"],
-  });
-  assert.equal(viaQuery.length, 1);
-  assert.deepEqual(viaPrecomputed, viaQuery);
-});
-
