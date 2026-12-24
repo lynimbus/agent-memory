@@ -13,6 +13,7 @@ import {
   hasSymbolBearingTerms,
   hasSymbolToken,
   isStopwordOnlyQuery,
+  parseTimeBoundMs,
   sanitizeSingleLine,
   stripSystemWrappers,
   toIsoAndMs,
@@ -31,12 +32,20 @@ export const OBELISK_VISIBLE_MESSAGE_FILTER =
 const OBELISK_SEARCH_COLS =
   "m.uuid AS id, m.session_id, m.role, m.text AS content, m.timestamp AS created_at, s.title AS session_title, s.project_path AS project, s.source AS ob_source";
 
-export function withObeliskDb(obeliskDbPath, fn, { fallback = null, onError = null } = {}) {
+function normalizeObeliskTimeBound(raw, { isEnd = false } = {}) {
+  const ms = parseTimeBoundMs(raw, { isEnd });
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+export function withObeliskDb(obeliskDbPath, fn, { fallback = null, onError = null, onWarning = null } = {}) {
   if (!obeliskDbPath || !fs.existsSync(obeliskDbPath)) return fallback;
   try {
     return withReadonlyDb(obeliskDbPath, fn);
   } catch (err) {
     // Obelisk is an optional external read-only DB; degrade to local archive on lock/schema errors.
+    if (typeof onWarning === "function") {
+      onWarning(`Obelisk database error (${obeliskDbPath}): ${err?.message || String(err)}`);
+    }
     return onError ? onError(err) : fallback;
   }
 }
@@ -114,10 +123,11 @@ export function queryObeliskOverview(obeliskDbPath) {
 
 export function queryObeliskSessions(
   obeliskDbPath,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+  { source = null, since = null, project = null, limit = 25, excludedProjects = [], onWarning = null } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const sinceIso = normalizeObeliskTimeBound(since, { isEnd: false });
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
@@ -127,9 +137,9 @@ export function queryObeliskSessions(
         where.push("source = ?");
         params.push(source.slice("obelisk:".length));
       }
-      if (since) {
+      if (sinceIso) {
         where.push("COALESCE(ended_at, started_at) >= ?");
-        params.push(since);
+        params.push(sinceIso);
       }
       const projectSql = buildProjectFilterSql("project_path", project);
       if (projectSql) {
@@ -154,15 +164,17 @@ export function queryObeliskSessions(
         .all(...params, limit);
       return rows.map(normalizeObeliskSession);
     },
-    { fallback: [] },
+    { fallback: [], onWarning },
   );
 }
 
 function buildObeliskSearchWhere({ since, until, subSource, project = null, allowAncestor = false }) {
   const where = [OBELISK_VISIBLE_MESSAGE_FILTER];
   const params = [];
-  if (since) { where.push("m.timestamp >= ?"); params.push(since); }
-  if (until) { where.push("m.timestamp <= ?"); params.push(until.length === 10 ? `${until}T23:59:59.999Z` : until); }
+  const sinceIso = normalizeObeliskTimeBound(since, { isEnd: false });
+  const untilIso = normalizeObeliskTimeBound(until, { isEnd: true });
+  if (sinceIso) { where.push("m.timestamp >= ?"); params.push(sinceIso); }
+  if (untilIso) { where.push("m.timestamp <= ?"); params.push(untilIso); }
   if (subSource) { where.push("s.source = ?"); params.push(subSource); }
   const projectSql = buildProjectFilterSql("s.project_path", project, { allowAncestor });
   if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
@@ -251,6 +263,7 @@ export function searchObeliskDb(
     rawFts = false,
     excludedProjects = [],
     stripPrivateTags = true,
+    onWarning = null,
   } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
@@ -321,7 +334,7 @@ export function searchObeliskDb(
         safeLimit,
       });
     },
-    { fallback: [] },
+    { fallback: [], onWarning },
   );
 }
 
@@ -486,7 +499,7 @@ function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter
 export function queryObeliskTurns(
   obeliskDbPath,
   sessionId,
-  { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [], stripPrivateTags = true } = {},
+  { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [], stripPrivateTags = true, onWarning = null } = {},
 ) {
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
@@ -563,6 +576,6 @@ export function queryObeliskTurns(
         has_more: safeOffset + slice.length < totalMessages,
       };
     },
-    { fallback: null },
+    { fallback: null, onWarning },
   );
 }

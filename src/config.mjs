@@ -178,6 +178,10 @@ export function buildProjectFilterSql(columnSql, filterProject, { allowAncestor 
  * If both boolean keys are present (e.g. after merging user config with DEFAULT_CONFIG),
  * an explicit `false` on either key disables the section.
  */
+export function normalizeRecommenderLanguage(raw) {
+  return String(raw ?? "").trim().toLowerCase() === "zh" ? "zh" : "en";
+}
+
 export function isEnabled(section, defaultValue = true) {
   if (!section || typeof section !== "object") return Boolean(defaultValue);
   const hasEnabled = typeof section.enabled === "boolean";
@@ -228,6 +232,7 @@ export const DEFAULT_CONFIG = {
   recommender: {
     enabled: true,
     mode: "auto", // auto | llm | heuristic | off
+    language: "en", // en | zh
     model: "gpt-4o-mini",
     timeoutMs: 4500,
     maxCandidates: 14,
@@ -546,6 +551,10 @@ export function loadConfig(overrides = {}) {
     almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
+    recommender: {
+      ...cfg.recommender,
+      language: normalizeRecommenderLanguage(cfg.recommender?.language),
+    },
     privacy: {
       stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,
       excludedProjects: normalizeExcludedProjects(cfg.privacy?.excludedProjects),
