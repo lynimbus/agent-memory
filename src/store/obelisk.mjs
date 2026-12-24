@@ -56,12 +56,14 @@ function normalizeObeliskSession(row) {
 
 function normalizeObeliskMessage(row) {
   const ts = toIsoAndMs(row.created_at);
+  const source = `obelisk:${row.ob_source || "unknown"}`;
+  const role = row.role || "assistant";
   return {
     id: row.id,
     session_id: row.session_id,
-    source: `obelisk:${row.ob_source || "unknown"}`,
-    role: row.role || "assistant",
-    content: stripSystemWrappers(row.content),
+    source,
+    role,
+    content: stripSystemWrappers(row.content, { source, role }),
     created_at: ts.iso,
     created_at_ms: ts.ms,
     session_title: sanitizeSingleLine(row.session_title || "(untitled)"),
@@ -383,7 +385,7 @@ export function queryObeliskTurns(obeliskDbPath, sessionId, { messageId = null, 
         // Obelisk messages table has no persisted turn_index column; synthesize from slice position.
         messages: slice.map((r, i) => ({
           id: r.id, turn_index: i + safeOffset, source, role: r.role,
-          content: stripSystemWrappers(r.content), created_at: r.created_at,
+          content: stripSystemWrappers(r.content, { source, role: r.role }), created_at: r.created_at,
         })),
       };
     },

@@ -219,7 +219,7 @@ function ensureMessageSession(m, stmts, state) {
 
 function ingestMessage(m, stmts, state) {
   if (stmts.msgExists.get(m.id)) return;
-  const cleanContent = stripSystemWrappers(m.content);
+  const cleanContent = stripSystemWrappers(m.content, { source: m.source, role: m.role });
   if (!cleanContent) return;
 
   ensureMessageSession(m, stmts, state);
@@ -562,13 +562,13 @@ export function saveExplicitMemory(
   db,
   { content, category = null, project = null, source = "explicit", id = null, now = new Date() } = {},
 ) {
-  const cleanContent = stripSystemWrappers(String(content ?? "")).trim();
+  const cleanSource = normalizeOptionalTag(source) || "explicit";
+  const cleanContent = stripSystemWrappers(String(content ?? ""), { source: cleanSource, role: "explicit" }).trim();
   if (!cleanContent) {
     throw new Error("Explicit memory content must be a non-empty string");
   }
   const cleanCategory = normalizeOptionalTag(category);
   const cleanProject = normalizeOptionalTag(project);
-  const cleanSource = normalizeOptionalTag(source) || "explicit";
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
   const memId = id ? sanitizeSingleLine(id) : `mem_${crypto.randomBytes(6).toString("hex")}`;
   const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));

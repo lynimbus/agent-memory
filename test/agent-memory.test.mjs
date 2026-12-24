@@ -17,7 +17,7 @@ import {
   runRollbackCommand,
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
-import { collectAll, collectAntigravity } from "../src/collectors.mjs";
+import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
 import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
 import {
   callDreamingLlm,
@@ -581,14 +581,14 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
     const lines = built.markdown.split("\n");
     assert.equal(lines.length, 3);
     // Reverse chronological order: 2026-12-23 (antigravity) -> 2026-12-21 (obelisk:pi) -> 2026-12-20 (alma)
-    assert.match(lines[0], /^-\s+\[2026-12-23 05:05 \| antigravity\]/);
+    assert.match(lines[0], /^-\s+\[2026-12-23 05:05 UTC \| antigravity\]/);
     assert.match(lines[0], /Udaipur 游船时间表 \|\|\|\| City Palace 那个码头排队久吗$/);
     assert.doesNotMatch(lines[0], /paseo-message|finished\. Server:|ASSISTANT_BOAT|OBELISK_DUPLICATE/);
 
-    assert.match(lines[1], /^-\s+\[2026-12-21 10:00 \| obelisk:pi \| umbriel 圆角 shader\]/);
+    assert.match(lines[1], /^-\s+\[2026-12-21 10:00 UTC \| obelisk:pi \| umbriel 圆角 shader\]/);
     assert.doesNotMatch(lines[1], /PI_ASSISTANT_IGNORED/);
 
-    assert.match(lines[2], /^-\s+\[2026-12-20 08:10 \| alma \| Skoda Slavia 保养咨询\]/);
+    assert.match(lines[2], /^-\s+\[2026-12-20 08:10 UTC \| alma \| Skoda Slavia 保养咨询\]/);
     assert.match(lines[2], /Skoda Slavia 1\.5 TSI.* \|\|\|\| 能加 E20 汽油吗？.*…$/);
     assert.doesNotMatch(lines[2], /SECRET_ASSISTANT_REPLY|好的/);
     assert.doesNotMatch(built.markdown, /Check in on the user|Generate a title/);
@@ -765,13 +765,19 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
     const lines = fullBuilt.markdown.split("\n");
     assert.equal(fullBuilt.sessionCount, 24); // noisy-head, noisy-tail, shared-uuid-1, ob-1, plus 20 batch sessions (all-noise excluded)
 
-    // Line 0: noisy-head must anchor on TRUE_HEAD_ANCHOR_IN_MIDDLE + last 3 tail turns
+    // Line 0: noisy-head must anchor on TRUE_HEAD_ANCHOR_IN_MIDDLE + omission marker + last 3 tail turns
     assert.match(lines[0], /Noisy Head Session/);
-    assert.match(lines[0], /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/);
+    assert.match(
+      lines[0],
+      /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/,
+    );
 
-    // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + last 3 valid middle turns
+    // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + omission marker + last 3 valid middle turns
     assert.match(lines[1], /Noisy Tail Session/);
-    assert.match(lines[1], /OPENING_ANCHOR_TURN \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/);
+    assert.match(
+      lines[1],
+      /OPENING_ANCHOR_TURN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/,
+    );
 
     // Line 2: legacy archive session stripped & archive took precedence over Obelisk duplicate
     assert.match(lines[2], /Legacy Wrapper Session/);
@@ -2476,10 +2482,15 @@ test("collectAntigravity incremental append tails from byte offset and preserves
 
     const r1 = collectAntigravity(cfg);
     assert.deepEqual(r1, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 1,
       sessionsUpserted: 1,
       messagesInserted: 2,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     const stat1 = fs.statSync(fp);
@@ -2493,10 +2504,15 @@ test("collectAntigravity incremental append tails from byte offset and preserves
     // Unchanged run skips completely
     const rSkip = collectAntigravity(cfg);
     assert.deepEqual(rSkip, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 0,
       sessionsUpserted: 0,
       messagesInserted: 0,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     // Append 5 new events (with later timestamps)
@@ -2516,10 +2532,15 @@ test("collectAntigravity incremental append tails from byte offset and preserves
 
     const r2 = collectAntigravity(cfg);
     assert.deepEqual(r2, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 1,
       sessionsUpserted: 1,
       messagesInserted: 5,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     const stat2 = fs.statSync(fp);
@@ -2703,10 +2724,15 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
 
     const rInit = collectAntigravity(cfg);
     assert.deepEqual(rInit, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 3,
       sessionsUpserted: 3,
       messagesInserted: 3,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
 
     const cursorBefore = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
@@ -2744,10 +2770,15 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
     });
     const rRetry = collectAntigravity(cfg);
     assert.deepEqual(rRetry, {
+      ok: true,
       skipped: false,
+      error: null,
       filesScanned: 3,
       sessionsUpserted: 3,
       messagesInserted: 3,
+      ioErrors: 0,
+      parseErrors: 0,
+      errorSamples: [],
     });
     const finalCount = withArchiveDb(cfg.archiveDbPath, (db) =>
       Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
@@ -5603,6 +5634,443 @@ test("SQL worker allows parent process to exit cleanly without hanging or leavin
 
     const workerExited = await waitForCondition(() => !isProcessAlive(parsed.workerPid), 2000);
     assert.equal(workerExited, true, `Idle SQL worker (pid=${parsed.workerPid}) must exit when parent exits`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAll isolates collector exceptions so healthy collectors, RECENT.md, and target injection still succeed", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  try {
+    // Corrupt the Alma SQLite file so collectAlma throws when opening/querying it
+    fs.writeFileSync(cfg.sources.alma.dbPath, "not a valid sqlite database file");
+
+    const archiveRes = await runArchiveCommand(cfg);
+    assert.equal(archiveRes.archive.alma.ok, false);
+    assert.equal(archiveRes.archive.alma.skipped, false);
+    assert.equal(typeof archiveRes.archive.alma.error, "string");
+    assert.ok(archiveRes.archive.alma.error.length > 0);
+    assert.equal(archiveRes.archive.alma.parseErrors, 0);
+    assert.equal(archiveRes.archive.alma.skippedRows, 0);
+    assert.deepEqual(archiveRes.archive.alma.errorSamples, []);
+
+    // Antigravity collector still succeeded despite Alma throwing
+    assert.equal(archiveRes.archive.antigravity.ok, true);
+    assert.equal(archiveRes.archive.antigravity.skipped, false);
+    assert.equal(archiveRes.archive.antigravity.error, null);
+    assert.equal(archiveRes.archive.antigravity.messagesInserted, 2);
+
+    // Downstream refreshRecentConversations and injectTargets still ran
+    assert.equal(archiveRes.recent.skipped, false);
+    assert.equal(archiveRes.recent.sessionCount, 1);
+    assert.equal(archiveRes.inject.skipped, false);
+    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Magpie/);
+
+    // Also verify runSyncCommand isolates Alma errors and continues
+    const syncRes = await runSyncCommand(cfg, { archiveOnly: true });
+    assert.equal(syncRes.archive.alma.ok, false);
+    assert.equal(syncRes.archive.antigravity.ok, true);
+    assert.equal(syncRes.recent.skipped, false);
+    assert.equal(syncRes.inject.skipped, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAlma separates parseErrors from skippedRows and caps errorSamples at 10 entries", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const almaDb = new DatabaseSync(cfg.sources.alma.dbPath);
+    const insMsg = almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)");
+    const baseMs = Date.parse("2026-12-23T06:00:00.000Z");
+
+    // 15 malformed JSON rows (should increment parseErrors by 15, cap errorSamples at 10)
+    for (let i = 0; i < 15; i += 1) {
+      insMsg.run(`bad-json-${i}`, "t1", `{"role":"user", broken ${i}`, baseMs + i * 1000);
+    }
+    // 3 expected non-message rows (system role, non-object JSON, empty content)
+    insMsg.run("skip-system", "t1", JSON.stringify({ role: "system", content: "system prompt" }), baseMs + 20_000);
+    insMsg.run("skip-primitive", "t1", JSON.stringify("just a string"), baseMs + 21_000);
+    insMsg.run(
+      "skip-empty",
+      "t1",
+      JSON.stringify({ role: "user", content: "<system-reminder>only noise</system-reminder>" }),
+      baseMs + 22_000,
+    );
+    // 1 additional valid row after the corrupt rows
+    insMsg.run(
+      "valid-after-bad",
+      "t1",
+      JSON.stringify({ role: "user", content: "Valid message after corrupt rows" }),
+      baseMs + 23_000,
+    );
+    almaDb.close();
+
+    const res = collectAlma(cfg);
+    assert.equal(res.ok, true);
+    assert.equal(res.skipped, false);
+    assert.equal(res.error, null);
+    assert.equal(res.messagesInserted, 3); // 2 fixture messages + 1 new valid message
+    assert.equal(res.parseErrors, 15);
+    assert.equal(res.skippedRows, 3);
+    assert.equal(res.errorSamples.length, 10);
+    assert.equal(res.errorSamples[0].type, "parse_error");
+    assert.equal(res.errorSamples[0].id, "bad-json-0");
+    assert.equal(res.errorSamples[0].threadId, "t1");
+    assert.ok(res.errorSamples[0].error.length > 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity reports parseErrors and ioErrors with bounded samples and preserves offset on IO failures", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-corrupt", "conv-read-err", "conv-stat-err"]);
+  const readErrPath = transcriptPaths["conv-read-err"];
+  const statErrLogsDir = path.dirname(transcriptPaths["conv-stat-err"]);
+  try {
+    // 1. Seed conv-corrupt with 15 malformed JSONL lines + 1 valid line
+    const corruptLines = [];
+    for (let i = 0; i < 15; i += 1) {
+      corruptLines.push(`{malformed-json-line-${i}`);
+    }
+    corruptLines.push(
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-12-23T07:00:00.000Z",
+        content: "Valid line alongside malformed JSONL",
+      }),
+    );
+    fs.writeFileSync(transcriptPaths["conv-corrupt"], `${corruptLines.join("\n")}\n`);
+
+    // 2. Seed conv-read-err and conv-stat-err with valid initial lines so both get saved offsets
+    const initLine = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-23T07:01:00.000Z",
+      content: "Initial readable turn",
+    }) + "\n";
+    fs.writeFileSync(readErrPath, initLine);
+    fs.writeFileSync(transcriptPaths["conv-stat-err"], initLine);
+
+    const r1 = collectAntigravity(cfg);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.parseErrors, 15);
+    assert.equal(r1.ioErrors, 0);
+    assert.equal(r1.errorSamples.length, 10);
+    assert.equal(r1.errorSamples[0].type, "parse_error");
+    assert.equal(r1.errorSamples[0].convId, "conv-corrupt");
+    assert.equal(r1.messagesInserted, 3);
+
+    const cursorBeforeIoErr = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const expectedReadErrOffset = cursorBeforeIoErr["conv-read-err"].offset;
+    const expectedStatErrOffset = cursorBeforeIoErr["conv-stat-err"].offset;
+
+    // 3. Append new data to conv-read-err then make it unreadable (readRangeSync EACCES),
+    //    and remove execute permission on conv-stat-err/logs (statSync EACCES)
+    const followUpLine = JSON.stringify({
+      step_index: 1,
+      type: "USER_INPUT",
+      created_at: "2026-12-23T07:02:00.000Z",
+      content: "Follow-up after temporary IO error",
+    }) + "\n";
+    fs.appendFileSync(readErrPath, followUpLine);
+    fs.chmodSync(readErrPath, 0o000);
+    fs.chmodSync(statErrLogsDir, 0o000);
+
+    const r2 = collectAntigravity(cfg);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.ioErrors, 2);
+    assert.equal(r2.parseErrors, 0);
+    assert.equal(r2.errorSamples.length, 2);
+    assert.deepEqual(
+      r2.errorSamples.map((s) => s.op).sort(),
+      ["read", "stat"],
+    );
+
+    // Offsets must remain unadvanced after IO errors
+    const cursorAfterIoErr = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cursorAfterIoErr["conv-read-err"].offset, expectedReadErrOffset);
+    assert.equal(cursorAfterIoErr["conv-stat-err"].offset, expectedStatErrOffset);
+
+    // Restore permissions and verify conv-read-err resumes from preserved offset without losing the follow-up turn
+    fs.chmodSync(readErrPath, 0o600);
+    fs.chmodSync(statErrLogsDir, 0o700);
+
+    const r3 = collectAntigravity(cfg);
+    assert.equal(r3.ok, true);
+    assert.equal(r3.ioErrors, 0);
+    assert.equal(r3.messagesInserted, 1);
+    const store = createStoreApi(cfg);
+    const hits = store.search({ query: "Follow-up after temporary IO error" });
+    assert.equal(hits.length, 1);
+  } finally {
+    try { fs.chmodSync(readErrPath, 0o600); } catch {}
+    try { fs.chmodSync(statErrLogsDir, 0o700); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stripSystemWrappers scopes <USER_REQUEST> extraction to Antigravity user inputs across collectors and stores", () => {
+  const sample = "Before context <USER_REQUEST>\ninner prompt\n</USER_REQUEST> after context";
+
+  // Single-arg call stays backward-compatible
+  assert.equal(stripSystemWrappers(sample), "inner prompt");
+  // Explicit extractUserRequest override
+  assert.equal(stripSystemWrappers(sample, { extractUserRequest: true }), "inner prompt");
+  assert.equal(stripSystemWrappers(sample, { extractUserRequest: false }), sample);
+  // Scoped by { source, role }
+  assert.equal(stripSystemWrappers(sample, { source: "antigravity", role: "user" }), "inner prompt");
+  assert.equal(stripSystemWrappers(sample, { source: "antigravity", role: "assistant" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "alma", role: "user" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "alma", role: "assistant" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "obelisk:pi", role: "user" }), sample);
+  assert.equal(stripSystemWrappers(sample, { source: "obelisk:claude", role: "assistant" }), sample);
+
+  // Other wrappers are still stripped even when <USER_REQUEST> extraction is disabled
+  assert.equal(
+    stripSystemWrappers("Explain <USER_REQUEST>tag</USER_REQUEST> <system-reminder>drop</system-reminder> clearly", {
+      source: "alma",
+      role: "assistant",
+    }),
+    "Explain <USER_REQUEST>tag</USER_REQUEST>  clearly",
+  );
+
+  // End-to-end across Alma, Antigravity USER_INPUT vs PLANNER_RESPONSE, Obelisk, and explicit memories
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-scoped-clean-"));
+  try {
+    const almaDbPath = path.join(root, "alma.db");
+    const obeliskDbPath = path.join(root, "obelisk.db");
+    const brainDir = path.join(root, "brain");
+    const convLogs = path.join(brainDir, "conv-scoped", ".system_generated", "logs");
+    fs.mkdirSync(convLogs, { recursive: true });
+
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at INTEGER);
+    `);
+    const tMs = Date.parse("2026-12-23T08:00:00.000Z");
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run("t-tags", "Prompt Tag Discussion", tMs, tMs + 2000);
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-u",
+      "t-tags",
+      JSON.stringify({ role: "user", content: "Alma user discussing <USER_REQUEST>demo</USER_REQUEST> syntax" }),
+      tMs,
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-a",
+      "t-tags",
+      JSON.stringify({ role: "assistant", content: "Alma reply explaining <USER_REQUEST>demo</USER_REQUEST> behavior" }),
+      tMs + 1000,
+    );
+    almaDb.close();
+
+    fs.writeFileSync(
+      path.join(convLogs, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-23T08:01:00.000Z",
+          content: "system preamble <USER_REQUEST>\nActual Antigravity user prompt\n</USER_REQUEST> trailing metadata",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-23T08:01:10.000Z",
+          content: "Planner explaining <USER_REQUEST>wrapper</USER_REQUEST> without losing context",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "pi:s-tags",
+      "pi",
+      "Obelisk Tag Session",
+      "/repo",
+      "2026-12-23T08:02:00.000Z",
+      "2026-12-23T08:02:10.000Z",
+      2,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-u",
+      "pi:s-tags",
+      "user",
+      "Obelisk user quoting <USER_REQUEST>example</USER_REQUEST> end",
+      "2026-12-23T08:02:00.000Z",
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-a",
+      "pi:s-tags",
+      "assistant",
+      "Obelisk assistant quoting <USER_REQUEST>example</USER_REQUEST> end",
+      "2026-12-23T08:02:10.000Z",
+    );
+    obDb.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');");
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        antigravity: { enable: true, brainDir },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    const collected = collectAll(cfg);
+    assert.equal(collected.alma.ok, true);
+    assert.equal(collected.antigravity.ok, true);
+
+    const store = createStoreApi(cfg);
+    const almaTurns = store.turns("alma:t-tags").messages;
+    assert.equal(almaTurns[0].content, "Alma user discussing <USER_REQUEST>demo</USER_REQUEST> syntax");
+    assert.equal(almaTurns[1].content, "Alma reply explaining <USER_REQUEST>demo</USER_REQUEST> behavior");
+
+    const agyTurns = store.turns("agy:conv-scoped").messages;
+    assert.equal(agyTurns[0].content, "Actual Antigravity user prompt");
+    assert.equal(agyTurns[1].content, "Planner explaining <USER_REQUEST>wrapper</USER_REQUEST> without losing context");
+
+    const obTurns = store.turns("pi:s-tags").messages;
+    assert.equal(obTurns[0].content, "Obelisk user quoting <USER_REQUEST>example</USER_REQUEST> end");
+    assert.equal(obTurns[1].content, "Obelisk assistant quoting <USER_REQUEST>example</USER_REQUEST> end");
+
+    // Recent user conversations also preserve full text for Alma/Obelisk and extracted text for Antigravity
+    const recent = buildRecentConversations(cfg);
+    assert.match(recent.markdown, /Alma user discussing <USER_REQUEST>demo<\/USER_REQUEST> syntax/);
+    assert.match(recent.markdown, /Obelisk user quoting <USER_REQUEST>example<\/USER_REQUEST> end/);
+    assert.match(recent.markdown, /Actual Antigravity user prompt/);
+    assert.doesNotMatch(recent.markdown, /system preamble|trailing metadata/);
+
+    // Explicit memories also preserve text around <USER_REQUEST>
+    const saved = store.saveExplicit({
+      content: "Note: keep <USER_REQUEST>examples</USER_REQUEST> intact",
+      category: "convention",
+    });
+    assert.equal(saved.content, "Note: keep <USER_REQUEST>examples</USER_REQUEST> intact");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildRecentConversations renders UTC labels and omission markers for both full and windowed truncation within maxTotalChars", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-recent-gaps-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const db = openArchiveDb(archiveDbPath);
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertMsg = db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `);
+
+    const addSession = (sid, source, title, startMs, turns) => {
+      const endMs = startMs + turns.length * 1000;
+      const lastUserMs = startMs + (turns.length - 1) * 1000;
+      insertSession.run(
+        sid,
+        source,
+        title,
+        null,
+        new Date(startMs).toISOString(),
+        startMs,
+        new Date(endMs).toISOString(),
+        endMs,
+        turns.length,
+        lastUserMs,
+      );
+      for (let i = 0; i < turns.length; i += 1) {
+        const ms = startMs + i * 1000;
+        insertMsg.run(`${sid}-m${i}`, sid, i, source, "user", turns[i], turns[i], new Date(ms).toISOString(), ms);
+      }
+    };
+
+    const baseMs = Date.parse("2026-12-23T09:00:00.000Z");
+
+    // 1. Windowed truncated session: 20 clean turns, maxMsgsPerSession=4 -> edgeTurnLimit=8 (20 > 16 => loaded.truncated=true)
+    addSession(
+      "alma:windowed-truncated",
+      "alma",
+      "Windowed Truncated Session",
+      baseMs + 3 * 3_600_000,
+      Array.from({ length: 20 }, (_, i) => `window turn ${i + 1}`),
+    );
+
+    // 2. Full-path truncated session: 7 clean turns, maxMsgsPerSession=4 -> 7 <= 16 (loaded.truncated=false, 3 omitted)
+    addSession(
+      "alma:exact-truncated",
+      "alma",
+      "Exact Truncated Session",
+      baseMs + 2 * 3_600_000,
+      Array.from({ length: 7 }, (_, i) => `exact turn ${i + 1}`),
+    );
+
+    // 3. Short non-truncated session: 3 clean turns, maxMsgsPerSession=4 -> no omission marker
+    addSession(
+      "alma:short-session",
+      "alma",
+      "Short Session",
+      baseMs + 1 * 3_600_000,
+      ["short turn 1", "short turn 2", "short turn 3"],
+    );
+    db.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: false },
+      },
+    });
+
+    const built = buildRecentConversations(cfg, {
+      maxSessions: 10,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 10_000,
+      filterNoise: true,
+    });
+    assert.equal(built.sessionCount, 3);
+    const lines = built.markdown.split("\n");
+
+    // Windowed path uses compact [...] marker and UTC label
+    assert.match(lines[0], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Windowed Truncated Session\]/);
+    assert.match(lines[0], /window turn 1 \|\|\|\| \[\.\.\.\] \|\|\|\| window turn 18 \|\|\|\| window turn 19 \|\|\|\| window turn 20$/);
+    assert.equal(built.entries[0].turn_count, 4);
+
+    // Full path uses exact [... N omitted ...] marker and UTC label
+    assert.match(lines[1], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Exact Truncated Session\]/);
+    assert.match(lines[1], /exact turn 1 \|\|\|\| \[\.\.\. 3 omitted \.\.\.\] \|\|\|\| exact turn 5 \|\|\|\| exact turn 6 \|\|\|\| exact turn 7$/);
+    assert.equal(built.entries[1].turn_count, 4);
+
+    // Short session has UTC label and no omission marker
+    assert.match(lines[2], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Short Session\]/);
+    assert.match(lines[2], /short turn 1 \|\|\|\| short turn 2 \|\|\|\| short turn 3$/);
+    assert.doesNotMatch(lines[2], /\[\.\.\./);
+    assert.equal(built.entries[2].turn_count, 3);
+
+    // Budget enforcement stays within maxTotalChars including UTC labels and omission markers
+    const budget = lines[0].length + 1 + lines[1].length;
+    const bounded = buildRecentConversations(cfg, {
+      maxSessions: 10,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: budget,
+      filterNoise: true,
+    });
+    assert.equal(bounded.sessionCount, 2);
+    assert.ok(bounded.totalChars <= budget);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
