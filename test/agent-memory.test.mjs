@@ -24,6 +24,12 @@ import {
   runRollbackCommand,
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
+import {
+  CLI_VERSION,
+  COMMAND_ORDER,
+  COMMAND_REGISTRY,
+  parseCliArgs,
+} from "../src/cli.mjs";
 import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
@@ -11289,6 +11295,219 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
     assert.equal(mcpReply.jsonrpc, "2.0");
     assert.equal(mcpReply.id, 1);
     assert.equal(mcpReply.result.serverInfo.name, "agent-memory");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI declarative registry supports --help, -h, help, <command> --help, help <command>, and --version/-V without running status or loading config", () => {
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cleanEnv = {
+    ...process.env,
+    AGENT_MEMORY_CONFIG: "/nonexistent/agent-memory-should-not-load.json",
+  };
+
+  // Registry sanity: CLI_VERSION matches SERVER_INFO.version and COMMAND_ORDER matches COMMAND_REGISTRY keys
+  assert.equal(CLI_VERSION, SERVER_INFO.version);
+  assert.deepEqual([...COMMAND_ORDER].sort(), Object.keys(COMMAND_REGISTRY).sort());
+
+  // 1. Top-level help via --help, -h, and help
+  for (const args of [["--help"], ["-h"], ["help"], ["help", "help"]]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 0, `expected exit 0 for ${args.join(" ")}, stderr: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("agent-memory:"), `unexpected CLI stderr: ${res.stderr}`);
+    assert.match(res.stdout, /^Usage: agent-memory \[options\] \[command\] \[args\]/m);
+    for (const cmdName of COMMAND_ORDER) {
+      assert.ok(
+        res.stdout.includes(`  ${cmdName}`),
+        `expected top-level help (${args.join(" ")}) to include command '${cmdName}'`,
+      );
+    }
+    assert.ok(res.stdout.includes("--config <path>"));
+    assert.ok(res.stdout.includes("--json"));
+    assert.ok(res.stdout.includes("-h, --help"));
+    assert.ok(res.stdout.includes("-V, --version"));
+  }
+
+  // 2. Per-command help via <cmd> --help, <cmd> -h, and help <cmd>
+  for (const args of [
+    ["search", "--help"],
+    ["search", "-h"],
+    ["help", "search"],
+  ]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 0, `expected exit 0 for ${args.join(" ")}, stderr: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("agent-memory:"), `unexpected CLI stderr: ${res.stderr}`);
+    assert.match(res.stdout, /^Usage: agent-memory search \[options\] \[query\.\.\.\]/m);
+    assert.ok(res.stdout.includes("--query <text>"));
+    assert.ok(res.stdout.includes("--limit <n>"));
+    assert.ok(res.stdout.includes("default: 15"));
+    assert.ok(res.stdout.includes("--project <name>"));
+  }
+
+  // Unknown command help fails with exit 1
+  for (const args of [
+    ["help", "no-such-command"],
+    ["no-such-command", "--help"],
+  ]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /Unknown command: no-such-command/);
+  }
+
+  // 3. Version via --version and -V
+  for (const args of [["--version"], ["-V"]]) {
+    const res = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(res.status, 0, `expected exit 0 for ${args.join(" ")}, stderr: ${res.stderr}`);
+    assert.ok(!res.stderr.includes("agent-memory:"), `unexpected CLI stderr: ${res.stderr}`);
+    assert.equal(res.stdout, `agent-memory ${SERVER_INFO.version}\n`);
+  }
+});
+
+test("CLI parseArgs supports --flag=value, boolean flag before subcommand, global flags before/after subcommand, bare status default, and strict validation", () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    // Seed two explicit memories matching "alpha" so search --limit=1 can be verified end-to-end
+    const r1 = spawnSync(
+      process.execPath,
+      [cliPath, "--config", cfgPath, "remember", "alpha first note about nix"],
+      { encoding: "utf8" },
+    );
+    assert.equal(r1.status, 0, r1.stderr);
+    const r2 = spawnSync(
+      process.execPath,
+      [cliPath, "remember", "alpha second note about sqlite", `--config=${cfgPath}`],
+      { encoding: "utf8" },
+    );
+    assert.equal(r2.status, 0, r2.stderr);
+
+    // 1. Bare `agent-memory` (no args) defaults to status using AGENT_MEMORY_CONFIG
+    const bareRes = spawnSync(process.execPath, [cliPath], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_MEMORY_CONFIG: cfgPath },
+    });
+    assert.equal(bareRes.status, 0, bareRes.stderr);
+    const bareStatus = JSON.parse(bareRes.stdout);
+    assert.equal(bareStatus.dataDir, cfg.dataDir);
+    assert.equal(bareStatus.configPath, cfgPath);
+
+    // 2. --flag=value passes limit: 1 and query "alpha" without dropping the query
+    const searchEqRes = spawnSync(
+      process.execPath,
+      [cliPath, "search", "--limit=1", "alpha", `--config=${cfgPath}`],
+      { encoding: "utf8" },
+    );
+    assert.equal(searchEqRes.status, 0, searchEqRes.stderr);
+    const searchEqHits = JSON.parse(searchEqRes.stdout);
+    assert.equal(searchEqHits.length, 1);
+    assert.match(searchEqHits[0].snippet || searchEqHits[0].content || "", /alpha/i);
+
+    // 3. Global flags before and after subcommand without swallowing positionals
+    const globalBeforeRes = spawnSync(
+      process.execPath,
+      [cliPath, "--config", cfgPath, "--json", "search", "alpha"],
+      { encoding: "utf8" },
+    );
+    assert.equal(globalBeforeRes.status, 0, globalBeforeRes.stderr);
+    const globalBeforeHits = JSON.parse(globalBeforeRes.stdout);
+    assert.equal(globalBeforeHits.length, 2);
+
+    const globalAfterRes = spawnSync(
+      process.execPath,
+      [cliPath, "search", "alpha", "--config", cfgPath, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(globalAfterRes.status, 0, globalAfterRes.stderr);
+    assert.equal(JSON.parse(globalAfterRes.stdout).length, 2);
+
+    // 4. Boolean flag before subcommand (`--dry-run sync`) runs sync in dry-run instead of status
+    const drySyncRes = spawnSync(
+      process.execPath,
+      [cliPath, "--dry-run", "sync", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(drySyncRes.status, 0, drySyncRes.stderr);
+    const drySync = JSON.parse(drySyncRes.stdout);
+    assert.ok(Object.hasOwn(drySync, "archive"), "expected sync output with archive key");
+    assert.ok(Object.hasOwn(drySync, "dream"), "expected sync output with dream key");
+    assert.equal(drySync.recent, null);
+    assert.equal(drySync.inject, null);
+
+    // 5. Strict validation rejects unknown flags with exit 1
+    const unknownFlagRes = spawnSync(
+      process.execPath,
+      [cliPath, "search", "--typo-flag", "alpha", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(unknownFlagRes.status, 1);
+    assert.match(unknownFlagRes.stderr, /Unknown option '--typo-flag'/);
+
+    // Command-mismatched flag (valid on search, invalid on status) rejected with exit 1
+    const mismatchedFlagRes = spawnSync(
+      process.execPath,
+      [cliPath, "status", "--limit", "5", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(mismatchedFlagRes.status, 1);
+    assert.match(mismatchedFlagRes.stderr, /Unknown option '--limit'/);
+
+    // 6. Strict validation rejects invalid numeric flags with exit 1
+    for (const args of [
+      ["search", "--limit", "abc", "alpha", "--config", cfgPath],
+      ["search", "--limit=NaN", "alpha", "--config", cfgPath],
+      ["search", "--limit=", "alpha", "--config", cfgPath],
+      ["dream", "--hours", "not-a-number", "--config", cfgPath],
+      ["turns", "s1", "--offset", "Infinity", "--config", cfgPath],
+    ]) {
+      const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
+      assert.equal(res.status, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, /Invalid value for --/);
+    }
+
+    // 7. Strict validation rejects missing flag values and swallowed known flags
+    for (const [args, pattern] of [
+      [["search", "alpha", "--limit"], /requires a value/],
+      [["search", "--limit", "--json", "alpha", "--config", cfgPath], /requires a value/],
+      [["status", "--config"], /--config requires a file path/],
+      [["status", "--config", "--json"], /--config requires a file path/],
+      [["status", "--config="], /--config requires a file path/],
+    ]) {
+      const res = spawnSync(process.execPath, [cliPath, ...args], { encoding: "utf8" });
+      assert.equal(res.status, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    // 8. Unit checks on parseCliArgs for zero numeric values (e.g., --offset=0, --before 0)
+    const parsedZero = parseCliArgs(["turns", "sess-1", "--before", "0", "--offset=0"]);
+    assert.equal(parsedZero.action, "run");
+    assert.equal(parsedZero.cmd, "turns");
+    assert.deepEqual(parsedZero.positional, ["sess-1"]);
+    assert.equal(parsedZero.flags.before, 0);
+    assert.equal(parsedZero.flags.offset, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
