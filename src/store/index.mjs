@@ -199,20 +199,35 @@ function getOverview({ archiveDbPath, obeliskPath }) {
   };
 }
 
+function resolveWarningHandler(ctxOnWarning, callOnWarning) {
+  const hasCtx = typeof ctxOnWarning === "function";
+  const hasCall = typeof callOnWarning === "function";
+  if (hasCtx && hasCall) {
+    return (msg) => {
+      ctxOnWarning(msg);
+      callOnWarning(msg);
+    };
+  }
+  if (hasCall) return callOnWarning;
+  if (hasCtx) return ctxOnWarning;
+  return null;
+}
+
 function listSessions(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject },
-  { source = null, since = null, project = null, limit = 25, includeObelisk = true } = {},
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, onWarning: ctxOnWarning },
+  { source = null, since = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
 ) {
   const localRows = queryLocalSessions(archiveDbPath, { source, since, project, limit, excludedProjects });
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const obeliskRows = includeObelisk
-    ? queryObeliskSessions(obeliskPath, { source, since, project, limit, excludedProjects })
+    ? queryObeliskSessions(obeliskPath, { source, since, project, limit, excludedProjects, onWarning: warningHandler })
     : [];
   const combined = [...localRows, ...obeliskRows].filter((s) => !isExcludedProject(s.project));
   return dedupeSessionsPreferLocal(combined, limit);
 }
 
 function searchArchive(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags },
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags, onWarning: ctxOnWarning },
   {
     query = "",
     since = null,
@@ -223,6 +238,7 @@ function searchArchive(
     limit = 15,
     includeObelisk = true,
     rawFts = false,
+    onWarning = null,
   } = {},
 ) {
   const queryLocal = fs.existsSync(archiveDbPath) && (!source || !source.startsWith("obelisk"));
@@ -257,6 +273,7 @@ function searchArchive(
             }),
     })));
   }
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const obHits =
     includeObelisk && source !== "explicit"
       ? searchObeliskDb(obeliskPath, {
@@ -270,6 +287,7 @@ function searchArchive(
           rawFts,
           excludedProjects,
           stripPrivateTags,
+          onWarning: warningHandler,
         })
       : [];
   return [...explicitHits, ...localHits, ...obHits].filter((hit) => !isExcludedProject(hit.project));
@@ -321,10 +339,16 @@ function getRecentMessages(
     .slice(-limit);
 }
 
-function getTurns({ archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags }, sessionId, opts = {}) {
+function getTurns({ archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags, onWarning: ctxOnWarning }, sessionId, opts = {}) {
   const local = queryLocalTurns(archiveDbPath, sessionId, { ...opts, excludedProjects });
   if (local) return local;
-  return queryObeliskTurns(obeliskPath, sessionId, { ...opts, excludedProjects, stripPrivateTags });
+  const warningHandler = resolveWarningHandler(ctxOnWarning, opts?.onWarning);
+  return queryObeliskTurns(obeliskPath, sessionId, {
+    ...opts,
+    excludedProjects,
+    stripPrivateTags,
+    onWarning: warningHandler,
+  });
 }
 
 function resolveSqlTargetPath({ archiveDbPath, obeliskPath, obeliskEnabled }, target) {
@@ -393,7 +417,7 @@ async function runReadonlySqlAsync(
  * row records (`sessions()`, `search()`, `recentMessages()`, `recentUserConversations()`, `turns()`)
  * preserve `snake_case` columns (`session_id`, `created_at_ms`, `last_user_ms`, `message_count`, etc.).
  */
-export function createStoreApi(cfg) {
+export function createStoreApi(cfg, { onWarning = null } = {}) {
   const obeliskEnabled = isEnabled(cfg.sources?.obelisk, false);
   const obeliskPath = obeliskEnabled ? cfg.sources.obelisk.dbPath : null;
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
@@ -405,6 +429,7 @@ export function createStoreApi(cfg) {
     excludedProjects,
     isExcludedProject: compileProjectMatcher(excludedProjects),
     stripPrivateTags,
+    onWarning: typeof onWarning === "function" ? onWarning : null,
   };
 
   return {

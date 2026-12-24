@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -5613,9 +5614,9 @@ test("MCP explicit memory_search handles short terms/symbols, exposes skipReason
       },
     );
     assert.ok(capturedBody, "LLM should have been invoked for limit=20");
-    assert.match(capturedBody.messages[0].content, /0~20 条记录/);
-    assert.doesNotMatch(capturedBody.messages[0].content, /0~3 条记录/);
-    assert.match(capturedBody.messages[1].content, /最多选择 20 条/);
+    assert.match(capturedBody.messages[0].content, /0\.\.20 items/);
+    assert.doesNotMatch(capturedBody.messages[0].content, /0\.\.3 items/);
+    assert.match(capturedBody.messages[1].content, /Select up to 20 items/);
     assert.equal(llm20.result.structuredContent.mode, "llm");
     assert.equal(llm20.result.structuredContent.memories.length, 20);
     assert.ok(llm20.result.structuredContent.candidateCount >= 20);
@@ -8971,4 +8972,540 @@ test("openArchiveDb adds idx_messages_source to pre-existing databases that lack
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+function createMinimalObeliskDb(dbPath, { sessions = [], messages = [] } = {}) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        title TEXT,
+        project_path TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        message_count INTEGER DEFAULT 0
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT,
+        timestamp TEXT,
+        visibility TEXT DEFAULT 'visible',
+        is_meta INTEGER DEFAULT 0
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+      CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
+      END;
+    `);
+    const insSess = db.prepare(
+      "INSERT INTO sessions (id, source, title, project_path, started_at, ended_at, message_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    for (const s of sessions) {
+      insSess.run(s.id, s.source, s.title, s.project_path ?? null, s.started_at, s.ended_at ?? s.started_at, s.message_count ?? 1);
+    }
+    const insMsg = db.prepare(
+      "INSERT INTO messages (uuid, session_id, role, text, timestamp, visibility, is_meta) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    for (const m of messages) {
+      insMsg.run(m.uuid, m.session_id, m.role, m.text, m.timestamp, m.visibility ?? "visible", m.is_meta ?? 0);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+test("memory_sessions validates since and normalizes timezone offsets to canonical UTC across local SQLite and Obelisk", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-since-utc-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    // Seed local SQLite sessions: one before 04:00Z and one at 05:00Z
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "local-early",
+            source: "alma",
+            title: "Early local session",
+            created_at: "2026-06-01T02:00:00.000Z",
+            updated_at: "2026-06-01T03:00:00.000Z",
+          },
+          {
+            id: "local-match",
+            source: "alma",
+            title: "Matching local session",
+            created_at: "2026-06-01T04:30:00.000Z",
+            updated_at: "2026-06-01T05:00:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "lm-1",
+            session_id: "local-early",
+            source: "alma",
+            role: "user",
+            content: "early timezonecheck token",
+            created_at: "2026-06-01T03:00:00.000Z",
+          },
+          {
+            id: "lm-2",
+            session_id: "local-match",
+            source: "alma",
+            role: "user",
+            content: "matching timezonecheck token",
+            created_at: "2026-06-01T05:00:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // Seed Obelisk sessions: one before 04:00Z and one at 05:00Z
+    createMinimalObeliskDb(obeliskDbPath, {
+      sessions: [
+        {
+          id: "ob-early",
+          source: "pi",
+          title: "Early Obelisk session",
+          started_at: "2026-06-01T02:30:00.000Z",
+          ended_at: "2026-06-01T03:00:00.000Z",
+        },
+        {
+          id: "ob-match",
+          source: "pi",
+          title: "Matching Obelisk session",
+          started_at: "2026-06-01T04:30:00.000Z",
+          ended_at: "2026-06-01T05:00:00.000Z",
+        },
+      ],
+      messages: [
+        {
+          uuid: "om-1",
+          session_id: "ob-early",
+          role: "user",
+          text: "early timezonecheck token",
+          timestamp: "2026-06-01T03:00:00.000Z",
+        },
+        {
+          uuid: "om-2",
+          session_id: "ob-match",
+          role: "user",
+          text: "matching timezonecheck token",
+          timestamp: "2026-06-01T05:00:00.000Z",
+        },
+      ],
+    });
+
+    // 1. Invalid `since` strings are rejected with isError: true
+    for (const badSince of ["yesterday", "", "   ", "not-a-date"]) {
+      const errRes = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `bad-${badSince}`,
+          method: "tools/call",
+          params: { name: "memory_sessions", arguments: { since: badSince } },
+        },
+        { cfg },
+      );
+      assert.equal(errRes.result.isError, true, `Expected error for since=${JSON.stringify(badSince)}`);
+      assert.match(errRes.result.content[0].text, /YYYY-MM-DD/i);
+      assert.match(errRes.result.content[0].text, /ISO-8601/i);
+    }
+
+    // 2. Timezone offset 2026-06-01T12:00:00+08:00 == 2026-06-01T04:00:00.000Z matches both local and Obelisk 05:00Z sessions
+    const okRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "tz-ok",
+        method: "tools/call",
+        params: { name: "memory_sessions", arguments: { since: "2026-06-01T12:00:00+08:00" } },
+      },
+      { cfg },
+    );
+    assert.equal(okRes.result.isError, undefined);
+    const ids = okRes.result.structuredContent.sessions.map((s) => s.id).sort();
+    assert.deepEqual(ids, ["local-match", "ob-match"]);
+
+    // 3. Direct searchObeliskDb also normalizes timezone-offset since/until to UTC ISO-8601
+    const obSearchHits = searchObeliskDb(obeliskDbPath, {
+      query: "timezonecheck",
+      since: "2026-06-01T12:00:00+08:00",
+      until: "2026-06-01T14:00:00+08:00",
+    });
+    assert.deepEqual(obSearchHits.map((h) => h.id), ["om-2"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Corrupt Obelisk DB returns local results plus non-empty warnings across memory_sessions, memory_search, and memory_turns", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-warn-"));
+  try {
+    const obeliskDbPath = path.join(root, "corrupt-obelisk.sqlite");
+    fs.writeFileSync(obeliskDbPath, "not a valid sqlite database header", "utf8");
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "local-s1",
+            source: "alma",
+            title: "Local resilient session",
+            created_at: "2026-06-02T10:00:00.000Z",
+            updated_at: "2026-06-02T10:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "local-m1",
+            session_id: "local-s1",
+            source: "alma",
+            role: "user",
+            content: "How do we debug obeliskwarningtoken failures?",
+            created_at: "2026-06-02T10:00:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // 1. memory_sessions returns local session + Obelisk warning
+    const sessionsRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_sessions", arguments: {} } },
+      { cfg },
+    );
+    const sessionsData = sessionsRes.result.structuredContent;
+    assert.equal(sessionsData.count, 1);
+    assert.equal(sessionsData.sessions[0].id, "local-s1");
+    assert.ok(Array.isArray(sessionsData.warnings) && sessionsData.warnings.length > 0);
+    assert.match(sessionsData.warnings[0], /Obelisk/i);
+
+    // 2. memory_search returns local memories (Alma-compatible) + Obelisk warning
+    const searchRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "obeliskwarningtoken", mode: "heuristic" } },
+      },
+      { cfg },
+    );
+    const searchData = searchRes.result.structuredContent;
+    assert.equal(searchData.memories.length, 1);
+    assert.equal(typeof searchData.memories[0].id, "string");
+    assert.equal(typeof searchData.memories[0].content, "string");
+    assert.ok(Array.isArray(searchData.warnings) && searchData.warnings.length > 0);
+    assert.match(searchData.warnings[0], /Obelisk/i);
+
+    // 3. memory_turns falls back to Obelisk for unknown/Obelisk session_id and attaches warnings
+    const turnsMissRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_turns", arguments: { session_id: "obelisk-only-session" } },
+      },
+      { cfg },
+    );
+    const turnsMissData = turnsMissRes.result.structuredContent;
+    assert.equal(turnsMissData.found, false);
+    assert.equal(turnsMissData.session_id, "obelisk-only-session");
+    assert.ok(Array.isArray(turnsMissData.warnings) && turnsMissData.warnings.length > 0);
+    assert.match(turnsMissData.warnings[0], /Obelisk/i);
+
+    // Local session turns still succeed cleanly
+    const turnsHitRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_turns", arguments: { session_id: "local-s1" } },
+      },
+      { cfg },
+    );
+    assert.equal(turnsHitRes.result.structuredContent.messages.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_read reports initialized/missingFiles and resources/read returns clear empty-state notices", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-init-meta-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "fresh-data"),
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+
+    // Uninitialized data directory
+    const uninitRead = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    const uninitData = uninitRead.result.structuredContent;
+    assert.equal(uninitData.initialized, false);
+    assert.deepEqual(uninitData.missingFiles, ["MEMORY.md", "INDEX.md", "RECENT.md"]);
+    assert.equal(uninitData.memoryMd, "");
+    assert.equal(uninitData.indexMd, "");
+    assert.equal(uninitData.recentMd, "");
+
+    for (const [uri, expected] of [
+      ["memory://MEMORY.md", /MEMORY\.md has not been initialized yet/],
+      ["memory://INDEX.md", /INDEX\.md has not been initialized yet/],
+      ["memory://RECENT.md", /RECENT\.md has not been initialized yet/],
+      ["memory://EXPLICIT.md", /No explicit pinned memories/],
+    ]) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: uri, method: "resources/read", params: { uri } },
+        { cfg },
+      );
+      assert.match(res.result.contents[0].text, expected);
+    }
+
+    // Create all 3 files and verify initialized: true, missingFiles: []
+    fs.mkdirSync(cfg.repoDir, { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "# Memory\nReady\n", "utf8");
+    fs.writeFileSync(cfg.indexMdPath, "# Index\nReady\n", "utf8");
+    fs.writeFileSync(cfg.recentMdPath, "# Recent\nReady\n", "utf8");
+
+    const initRead = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    const initData = initRead.result.structuredContent;
+    assert.equal(initData.initialized, true);
+    assert.deepEqual(initData.missingFiles, []);
+    assert.match(initData.memoryMd, /Ready/);
+    assert.match(initData.indexMd, /Ready/);
+    assert.match(initData.recentMd, /Ready/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Recommender defaults to English output and supports recommender.language='zh'", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lang-"));
+  try {
+    const baseCfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      apiKey: "test-key",
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    assert.equal(baseCfg.recommender.language, "en");
+
+    withArchiveDb(baseCfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "lang-s1",
+            source: "alma",
+            title: "Webpack config",
+            created_at: "2026-06-03T10:00:00.000Z",
+            updated_at: "2026-06-03T10:00:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "lang-m1",
+            session_id: "lang-s1",
+            source: "alma",
+            role: "user",
+            content: "Fix langalignwebpack timeout in production build",
+            created_at: "2026-06-03T10:00:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // 1. Default config emits English heuristic reason and rendered header
+    const enRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "langalignwebpack timeout", mode: "heuristic" } },
+      },
+      { cfg: baseCfg },
+    );
+    const enData = enRes.result.structuredContent;
+    assert.equal(enData.memories.length, 1);
+    assert.match(enData.memories[0].reason, /^Matched \d+ keywords? \(alma\)$/);
+    assert.match(enData.rendered, /automatically recalled for the current request/i);
+    assert.doesNotMatch(enData.rendered, /以下为系统/);
+
+    // 2. recommender.language = "zh" emits Chinese heuristic reason and rendered header
+    const zhCfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      apiKey: "test-key",
+      recommender: { language: "zh" },
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    assert.equal(zhCfg.recommender.language, "zh");
+
+    const zhRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "langalignwebpack timeout", mode: "heuristic" } },
+      },
+      { cfg: zhCfg },
+    );
+    const zhData = zhRes.result.structuredContent;
+    assert.equal(zhData.memories.length, 1);
+    assert.match(zhData.memories[0].reason, /命中 \d+ 个关键词（alma）/);
+    assert.match(zhData.rendered, /以下为系统根据当前提问自动召回的历史上下文/);
+
+    // 3. LLM mode sends English prompts by default and Chinese prompts when language='zh'
+    const capturedPrompts = [];
+    const mockFetch = async (_url, init) => {
+      capturedPrompts.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "ok", summary: "sum" }] }) } }],
+          }),
+      };
+    };
+
+    await recommendContext(baseCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
+    await recommendContext(zhCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
+
+    assert.equal(capturedPrompts.length, 2);
+    assert.match(capturedPrompts[0].messages[0].content, /real-time memory recommender/i);
+    assert.match(capturedPrompts[0].messages[1].content, /Current prompt:/);
+    assert.match(capturedPrompts[1].messages[0].content, /实时记忆推荐器/);
+    assert.match(capturedPrompts[1].messages[1].content, /当前提问：/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bin/agent-memory-mcp.mjs supports --help, --version, TTY stderr hint, and startMcpStdioServer handles -32603 and EPIPE cleanly", async () => {
+  const mcpBin = path.resolve("bin/agent-memory-mcp.mjs");
+
+  // 1. --help prints usage to stdout and exits 0
+  const helpRes = await execFileAsync(process.execPath, [mcpBin, "--help"]);
+  assert.match(helpRes.stdout, /Usage: agent-memory-mcp/);
+  assert.match(helpRes.stdout, /--help/);
+  assert.match(helpRes.stdout, /--version/);
+  assert.equal(helpRes.stderr, "");
+
+  // 2. --version prints version to stdout and exits 0
+  const verRes = await execFileAsync(process.execPath, [mcpBin, "--version"]);
+  assert.equal(verRes.stdout.trim(), `${SERVER_INFO.name} ${SERVER_INFO.version}`);
+  assert.equal(verRes.stderr, "");
+
+  // 3. TTY launch writes a single hint line strictly to stderr and nothing to stdout
+  const ttyScript = [
+    'Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });',
+    `await import(${JSON.stringify(pathToFileURL(mcpBin).href)});`,
+    "process.stdin.destroy();",
+    "process.exit(0);",
+  ].join("\n");
+  const ttyRes = await execFileAsync(process.execPath, ["--input-type=module", "-e", ttyScript]);
+  assert.equal(ttyRes.stdout, "");
+  assert.match(ttyRes.stderr, /agent-memory-mcp:.*--help/);
+  assert.equal(ttyRes.stderr.trim().split("\n").length, 1);
+
+  // 4. startMcpStdioServer catches unexpected handler errors and returns JSON-RPC -32603
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const chunks = [];
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    const rl = startMcpStdioServer(
+      {},
+      {
+        input,
+        output,
+        onEpipe: () => {},
+        handleMessage: async () => {
+          throw new Error("unexpected boom");
+        },
+      },
+    );
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" })}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    rl.close();
+    input.end();
+
+    const parsed = JSON.parse(chunks.join("").trim());
+    assert.deepEqual(parsed, {
+      jsonrpc: "2.0",
+      id: 99,
+      error: { code: -32603, message: "unexpected boom" },
+    });
+  }
+
+  // 5. startMcpStdioServer handles EPIPE on output cleanly without throwing
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let epipeHandled = 0;
+    const rl = startMcpStdioServer(
+      {},
+      {
+        input,
+        output,
+        onEpipe: () => {
+          epipeHandled += 1;
+        },
+      },
+    );
+    const epipeErr = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    output.emit("error", epipeErr);
+    assert.equal(epipeHandled, 1);
+    rl.close();
+    input.end();
+  }
+
+  // 6. Real child process exits cleanly when stdout pipe is closed before response is consumed
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mcpBin], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (d) => {
+      stderr += d.toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("exit", (code, signal) => {
+      try {
+        assert.equal(signal, null, `Unexpected signal ${signal}; stderr=${stderr}`);
+        assert.equal(code, 0, `Expected clean exit 0 on EPIPE, got ${code}; stderr=${stderr}`);
+        assert.doesNotMatch(stderr, /EPIPE|Unhandled/i);
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    });
+    // Close our read end of child's stdout, then send multiple requests to trigger EPIPE on write
+    child.stdout.destroy();
+    for (let i = 0; i < 5; i += 1) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/list" })}\n`);
+    }
+    child.stdin.end();
+  });
+});
+
 
