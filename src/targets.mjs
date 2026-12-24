@@ -357,6 +357,16 @@ async function restoreAlmaSettingsSnapshot(
   }
 }
 
+const PI_EXTENSION_TIMEOUT_HEADROOM_MS = 2500;
+const DEFAULT_RECOMMENDER_TIMEOUT_MS = 4500;
+
+export function derivePiExtensionTimeoutMs(cfg) {
+  const raw = Number(cfg?.recommender?.timeoutMs);
+  const recommenderTimeoutMs =
+    Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : DEFAULT_RECOMMENDER_TIMEOUT_MS;
+  return recommenderTimeoutMs + PI_EXTENSION_TIMEOUT_HEADROOM_MS;
+}
+
 export async function installTargetIntegrations(
   cfg,
   {
@@ -388,11 +398,13 @@ export async function installTargetIntegrations(
 
   if (isEnabled(cfg.targets?.pi, false) && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
+    const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
     out.piExtension = runTargetStep(extDest, () => {
       const raw = fs
         .readFileSync(piExtensionSrc, "utf8")
         .replaceAll("__AGENT_MEMORY_CLI__", () => cliCommand)
-        .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand);
+        .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
+        .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs));
       const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
       if (prev === raw) {
         return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
