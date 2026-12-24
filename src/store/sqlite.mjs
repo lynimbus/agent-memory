@@ -34,9 +34,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sessions_last_user_ms ON sessions(last_user_at_ms DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-  message_id UNINDEXED, session_id UNINDEXED, source UNINDEXED, role UNINDEXED,
-  title, content, search_text, tokenize = 'unicode61'
+  search_text,
+  content = 'messages',
+  content_rowid = 'rowid',
+  tokenize = 'unicode61'
 );
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
+END;
 CREATE TABLE IF NOT EXISTS explicit_memories (
   id TEXT PRIMARY KEY,
   content TEXT NOT NULL,
@@ -68,6 +73,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
 );`;
 
 const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
+const MESSAGES_FTS_EXTERNAL_CONTENT_KEY = "migration:messages_fts_external_content_v1";
+
+function getSegmentedTitle(title, cache) {
+  if (!title) return "";
+  let segmented = cache.get(title);
+  if (segmented === undefined) {
+    segmented = segmentForFts(title);
+    cache.set(title, segmented);
+  }
+  return segmented;
+}
 
 export function openSnapshotDb(resolved, directErr, onTempDir) {
   const tmpDir = makeTempDir("agent-memory-ro-");
@@ -131,6 +147,39 @@ function backfillLastUserAtMs(db) {
   setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
 }
 
+function migrateMessagesFtsExternalContent(db) {
+  const sessionsWithTitles = db
+    .prepare("SELECT id, title FROM sessions WHERE title IS NOT NULL AND title != ''")
+    .all();
+  if (sessionsWithTitles.length > 0) {
+    const titleSegCache = new Map();
+    const updateSearchText = db.prepare(
+      `UPDATE messages
+       SET search_text = CASE WHEN search_text = '' THEN ? ELSE ? || ' ' || search_text END
+       WHERE session_id = ?`,
+    );
+    for (const s of sessionsWithTitles) {
+      const titleSeg = getSegmentedTitle(sanitizeSingleLine(s.title), titleSegCache);
+      if (titleSeg) updateSearchText.run(titleSeg, titleSeg, s.id);
+    }
+  }
+  db.exec(`
+    DROP TRIGGER IF EXISTS messages_fts_ad;
+    DROP TABLE IF EXISTS messages_fts;
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+      search_text,
+      content = 'messages',
+      content_rowid = 'rowid',
+      tokenize = 'unicode61'
+    );
+    CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, search_text) VALUES('delete', old.rowid, old.search_text);
+    END;
+    INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+  `);
+  setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
+}
+
 function runImmediateTx(db, fn) {
   db.exec("BEGIN IMMEDIATE;");
   try {
@@ -154,6 +203,7 @@ export function openArchiveDb(archiveDbPath) {
   if (existingCols.length === 0) {
     db.exec(SCHEMA_SQL);
     setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+    setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
     tightenSqlitePermissions(archiveDbPath);
     return db;
   }
@@ -168,6 +218,9 @@ export function openArchiveDb(archiveDbPath) {
   db.exec(SCHEMA_SQL);
   if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
     runImmediateTx(db, () => { if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db); });
+  }
+  if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) {
+    runImmediateTx(db, () => { if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) migrateMessagesFtsExternalContent(db); });
   }
   tightenSqlitePermissions(archiveDbPath);
   return db;
@@ -201,7 +254,7 @@ function prepareIngestStatements(db) {
     maxTurn: db.prepare("SELECT COALESCE(MAX(turn_index), -1) AS m FROM messages WHERE session_id = ?"),
     getTitle: db.prepare("SELECT title FROM sessions WHERE id = ?"),
     insertMsg: db.prepare("INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-    insertFts: db.prepare("INSERT INTO messages_fts (message_id, session_id, source, role, title, content, search_text) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+    insertFts: db.prepare("INSERT INTO messages_fts (rowid, search_text) VALUES (?, ?)"),
     refreshCount: db.prepare("UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) WHERE id = ?"),
     updateLastUserAt: db.prepare(`UPDATE sessions SET last_user_at_ms = CASE
       WHEN last_user_at_ms IS NULL THEN ? ELSE MAX(last_user_at_ms, ?) END WHERE id = ?`),
@@ -229,11 +282,14 @@ function ingestMessage(m, stmts, state, { stripPrivateTags = true } = {}) {
   state.turnMap.set(m.session_id, nextTurn + 1);
 
   const c = toIsoAndMs(m.created_at_ms ?? m.created_at);
-  const searchText = segmentForFts(cleanContent);
-  const titleSeg = segmentForFts(state.titleMap.get(m.session_id) || "");
+  const bodySeg = segmentForFts(cleanContent);
+  const titleSeg = getSegmentedTitle(state.titleMap.get(m.session_id) || "", state.titleSegCache);
+  const searchText = titleSeg ? `${titleSeg} ${bodySeg}` : bodySeg;
 
-  stmts.insertMsg.run(m.id, m.session_id, nextTurn, m.source, m.role, cleanContent, searchText, m.model ?? null, c.iso, c.ms);
-  stmts.insertFts.run(m.id, m.session_id, m.source, m.role, titleSeg, cleanContent, searchText);
+  const { lastInsertRowid } = stmts.insertMsg.run(
+    m.id, m.session_id, nextTurn, m.source, m.role, cleanContent, searchText, m.model ?? null, c.iso, c.ms,
+  );
+  stmts.insertFts.run(lastInsertRowid, searchText);
   if (m.role === "user") {
     const prev = state.lastUserMsBySession.get(m.session_id);
     if (prev === undefined || c.ms > prev) state.lastUserMsBySession.set(m.session_id, c.ms);
@@ -248,7 +304,7 @@ export function ingestBatch(db, { sessions = [], messages = [] }, { stripPrivate
   const stmts = prepareIngestStatements(db);
   const state = {
     sessionsUpserted: 0, messagesInserted: 0, touched: new Set(),
-    lastUserMsBySession: new Map(), turnMap: new Map(), titleMap: new Map(),
+    lastUserMsBySession: new Map(), turnMap: new Map(), titleMap: new Map(), titleSegCache: new Map(),
   };
 
   runImmediateTx(db, () => {
@@ -273,11 +329,11 @@ const LOCAL_SEARCH_COLS =
 export function buildLocalFtsSearchSql(whereClauses = []) {
   const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
   return `WITH hits AS (
-           SELECT message_id, bm25(messages_fts) AS rank FROM messages_fts
+           SELECT rowid, bm25(messages_fts) AS rank FROM messages_fts
            WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?
          )
          SELECT ${LOCAL_SEARCH_COLS}, hits.rank
-         FROM hits JOIN messages m ON m.id = hits.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         FROM hits JOIN messages m ON m.rowid = hits.rowid LEFT JOIN sessions s ON s.id = m.session_id
          ${whereSql} ORDER BY hits.rank ASC, m.created_at_ms DESC LIMIT ?`;
 }
 
@@ -338,14 +394,14 @@ function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded = 
     if (isExcluded) {
       const stmt = db.prepare(
         `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
-         FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
          WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC`,
       );
       rows = collectFiltered(stmt, [ftsExpr, ...params], safeLimit, isExcluded);
     } else {
       rows = db.prepare(
         `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
-         FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id LEFT JOIN sessions s ON s.id = m.session_id
+         FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
          WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
       ).all(ftsExpr, ...params, safeLimit);
     }
