@@ -15,9 +15,16 @@ import {
   matchesProjectFilter,
   normalizeExcludedProjects,
   normalizeProjectPath,
-  normalizeRecommenderLanguage,
 } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
+import {
+  buildRecommenderUserPrompt,
+  DEFAULT_LANGUAGE,
+  formatHeuristicReason,
+  getRecallIntroHeader,
+  getRecommenderSystemPrompt,
+  normalizeLanguage,
+} from "./i18n.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
@@ -31,37 +38,6 @@ import {
 } from "./utils.mjs";
 
 const MAX_CANDIDATE_CAP = 60;
-
-function buildRecommenderSystemPrompt(maxSelected, language = "en") {
-  if (normalizeRecommenderLanguage(language) === "zh") {
-    return `你是一个实时记忆推荐器（Side-model Recommender）。
-给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~${maxSelected} 条记录。
-铁律：
-- 宁缺毋滥：若候选都无关或只是噪声，必须返回 {"selected": []}。
-- 不要编造清单之外的 idx 或事实。
-- 每条 summary 用一句话高密度提炼关键上下文（保留具体命令、文件名、报错或结论）。
-
-严格返回 JSON（无多余文字）：
-{
-  "selected": [
-    { "idx": 0, "reason": "为何相关", "summary": "一句高密度上下文" }
-  ]
-}`;
-  }
-  return `You are a real-time memory recommender (Side-model Recommender).
-Given the user's current prompt, optional working directory, and a list of candidate snippets retrieved from past conversations (each with an integer idx), select only 0..${maxSelected} items that are genuinely helpful for answering the current request.
-Rules:
-- Prefer precision over recall: if all candidates are irrelevant or noise, return {"selected": []}.
-- Never fabricate an idx or facts not present in the candidate list.
-- Summarize each selected item in one high-density sentence (preserving concrete commands, filenames, errors, or conclusions).
-
-Return strict JSON only (no extra text):
-{
-  "selected": [
-    { "idx": 0, "reason": "Why it is relevant", "summary": "One concise sentence of key context" }
-  ]
-}`;
-}
 
 function candidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.id}`;
@@ -96,13 +72,12 @@ export function scoreHeuristic(
     nowMs = Date.now(),
     cwd = null,
     project = null,
-    language = "en",
+    language = DEFAULT_LANGUAGE,
     terms: precomputedTerms = null,
   } = {},
 ) {
   const terms = Array.isArray(precomputedTerms) ? precomputedTerms : resolveScoringTerms(query);
   if (terms.length === 0) return [];
-  const isZh = normalizeRecommenderLanguage(language) === "zh";
 
   const activeProject = normalizeProjectPath(project || cwd);
   const allowAncestor = !normalizeProjectPath(project);
@@ -158,9 +133,7 @@ export function scoreHeuristic(
       hit: h,
       score: rounded,
       projectMatch,
-      reason: isZh
-        ? `命中 ${matched} 个关键词（${h.source}）`
-        : `Matched ${matched} ${matched === 1 ? "keyword" : "keywords"} (${h.source})`,
+      reason: formatHeuristicReason(matched, h.source, language),
       summary: "",
     });
   }
@@ -184,32 +157,14 @@ export function scoreHeuristic(
   return selected;
 }
 
-async function callRecommenderLlm(
-  { prompt, cwd, project, indexSnippet, manifest, maxSelected, language = "en" },
+export async function callRecommenderLlm(
+  { prompt, cwd, project, indexSnippet, manifest, maxSelected, language = DEFAULT_LANGUAGE },
   { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch },
 ) {
-  const resolvedLanguage = normalizeRecommenderLanguage(language);
-  const isZh = resolvedLanguage === "zh";
-  const userContent = (isZh
-    ? [
-        `当前提问：${sanitizeSingleLine(prompt)}`,
-        cwd ? `当前目录：${cwd}` : "",
-        project ? `项目过滤：${project}` : "",
-        indexSnippet ? `\n近期目录参考：\n${indexSnippet.slice(0, 800)}` : "",
-        `\n最多选择 ${maxSelected} 条。候选清单：`,
-        JSON.stringify(manifest),
-      ]
-    : [
-        `Current prompt: ${sanitizeSingleLine(prompt)}`,
-        cwd ? `Working directory: ${cwd}` : "",
-        project ? `Project filter: ${project}` : "",
-        indexSnippet ? `\nRecent index reference:\n${indexSnippet.slice(0, 800)}` : "",
-        `\nSelect up to ${maxSelected} items. Candidate list:`,
-        JSON.stringify(manifest),
-      ]
-  )
-    .filter(Boolean)
-    .join("\n");
+  const userContent = buildRecommenderUserPrompt(
+    { prompt, cwd, project, indexSnippet, manifest, maxSelected },
+    language,
+  );
 
   const parsed = await callOpenAiJsonChat({
     apiUrl,
@@ -221,7 +176,7 @@ async function callRecommenderLlm(
     errorPrefix: "Recommender",
     fetchImpl,
     messages: [
-      { role: "system", content: buildRecommenderSystemPrompt(maxSelected, resolvedLanguage) },
+      { role: "system", content: getRecommenderSystemPrompt(maxSelected, language) },
       { role: "user", content: userContent },
     ],
   });
@@ -258,12 +213,9 @@ function formatMemoryItem(hit, { summary, reason, score = null }) {
   };
 }
 
-export function renderRecalledBlock(memories, { language = "en" } = {}) {
+export function renderRecalledBlock(memories, { language = DEFAULT_LANGUAGE } = {}) {
   if (!memories || memories.length === 0) return "";
-  const header =
-    normalizeRecommenderLanguage(language) === "zh"
-      ? "以下为系统根据当前提问自动召回的历史上下文（仅在与当前任务直接相关时自然参考，如需完整细节可调用 L2 检索工具）："
-      : "The following historical context was automatically recalled for the current request (reference it naturally only when directly relevant; use L2 memory tools for full details):";
+  const header = getRecallIntroHeader(language);
   const lines = [
     header,
     ...memories.map((m) => `- ${m.content}`),
@@ -477,7 +429,7 @@ export async function recommendContext(
   const safeLimit = Math.max(1, Math.min(20, Math.trunc(Number(limit) || cfg.recommender.maxSelected || 3)));
   const baseCandidates = Math.max(1, Math.trunc(Number(cfg.recommender.maxCandidates) || 14));
   const candidateCap = Math.min(MAX_CANDIDATE_CAP, Math.max(baseCandidates, safeLimit * 2));
-  const language = normalizeRecommenderLanguage(cfg?.recommender?.language);
+  const language = normalizeLanguage(cfg?.recommender?.language ?? cfg?.language, DEFAULT_LANGUAGE);
 
   const warnings = [];
   const onWarning = (msg) => {

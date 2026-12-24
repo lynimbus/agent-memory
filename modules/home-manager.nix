@@ -14,6 +14,7 @@ let
     dataDir = cfg.dataDir;
     apiUrl = cfg.apiUrl;
     apiKeyFile = cfg.apiKeyFile;
+    language = cfg.language;
     dreaming = {
       model = cfg.dreaming.model;
       lookbackHours = cfg.dreaming.lookbackHours;
@@ -118,6 +119,12 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Optional runtime file path containing the bearer token for the chat completions endpoint (e.g. from sops-nix or agenix; falls back to AGENT_MEMORY_API_KEY / OPENAI_API_KEY).";
+    };
+
+    language = lib.mkOption {
+      type = lib.types.str;
+      default = "zh";
+      description = "Output language for Dreaming prompts, Recommender prompts/headers, and injected target memory headers (e.g. \"zh\", \"en\", or any BCP-47 language tag like \"ja\" or \"fr\").";
     };
 
     environmentFile = lib.mkOption {
