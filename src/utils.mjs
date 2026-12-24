@@ -170,6 +170,7 @@ export {
   isNoiseSession,
   isSyntheticUserMessage,
   stripMemoryMarkers,
+  stripPrivateTags,
   stripSystemWrappers,
 } from "./message-clean.mjs";
 

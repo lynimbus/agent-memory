@@ -18,7 +18,7 @@ import {
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
 import { collectAll, collectAntigravity } from "../src/collectors.mjs";
-import { DEFAULT_CONFIG, isEnabled, loadConfig } from "../src/config.mjs";
+import { DEFAULT_CONFIG, isEnabled, isProjectExcluded, loadConfig, normalizeExcludedProjects } from "../src/config.mjs";
 import {
   callDreamingLlm,
   ensureMemoryRepo,
@@ -70,6 +70,7 @@ import {
   atomicWriteText,
   canonicalSessionKey,
   stripMemoryMarkers,
+  stripPrivateTags,
   stripSystemWrappers,
   upsertMarkerBlock,
   withLock,
@@ -1838,6 +1839,7 @@ function withEnv(vars, fn) {
     "AGENT_MEMORY_API_KEY",
     "AGENT_MEMORY_DREAM_MODEL",
     "AGENT_MEMORY_REC_MODEL",
+    "AGENT_MEMORY_EXCLUDED_PROJECTS",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
   ];
@@ -4942,3 +4944,521 @@ test("rollbackMemory validates commitRef with git rev-parse --verify and returns
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("stripPrivateTags and stripSystemWrappers remove single-line, multiline, case-variant, nested, unclosed, and multiple blocks safely", () => {
+  assert.equal(utils.stripPrivateTags, messageClean.stripPrivateTags);
+
+  // Single-line and surrounding text preserved
+  assert.equal(
+    stripSystemWrappers("Before <private>sk-secret-123</private> after"),
+    "Before  after",
+  );
+
+  // Multiline & case-variant
+  assert.equal(
+    stripSystemWrappers("Keep top\n<PrIvAtE>\nline 1\nAPI_KEY=abc\n</PRIVATE>\nKeep bottom"),
+    "Keep top\n\nKeep bottom",
+  );
+
+  // Multiple blocks
+  assert.equal(
+    stripSystemWrappers("A <private>one</private> B <PRIVATE>two</PRIVATE> C"),
+    "A  B  C",
+  );
+
+  // Nested <private> blocks (outer text after inner close must NOT leak)
+  assert.equal(
+    stripSystemWrappers("start <private>outer <private>inner</private> still-secret</private> end"),
+    "start  end",
+  );
+
+  // Unclosed <private> redacts to EOF safely
+  assert.equal(
+    stripSystemWrappers("visible prefix <private>unclosed secret token"),
+    "visible prefix",
+  );
+
+  // Self-closing <private/> does not swallow following text
+  assert.equal(
+    stripSystemWrappers("hello <private/> world"),
+    "hello  world",
+  );
+
+  // Stray </private> stripped without swallowing text
+  assert.equal(
+    stripSystemWrappers("hello </private> world"),
+    "hello  world",
+  );
+
+  // Non-private tags with 'private' prefix are untouched
+  assert.equal(
+    stripSystemWrappers("keep <private_key>val</private_key> intact"),
+    "keep <private_key>val</private_key> intact",
+  );
+
+  // Private-only message becomes empty
+  assert.equal(stripSystemWrappers("  <private>only secret</private>  "), "");
+
+  // Opt-out via { stripPrivateTags: false }
+  assert.equal(
+    stripSystemWrappers("Keep <private>raw</private> text", { stripPrivateTags: false }),
+    "Keep <private>raw</private> text",
+  );
+
+  // Adversarial unclosed '<private ' input runs in O(n) linear time without backtracking
+  const adversarial = `${"<private ".repeat(20_000)}tail`;
+  const t0 = Date.now();
+  const out = stripPrivateTags(adversarial);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(out, adversarial);
+  assert.ok(elapsedMs < 200, `Expected linear-time stripping, took ${elapsedMs}ms`);
+});
+
+test("loadConfig privacy precedence (overrides > AGENT_MEMORY_EXCLUDED_PROJECTS > config.json > defaults) and project glob matching", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-privacy-cfg-"));
+  const missingCfgPath = path.join(root, "missing.json");
+  const cfgPath = path.join(root, "config.json");
+  const legacyCfgPath = path.join(root, "legacy.json");
+  const savedHome = process.env.HOME;
+
+  try {
+    process.env.HOME = root;
+
+    // 1. Defaults
+    const defaultsCfg = withEnv({}, () => loadConfig({ configPath: missingCfgPath }));
+    assert.deepEqual(defaultsCfg.privacy, { stripPrivateTags: true, excludedProjects: [] });
+
+    // 2. Backwards compatibility when privacy block is omitted from config.json
+    fs.writeFileSync(legacyCfgPath, JSON.stringify({ dataDir: path.join(root, "state") }));
+    const legacyCfg = withEnv({}, () => loadConfig({ configPath: legacyCfgPath }));
+    assert.deepEqual(legacyCfg.privacy, { stripPrivateTags: true, excludedProjects: [] });
+
+    // 3. config.json overrides defaults with ~ expansion
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        privacy: {
+          stripPrivateTags: false,
+          excludedProjects: ["~/work/secret-a/", "**/confidential/**"],
+        },
+      }),
+    );
+    const fileCfg = withEnv({}, () => loadConfig({ configPath: cfgPath }));
+    assert.equal(fileCfg.privacy.stripPrivateTags, false);
+    assert.deepEqual(fileCfg.privacy.excludedProjects, [
+      path.join(root, "work", "secret-a"),
+      "**/confidential/**",
+    ]);
+
+    // 4. AGENT_MEMORY_EXCLUDED_PROJECTS overrides config.json excludedProjects (preserving stripPrivateTags)
+    const envCfg = withEnv(
+      { AGENT_MEMORY_EXCLUDED_PROJECTS: " ~/env-secret , /srv/client-* , ~/env-secret/ " },
+      () => loadConfig({ configPath: cfgPath }),
+    );
+    assert.equal(envCfg.privacy.stripPrivateTags, false);
+    assert.deepEqual(envCfg.privacy.excludedProjects, [
+      path.join(root, "env-secret"),
+      "/srv/client-*",
+    ]);
+
+    // 5. Explicit/CLI overrides take highest precedence
+    const overrideCfg = withEnv(
+      { AGENT_MEMORY_EXCLUDED_PROJECTS: "~/env-secret" },
+      () =>
+        loadConfig({
+          configPath: cfgPath,
+          privacy: { stripPrivateTags: true, excludedProjects: ["~/cli-secret"] },
+        }),
+    );
+    assert.equal(overrideCfg.privacy.stripPrivateTags, true);
+    assert.deepEqual(overrideCfg.privacy.excludedProjects, [path.join(root, "cli-secret")]);
+
+    // 6. DEFAULT_CONFIG remains unmutated
+    assert.deepEqual(DEFAULT_CONFIG.privacy, { stripPrivateTags: true, excludedProjects: [] });
+
+    // 7. isProjectExcluded matching rules
+    const rules = normalizeExcludedProjects([
+      "~/work/secret-repo",
+      "/srv/clients/acme-*",
+      "**/private-vault/**",
+      "classified-app",
+    ]);
+    assert.equal(isProjectExcluded(path.join(root, "work", "secret-repo"), rules), true);
+    assert.equal(isProjectExcluded(path.join(root, "work", "secret-repo", "packages", "api"), rules), true);
+    assert.equal(isProjectExcluded(path.join(root, "work", "secret-repo-public"), rules), false);
+    assert.equal(isProjectExcluded("/srv/clients/acme-payments/src", rules), true);
+    assert.equal(isProjectExcluded("/srv/clients/other-payments", rules), false);
+    assert.equal(isProjectExcluded("/opt/team/private-vault/notes", rules), true);
+    assert.equal(isProjectExcluded("/home/dev/classified-app/sub", rules), true);
+    assert.equal(isProjectExcluded("/home/dev/my-classified-app", rules), false);
+    assert.equal(isProjectExcluded(null, rules), false);
+    assert.equal(isProjectExcluded("", rules), false);
+
+    // 8. Home Manager module exposes privacy options and serializes them
+    const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+    assert.match(hmNix, /stripPrivateTags\s*=\s*cfg\.privacy\.stripPrivateTags;/);
+    assert.match(hmNix, /excludedProjects\s*=\s*cfg\.privacy\.excludedProjects;/);
+    assert.match(hmNix, /excludedProjects\s*=\s*lib\.mkOption/);
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Collectors drop private-only messages from archive.sqlite/FTS5 and skip excluded project sessions", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-privacy-collect-"));
+  try {
+    const almaDir = path.join(root, "alma");
+    const brainDir = path.join(root, "agy", "brain");
+    const dataDir = path.join(root, "state");
+    const secretProject = path.join(root, "secret-client");
+    const publicProject = path.join(root, "public-app");
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "conv-private-only", ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "conv-mixed", ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "conv-excluded", ".system_generated", "logs"), { recursive: true });
+
+    const now = "2026-12-23T10:00:00.000Z";
+    const almaDbPath = path.join(almaDir, "chat_threads.db");
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, project_path TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run(
+      "t-private-only", "Private Thread", publicProject, now, now,
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-priv",
+      "t-private-only",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "<private>top-secret-password-999</private>" }] }),
+      now,
+    );
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run(
+      "t-mixed", "Mixed <private>hidden-title</private> Thread", publicProject, now, now,
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-mixed",
+      "t-mixed",
+      JSON.stringify({
+        role: "user",
+        parts: [{ type: "text", text: "Public question <private>alma-secret-token</private> about NixOS" }],
+      }),
+      now,
+    );
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run(
+      "t-excluded", "Confidential Alma Thread", secretProject, now, now,
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-excl",
+      "t-excluded",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "Confidential roadmap discussion" }] }),
+      now,
+    );
+    almaDb.close();
+
+    // Antigravity: private-only conversation
+    fs.writeFileSync(
+      path.join(brainDir, "conv-private-only", ".system_generated", "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: now,
+        content: "<USER_REQUEST>\n<private>agy-only-secret-777</private>\n</USER_REQUEST>",
+      })}\n`,
+    );
+
+    // Antigravity: mixed conversation
+    fs.writeFileSync(
+      path.join(brainDir, "conv-mixed", ".system_generated", "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: now,
+        project_path: publicProject,
+        content: "<USER_REQUEST>\nDeploy public service <private>agy-inline-secret</private> cleanly\n</USER_REQUEST>",
+      })}\n`,
+    );
+
+    // Antigravity: excluded project conversation
+    const excludedTranscript = path.join(brainDir, "conv-excluded", ".system_generated", "logs", "transcript.jsonl");
+    fs.writeFileSync(
+      excludedTranscript,
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: now,
+        cwd: path.join(secretProject, "subpkg"),
+        content: "<USER_REQUEST>\nExcluded project secret prompt\n</USER_REQUEST>",
+      })}\n`,
+    );
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      privacy: {
+        stripPrivateTags: true,
+        excludedProjects: [secretProject],
+      },
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        obelisk: { enable: false, dbPath: path.join(root, "no-obelisk.sqlite") },
+        antigravity: { enable: true, brainDir },
+      },
+    });
+
+    collectAll(cfg);
+
+    // Verify incremental append on excluded Antigravity conversation is also skipped
+    fs.appendFileSync(
+      excludedTranscript,
+      `${JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-23T10:05:00.000Z",
+        content: "<USER_REQUEST>\nFollow-up in excluded project\n</USER_REQUEST>",
+      })}\n`,
+    );
+    collectAntigravity(cfg);
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const sessionIds = db.prepare("SELECT id, title FROM sessions ORDER BY id").all();
+      assert.deepEqual(
+        sessionIds.map((s) => s.id),
+        ["agy:conv-mixed", "alma:t-mixed"],
+      );
+      const almaSess = sessionIds.find((s) => s.id === "alma:t-mixed");
+      assert.ok(!almaSess.title.includes("hidden-title"));
+
+      const msgs = db.prepare("SELECT id, content FROM messages ORDER BY id").all();
+      assert.equal(msgs.length, 2);
+      for (const m of msgs) {
+        assert.ok(!m.content.includes("secret"));
+        assert.ok(!m.content.includes("Confidential"));
+      }
+
+      // FTS5 must not contain any redacted or excluded terms
+      const ftsHits = db
+        .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'secret OR Confidential OR password'")
+        .all();
+      assert.equal(ftsHits.length, 0);
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Store and Obelisk filter excludedProjects across sessions, search, recentMessages, recentUserConversations, turns, RECENT.md, and Dreaming", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-privacy-store-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const secretProject = path.join(root, "clients", "secret-corp");
+    const allowedProject = path.join(root, "oss", "agent-memory");
+
+    // Seed Obelisk DB with both excluded and allowed sessions + <private> tags
+    const ob = new DatabaseSync(obeliskDbPath);
+    ob.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT,
+        started_at TEXT, ended_at TEXT, message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT,
+        timestamp TEXT, visibility TEXT, is_meta INTEGER
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    const insSess = ob.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insMsg = ob.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    const insFts = ob.prepare("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+
+    insSess.run("ob-secret", "pi", "Secret Corp Audit", path.join(secretProject, "backend"), "2026-12-23T09:00:00.000Z", "2026-12-23T09:30:00.000Z", 2);
+    insMsg.run("ob-m1", "ob-secret", "user", "Reviewing unicorn deployment for secret corp", "2026-12-23T09:10:00.000Z");
+    insFts.run("ob-m1");
+    insMsg.run("ob-m2", "ob-secret", "assistant", "Unicorn secret corp audit notes", "2026-12-23T09:20:00.000Z");
+    insFts.run("ob-m2");
+
+    insSess.run("ob-allowed", "claude", "Public OSS Work", allowedProject, "2026-12-23T08:00:00.000Z", "2026-12-23T08:30:00.000Z", 2);
+    insMsg.run("ob-m3", "ob-allowed", "user", "Reviewing unicorn deployment <private>ob-token-xyz</private> in OSS", "2026-12-23T08:10:00.000Z");
+    insFts.run("ob-m3");
+    insMsg.run("ob-m4", "ob-allowed", "user", "<private>ob-private-only-turn</private>", "2026-12-23T08:20:00.000Z");
+    insFts.run("ob-m4");
+    ob.close();
+
+    // Seed local archive with both an excluded project session and an allowed session
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      privacy: {
+        stripPrivateTags: true,
+        excludedProjects: [path.join(root, "clients", "secret-*")],
+      },
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "local-secret",
+            source: "alma",
+            title: "Local Secret",
+            project: secretProject,
+            created_at: "2026-12-23T09:40:00.000Z",
+            updated_at: "2026-12-23T09:45:00.000Z",
+          },
+          {
+            id: "local-allowed",
+            source: "alma",
+            title: "Local Public",
+            project: allowedProject,
+            created_at: "2026-12-23T07:00:00.000Z",
+            updated_at: "2026-12-23T07:10:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "loc-m1",
+            session_id: "local-secret",
+            source: "alma",
+            role: "user",
+            content: "Local unicorn secret discussion",
+            created_at: "2026-12-23T09:45:00.000Z",
+          },
+          {
+            id: "loc-m2",
+            session_id: "local-allowed",
+            source: "alma",
+            role: "user",
+            content: "Local unicorn public discussion",
+            created_at: "2026-12-23T07:10:00.000Z",
+          },
+        ],
+      });
+    });
+
+    const store = createStoreApi(cfg);
+
+    // 1. sessions (with limit=2, excluded newer sessions must not crowd out allowed sessions)
+    const sessions = store.sessions({ limit: 2 });
+    assert.deepEqual(sessions.map((s) => s.id), ["ob-allowed", "local-allowed"]);
+
+    // 2. search
+    const hits = store.search({ query: "unicorn", limit: 10 });
+    assert.deepEqual(hits.map((h) => h.session_id).sort(), ["local-allowed", "ob-allowed"]);
+    const obHit = hits.find((h) => h.session_id === "ob-allowed");
+    assert.ok(!obHit.content.includes("ob-token-xyz"));
+
+    // 3. recentMessages
+    const recentMsgs = store.recentMessages({ sinceIso: "2026-12-23T00:00:00.000Z", limit: 10 });
+    assert.deepEqual(recentMsgs.map((m) => m.session_id), ["local-allowed", "ob-allowed"]);
+    assert.ok(recentMsgs.every((m) => !m.content.includes("ob-token-xyz") && !m.content.includes("ob-private-only-turn")));
+
+    // 4. recentUserConversations & buildRecentConversations (RECENT.md)
+    const userConvs = store.recentUserConversations({ limit: 10 });
+    assert.deepEqual(userConvs.map((c) => c.session_id), ["ob-allowed", "local-allowed"]);
+    const recentMd = buildRecentConversations(cfg);
+    assert.ok(!recentMd.markdown.includes("secret corp"));
+    assert.ok(!recentMd.markdown.includes("ob-token-xyz"));
+    assert.ok(recentMd.markdown.includes("Reviewing unicorn deployment"));
+
+    // 5. turns
+    assert.equal(store.turns("ob-secret"), null);
+    assert.equal(store.turns("local-secret"), null);
+    const allowedTurns = store.turns("ob-allowed");
+    assert.ok(allowedTurns);
+    assert.equal(allowedTurns.messages.length, 1);
+    assert.ok(!allowedTurns.messages[0].content.includes("ob-token-xyz"));
+
+    // 6. Dreaming prepareDreaming never sees excluded sessions or <private> content
+    const prepared = prepareDreaming(cfg, { lookbackHours: 24, now: new Date("2026-12-23T12:00:00.000Z") });
+    assert.equal(prepared.skipped, false);
+    assert.ok(!prepared.transcript.includes("secret corp"));
+    assert.ok(!prepared.transcript.includes("ob-token-xyz"));
+    assert.ok(prepared.transcript.includes("Reviewing unicorn deployment"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext skips excluded cwd without searching or calling LLM, and strips <private> blocks from prompt", async () => {
+  const { root, cfg: baseCfg } = makeFixture();
+  try {
+    const secretDir = path.join(root, "confidential-repo");
+    const cfg = {
+      ...baseCfg,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      privacy: {
+        stripPrivateTags: true,
+        excludedProjects: [secretDir],
+      },
+    };
+    collectAll(cfg);
+
+    // 1. Excluded cwd skips search and external LLM completely
+    let llmCalls = 0;
+    const skippedRes = await recommendContext(cfg, {
+      prompt: "如何用 valgrind 复现 sing-box 内存泄漏？",
+      cwd: path.join(secretDir, "subdir"),
+      mode: "llm",
+      fetchImpl: async () => {
+        llmCalls += 1;
+        throw new Error("LLM should not be called for excluded cwd");
+      },
+    });
+    assert.equal(skippedRes.mode, "skipped");
+    assert.equal(skippedRes.memories.length, 0);
+    assert.equal(skippedRes.candidateCount, 0);
+    assert.equal(llmCalls, 0);
+
+    // 2. Prompt containing <private> block strips secret before search and LLM call
+    let capturedBody = "";
+    const redactedRes = await recommendContext(cfg, {
+      prompt: "如何用 valgrind 复现 <private>SUPER_SECRET_KEY=sk-live-999</private> sing-box 内存泄漏？",
+      cwd: path.join(root, "public-repo"),
+      mode: "llm",
+      fetchImpl: async (_url, opts) => {
+        llmCalls += 1;
+        capturedBody = String(opts?.body || "");
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "match", summary: "valgrind tip" }] }) } }],
+            }),
+        };
+      },
+    });
+    assert.equal(llmCalls, 1);
+    assert.equal(redactedRes.mode, "llm");
+    assert.ok(redactedRes.memories.length >= 1);
+    assert.ok(!capturedBody.includes("SUPER_SECRET_KEY"));
+    assert.ok(!capturedBody.includes("sk-live-999"));
+    assert.ok(capturedBody.includes("valgrind"));
+
+    // 3. Prompt containing ONLY <private> block skips search and LLM completely
+    const privateOnlyRes = await recommendContext(cfg, {
+      prompt: "<private>only secret prompt about valgrind sing-box</private>",
+      cwd: path.join(root, "public-repo"),
+      mode: "llm",
+      fetchImpl: async () => {
+        llmCalls += 1;
+        throw new Error("LLM should not be called for private-only prompt");
+      },
+    });
+    assert.equal(privateOnlyRes.mode, "skipped");
+    assert.equal(privateOnlyRes.memories.length, 0);
+    assert.equal(llmCalls, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

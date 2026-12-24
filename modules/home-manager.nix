@@ -40,6 +40,10 @@ let
       timeoutMs = cfg.recommender.timeoutMs;
       maxSelected = cfg.recommender.maxSelected;
     };
+    privacy = {
+      stripPrivateTags = cfg.privacy.stripPrivateTags;
+      excludedProjects = cfg.privacy.excludedProjects;
+    };
     sources = {
       alma = {
         enable = cfg.sources.alma.enable;
@@ -222,6 +226,19 @@ in
       maxSelected = lib.mkOption {
         type = lib.types.int;
         default = 3;
+      };
+    };
+
+    privacy = {
+      stripPrivateTags = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Strip inline <private>...</private> blocks before archiving, searching, or calling external LLMs.";
+      };
+      excludedProjects = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "List of project paths or glob patterns excluded from archiving, federated queries, Dreaming, and Recommender.";
       };
     };
 

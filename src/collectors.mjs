@@ -8,11 +8,26 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { isEnabled } from "./config.mjs";
+import { compileProjectMatcher, isEnabled } from "./config.mjs";
 import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
-import { sanitizeSingleLine, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
+import { sanitizeSingleLine, stripPrivateTags, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
-function extractAlmaMessage(rawJson) {
+const ALMA_PROJECT_COLUMNS = ["project_path", "project", "workspace_path", "cwd"];
+
+function detectAlmaProjectColumn(roDb) {
+  try {
+    const cols = roDb.prepare("PRAGMA table_info(chat_threads)").all();
+    const names = new Set(cols.map((c) => c.name));
+    for (const candidate of ALMA_PROJECT_COLUMNS) {
+      if (names.has(candidate)) return candidate;
+    }
+  } catch {
+    // Ignore schema inspection errors and fall back to NULL project.
+  }
+  return null;
+}
+
+function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = true } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(rawJson);
@@ -42,7 +57,7 @@ function extractAlmaMessage(rawJson) {
       }
     }
   }
-  const text = stripSystemWrappers(parts.join("\n"));
+  const text = stripSystemWrappers(parts.join("\n"), { stripPrivateTags: shouldStripPrivate });
   if (!text) return null;
   return { role, content: text, model: parsed.model || parsed.metadata?.model || null };
 }
@@ -52,10 +67,15 @@ export function collectAlma(cfg, { full = false } = {}) {
   const dbPath = cfg.sources.alma.dbPath;
   if (!dbPath || !fs.existsSync(dbPath)) return { skipped: true, reason: `not found: ${dbPath}` };
 
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
+
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
     const cursor = full ? null : getMeta(archiveDb, "cursor:alma");
 
     const { sessions, messages, newCursor } = withReadonlyDb(dbPath, (roDb) => {
+      const projectCol = detectAlmaProjectColumn(roDb);
+      const projectSelect = projectCol ? `t.${projectCol} AS thread_project` : "NULL AS thread_project";
       const where = [];
       const params = [];
       if (cursor?.created_at && cursor?.id) {
@@ -66,7 +86,8 @@ export function collectAlma(cfg, { full = false } = {}) {
       const rows = roDb
         .prepare(
           `SELECT m.id, m.thread_id, m.message, m.created_at,
-                  t.title AS thread_title, t.created_at AS thread_created_at, t.updated_at AS thread_updated_at
+                  t.title AS thread_title, t.created_at AS thread_created_at, t.updated_at AS thread_updated_at,
+                  ${projectSelect}
            FROM chat_messages m
            LEFT JOIN chat_threads t ON t.id = m.thread_id
            ${clause}
@@ -80,18 +101,23 @@ export function collectAlma(cfg, { full = false } = {}) {
 
       for (const r of rows) {
         lastCursor = { created_at: r.created_at, id: r.id };
-        const extracted = extractAlmaMessage(r.message);
+        const threadProject =
+          typeof r.thread_project === "string" && r.thread_project.trim() ? r.thread_project.trim() : null;
+        if (threadProject && isExcluded(threadProject)) continue;
+
+        const extracted = extractAlmaMessage(r.message, { stripPrivateTags: shouldStripPrivate });
         if (!extracted) continue;
         const ts = toIsoAndMs(r.created_at);
 
         if (!sessionMap.has(r.thread_id)) {
           const tc = toIsoAndMs(r.thread_created_at ?? r.created_at);
           const tu = toIsoAndMs(r.thread_updated_at ?? r.created_at);
+          const cleanTitle = shouldStripPrivate ? stripPrivateTags(r.thread_title || "") : (r.thread_title || "");
           sessionMap.set(r.thread_id, {
             id: `alma:${r.thread_id}`,
             source: "alma",
-            title: sanitizeSingleLine(r.thread_title || ""),
-            project: null,
+            title: sanitizeSingleLine(cleanTitle),
+            project: threadProject,
             created_at: tc.iso,
             created_at_ms: tc.ms,
             updated_at: tu.iso,
@@ -114,7 +140,7 @@ export function collectAlma(cfg, { full = false } = {}) {
       return { sessions: [...sessionMap.values()], messages: outMsgs, newCursor: lastCursor };
     });
 
-    const stats = ingestBatch(archiveDb, { sessions, messages });
+    const stats = ingestBatch(archiveDb, { sessions, messages }, { stripPrivateTags: shouldStripPrivate });
     if (newCursor) {
       setMeta(archiveDb, "cursor:alma", newCursor);
     }
@@ -122,12 +148,22 @@ export function collectAlma(cfg, { full = false } = {}) {
   });
 }
 
-function parseAntigravityEvent(obj, convId) {
+function extractAntigravityProject(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const key of ["project_path", "project", "cwd", "workspace_root", "workspace"]) {
+    if (typeof obj[key] === "string" && obj[key].trim()) {
+      return obj[key].trim();
+    }
+  }
+  return null;
+}
+
+function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPrivate = true } = {}) {
   const step = obj.step_index;
   const ts = toIsoAndMs(obj.created_at);
 
   if (obj.type === "USER_INPUT" && typeof obj.content === "string") {
-    const text = stripSystemWrappers(obj.content);
+    const text = stripSystemWrappers(obj.content, { stripPrivateTags: shouldStripPrivate });
     if (!text) return null;
     return {
       id: `agy:${convId}:${step}`,
@@ -158,7 +194,7 @@ function parseAntigravityEvent(obj, convId) {
         parts.push(`[tool:${name}] ${argStr}`);
       }
     }
-    const text = stripSystemWrappers(parts.join("\n"));
+    const text = stripSystemWrappers(parts.join("\n"), { stripPrivateTags: shouldStripPrivate });
     if (!text) return null;
     return {
       id: `agy:${convId}:${step}`,
@@ -196,6 +232,9 @@ export function collectAntigravity(cfg, { full = false } = {}) {
   if (!isEnabled(cfg.sources?.antigravity, false)) return { skipped: true, reason: "disabled" };
   const brainDir = cfg.sources.antigravity.brainDir;
   if (!brainDir || !fs.existsSync(brainDir)) return { skipped: true, reason: `not found: ${brainDir}` };
+
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
 
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
     const fileStates = full ? {} : (getMeta(archiveDb, "cursor:antigravity") || {});
@@ -259,12 +298,19 @@ export function collectAntigravity(cfg, { full = false } = {}) {
         typeof prev.firstTs.ms === "number"
           ? prev.firstTs
           : null;
+      let project =
+        canResume && startOffset > 0 && typeof prev.project === "string" && prev.project.trim()
+          ? prev.project.trim()
+          : null;
       let lastTs = null;
       let nextOffset = startOffset;
 
       const pushParsedObj = (obj) => {
         if (!obj || typeof obj !== "object") return;
-        const msg = parseAntigravityEvent(obj, convId);
+        if (!project) {
+          project = extractAntigravityProject(obj);
+        }
+        const msg = parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPrivate });
         if (!msg) return;
         if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
         lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
@@ -306,12 +352,12 @@ export function collectAntigravity(cfg, { full = false } = {}) {
         }
       }
 
-      if (messages.length > 0) {
+      if (messages.length > 0 && !(project && isExcluded(project))) {
         pendingSessions.push({
           id: `agy:${convId}`,
           source: "antigravity",
           title: firstTitle || convId,
-          project: null,
+          project,
           created_at: firstTs.iso,
           created_at_ms: firstTs.ms,
           updated_at: lastTs.iso,
@@ -329,12 +375,17 @@ export function collectAntigravity(cfg, { full = false } = {}) {
         ino: stat.ino,
         firstTitle,
         firstTs,
+        ...(project ? { project } : {}),
       };
     }
 
     const stats =
       pendingSessions.length > 0 || pendingMessages.length > 0
-        ? ingestBatch(archiveDb, { sessions: pendingSessions, messages: pendingMessages })
+        ? ingestBatch(
+            archiveDb,
+            { sessions: pendingSessions, messages: pendingMessages },
+            { stripPrivateTags: shouldStripPrivate },
+          )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 
     if (full || filesScanned > 0) {

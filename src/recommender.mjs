@@ -9,7 +9,7 @@
  *      ranking on timeout or network error.
  */
 
-import { isEnabled } from "./config.mjs";
+import { isEnabled, isProjectExcluded, normalizeExcludedProjects } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
@@ -19,6 +19,7 @@ import {
   extractQueryTerms,
   isLowInformationQuery,
   sanitizeSingleLine,
+  stripPrivateTags,
 } from "./utils.mjs";
 
 const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-model Recommender）。
@@ -280,7 +281,14 @@ export async function recommendContext(
     fetchImpl = fetch,
   } = {},
 ) {
-  const cleanPrompt = sanitizeSingleLine(prompt);
+  const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
+  if (cwd && isProjectExcluded(cwd, excludedProjects)) {
+    return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
+  }
+
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const sanitizedPrompt = shouldStripPrivate ? stripPrivateTags(prompt) : String(prompt ?? "");
+  const cleanPrompt = sanitizeSingleLine(sanitizedPrompt);
   if (!isEnabled(cfg.recommender) || mode === "off" || isLowInformationQuery(cleanPrompt)) {
     return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
   }
