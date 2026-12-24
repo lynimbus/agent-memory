@@ -105,11 +105,34 @@ export function getHistory(repoDir, { limit = 15 } = {}) {
 }
 
 export function rollbackMemory(repoDir, commitRef) {
+  const ref = String(commitRef ?? "").trim();
+  if (!ref || ref.startsWith("-")) {
+    throw new Error(
+      `Invalid rollback commit reference${ref ? ` "${ref}"` : ""}. Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+
   ensureMemoryRepo(repoDir);
-  runGit(repoDir, ["checkout", commitRef, "--", "MEMORY.md", "INDEX.md"]);
+  let resolvedCommit;
+  try {
+    resolvedCommit = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  } catch {
+    throw new Error(
+      `Invalid rollback commit reference "${ref}": commit not found in memory repository. Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+
+  try {
+    runGit(repoDir, ["checkout", resolvedCommit, "--", "MEMORY.md", "INDEX.md"]);
+  } catch {
+    throw new Error(
+      `Failed to restore MEMORY.md and INDEX.md from commit "${ref}". Run \`agent-memory history\` to choose a valid memory commit.`,
+    );
+  }
+
   safeChmodSync(path.join(repoDir, "MEMORY.md"), 0o600);
   safeChmodSync(path.join(repoDir, "INDEX.md"), 0o600);
-  return commitMemoryRepo(repoDir, `memory(rollback): restore to ${commitRef}`);
+  return commitMemoryRepo(repoDir, `memory(rollback): restore to ${ref}`);
 }
 
 export function readCurrentMemory(cfg) {
@@ -197,6 +220,37 @@ function formatExplicitConstraints(items, { includeForgottenAt = false } = {}) {
     .join("\n");
 }
 
+function isNoOpSummary(summary) {
+  return /^no-?op$/i.test(String(summary ?? "").trim());
+}
+
+function validateDreamingOutput(result, { prevMemoryMd = "", prevIndexMd = "" } = {}) {
+  if (typeof result?.memory_md !== "string" || typeof result?.index_md !== "string") {
+    throw new Error("Dreaming response must contain string fields memory_md and index_md");
+  }
+  const memory_md = result.memory_md.trim();
+  const index_md = result.index_md.trim();
+  const existingMemory = String(prevMemoryMd ?? "").trim();
+  const existingIndex = String(prevIndexMd ?? "").trim();
+
+  if (existingMemory && !memory_md) {
+    throw new Error(
+      "Refusing to overwrite non-empty MEMORY.md with empty dreaming output. Check your dreaming model/prompt or run `agent-memory dream --dry-run`.",
+    );
+  }
+  if (existingIndex && !index_md) {
+    throw new Error(
+      "Refusing to overwrite non-empty INDEX.md with empty dreaming output. Check your dreaming model/prompt or run `agent-memory dream --dry-run`.",
+    );
+  }
+
+  return {
+    memory_md,
+    index_md,
+    summary: sanitizeSingleLine(result.summary || "dreaming synthesis"),
+  };
+}
+
 export async function callDreamingLlm(
   {
     memoryMd,
@@ -247,14 +301,7 @@ export async function callDreamingLlm(
     ],
   });
 
-  if (typeof obj?.memory_md !== "string" || typeof obj?.index_md !== "string") {
-    throw new Error("Dreaming response must contain string fields memory_md and index_md");
-  }
-  return {
-    memory_md: obj.memory_md.trim(),
-    index_md: obj.index_md.trim(),
-    summary: sanitizeSingleLine(obj.summary || "dreaming synthesis"),
-  };
+  return validateDreamingOutput(obj, { prevMemoryMd: memoryMd, prevIndexMd: indexMd });
 }
 
 export function prepareDreaming(
@@ -328,15 +375,24 @@ export async function synthesizeDreaming(
 }
 
 export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
+  const prevMemoryMd = String(prepared?.memoryMd ?? "").trim();
+  const prevIndexMd = String(prepared?.indexMd ?? "").trim();
+  const validated = validateDreamingOutput(result, { prevMemoryMd, prevIndexMd });
+  const unchangedNoOp =
+    isNoOpSummary(validated.summary) &&
+    validated.memory_md === prevMemoryMd &&
+    validated.index_md === prevIndexMd;
+
   if (dryRun) {
     return {
       dryRun: true,
+      ...(unchangedNoOp ? { skipped: true, reason: "no-op: memory and index unchanged" } : {}),
       messageCount: prepared.messageCount,
-      summary: result.summary,
-      memoryChars: result.memory_md.length,
-      indexChars: result.index_md.length,
-      memory_md: result.memory_md,
-      index_md: result.index_md,
+      summary: validated.summary,
+      memoryChars: validated.memory_md.length,
+      indexChars: validated.index_md.length,
+      memory_md: validated.memory_md,
+      index_md: validated.index_md,
     };
   }
 
@@ -349,21 +405,33 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
       baseHead: prepared.baseHead,
       currentHead,
       messageCount: prepared.messageCount,
-      summary: result.summary,
+      summary: validated.summary,
+    };
+  }
+
+  if (unchangedNoOp) {
+    return {
+      skipped: true,
+      reason: "no-op: memory and index unchanged",
+      messageCount: prepared.messageCount,
+      summary: validated.summary,
+      memoryChars: validated.memory_md.length,
+      indexChars: validated.index_md.length,
+      git: { committed: false, head: currentHead },
     };
   }
 
   ensureMemoryRepo(cfg.repoDir);
-  atomicWriteText(cfg.memoryMdPath, `${result.memory_md}\n`);
-  atomicWriteText(cfg.indexMdPath, `${result.index_md}\n`);
-  const git = commitMemoryRepo(cfg.repoDir, `memory(dream): ${result.summary}`);
+  atomicWriteText(cfg.memoryMdPath, `${validated.memory_md}\n`);
+  atomicWriteText(cfg.indexMdPath, `${validated.index_md}\n`);
+  const git = commitMemoryRepo(cfg.repoDir, `memory(dream): ${validated.summary}`);
 
   return {
     skipped: false,
     messageCount: prepared.messageCount,
-    summary: result.summary,
-    memoryChars: result.memory_md.length,
-    indexChars: result.index_md.length,
+    summary: validated.summary,
+    memoryChars: validated.memory_md.length,
+    indexChars: validated.index_md.length,
     git,
   };
 }

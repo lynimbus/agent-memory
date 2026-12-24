@@ -1148,7 +1148,8 @@ test("callDreamingLlm and recommendContext preserve error prefixes, llm strict m
     );
 
     // recommendContext in mode="llm" succeeds with side-model and throws on failure
-    const llmRes = await recommendContext(cfg, {
+    const authedCfg = { ...cfg, apiKey: "test-api-key" };
+    const llmRes = await recommendContext(authedCfg, {
       prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
       mode: "llm",
       fetchImpl: async () => ({
@@ -1172,7 +1173,7 @@ test("callDreamingLlm and recommendContext preserve error prefixes, llm strict m
 
     await assert.rejects(
       () =>
-        recommendContext(cfg, {
+        recommendContext(authedCfg, {
           prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
           mode: "llm",
           fetchImpl: async () => ({
@@ -1185,7 +1186,7 @@ test("callDreamingLlm and recommendContext preserve error prefixes, llm strict m
     );
 
     // recommendContext in mode="auto" falls back with fallbackReason
-    const autoFb = await recommendContext(cfg, {
+    const autoFb = await recommendContext(authedCfg, {
       prompt: "上次 valgrind 复现 sing-box 内存泄漏的命令是什么",
       mode: "auto",
       fetchImpl: async () => ({
@@ -4351,6 +4352,323 @@ test("Dreaming receives active explicit memories and recent forget tombstones wi
     // Listing active explicit memories returns both active entries
     const listed = runListCommand(cfg);
     assert.equal(listed.count, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dreaming rejects empty memory_md or index_md when existing memory is non-empty and skips explicit no-op", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const initialMemory = "## 画像与技术栈\n- NixOS 用户，主力工具 Pi 与 Alma";
+    const initialIndex = "- [2026-12-23 | alma | alma:t1] sing-box 内存泄漏排查命令";
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "initial baseline",
+      }),
+    });
+    assert.equal(r1.git.committed, true);
+    const baselineHead = r1.git.head;
+
+    // 1. Empty memory_md via runDreaming / commitDreaming is rejected without touching files or HEAD
+    await assert.rejects(
+      () =>
+        runDreaming(cfg, {
+          callApi: async () => ({
+            memory_md: "   \n  ",
+            index_md: initialIndex,
+            summary: "accidental wipe",
+          }),
+        }),
+      /Refusing to overwrite non-empty MEMORY\.md/i,
+    );
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8").trim(), initialMemory);
+    assert.equal(fs.readFileSync(cfg.indexMdPath, "utf8").trim(), initialIndex);
+    assert.equal(getHistory(cfg.repoDir)[0].hash, baselineHead);
+
+    // 2. Empty index_md via runDreaming / commitDreaming is rejected without touching files or HEAD
+    await assert.rejects(
+      () =>
+        runDreaming(cfg, {
+          callApi: async () => ({
+            memory_md: initialMemory,
+            index_md: "",
+            summary: "accidental index wipe",
+          }),
+        }),
+      /Refusing to overwrite non-empty INDEX\.md/i,
+    );
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8").trim(), initialMemory);
+    assert.equal(fs.readFileSync(cfg.indexMdPath, "utf8").trim(), initialIndex);
+    assert.equal(getHistory(cfg.repoDir)[0].hash, baselineHead);
+
+    // 3. Empty memory_md via callDreamingLlm is also rejected directly
+    await assert.rejects(
+      () =>
+        callDreamingLlm(
+          {
+            memoryMd: initialMemory,
+            indexMd: initialIndex,
+            transcript: "user: hello",
+            nowIso: "2026-12-23T00:00:00.000Z",
+            maxMemoryChars: 1000,
+            maxIndexChars: 1000,
+          },
+          {
+            apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+            model: "test-model",
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  choices: [{ message: { content: JSON.stringify({ memory_md: "", index_md: initialIndex, summary: "wipe" }) } }],
+                }),
+            }),
+          },
+        ),
+      /Refusing to overwrite non-empty MEMORY\.md/i,
+    );
+
+    // 4. Explicit no-op summary with unchanged content skips cleanly without rewriting files or committing
+    const oldTime = new Date("2025-01-01T00:00:00.000Z");
+    fs.utimesSync(cfg.memoryMdPath, oldTime, oldTime);
+    fs.utimesSync(cfg.indexMdPath, oldTime, oldTime);
+    const memMtimeBefore = fs.statSync(cfg.memoryMdPath).mtimeMs;
+    const idxMtimeBefore = fs.statSync(cfg.indexMdPath).mtimeMs;
+
+    const noOpRes = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "no-op",
+      }),
+    });
+    assert.equal(noOpRes.skipped, true);
+    assert.match(noOpRes.reason, /no-op/i);
+    assert.equal(noOpRes.git.committed, false);
+    assert.equal(noOpRes.git.head, baselineHead);
+    assert.equal(getHistory(cfg.repoDir).length, 1);
+    assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
+    assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runSyncCommand degrades gracefully on dreaming errors and still injects RECENT.md while runDreamCommand fails loudly", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    // 1. runSyncCommand catches synthesizeDreaming errors, records structured error/recovery, and injects RECENT.md
+    const syncRes = await runSyncCommand(cfg, {
+      callApi: async () => {
+        throw new Error("Dreaming API HTTP 503: upstream unavailable. Retry later.");
+      },
+    });
+    assert.equal(syncRes.recent.skipped, false);
+    assert.equal(syncRes.dream.skipped, true);
+    assert.equal(syncRes.dream.degraded, true);
+    assert.match(syncRes.dream.error, /Dreaming API HTTP 503/);
+    assert.match(syncRes.dream.recovery, /agent-memory dream/);
+    assert.equal(syncRes.inject.skipped, false);
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+
+    // Verify refreshed RECENT.md was injected into Alma, Pi, and Antigravity
+    const almaMem = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
+    const piAgents = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    const agyGemini = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
+    for (const content of [almaMem, piAgents, agyGemini]) {
+      assert.match(content, /Recent Conversations/);
+      assert.match(content, /valgrind/);
+    }
+
+    // 2. Explicit runDreamCommand still fails loudly
+    await assert.rejects(
+      () =>
+        runDreamCommand(cfg, {
+          callApi: async () => {
+            throw new Error("Dreaming API HTTP 503: upstream unavailable");
+          },
+        }),
+      /Dreaming API HTTP 503/,
+    );
+    assert.equal(fs.existsSync(cfg.dreamLockPath), false);
+    assert.equal(fs.existsSync(cfg.lockPath), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("callOpenAiJsonChat enforces non-loopback API keys, allows keyless loopback calls, and wraps HTTP/JSON errors", async () => {
+  // 1. Rejects missing apiKey on non-loopback endpoint without calling fetchImpl
+  let remoteFetchCalls = 0;
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "https://api.openai.com/v1/chat/completions",
+        apiKey: null,
+        model: "gpt-4o-mini",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => {
+          remoteFetchCalls += 1;
+          throw new Error("should not be called");
+        },
+      }),
+    /Dreaming API requires an API key.*AGENT_MEMORY_API_KEY/,
+  );
+  assert.equal(remoteFetchCalls, 0);
+
+  // 2. Allows keyless calls to loopback hosts (127.0.0.1, localhost, [::1])
+  for (const loopbackUrl of [
+    "http://127.0.0.1:3425/v1/chat/completions",
+    "http://localhost:11434/v1/chat/completions",
+    "http://[::1]:8080/v1/chat/completions",
+  ]) {
+    let seenAuth;
+    const res = await callOpenAiJsonChat({
+      apiUrl: loopbackUrl,
+      apiKey: null,
+      model: "local-model",
+      messages: [{ role: "user", content: "hi" }],
+      fetchImpl: async (_url, init) => {
+        seenAuth = init.headers.Authorization;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok": true}' } }] }),
+        };
+      },
+    });
+    assert.deepEqual(res, { ok: true });
+    assert.equal(seenAuth, undefined);
+  }
+
+  // 3. Wraps HTTP 401 and invalid JSON parse errors with actionable guidance
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => "invalid_api_key",
+        }),
+      }),
+    /Dreaming API HTTP 401: invalid_api_key\. Check your API key/,
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => "<html>Bad Gateway</html>",
+        }),
+      }),
+    /Dreaming API returned invalid JSON response.*apiUrl/,
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ message: { content: "Sorry, I cannot comply." } }] }),
+        }),
+      }),
+    /Dreaming API returned non-JSON message\.content.*JSON-capable model/,
+  );
+});
+
+test("stripJsonCodeFence and callOpenAiJsonChat extract JSON from prose preamble, postamble, and embedded fences", async () => {
+  // 1. Embedded markdown code fence with prose preamble and postamble
+  const embeddedFence = [
+    "Sure! Here is the consolidated memory JSON:",
+    "",
+    "```json",
+    '{"memory_md": "## Profile\\n- NixOS", "index_md": "- item", "summary": "updated"}',
+    "```",
+    "",
+    "Let me know if you want any adjustments.",
+  ].join("\n");
+  assert.deepEqual(JSON.parse(stripJsonCodeFence(embeddedFence)), {
+    memory_md: "## Profile\n- NixOS",
+    index_md: "- item",
+    summary: "updated",
+  });
+
+  // 2. Raw JSON wrapped in prose preamble/postamble (including stray braces and braces inside strings)
+  const proseWrapped =
+    'Note {draft}: below is the payload:\n{"memory_md": "Handles } braces and \\"quotes\\"", "index_md": "- [2026-12-23] ok", "summary": "ok"}\nHope this helps!';
+  assert.deepEqual(JSON.parse(stripJsonCodeFence(proseWrapped)), {
+    memory_md: 'Handles } braces and "quotes"',
+    index_md: "- [2026-12-23] ok",
+    summary: "ok",
+  });
+
+  // 3. End-to-end through callOpenAiJsonChat
+  const parsed = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+    model: "test-model",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: embeddedFence } }] }),
+    }),
+  });
+  assert.equal(parsed.summary, "updated");
+});
+
+test("rollbackMemory validates commitRef with git rev-parse --verify and returns actionable errors", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## 画像与技术栈\n- baseline",
+        index_md: "- [2026-12-23 | alma | alma:t1] baseline",
+        summary: "baseline",
+      }),
+    });
+
+    assert.throws(
+      () => rollbackMemory(cfg.repoDir, "nonexistent-ref-12345"),
+      (err) => {
+        assert.match(err.message, /Invalid rollback commit reference "nonexistent-ref-12345"/);
+        assert.match(err.message, /agent-memory history/);
+        assert.doesNotMatch(err.message, /Command failed: git/i);
+        return true;
+      },
+    );
+
+    assert.throws(
+      () => rollbackMemory(cfg.repoDir, "--help"),
+      (err) => {
+        assert.match(err.message, /Invalid rollback commit reference/);
+        assert.match(err.message, /agent-memory history/);
+        return true;
+      },
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

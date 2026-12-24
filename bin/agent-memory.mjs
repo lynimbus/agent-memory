@@ -154,6 +154,21 @@ export async function runDreamCommand(
   );
 }
 
+function formatDreamDegradedResult(err, { messageCount = 0, dryRun = false } = {}) {
+  const message = err instanceof Error ? err.message : String(err || "Unknown dreaming error");
+  return {
+    skipped: true,
+    degraded: true,
+    ...(dryRun ? { dryRun: true } : {}),
+    reason: "dreaming failed; continued with archive, recent, and target injection",
+    messageCount,
+    error: message,
+    recovery:
+      "Existing MEMORY.md and INDEX.md were preserved and RECENT.md was still injected. " +
+      "Fix the dreaming API/configuration issue and run `agent-memory dream` to retry.",
+  };
+}
+
 export async function runSyncCommand(
   cfg,
   {
@@ -201,18 +216,40 @@ export async function runSyncCommand(
         return { dream: prepared, inject: injectRes };
       }
 
-      const synthesized = await synthesizeDreaming(cfg, prepared, {
-        ...(callApi ? { callApi } : {}),
-        ...(fetchImpl ? { fetchImpl } : {}),
-      });
+      let synthesized;
+      try {
+        synthesized = await synthesizeDreaming(cfg, prepared, {
+          ...(callApi ? { callApi } : {}),
+          ...(fetchImpl ? { fetchImpl } : {}),
+        });
+      } catch (err) {
+        const dreamErr = formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun });
+        if (dryRun) {
+          return { dream: dreamErr, inject: null };
+        }
+        const injectRes = await withLock(cfg.lockPath, () => injectTargets(cfg));
+        return { dream: dreamErr, inject: injectRes };
+      }
 
       if (dryRun) {
-        const dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: true });
-        return { dream: dreamRes, inject: null };
+        try {
+          const dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: true });
+          return { dream: dreamRes, inject: null };
+        } catch (err) {
+          return {
+            dream: formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun: true }),
+            inject: null,
+          };
+        }
       }
 
       return await withLock(cfg.lockPath, () => {
-        const dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: false });
+        let dreamRes;
+        try {
+          dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: false });
+        } catch (err) {
+          dreamRes = formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun: false });
+        }
         const injectRes = injectTargets(cfg);
         return { dream: dreamRes, inject: injectRes };
       });
