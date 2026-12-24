@@ -9,11 +9,20 @@ import {
   canonicalSessionKey,
   extractQueryTerms,
   formatFtsTerms,
+  hasSymbolBearingTerms,
+  hasSymbolToken,
+  isStopwordOnlyQuery,
   sanitizeSingleLine,
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
-import { ftsReachedCandidateCap, mergeFtsPhaseRows, withReadonlyDb } from "./sqlite.mjs";
+import {
+  buildLiteralMatchClause,
+  ftsReachedCandidateCap,
+  LITERAL_FALLBACK_SCAN_LIMIT,
+  mergeFtsPhaseRows,
+  withReadonlyDb,
+} from "./sqlite.mjs";
 
 export const OBELISK_VISIBLE_MESSAGE_FILTER =
   "m.visibility = 'visible' AND m.is_meta = 0 AND m.text IS NOT NULL AND m.text != ''";
@@ -146,6 +155,35 @@ function runObeliskFtsPhase(db, ftsExpr, { where, params, safeLimit, candidateLi
   return rows;
 }
 
+function runObeliskLiteralPhase(db, literalTerms, { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT }) {
+  const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  return db.prepare(
+    `WITH recent_window AS (
+       SELECT ${OBELISK_SEARCH_COLS}
+       FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE ${where.join(" AND ")}
+       ORDER BY m.timestamp DESC LIMIT ?
+     )
+     SELECT *, 0 AS rank FROM recent_window
+     WHERE ${litClause}
+     ORDER BY created_at DESC LIMIT ?`,
+  ).all(...params, scanLimit, ...litParams, safeLimit);
+}
+
+function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
+  const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
+  const primaryRows = runObeliskLiteralPhase(db, effectiveTerms, opts);
+  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
+    return primaryRows;
+  }
+  const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
+  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
+    const fallbackRows = runObeliskLiteralPhase(db, symbolTerms, opts);
+    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
+  }
+  return primaryRows;
+}
+
 export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until = null, source = null, limit = 15, rawFts = false } = {}) {
   if (source && !source.startsWith("obelisk")) return [];
   const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
@@ -155,16 +193,26 @@ export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until
 
   let andExpr = "";
   let orExpr = "";
+  let useLiteralFallback = false;
+  let literalTerms = [];
+  const cleanQuery = sanitizeSingleLine(query);
+
   if (rawFts) {
     orExpr = String(query || "").trim();
-  } else {
-    const andTerms = extractQueryTerms(query, { includeCjkBigrams: false });
-    const orTerms = extractQueryTerms(query, { includeCjkBigrams: true });
-    if (andTerms.length >= 2) {
-      andExpr = formatFtsTerms(andTerms, "and");
-    }
-    if (orTerms.length > 0) {
-      orExpr = formatFtsTerms(orTerms, "or");
+  } else if (cleanQuery) {
+    if (isStopwordOnlyQuery(cleanQuery)) return [];
+    const andTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
+    const orTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: true });
+    if (orTerms.length === 0 || hasSymbolBearingTerms(orTerms)) {
+      useLiteralFallback = true;
+      literalTerms = andTerms;
+    } else {
+      if (andTerms.length >= 2) {
+        andExpr = formatFtsTerms(andTerms, "and");
+      }
+      if (orTerms.length > 0) {
+        orExpr = formatFtsTerms(orTerms, "or");
+      }
     }
   }
 
@@ -173,7 +221,9 @@ export function searchObeliskDb(obeliskDbPath, { query = "", since = null, until
     (db) => {
       const { where, params } = buildObeliskSearchWhere({ since, until, subSource });
       let rows;
-      if (andExpr) {
+      if (useLiteralFallback) {
+        rows = runObeliskLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit });
+      } else if (andExpr) {
         const andRows = runObeliskFtsPhase(db, andExpr, { where, params, safeLimit, candidateLimit });
         if (andRows.length >= safeLimit || !orExpr) {
           rows = andRows;

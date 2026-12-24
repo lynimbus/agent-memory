@@ -18,11 +18,15 @@ import {
   extractFocusedSnippet,
   extractQueryTerms,
   isLowInformationQuery,
+  isStopwordOnlyQuery,
   sanitizeSingleLine,
 } from "./utils.mjs";
 
-const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-model Recommender）。
-给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~3 条记录。
+const MAX_CANDIDATE_CAP = 60;
+
+function buildRecommenderSystemPrompt(maxSelected) {
+  return `你是一个实时记忆推荐器（Side-model Recommender）。
+给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~${maxSelected} 条记录。
 铁律：
 - 宁缺毋滥：若候选都无关或只是噪声，必须返回 {"selected": []}。
 - 不要编造清单之外的 idx 或事实。
@@ -34,6 +38,7 @@ const RECOMMENDER_SYSTEM_PROMPT = `你是一个实时记忆推荐器（Side-mode
     { "idx": 0, "reason": "为何相关", "summary": "一句高密度上下文" }
   ]
 }`;
+}
 
 function candidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.id}`;
@@ -49,8 +54,16 @@ const HEURISTIC_RECENCY_WEIGHT = 0.06;
 const HEURISTIC_RECENCY_HALF_LIFE_DAYS = 30;
 const MS_PER_DAY = 86_400_000;
 
+function resolveScoringTerms(query) {
+  const clean = sanitizeSingleLine(query);
+  const terms = extractQueryTerms(clean);
+  if (terms.length > 0) return terms;
+  if (clean && !isStopwordOnlyQuery(clean)) return [clean.toLowerCase()];
+  return [];
+}
+
 function scoreHeuristic(hits, query, { maxSelected = 3, minScore = 0.28, snippetChars = 240, nowMs = Date.now() } = {}) {
-  const terms = extractQueryTerms(query);
+  const terms = resolveScoringTerms(query);
   if (terms.length === 0) return [];
 
   const scored = [];
@@ -123,12 +136,12 @@ async function callRecommenderLlm(
     apiKey,
     model,
     temperature: 0,
-    maxTokens: 600,
+    maxTokens: Math.min(2400, Math.max(600, maxSelected * 120)),
     timeoutMs,
     errorPrefix: "Recommender",
     fetchImpl,
     messages: [
-      { role: "system", content: RECOMMENDER_SYSTEM_PROMPT },
+      { role: "system", content: buildRecommenderSystemPrompt(maxSelected) },
       { role: "user", content: userContent },
     ],
   });
@@ -208,6 +221,7 @@ async function selectWithLlmOrFallback({
   terms,
   cwd,
   limit,
+  candidateCap,
   mode,
   timeoutMs,
   fetchImpl,
@@ -225,7 +239,7 @@ async function selectWithLlmOrFallback({
           prompt: cleanPrompt,
           cwd,
           indexSnippet: indexMd,
-          manifest: manifest.slice(0, cfg.recommender.maxCandidates),
+          manifest: manifest.slice(0, candidateCap),
           maxSelected: limit,
         },
         {
@@ -278,23 +292,67 @@ export async function recommendContext(
     mode = cfg.recommender.mode,
     timeoutMs = cfg.recommender.timeoutMs,
     fetchImpl = fetch,
+    explicit = false,
   } = {},
 ) {
   const cleanPrompt = sanitizeSingleLine(prompt);
-  if (!isEnabled(cfg.recommender) || mode === "off" || isLowInformationQuery(cleanPrompt)) {
-    return { memories: [], rendered: "", mode: "skipped", fallback: false, candidateCount: 0 };
+  let skipReason = null;
+  if (!isEnabled(cfg.recommender)) {
+    skipReason = "disabled";
+  } else if (mode === "off") {
+    skipReason = "mode_off";
+  } else if (!cleanPrompt) {
+    skipReason = "empty_query";
+  } else if (!explicit && isLowInformationQuery(cleanPrompt)) {
+    skipReason = "low_information";
   }
+  if (skipReason) {
+    return { memories: [], rendered: "", mode: "skipped", skipReason, fallback: false, candidateCount: 0 };
+  }
+
+  const safeLimit = Math.max(1, Math.min(20, Math.trunc(Number(limit) || cfg.recommender.maxSelected || 3)));
+  const baseCandidates = Math.max(1, Math.trunc(Number(cfg.recommender.maxCandidates) || 14));
+  const candidateCap = Math.min(MAX_CANDIDATE_CAP, Math.max(baseCandidates, safeLimit * 2));
 
   const store = createStoreApi(cfg);
-  const rawHits = store.search({ query: cleanPrompt, limit: cfg.recommender.maxCandidates, includeObelisk: true });
+  const rawHits = store.search({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
   if (rawHits.length === 0) {
-    return { memories: [], rendered: "", mode, fallback: false, candidateCount: 0 };
+    return {
+      memories: [],
+      rendered: "",
+      mode,
+      skipReason: "no_candidates",
+      fallback: false,
+      candidateCount: 0,
+    };
   }
 
-  const terms = extractQueryTerms(cleanPrompt);
+  const terms = resolveScoringTerms(cleanPrompt);
   const { hitByIdx, manifest } = buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars);
+  if (manifest.length === 0) {
+    return {
+      memories: [],
+      rendered: "",
+      mode,
+      skipReason: "no_candidates",
+      fallback: false,
+      candidateCount: 0,
+    };
+  }
+
   const { selectedItems, usedMode, fallback, fallbackReason } = await selectWithLlmOrFallback({
-    cfg, rawHits, hitByIdx, manifest, cleanPrompt, terms, cwd, limit, mode, timeoutMs, fetchImpl,
+    cfg,
+    rawHits,
+    hitByIdx,
+    manifest,
+    cleanPrompt,
+    terms,
+    cwd,
+    limit: safeLimit,
+    candidateCap,
+    mode,
+    timeoutMs,
+    fetchImpl,
   });
 
   return {
