@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 import {
   runArchiveCommand,
@@ -66,7 +70,12 @@ import {
 } from "../src/store/sql.mjs";
 import { searchObeliskDb } from "../src/store/obelisk.mjs";
 import { saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
-import { buildSharedMemoryBlock, injectTargets, installTargetIntegrations } from "../src/targets.mjs";
+import {
+  buildSharedMemoryBlock,
+  injectTargets,
+  installTargetIntegrations,
+  uninstallTargetIntegrations,
+} from "../src/targets.mjs";
 import * as textSearch from "../src/text-search.mjs";
 import * as utils from "../src/utils.mjs";
 import {
@@ -989,7 +998,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| status \| history \| rollback \| remember \| forget \| list\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list\n$/,
       );
     }
     assert.equal(failed, true);
@@ -2078,7 +2087,7 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const prevUmask = process.umask(0o022);
-    const { root, cfg, piDir, agyDir } = makeFixture();
+    const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
     const perm = (p) => fs.statSync(p).mode & 0o777;
     try {
       // Lock file and state dir created under umask 0022 must be owner-only
@@ -2122,13 +2131,19 @@ test(
       assert.equal(perm(cfg.indexMdPath), 0o600);
 
       // Existing external target files preserve their permissions when injected
+      const almaMemoryPath = path.join(almaDir, "MEMORY.md");
       const piAgentsPath = path.join(piDir, "AGENTS.md");
       const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+      fs.writeFileSync(almaMemoryPath, "# Personal Alma Notes\n- Keep my personal instructions.\n");
+      fs.chmodSync(almaMemoryPath, 0o644);
       fs.chmodSync(piAgentsPath, 0o644);
       fs.chmodSync(agyGeminiPath, 0o644);
       injectTargets(cfg);
+      assert.equal(perm(almaMemoryPath), 0o644);
       assert.equal(perm(piAgentsPath), 0o644);
       assert.equal(perm(agyGeminiPath), 0o644);
+      assert.match(fs.readFileSync(almaMemoryPath, "utf8"), /Keep my personal instructions\./);
+      assert.match(fs.readFileSync(almaMemoryPath, "utf8"), /agent-memory:begin/);
 
       // atomicWriteText respects explicit mode override
       const customPath = path.join(root, "custom-mode.txt");
@@ -5639,6 +5654,70 @@ test("SQL worker allows parent process to exit cleanly without hanging or leavin
   }
 });
 
+test("injectTargets preserves Alma MEMORY.md user notes and mode 0o644, and clears stale blocks when shared memory is empty", () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+    const piAgentsPath = path.join(piDir, "AGENTS.md");
+    const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+
+    const almaUserNotes = "# My Alma Notes\n- Always explain NixOS options clearly.\n";
+    fs.writeFileSync(almaMemoryPath, almaUserNotes);
+    if (process.platform !== "win32") {
+      fs.chmodSync(almaMemoryPath, 0o644);
+      fs.chmodSync(piAgentsPath, 0o644);
+      fs.chmodSync(agyGeminiPath, 0o644);
+    }
+
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Shared memory v1\n");
+
+    const inj = injectTargets(cfg);
+    assert.equal(inj.skipped, false);
+    assert.equal(inj.results.alma.changed, true);
+    assert.equal(inj.results.pi.changed, true);
+    assert.equal(inj.results.antigravity.changed, true);
+
+    const almaAfter = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.match(almaAfter, /Always explain NixOS options clearly\./);
+    assert.match(almaAfter, /<!-- agent-memory:begin -->/);
+    assert.match(almaAfter, /Shared memory v1/);
+    assert.match(almaAfter, /<!-- agent-memory:end -->/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(almaMemoryPath).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(piAgentsPath).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(agyGeminiPath).mode & 0o777, 0o644);
+    }
+
+    // Remove all shared memory sources and re-run injectTargets: stale blocks must be cleared while user text remains
+    fs.unlinkSync(cfg.memoryMdPath);
+    const cleared = injectTargets(cfg);
+    assert.equal(cleared.skipped, false);
+    assert.equal(cleared.cleared, true);
+    assert.equal(cleared.results.alma.changed, true);
+    assert.equal(cleared.results.pi.changed, true);
+    assert.equal(cleared.results.antigravity.changed, true);
+
+    const almaCleared = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.match(almaCleared, /Always explain NixOS options clearly\./);
+    assert.doesNotMatch(almaCleared, /agent-memory:begin/);
+    assert.doesNotMatch(almaCleared, /Shared memory v1/);
+
+    const piCleared = fs.readFileSync(piAgentsPath, "utf8");
+    assert.match(piCleared, /magpie:begin/);
+    assert.doesNotMatch(piCleared, /agent-memory:begin/);
+
+    const agyCleared = fs.readFileSync(agyGeminiPath, "utf8");
+    assert.match(agyCleared, /magpie:begin/);
+    assert.doesNotMatch(agyCleared, /agent-memory:begin/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(almaMemoryPath).mode & 0o777, 0o644);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("collectAll isolates collector exceptions so healthy collectors, RECENT.md, and target injection still succeed", async () => {
   const { root, cfg, piDir } = makeFixture();
   try {
@@ -5672,6 +5751,49 @@ test("collectAll isolates collector exceptions so healthy collectors, RECENT.md,
     assert.equal(syncRes.archive.antigravity.ok, true);
     assert.equal(syncRes.recent.skipped, false);
     assert.equal(syncRes.inject.skipped, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("upsertMarkerBlock rejects unmatched begin marker without duplicating, and injectTargets isolates the error", () => {
+  const broken = "# Header\n\n<!-- agent-memory:begin -->\nstale content without end marker\n";
+  assert.throws(
+    () => upsertMarkerBlock(broken, "new body"),
+    (err) => {
+      assert.match(err.message, /Unmatched marker block/i);
+      assert.match(err.message, /agent-memory:begin/);
+      assert.match(err.message, /agent-memory:end/);
+      return true;
+    },
+  );
+
+  // Even when an end marker appears BEFORE the begin marker, it is still unmatched
+  const reversed = "<!-- agent-memory:end -->\n<!-- agent-memory:begin -->\norphan\n";
+  assert.throws(() => upsertMarkerBlock(reversed, "new body"), /Unmatched marker block/i);
+
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+    fs.writeFileSync(almaMemoryPath, broken);
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Isolated sync check\n");
+
+    const inj = injectTargets(cfg);
+    assert.equal(inj.skipped, false);
+    assert.equal(inj.results.alma.path, almaMemoryPath);
+    assert.equal(inj.results.alma.changed, false);
+    assert.match(inj.results.alma.error, /Unmatched marker block/i);
+    // Alma file was not modified and has zero duplicate begin markers
+    const almaAfter = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.equal(almaAfter, broken);
+    assert.equal(almaAfter.match(/agent-memory:begin/gi)?.length, 1);
+
+    // Remaining targets still synced successfully
+    assert.equal(inj.results.pi.changed, true);
+    assert.equal(inj.results.antigravity.changed, true);
+    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Isolated sync check/);
+    assert.match(fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8"), /Isolated sync check/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -5719,6 +5841,298 @@ test("collectAlma separates parseErrors from skippedRows and caps errorSamples a
     assert.equal(res.errorSamples[0].threadId, "t1");
     assert.ok(res.errorSamples[0].error.length > 0);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installTargetIntegrations isolates malformed Alma mcp.json with file path and preserves alma-memory by default", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const almaMcpPath = path.join(almaDir, "mcp.json");
+    const brokenJson = '{ "mcpServers": { // invalid json comment\n';
+    fs.writeFileSync(almaMcpPath, brokenJson);
+
+    const installedBroken = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/agent-memory-mcp",
+      cliCommand: "/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+
+    assert.equal(installedBroken.almaMcp.path, almaMcpPath);
+    assert.equal(installedBroken.almaMcp.changed, false);
+    assert.match(installedBroken.almaMcp.error, /Failed to parse MCP JSON/);
+    assert.ok(installedBroken.almaMcp.error.includes(almaMcpPath));
+    // Broken file was not overwritten
+    assert.equal(fs.readFileSync(almaMcpPath, "utf8"), brokenJson);
+
+    // Antigravity MCP and Pi extension still completed
+    assert.equal(installedBroken.antigravityMcp.changed, true);
+    assert.equal(installedBroken.piExtension.changed, true);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf8")).mcpServers["agent-memory"]);
+    assert.equal(fs.existsSync(path.join(piDir, "extensions", "agent-memory.ts")), true);
+
+    // Valid Alma mcp.json with existing "alma-memory" and third-party server is preserved by default
+    fs.writeFileSync(
+      almaMcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "alma-memory": { command: "legacy-alma-memory", args: [] },
+            "custom-tool": { command: "custom-mcp", args: ["--flag"] },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    const installedDefault = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/agent-memory-mcp",
+      cliCommand: "/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(installedDefault.almaMcp.changed, true);
+    const docDefault = JSON.parse(fs.readFileSync(almaMcpPath, "utf8"));
+    assert.deepEqual(docDefault.mcpServers["alma-memory"], { command: "legacy-alma-memory", args: [] });
+    assert.deepEqual(docDefault.mcpServers["custom-tool"], { command: "custom-mcp", args: ["--flag"] });
+    assert.deepEqual(docDefault.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+
+    // Explicit opt-in removes legacy "alma-memory" while keeping third-party "custom-tool"
+    const installedOptIn = await installTargetIntegrations(cfg, {
+      mcpCommand: "/bin/agent-memory-mcp",
+      cliCommand: "/bin/agent-memory",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+      removeLegacyAlmaMemory: true,
+    });
+    assert.equal(installedOptIn.almaMcp.changed, true);
+    assert.deepEqual(installedOptIn.almaMcp.removedKeys, ["alma-memory"]);
+    const docOptIn = JSON.parse(fs.readFileSync(almaMcpPath, "utf8"));
+    assert.equal("alma-memory" in docOptIn.mcpServers, false);
+    assert.deepEqual(docOptIn.mcpServers["custom-tool"], { command: "custom-mcp", args: ["--flag"] });
+    assert.deepEqual(docOptIn.mcpServers["agent-memory"], { command: "/bin/agent-memory-mcp", args: [] });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets preview and reverse all target mutations including Alma settings snapshot", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+
+  let almaSettingsState = {
+    theme: "dark",
+    memory: {
+      enabled: false,
+      source: "builtin",
+      mcpServer: "legacy",
+      autoRetrieve: false,
+      autoSummarize: true,
+      maxRetrievedMemories: 3,
+    },
+  };
+  const httpLog = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      httpLog.push({ method: req.method, url: req.url, body: bodyStr ? JSON.parse(bodyStr) : null });
+      if (req.url === "/api/settings" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(almaSettingsState));
+        return;
+      }
+      if (req.url === "/api/settings" && req.method === "PUT") {
+        almaSettingsState = JSON.parse(bodyStr);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(almaSettingsState));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const apiUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+    const piAgentsPath = path.join(piDir, "AGENTS.md");
+    const agyGeminiPath = path.join(agyDir, "GEMINI.md");
+    const almaMcpPath = path.join(almaDir, "mcp.json");
+    const agyMcpPath = path.join(agyDir, "mcp_config.json");
+    const piExtPath = path.join(piDir, "extensions", "agent-memory.ts");
+
+    fs.writeFileSync(almaMemoryPath, "# Alma User Notes\n- Keep me safe\n");
+    fs.writeFileSync(
+      almaMcpPath,
+      JSON.stringify({ mcpServers: { "other-server": { command: "other", args: [] } } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      agyMcpPath,
+      JSON.stringify({ mcpServers: { "keep-me": { command: "keep", args: [] } } }, null, 2) + "\n",
+    );
+
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Dry-run and uninstall test memory\n");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: {
+          ...cfg.targets,
+          alma: { ...cfg.targets.alma, apiUrl },
+        },
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+
+    // 1. inject --dry-run reports planned changes without touching target files
+    const beforeAlmaMem = fs.readFileSync(almaMemoryPath, "utf8");
+    const beforePiAgents = fs.readFileSync(piAgentsPath, "utf8");
+    const beforeAgyGemini = fs.readFileSync(agyGeminiPath, "utf8");
+
+    const { stdout: injectDryOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "inject", "--dry-run", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const injectDry = JSON.parse(injectDryOut);
+    assert.equal(injectDry.dryRun, true);
+    assert.equal(injectDry.results.alma.changed, true);
+    assert.equal(injectDry.results.alma.action, "update");
+    assert.equal(injectDry.results.pi.changed, true);
+    assert.equal(injectDry.results.antigravity.changed, true);
+    assert.equal(fs.readFileSync(almaMemoryPath, "utf8"), beforeAlmaMem);
+    assert.equal(fs.readFileSync(piAgentsPath, "utf8"), beforePiAgents);
+    assert.equal(fs.readFileSync(agyGeminiPath, "utf8"), beforeAgyGemini);
+
+    // 2. install-targets --dry-run reports planned actions without writing files or calling PUT /api/settings
+    const beforeAlmaMcp = fs.readFileSync(almaMcpPath, "utf8");
+    const beforeAgyMcp = fs.readFileSync(agyMcpPath, "utf8");
+
+    const { stdout: installDryOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "install-targets", "--dry-run", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const installDry = JSON.parse(installDryOut);
+    assert.equal(installDry.dryRun, true);
+    assert.equal(installDry.almaMcp.changed, true);
+    assert.equal(installDry.almaMcp.action, "update");
+    assert.equal(installDry.antigravityMcp.changed, true);
+    assert.equal(installDry.piExtension.changed, true);
+    assert.equal(installDry.piExtension.action, "create");
+    assert.equal(installDry.almaSettings.changed, true);
+    assert.equal(installDry.almaSettings.action, "update");
+    assert.equal(fs.readFileSync(almaMcpPath, "utf8"), beforeAlmaMcp);
+    assert.equal(fs.readFileSync(agyMcpPath, "utf8"), beforeAgyMcp);
+    assert.equal(fs.existsSync(piExtPath), false);
+    assert.equal(fs.existsSync(path.join(cfg.dataDir, "alma-settings-snapshot.json")), false);
+    assert.equal(httpLog.filter((r) => r.method === "PUT").length, 0);
+
+    // 3. Apply inject and install-targets for real
+    await execFileAsync(process.execPath, [cliPath, "inject", "--config", cfgPath], { encoding: "utf8" });
+    const { stdout: installedOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const installed = JSON.parse(installedOut);
+    assert.equal(installed.almaSettings.changed, true);
+    assert.equal(installed.almaSettings.snapshotSaved, true);
+    const snapshotPath = path.join(cfg.dataDir, "alma-settings-snapshot.json");
+    assert.equal(fs.existsSync(snapshotPath), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(snapshotPath).mode & 0o777, 0o600);
+    }
+    assert.equal(almaSettingsState.memory.source, "mcp");
+    assert.equal(almaSettingsState.memory.autoSummarize, false);
+    assert.equal(fs.existsSync(piExtPath), true);
+
+    // 4. uninstall-targets --dry-run previews removal without mutating anything
+    const { stdout: uninstallDryOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--dry-run", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const uninstallDry = JSON.parse(uninstallDryOut);
+    assert.equal(uninstallDry.dryRun, true);
+    assert.equal(uninstallDry.markers.alma.action, "clear");
+    assert.equal(uninstallDry.almaMcp.action, "remove");
+    assert.equal(uninstallDry.antigravityMcp.action, "remove");
+    assert.equal(uninstallDry.piExtension.action, "remove");
+    assert.equal(uninstallDry.almaSettings.action, "restore");
+    assert.equal(fs.existsSync(piExtPath), true);
+    assert.equal(almaSettingsState.memory.source, "mcp");
+
+    // 5. uninstall-targets removes marker blocks, agent-memory MCP entries, Pi extension, and restores Alma settings
+    const { stdout: uninstalledOut } = await execFileAsync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    const uninstalled = JSON.parse(uninstalledOut);
+    assert.equal(uninstalled.markers.alma.changed, true);
+    assert.equal(uninstalled.markers.pi.changed, true);
+    assert.equal(uninstalled.markers.antigravity.changed, true);
+    assert.equal(uninstalled.almaMcp.removed, true);
+    assert.equal(uninstalled.antigravityMcp.removed, true);
+    assert.equal(uninstalled.piExtension.removed, true);
+    assert.equal(uninstalled.almaSettings.restored, true);
+
+    // User notes and third-party MCP servers are intact; managed content is gone
+    const almaMemAfter = fs.readFileSync(almaMemoryPath, "utf8");
+    assert.match(almaMemAfter, /Keep me safe/);
+    assert.doesNotMatch(almaMemAfter, /agent-memory:begin/);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /agent-memory:begin/);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /magpie:begin/);
+    assert.doesNotMatch(fs.readFileSync(agyGeminiPath, "utf8"), /agent-memory:begin/);
+    assert.match(fs.readFileSync(agyGeminiPath, "utf8"), /magpie:begin/);
+
+    const almaMcpAfter = JSON.parse(fs.readFileSync(almaMcpPath, "utf8"));
+    assert.equal("agent-memory" in almaMcpAfter.mcpServers, false);
+    assert.deepEqual(almaMcpAfter.mcpServers["other-server"], { command: "other", args: [] });
+
+    const agyMcpAfter = JSON.parse(fs.readFileSync(agyMcpPath, "utf8"));
+    assert.equal("agent-memory" in agyMcpAfter.mcpServers, false);
+    assert.deepEqual(agyMcpAfter.mcpServers["keep-me"], { command: "keep", args: [] });
+
+    assert.equal(fs.existsSync(piExtPath), false);
+    assert.equal(fs.existsSync(snapshotPath), false);
+    assert.deepEqual(almaSettingsState.memory, {
+      enabled: false,
+      source: "builtin",
+      mcpServer: "legacy",
+      autoRetrieve: false,
+      autoSummarize: true,
+      maxRetrievedMemories: 3,
+    });
+    assert.equal(almaSettingsState.theme, "dark");
+
+    // 6. Verify CLI surfaces malformed JSON warning on stderr while still finishing other targets
+    fs.writeFileSync(almaMcpPath, "{ broken json");
+    const warnRun = await execFileAsync(
+      process.execPath,
+      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.match(warnRun.stderr, /agent-memory: warning:/);
+    assert.ok(warnRun.stderr.includes(almaMcpPath));
+    const warnOut = JSON.parse(warnRun.stdout);
+    assert.ok(warnOut.almaMcp.error.includes(almaMcpPath));
+    assert.equal(warnOut.antigravityMcp.changed, true);
+
+    // 7. Verify Home Manager activation hook surfaces warnings on stderr instead of silent `|| true`
+    const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+    assert.doesNotMatch(hmNix, />\/dev\/null\s*\|\|\s*true/);
+    assert.match(hmNix, />&2/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
