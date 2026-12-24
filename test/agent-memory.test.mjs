@@ -63,6 +63,11 @@ import {
   withArchiveDb,
   withReadonlyDb,
 } from "../src/store.mjs";
+import {
+  getSqlWorkerPid,
+  setSqlWorkerIdleTimeoutMs,
+  shutdownSqlWorker,
+} from "../src/store/sql.mjs";
 import { searchObeliskDb } from "../src/store/obelisk.mjs";
 import { searchLocalDb } from "../src/store/sqlite.mjs";
 import {
@@ -3820,6 +3825,212 @@ test("memory_sql runs off the main event loop and enforces worker timeout withou
   }
 });
 
+test("memory_sql exposes inline local/obelisk schemas, coerces boolean params, and returns guided path-free errors", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. tools/list returns concise local + obelisk schema metadata and discovery hints
+    const listRes = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { cfg });
+    const sqlTool = listRes.result.tools.find((t) => t.name === "memory_sql");
+    assert.ok(sqlTool, "Expected memory_sql tool in tools/list");
+    for (const token of [
+      "sessions",
+      "messages",
+      "messages_fts",
+      "ingest_meta",
+      "content",
+      "created_at",
+      "project_path",
+      "started_at",
+      "ended_at",
+      "text",
+      "timestamp",
+      "uuid",
+      "visibility",
+      "is_meta",
+      "sqlite_master",
+      "PRAGMA table_info",
+    ]) {
+      assert.ok(sqlTool.description.includes(token), `Expected memory_sql description to mention ${token}`);
+    }
+    assert.ok(sqlTool.description.length < 1200, `Expected concise memory_sql description, got ${sqlTool.description.length} chars`);
+    assert.match(sqlTool.inputSchema.properties.sql.description, /SELECT/i);
+    assert.match(sqlTool.inputSchema.properties.params.description, /boolean/i);
+    assert.match(sqlTool.inputSchema.properties.target.description, /local.*obelisk/i);
+
+    // 2. Missing local SQLite archive file returns a path-free actionable error (before collectAll)
+    const missingLocalRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_sql", arguments: { sql: "SELECT 1" } } },
+      { cfg },
+    );
+    assert.equal(missingLocalRes.result.isError, true);
+    const missingLocalText = missingLocalRes.result.content[0].text;
+    assert.match(missingLocalText, /missing/i);
+    assert.match(missingLocalText, /ingest|archive|config/i);
+    assert.equal(missingLocalText.includes(cfg.archiveDbPath), false, "Must not expose local archive path");
+    assert.equal(missingLocalText.includes(root), false, "Must not expose root filesystem path");
+
+    // 3. Disabled Obelisk target returns a clear error suggesting target 'local' with no 'null' path
+    const disabledObeliskCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: {
+        alma: cfg.sources.alma,
+        antigravity: cfg.sources.antigravity,
+        obelisk: { enable: false, dbPath: path.join(root, "secret-obelisk.db") },
+      },
+    });
+    const disabledObeliskRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT 1", target: "obelisk" } },
+      },
+      { cfg: disabledObeliskCfg },
+    );
+    assert.equal(disabledObeliskRes.result.isError, true);
+    const disabledText = disabledObeliskRes.result.content[0].text;
+    assert.match(disabledText, /obelisk.*disabled/i);
+    assert.match(disabledText, /local/i);
+    assert.equal(/\bnull\b/i.test(disabledText), false, `Must not include 'null' path string: ${disabledText}`);
+    assert.equal(disabledText.includes(root), false, "Must not expose filesystem path");
+
+    // 4. Enabled-but-missing Obelisk DB file returns a path-free actionable error
+    const missingObeliskPath = path.join(root, "missing-obelisk.db");
+    const missingObeliskCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: {
+        alma: cfg.sources.alma,
+        antigravity: cfg.sources.antigravity,
+        obelisk: { enable: true, dbPath: missingObeliskPath },
+      },
+    });
+    const missingObeliskRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT 1", target: "obelisk" } },
+      },
+      { cfg: missingObeliskCfg },
+    );
+    assert.equal(missingObeliskRes.result.isError, true);
+    const missingObeliskText = missingObeliskRes.result.content[0].text;
+    assert.match(missingObeliskText, /obelisk.*missing/i);
+    assert.equal(missingObeliskText.includes(missingObeliskPath), false, "Must not expose Obelisk DB path");
+    assert.equal(missingObeliskText.includes(root), false, "Must not expose root filesystem path");
+
+    // 5. Boolean parameter coercion on local and Obelisk DBs without driver errors
+    collectAll(cfg);
+
+    const boolLocalTrue = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT ? AS flag_true, ? AS flag_false", params: [true, false] } },
+      },
+      { cfg },
+    );
+    assert.notEqual(boolLocalTrue.result.isError, true, boolLocalTrue.result.content?.[0]?.text);
+    assert.deepEqual(boolLocalTrue.result.structuredContent.rows, [{ flag_true: 1, flag_false: 0 }]);
+
+    // Unsupported parameter types are still rejected by validateSqlParams
+    const badParamRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT ?", params: [{ nested: true }] } },
+      },
+      { cfg },
+    );
+    assert.equal(badParamRes.result.isError, true);
+    assert.match(badParamRes.result.content[0].text, /unsupported type/i);
+
+    // Seed an Obelisk DB and filter by boolean is_meta = ?
+    const obeliskDbPath = path.join(root, "obelisk-bool.db");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "ob-1", "pi", "Bool test", "/repo", "2026-12-20T00:00:00Z", "2026-12-20T00:05:00Z", 2,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-vis", "ob-1", "user", "normal message", "2026-12-20T00:01:00Z", "visible", 0,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m-meta", "ob-1", "system", "meta message", "2026-12-20T00:02:00Z", "visible", 1,
+    );
+    obDb.close();
+
+    const obCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: {
+        alma: cfg.sources.alma,
+        antigravity: cfg.sources.antigravity,
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+    const obFalseRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { sql: "SELECT uuid, text FROM messages WHERE is_meta = ?", params: [false], target: "obelisk" },
+        },
+      },
+      { cfg: obCfg },
+    );
+    assert.notEqual(obFalseRes.result.isError, true, obFalseRes.result.content?.[0]?.text);
+    assert.deepEqual(obFalseRes.result.structuredContent.rows, [{ uuid: "m-vis", text: "normal message" }]);
+
+    const obTrueRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { sql: "SELECT uuid, text FROM messages WHERE is_meta = ?", params: [true], target: "obelisk" },
+        },
+      },
+      { cfg: obCfg },
+    );
+    assert.notEqual(obTrueRes.result.isError, true, obTrueRes.result.content?.[0]?.text);
+    assert.deepEqual(obTrueRes.result.structuredContent.rows, [{ uuid: "m-meta", text: "meta message" }]);
+
+    // 6. Single row exceeding SQL_LIMITS.maxBytes (262144 bytes) reports row size, limit, and substr() guidance
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE oversized_rows (id INTEGER PRIMARY KEY, content TEXT NOT NULL)");
+    const hugeContent = "A".repeat(SQL_LIMITS.maxBytes + 8192);
+    db.prepare("INSERT INTO oversized_rows VALUES (1, ?)").run(hugeContent);
+    db.close();
+
+    const oversizedRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT id, content FROM oversized_rows LIMIT 1" } },
+      },
+      { cfg },
+    );
+    assert.equal(oversizedRes.result.isError, true);
+    const oversizedText = oversizedRes.result.content[0].text;
+    assert.match(oversizedText, /maximum output size/i);
+    assert.match(oversizedText, new RegExp(`${SQL_LIMITS.maxBytes}\\s+bytes`));
+    assert.match(oversizedText, /\b\d{6,}\s+bytes\b/);
+    assert.match(oversizedText, /substr\(/i);
+    assert.match(oversizedText, /fewer columns/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("MCP tools enforce declared inputSchema bounds and reject invalid arguments", async () => {
   const { root, cfg } = makeFixture();
   try {
@@ -4953,6 +5164,179 @@ test("rollbackMemory validates commitRef with git rev-parse --verify and returns
         return true;
       },
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== "ESRCH";
+  }
+}
+
+async function waitForCondition(predicate, timeoutMs = 2000, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return predicate();
+}
+
+test("SQL worker reuses one persistent PID across sequential and concurrent queries until idle expiry", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    shutdownSqlWorker();
+    const store = createStoreApi(cfg);
+
+    const first = await store.sqlAsync("SELECT COUNT(*) AS c FROM sessions");
+    assert.ok(Number(first.rows[0].c) >= 1);
+    const pid1 = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pid1) && pid1 > 0, "Expected persistent SQL worker PID after first query");
+
+    const second = await store.sqlAsync("SELECT COUNT(*) AS c FROM messages");
+    assert.ok(Number(second.rows[0].c) >= 1);
+    assert.equal(getSqlWorkerPid(), pid1, "Consecutive queries must reuse the same worker PID");
+
+    // Normal SQL errors should reject the caller without killing the healthy worker
+    await assert.rejects(
+      () => store.sqlAsync("SELECT * FROM nonexistent_table_for_worker_test"),
+      /no such table/i,
+    );
+    assert.equal(getSqlWorkerPid(), pid1, "SQL errors must keep the persistent worker alive");
+
+    // Concurrent calls are serialized through FIFO queue with matching request IDs
+    const concurrent = await Promise.all([
+      store.sqlAsync("SELECT ? AS tag", ["q1"]),
+      store.sqlAsync("SELECT ? AS tag", ["q2"]),
+      store.sqlAsync("SELECT ? AS tag", ["q3"]),
+      store.sqlAsync("SELECT ? AS tag", ["q4"]),
+    ]);
+    assert.deepEqual(
+      concurrent.map((r) => r.rows[0].tag),
+      ["q1", "q2", "q3", "q4"],
+    );
+    assert.equal(getSqlWorkerPid(), pid1, "Concurrent queued queries must reuse the same worker PID");
+
+    // Idle expiry terminates the worker cleanly and next query spawns a fresh PID
+    setSqlWorkerIdleTimeoutMs(100);
+    const expired = await waitForCondition(() => getSqlWorkerPid() === null && !isProcessAlive(pid1), 2000);
+    assert.equal(expired, true, "Idle SQL worker should exit after idle timeout");
+
+    const afterIdle = await store.sqlAsync("SELECT 1 AS ok");
+    assert.equal(Number(afterIdle.rows[0].ok), 1);
+    const pid2 = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pid2) && pid2 > 0);
+    assert.notEqual(pid2, pid1, "Query after idle expiry must spawn a new worker PID");
+  } finally {
+    setSqlWorkerIdleTimeoutMs(30_000);
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL worker recovers from timeout on a newly spawned PID and cleans up snapshot temp dirs", async () => {
+  const { root, cfg } = makeFixture();
+  const roDir = path.join(root, "ro-timeout-db");
+  fs.mkdirSync(roDir, { recursive: true });
+  const roDbPath = path.join(roDir, "spin.sqlite");
+
+  try {
+    collectAll(cfg);
+    shutdownSqlWorker();
+
+    // Seed a WAL database with a spin table and an uncheckpointed WAL inside a 0555 dir
+    // so withReadonlyDb uses snapshot fallback (creating an agent-memory-ro-* temp dir).
+    const wdb = new DatabaseSync(roDbPath);
+    wdb.exec("PRAGMA journal_mode = WAL; CREATE TABLE spin (id INTEGER PRIMARY KEY);");
+    const ins = wdb.prepare("INSERT INTO spin VALUES (?)");
+    for (let i = 1; i <= 120; i += 1) {
+      ins.run(i);
+    }
+    wdb.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO spin VALUES (121);");
+    const savedWal = fs.existsSync(`${roDbPath}-wal`) ? fs.readFileSync(`${roDbPath}-wal`) : null;
+    wdb.close();
+    if (savedWal && savedWal.length > 0) {
+      fs.writeFileSync(`${roDbPath}-wal`, savedWal);
+    }
+    fs.rmSync(`${roDbPath}-shm`, { force: true });
+    fs.chmodSync(roDir, 0o555);
+
+    const store = createStoreApi({ ...cfg, archiveDbPath: roDbPath });
+
+    const beforeDirs = new Set(
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("agent-memory-ro-")),
+    );
+
+    const warm = await store.sqlAsync("SELECT COUNT(*) AS c FROM spin");
+    assert.ok(Number(warm.rows[0].c) >= 120);
+    const pidBefore = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pidBefore) && pidBefore > 0);
+
+    // Trigger a timeout while queuing a follow-up query behind it
+    const heavyPromise = store.sqlAsync(
+      "SELECT COUNT(*) AS total FROM spin a, spin b, spin c, spin d",
+      [],
+      { timeoutMs: 200 },
+    );
+    const followupPromise = store.sqlAsync("SELECT COUNT(*) AS c FROM spin");
+
+    await assert.rejects(() => heavyPromise, /timed out/i);
+
+    const followup = await followupPromise;
+    assert.ok(Number(followup.rows[0].c) >= 120);
+    const pidAfter = getSqlWorkerPid();
+    assert.ok(Number.isInteger(pidAfter) && pidAfter > 0);
+    assert.notEqual(pidAfter, pidBefore, "Query after timeout must run on a newly spawned worker PID");
+
+    const oldExited = await waitForCondition(() => !isProcessAlive(pidBefore), 2000);
+    assert.equal(oldExited, true, "Timed-out worker process must be terminated via SIGKILL");
+
+    const leakedDirs = fs
+      .readdirSync(os.tmpdir())
+      .filter((name) => name.startsWith("agent-memory-ro-") && !beforeDirs.has(name));
+    assert.deepEqual(leakedDirs, [], "No leftover agent-memory-ro- temp directories should remain after timeout");
+  } finally {
+    fs.chmodSync(roDir, 0o755);
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQL worker allows parent process to exit cleanly without hanging or leaving orphaned worker", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const storeUrl = pathToFileURL(path.resolve("src/store.mjs")).href;
+    const sqlUrl = pathToFileURL(path.resolve("src/store/sql.mjs")).href;
+    const script = `
+      import { createStoreApi } from ${JSON.stringify(storeUrl)};
+      import { getSqlWorkerPid } from ${JSON.stringify(sqlUrl)};
+      const store = createStoreApi({ archiveDbPath: ${JSON.stringify(cfg.archiveDbPath)}, sources: {} });
+      const res = await store.sqlAsync("SELECT COUNT(*) AS c FROM sessions");
+      const workerPid = getSqlWorkerPid();
+      process.stdout.write(JSON.stringify({ count: Number(res.rows[0].c), workerPid }));
+    `;
+
+    const startedAt = Date.now();
+    const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    const parsed = JSON.parse(stdout.trim());
+    assert.ok(parsed.count >= 1);
+    assert.ok(Number.isInteger(parsed.workerPid) && parsed.workerPid > 0);
+    assert.ok(elapsedMs < 5000, `Parent process should exit promptly without waiting on idle worker (took ${elapsedMs}ms)`);
+
+    const workerExited = await waitForCondition(() => !isProcessAlive(parsed.workerPid), 2000);
+    assert.equal(workerExited, true, `Idle SQL worker (pid=${parsed.workerPid}) must exit when parent exits`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
