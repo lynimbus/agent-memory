@@ -13952,7 +13952,14 @@ test("Shared canonical helpers (isLoopbackUrl, buildConfigOverrides, inspectMark
         configPath: path.join(root, "nonexistent.json"),
         dataDir: path.join(root, "state"),
         apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: {
           alma: { enable: false },
           pi: { enable: false },
@@ -14902,7 +14909,14 @@ test("runDoctor handles memoryRepo states (clean, dirty, unborn, corrupt, bare),
         configPath: path.join(root, "nonexistent.json"),
         dataDir,
         apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
       });
 
@@ -17406,7 +17420,14 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
       cfgPath,
       JSON.stringify({
         dataDir: cfg.dataDir,
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: {
           alma: { enable: false },
           antigravity: { enable: false },
@@ -17841,7 +17862,14 @@ test("doctor detects unmanaged disabled targets and uninstall-targets --target r
       JSON.stringify({
         dataDir,
         apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: {
           alma: { enable: false },
           pi: { enable: false },
@@ -18772,7 +18800,14 @@ test("CLI backup run/list/status creates verified VACUUM INTO snapshots with mem
       cfgPath,
       JSON.stringify({
         dataDir: cfg.dataDir,
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: {
           alma: { enable: false },
           pi: { enable: false },
@@ -18892,7 +18927,14 @@ test("CLI restore --dry-run previews without mutating disk, and validation rejec
       cfgPath,
       JSON.stringify({
         dataDir: cfg.dataDir,
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
       }),
     );
@@ -18978,7 +19020,14 @@ test("CLI restore recovers from corrupted live DB with -pre-restore safety copy,
       cfgPath,
       JSON.stringify({
         dataDir: cfg.dataDir,
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: {
           alma: { enable: false },
           pi: { enable: false },
@@ -19082,7 +19131,14 @@ test("CLI restore aborts cleanly when agent-memory.lock or dream.lock is held by
       cfgPath,
       JSON.stringify({
         dataDir: cfg.dataDir,
-        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
         targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
       }),
     );
@@ -19125,4 +19181,132 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isDarwin/);
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
+});
+
+test("CLI and MCP entrypoints keep static import graphs minimal and do not eagerly load heavy modules on flag/config commands", () => {
+  const repoRoot = path.resolve(".");
+  const STATIC_IMPORT_RE = /(?:^|\n)\s*(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+
+  function collectStaticGraph(entryRelPath) {
+    const entryAbs = path.resolve(repoRoot, entryRelPath);
+    const localFiles = new Set();
+    const builtins = new Set();
+    const visited = new Set([entryAbs]);
+    const queue = [entryAbs];
+
+    while (queue.length > 0) {
+      const current = queue.shift();
+      const source = fs.readFileSync(current, "utf8");
+      for (const match of source.matchAll(STATIC_IMPORT_RE)) {
+        const spec = match[1];
+        if (spec.startsWith("node:")) {
+          builtins.add(spec);
+          continue;
+        }
+        if (spec.startsWith(".")) {
+          const target = path.resolve(path.dirname(current), spec);
+          const rel = path.relative(repoRoot, target).split(path.sep).join("/");
+          localFiles.add(rel);
+          if (!visited.has(target)) {
+            visited.add(target);
+            queue.push(target);
+          }
+        }
+      }
+    }
+
+    return {
+      localFiles: [...localFiles].sort(),
+      builtins: [...builtins].sort(),
+    };
+  }
+
+  // 1. Zero-dependency leaf modules
+  assert.deepEqual(collectStaticGraph("src/meta.mjs"), { localFiles: [], builtins: [] });
+  assert.deepEqual(collectStaticGraph("src/doctor-format.mjs"), { localFiles: [], builtins: [] });
+
+  // 2. src/cli.mjs statically imports only src/meta.mjs (not src/mcp.mjs, src/store.mjs, or src/doctor.mjs)
+  const cliGraph = collectStaticGraph("src/cli.mjs");
+  assert.deepEqual(cliGraph.localFiles, ["src/meta.mjs"]);
+  assert.ok(!cliGraph.localFiles.includes("src/mcp.mjs"));
+  assert.ok(!cliGraph.localFiles.includes("src/store.mjs"));
+  assert.ok(!cliGraph.localFiles.includes("src/doctor.mjs"));
+
+  // 3. bin/agent-memory-mcp.mjs statically imports only src/meta.mjs
+  const mcpBinGraph = collectStaticGraph("bin/agent-memory-mcp.mjs");
+  assert.deepEqual(mcpBinGraph.localFiles, ["src/meta.mjs"]);
+  assert.deepEqual(mcpBinGraph.builtins, []);
+
+  // 4. bin/agent-memory.mjs statically imports only lightweight CLI/meta/formatter modules and core built-ins
+  const cliBinGraph = collectStaticGraph("bin/agent-memory.mjs");
+  assert.deepEqual(cliBinGraph.localFiles, ["src/backup-format.mjs", "src/cli.mjs", "src/doctor-format.mjs", "src/meta.mjs"]);
+  assert.ok(!cliBinGraph.localFiles.includes("src/mcp.mjs"));
+  assert.ok(!cliBinGraph.localFiles.includes("src/store.mjs"));
+  assert.ok(!cliBinGraph.localFiles.includes("src/doctor.mjs"));
+  assert.ok(!cliBinGraph.builtins.includes("node:sqlite"));
+  assert.ok(!cliBinGraph.builtins.includes("node:worker_threads"));
+
+  // 5. Runtime module-load check: --help, --version, agent-memory-mcp --version, and config do not load heavy modules
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lazy-load-"));
+  try {
+    const hookPath = path.join(root, "record-loads.mjs");
+    fs.writeFileSync(
+      hookPath,
+      [
+        'import fs from "node:fs";',
+        'import { registerHooks } from "node:module";',
+        "const logFile = process.env.LOAD_LOG_FILE;",
+        "registerHooks({",
+        "  resolve(specifier, context, nextResolve) {",
+        "    const resolved = nextResolve(specifier, context);",
+        '    if (logFile && resolved?.url) fs.appendFileSync(logFile, `${resolved.url}\\n`);',
+        "    return resolved;",
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    const forbidden = [
+      "/src/mcp.mjs",
+      "/src/store.mjs",
+      "/src/doctor.mjs",
+      "node:sqlite",
+      "node:worker_threads",
+    ];
+
+    const scenarios = [
+      { label: "cli --help", args: [path.resolve("bin/agent-memory.mjs"), "--help"] },
+      { label: "cli --version", args: [path.resolve("bin/agent-memory.mjs"), "--version"] },
+      { label: "mcp --version", args: [path.resolve("bin/agent-memory-mcp.mjs"), "--version"] },
+      { label: "mcp --help", args: [path.resolve("bin/agent-memory-mcp.mjs"), "--help"] },
+      { label: "cli config", args: [path.resolve("bin/agent-memory.mjs"), "config"] },
+    ];
+
+    for (const scenario of scenarios) {
+      const logFile = path.join(root, `${scenario.label.replace(/[^a-z0-9]+/gi, "_")}.log`);
+      const res = spawnSync(process.execPath, ["--import", pathToFileURL(hookPath).href, ...scenario.args], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LOAD_LOG_FILE: logFile,
+          HOME: root,
+          XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+          XDG_STATE_HOME: path.join(root, "xdg-state"),
+          AGENT_MEMORY_CONFIG: "",
+          AGENT_MEMORY_DATA_DIR: "",
+        },
+      });
+      assert.equal(res.status, 0, `${scenario.label} should exit 0 (stderr: ${res.stderr})`);
+      const loaded = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean) : [];
+      for (const bad of forbidden) {
+        assert.ok(
+          !loaded.some((url) => url.endsWith(bad) || url === bad),
+          `${scenario.label} must not load ${bad}; loaded: ${loaded.join(", ")}`,
+        );
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

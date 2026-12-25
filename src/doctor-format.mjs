@@ -1,0 +1,186 @@
+/**
+ * Pure zero-dependency formatters for `agent-memory config` and `agent-memory doctor`.
+ */
+
+function parseSwitchValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const norm = val.trim().toLowerCase();
+    if (norm === "auto" || norm === "true") return true;
+    if (norm === "false") return false;
+  }
+  return undefined;
+}
+
+function isEnabled(section, defaultValue = true) {
+  if (typeof section === "boolean") return section;
+  if (typeof section === "string") {
+    const parsed = parseSwitchValue(section);
+    return parsed !== undefined ? parsed : defaultValue;
+  }
+  if (!section || typeof section !== "object") return defaultValue;
+  const hasEnabled = section.enabled !== undefined;
+  const hasEnable = section.enable !== undefined;
+  const enabledVal = hasEnabled ? parseSwitchValue(section.enabled) : undefined;
+  const enableVal = hasEnable ? parseSwitchValue(section.enable) : undefined;
+  if (enabledVal !== undefined && enableVal !== undefined) return enabledVal && enableVal;
+  if (enabledVal !== undefined) return enabledVal;
+  if (enableVal !== undefined) return enableVal;
+  return defaultValue;
+}
+
+/**
+ * Produce a strictly redacted view of the effective resolved configuration.
+ */
+export function formatConfigView(cfg) {
+  const { apiKey, configWarnings, ...rest } = cfg;
+  return {
+    configPath: rest.configPath,
+    configLoaded: Boolean(rest.configLoaded),
+    configDir: rest.configDir,
+    dataDir: rest.dataDir,
+    paths: {
+      archiveDbPath: rest.archiveDbPath,
+      repoDir: rest.repoDir,
+      memoryMdPath: rest.memoryMdPath,
+      indexMdPath: rest.indexMdPath,
+      recentMdPath: rest.recentMdPath,
+      statePath: rest.statePath,
+      lockPath: rest.lockPath,
+      dreamLockPath: rest.dreamLockPath,
+    },
+    apiUrl: rest.apiUrl,
+    language: rest.language,
+    apiKeyConfigured: Boolean(apiKey),
+    apiKeySource: rest.apiKeySource ?? "none",
+    apiKeyFile: rest.apiKeyFile ?? null,
+    dreaming: rest.dreaming,
+    recentConversations: {
+      ...rest.recentConversations,
+      enabled: isEnabled(rest.recentConversations, true),
+    },
+    explicitMemories: {
+      ...rest.explicitMemories,
+      enabled: isEnabled(rest.explicitMemories, true),
+    },
+    recommender: {
+      ...rest.recommender,
+      enabled: isEnabled(rest.recommender, true),
+    },
+    privacy: rest.privacy,
+    sources: Object.fromEntries(
+      Object.entries(rest.sources || {}).map(([name, section]) => [
+        name,
+        {
+          ...section,
+          enabled: isEnabled(section, false),
+        },
+      ]),
+    ),
+    targets: Object.fromEntries(
+      Object.entries(rest.targets || {}).map(([name, section]) => [
+        name,
+        {
+          ...section,
+          enabled: isEnabled(section, false),
+        },
+      ]),
+    ),
+    warnings: Array.isArray(configWarnings) ? configWarnings : [],
+  };
+}
+
+export function formatConfigTty(data) {
+  const lines = [
+    "Agent Memory Effective Configuration",
+    `  Config file: ${data.configPath} (${data.configLoaded ? "loaded" : "not found, using defaults"})`,
+    `  Config dir:  ${data.configDir}`,
+    `  Data dir:    ${data.dataDir}`,
+    ...(data.language ? [`  Language:    ${data.language}`] : []),
+    "",
+    "API & Models:",
+    `  Endpoint:          ${data.apiUrl}`,
+    `  API key:           ${data.apiKeyConfigured ? `configured (${data.apiKeySource})` : "not configured (none)"}`,
+    ...(data.apiKeyFile ? [`  API key file:      ${data.apiKeyFile}`] : []),
+    `  Dreaming model:    ${data.dreaming?.model ?? "unset"} (lookback: ${data.dreaming?.lookbackHours ?? "?"}h)`,
+    `  Recommender model: ${data.recommender?.model ?? "unset"} (mode: ${data.recommender?.mode ?? "?"}, language: ${data.recommender?.language ?? "en"})`,
+    "",
+    "Sources:",
+    ...Object.entries(data.sources || {}).map(([name, src]) => {
+      const label = `${name}:`.padEnd(12);
+      const loc =
+        src?.dbPath ??
+        src?.brainDir ??
+        src?.projectsDir ??
+        src?.sessionsDir ??
+        src?.storageDir ??
+        "unset";
+      return `  ${label} ${src?.enabled ? "enabled" : "disabled"} (${loc})`;
+    }),
+    "",
+    "Targets:",
+    ...Object.entries(data.targets || {}).map(([name, tgt]) => {
+      const label = `${name}:`.padEnd(12);
+      const loc =
+        tgt?.memoryFile ??
+        tgt?.agentsFile ??
+        tgt?.claudeFile ??
+        tgt?.geminiFile ??
+        tgt?.rulesFile ??
+        tgt?.mcpConfigPath ??
+        tgt?.configPath ??
+        tgt?.dir ??
+        "unset";
+      return `  ${label} ${tgt?.enabled ? "enabled" : "disabled"} (${loc})`;
+    }),
+  ];
+
+  const excluded = data.privacy?.excludedProjects || [];
+  lines.push(
+    "",
+    "Privacy:",
+    `  stripPrivateTags: ${data.privacy?.stripPrivateTags !== false ? "true" : "false"}`,
+    `  excludedProjects: ${excluded.length > 0 ? excluded.join(", ") : "(none)"}`,
+  );
+
+  if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+    lines.push("", "Warnings:");
+    for (const w of data.warnings) {
+      lines.push(`  - ${w.message}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatDoctorTty(report) {
+  const lines = ["Agent Memory Doctor"];
+  const tagMap = { pass: "PASS", warn: "WARN", fail: "FAIL" };
+
+  for (const check of report.checks || []) {
+    const tag = tagMap[check.status] || String(check.status || "INFO").toUpperCase();
+    lines.push(`  [${tag}] ${check.id}: ${check.message}`);
+    if (check.remediation && check.status !== "pass") {
+      lines.push(`         Fix: ${check.remediation}`);
+    }
+  }
+
+  const applied = Array.isArray(report.fixes?.applied) ? report.fixes.applied : [];
+  const skipped = Array.isArray(report.fixes?.skipped) ? report.fixes.skipped : [];
+  if (applied.length > 0 || skipped.length > 0) {
+    lines.push("", "Fixes:");
+    for (const item of applied) {
+      lines.push(`  [FIXED] ${item.id}: ${item.message}`);
+    }
+    for (const item of skipped) {
+      lines.push(`  [SKIPPED] ${item.id}: ${item.message}`);
+    }
+  }
+
+  const s = report.summary || { total: 0, pass: 0, warn: 0, fail: 0 };
+  lines.push(
+    "",
+    `Summary: ${s.pass} passed, ${s.warn} warning${s.warn === 1 ? "" : "s"}, ${s.fail} failed (${s.total} total)`,
+  );
+  return `${lines.join("\n")}\n`;
+}

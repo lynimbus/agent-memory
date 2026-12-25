@@ -1,51 +1,11 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 
-import {
-  formatBackupTty,
-  formatRestoreTty,
-  getBackupStatus,
-  listBackups,
-  restoreBackup,
-  runBackup,
-} from "../src/backup.mjs";
+import { formatBackupTty, formatRestoreTty } from "../src/backup-format.mjs";
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
-import { collectAll } from "../src/collectors.mjs";
-import { buildConfigOverrides, isEnabled, loadConfig } from "../src/config.mjs";
-import {
-  formatConfigTty,
-  formatConfigView,
-  formatDoctorTty,
-  runDoctor,
-} from "../src/doctor.mjs";
-import {
-  commitDreaming,
-  getHeadCommit,
-  getHistory,
-  prepareDreaming,
-  previewRollbackMemory,
-  readCurrentMemory,
-  rollbackMemory,
-  synthesizeDreaming,
-} from "../src/dreaming.mjs";
-import {
-  editExplicitMemoryAndRefresh,
-  forgetExplicitMemoryAndRefresh,
-  restoreExplicitMemoryAndRefresh,
-  saveExplicitMemoryAndRefresh,
-} from "../src/explicit.mjs";
-import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
-import { recommendContext } from "../src/recommender.mjs";
-import { SQL_LIMITS, createStoreApi } from "../src/store.mjs";
-import {
-  KNOWN_TARGETS,
-  injectTargets,
-  installTargetIntegrations,
-  normalizeTargetSelection,
-  uninstallTargetIntegrations,
-} from "../src/targets.mjs";
-import { withLock } from "../src/utils.mjs";
+import { formatConfigTty, formatConfigView, formatDoctorTty } from "../src/doctor-format.mjs";
 
 const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
 
@@ -386,10 +346,16 @@ function parseProjectFlag(flags) {
 }
 
 export async function runArchiveCommand(cfg, { full = false, noRecent = false, noInject = false } = {}) {
+  const [{ collectAll }, { withLock }, recentMod, targetsMod] = await Promise.all([
+    import("../src/collectors.mjs"),
+    import("../src/utils.mjs"),
+    noRecent ? null : import("../src/recent.mjs"),
+    noInject ? null : import("../src/targets.mjs"),
+  ]);
   return await withLock(cfg.lockPath, () => {
     const archive = collectAll(cfg, { full });
-    const recent = noRecent ? null : refreshRecentConversations(cfg);
-    const inject = noInject ? null : injectTargets(cfg);
+    const recent = noRecent ? null : recentMod.refreshRecentConversations(cfg);
+    const inject = noInject ? null : targetsMod.injectTargets(cfg);
     return { archive, recent, inject };
   });
 }
@@ -405,6 +371,11 @@ export async function runRecentCommand(
     filterNoise = cfg.recentConversations.filterNoise,
   } = {},
 ) {
+  const [{ refreshRecentConversations }, { withLock }, targetsMod] = await Promise.all([
+    import("../src/recent.mjs"),
+    import("../src/utils.mjs"),
+    dryRun || noInject ? null : import("../src/targets.mjs"),
+  ]);
   return await withLock(
     cfg.lockPath,
     () => {
@@ -415,7 +386,7 @@ export async function runRecentCommand(
         maxTotalChars,
         filterNoise,
       });
-      const inject = dryRun || noInject || recent.skipped ? null : injectTargets(cfg);
+      const inject = dryRun || noInject || recent.skipped ? null : targetsMod.injectTargets(cfg);
       return { recent, inject };
     },
     { enabled: !dryRun },
@@ -441,6 +412,10 @@ async function runDreamingPipeline(
   cfg,
   { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now, callApi, fetchImpl, degradeOnError = false, finalize },
 ) {
+  const [{ commitDreaming, prepareDreaming, synthesizeDreaming }, { withLock }] = await Promise.all([
+    import("../src/dreaming.mjs"),
+    import("../src/utils.mjs"),
+  ]);
   const commit = (prepared, synthesized) => {
     try {
       return commitDreaming(cfg, prepared, synthesized, { dryRun });
@@ -485,6 +460,10 @@ export async function runDreamCommand(
   cfg,
   { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now, callApi, fetchImpl } = {},
 ) {
+  const [{ refreshRecentConversations }, { injectTargets }] = await Promise.all([
+    import("../src/recent.mjs"),
+    import("../src/targets.mjs"),
+  ]);
   return await runDreamingPipeline(cfg, {
     lookbackHours, dryRun, now, callApi, fetchImpl,
     finalize: (dreamed, { dryRun: isDryRun }) => {
@@ -508,6 +487,12 @@ export async function runSyncCommand(
     fetchImpl,
   } = {},
 ) {
+  const [{ collectAll }, { withLock }, { refreshRecentConversations }, { injectTargets }] = await Promise.all([
+    import("../src/collectors.mjs"),
+    import("../src/utils.mjs"),
+    import("../src/recent.mjs"),
+    import("../src/targets.mjs"),
+  ]);
   const { archive, recent, inject: archiveInject } = await withLock(
     cfg.lockPath,
     () => {
@@ -540,6 +525,11 @@ export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
   if (!commitRef) {
     throw new Error("commit ref is required. Run `agent-memory history` to list available commits.");
   }
+  const [{ previewRollbackMemory, rollbackMemory }, { injectTargets }, utilsMod] = await Promise.all([
+    import("../src/dreaming.mjs"),
+    import("../src/targets.mjs"),
+    dryRun ? null : import("../src/utils.mjs"),
+  ]);
   if (dryRun) {
     const preview = previewRollbackMemory(cfg.repoDir, commitRef);
     const injected = injectTargets(cfg, {
@@ -562,7 +552,7 @@ export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
       injected,
     };
   }
-  return await withLock(cfg.lockPath, () => {
+  return await utilsMod.withLock(cfg.lockPath, () => {
     const git = rollbackMemory(cfg.repoDir, commitRef);
     const injected = injectTargets(cfg);
     return { git, injected };
@@ -572,6 +562,7 @@ export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
 export async function runRememberCommand(cfg, { content, category = null, project = null } = {}) {
   const text = String(content ?? "").trim();
   if (!text) throw new Error("memory content is required");
+  const { saveExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
   const { memory, inject } = await saveExplicitMemoryAndRefresh(cfg, {
     content: text,
     category,
@@ -588,21 +579,20 @@ export async function runEditCommand(
     content = undefined,
     category = undefined,
     project = undefined,
+    expectedUpdatedAt = null,
     clearCategory = false,
     clearProject = false,
-    expectedUpdatedAt = null,
   } = {},
 ) {
-  const memId = String(id ?? "").trim();
-  if (!memId) throw new Error("memory id is required");
+  const { editExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
   const { memory, inject } = await editExplicitMemoryAndRefresh(cfg, {
-    id: memId,
+    id,
     content,
     category,
     project,
+    expectedUpdatedAt,
     clearCategory,
     clearProject,
-    expectedUpdatedAt,
   });
   return { id: memory.id, memory, inject };
 }
@@ -611,14 +601,17 @@ export async function runForgetCommand(
   cfg,
   { id = null, query = null, category = null, project = null, dryRun = false } = {},
 ) {
+  const { forgetExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
   return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project, dryRun });
 }
 
 export async function runRestoreCommand(cfg, { id = null, query = null, category = null, project = null } = {}) {
+  const { restoreExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
   return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }
 
 export function runListCommand(cfg, { category = null, project = null, status = "active", limit = 100, offset = 0 } = {}) {
+  const { createStoreApi } = createRequire(import.meta.url)("../src/store.mjs");
   const store = createStoreApi(cfg);
   const memories = store.listExplicit({ category, project, status, limit, offset });
   return { count: memories.length, memories };
@@ -659,7 +652,8 @@ function handleSync({ cfg, flags }) {
   });
 }
 
-function handleRecommend({ cfg, positional, flags }) {
+async function handleRecommend({ cfg, positional, flags }) {
+  const { recommendContext } = await import("../src/recommender.mjs");
   const prompt = String(flags.prompt ?? positional.join(" "));
   return recommendContext(cfg, {
     prompt,
@@ -670,7 +664,8 @@ function handleRecommend({ cfg, positional, flags }) {
   });
 }
 
-function handleSearch({ cfg, positional, flags }) {
+async function handleSearch({ cfg, positional, flags }) {
+  const { createStoreApi } = await import("../src/store.mjs");
   const store = createStoreApi(cfg);
   const query = String(flags.query ?? positional.join(" "));
   return store.search({
@@ -683,7 +678,8 @@ function handleSearch({ cfg, positional, flags }) {
   });
 }
 
-function handleSessions({ cfg, flags }) {
+async function handleSessions({ cfg, flags }) {
+  const { createStoreApi } = await import("../src/store.mjs");
   const store = createStoreApi(cfg);
   return store.sessions({
     source: optStr(flags, "source"),
@@ -693,10 +689,11 @@ function handleSessions({ cfg, flags }) {
   });
 }
 
-function handleTurns({ cfg, positional, flags }) {
-  const store = createStoreApi(cfg);
+async function handleTurns({ cfg, positional, flags }) {
   const sid = String(flags.session || positional[0] || "");
   if (!sid) throw new Error("session_id is required");
+  const { createStoreApi } = await import("../src/store.mjs");
+  const store = createStoreApi(cfg);
   return store.turns(sid, {
     messageId: optStr(flags, "message"),
     before: optNum(flags, "before", 3),
@@ -707,6 +704,7 @@ function handleTurns({ cfg, positional, flags }) {
 }
 
 async function handleSql({ cfg, positional, flags }) {
+  const { SQL_LIMITS, createStoreApi } = await import("../src/store.mjs");
   const store = createStoreApi(cfg);
   const stmt = String(flags.sql ?? positional.join(" "));
   const { rows } = await store.sqlAsync(stmt, [], {
@@ -731,7 +729,8 @@ function warnTargetErrors(obj, prefix = "") {
   }
 }
 
-function handleInject({ cfg, flags }) {
+async function handleInject({ cfg, flags }) {
+  const { injectTargets } = await import("../src/targets.mjs");
   const res = injectTargets(cfg, {
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),
@@ -740,7 +739,7 @@ function handleInject({ cfg, flags }) {
   return res;
 }
 
-function parseInstallTargetFlags(flags) {
+function parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection }) {
   if (flags.target === undefined) return null;
   const rawList = Array.isArray(flags.target) ? flags.target : [flags.target];
   for (const item of rawList) {
@@ -756,7 +755,8 @@ function parseInstallTargetFlags(flags) {
 }
 
 async function handleInstallTargets({ cfg, flags }) {
-  const targets = parseInstallTargetFlags(flags);
+  const { KNOWN_TARGETS, installTargetIntegrations, normalizeTargetSelection } = await import("../src/targets.mjs");
+  const targets = parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection });
   const res = await installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
@@ -771,8 +771,9 @@ async function handleInstallTargets({ cfg, flags }) {
 }
 
 async function handleUninstallTargets({ cfg, flags }) {
-  const targets = parseInstallTargetFlags(flags);
-  const res = await uninstallTargetIntegrations(cfg, {
+  const targetsMod = await import("../src/targets.mjs");
+  const targets = parseInstallTargetFlags(flags, targetsMod);
+  const res = await targetsMod.uninstallTargetIntegrations(cfg, {
     dryRun: optBool(flags, "dry-run"),
     targets,
   });
@@ -780,7 +781,8 @@ async function handleUninstallTargets({ cfg, flags }) {
   return res;
 }
 
-function handleHistory({ cfg, flags }) {
+async function handleHistory({ cfg, flags }) {
+  const { getHistory } = await import("../src/dreaming.mjs");
   return getHistory(cfg.repoDir, { limit: optNum(flags, "limit", 15) });
 }
 
@@ -851,14 +853,17 @@ function handleUnforget({ cfg, positional, flags }) {
   });
 }
 
-function handleList({ cfg, flags }) {
-  return runListCommand(cfg, {
+async function handleList({ cfg, flags }) {
+  const { createStoreApi } = await import("../src/store.mjs");
+  const store = createStoreApi(cfg);
+  const memories = store.listExplicit({
     category: optStr(flags, "category"),
     project: optStr(flags, "project"),
     status: optStr(flags, "status", "active"),
     limit: optNum(flags, "limit", 100),
     offset: optNum(flags, "offset", 0),
   });
+  return { count: memories.length, memories };
 }
 
 function pathExists(p) {
@@ -871,7 +876,18 @@ function emitConfigWarnings(cfg) {
   }
 }
 
-function handleStatus({ cfg }) {
+async function handleStatus({ cfg }) {
+  const [
+    { isEnabled },
+    { getHeadCommit, getHistory, readCurrentMemory },
+    { readRecentConversations },
+    { createStoreApi },
+  ] = await Promise.all([
+    import("../src/config.mjs"),
+    import("../src/dreaming.mjs"),
+    import("../src/recent.mjs"),
+    import("../src/store.mjs"),
+  ]);
   const store = createStoreApi(cfg);
   const cur = readCurrentMemory(cfg);
   const recentMd = readRecentConversations(cfg);
@@ -982,7 +998,8 @@ function handleConfig({ cfg }) {
   return formatConfigView(cfg);
 }
 
-function handleDoctor({ configPath, language = null, flags }) {
+async function handleDoctor({ configPath, language = null, flags }) {
+  const { runDoctor } = await import("../src/doctor.mjs");
   return runDoctor({
     configPath,
     language,
@@ -992,7 +1009,8 @@ function handleDoctor({ configPath, language = null, flags }) {
   });
 }
 
-function handleBackup({ cfg, positional, flags }) {
+async function handleBackup({ cfg, positional, flags }) {
+  const { getBackupStatus, listBackups, runBackup } = await import("../src/backup.mjs");
   const action = (positional[0] || "status").trim();
   const outDir = optStr(flags, "out");
   const keep = flags.keep !== undefined ? optNum(flags, "keep", null) : null;
@@ -1009,7 +1027,8 @@ function handleBackup({ cfg, positional, flags }) {
   throw new Error(`Unknown backup action: ${action}. Use: run | list | status`);
 }
 
-function handleRestore({ cfg, positional, flags }) {
+async function handleRestore({ cfg, positional, flags }) {
+  const { restoreBackup } = await import("../src/backup.mjs");
   const snapshotRef = positional[0];
   return restoreBackup(cfg, snapshotRef, {
     dryRun: optBool(flags, "dry-run"),
@@ -1067,6 +1086,7 @@ async function main() {
     return;
   }
 
+  const { buildConfigOverrides, loadConfig } = await import("../src/config.mjs");
   const cfg = loadConfig(buildConfigOverrides({ configPath, language }));
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {

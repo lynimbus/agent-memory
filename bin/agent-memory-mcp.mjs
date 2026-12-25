@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import { loadConfig } from "../src/config.mjs";
-import { SERVER_INFO, startMcpStdioServer } from "../src/mcp.mjs";
+import { SERVER_INFO } from "../src/meta.mjs";
 
 const args = process.argv.slice(2);
 
@@ -35,6 +34,8 @@ if (process.stdin.isTTY) {
   );
 }
 
+const { loadConfig } = await import("../src/config.mjs");
+
 let cfg;
 try {
   cfg = loadConfig();
@@ -45,4 +46,5 @@ try {
 for (const w of cfg.configWarnings || []) {
   process.stderr.write(`agent-memory-mcp: warning: ${w.message}\n`);
 }
+const { startMcpStdioServer } = await import("../src/mcp.mjs");
 startMcpStdioServer(cfg);

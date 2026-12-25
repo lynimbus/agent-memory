@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
 
-import { SERVER_INFO } from "./mcp.mjs";
+import { SERVER_INFO } from "./meta.mjs";
 
 export const CLI_NAME = SERVER_INFO.name;
 export const CLI_VERSION = SERVER_INFO.version;
