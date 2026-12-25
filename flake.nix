@@ -8,12 +8,89 @@
   outputs =
     { self, nixpkgs }:
     let
+      lib = nixpkgs.lib;
+
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      hmLib = lib.extend (
+        _: _: {
+          hm.dag.entryAfter = after: data: {
+            inherit after data;
+            before = [ ];
+          };
+        }
+      );
+
+      mkHmEval =
+        evalPkgs: extraModules:
+        hmLib.evalModules {
+          modules = [
+            (
+              { lib, ... }:
+              {
+                options = {
+                  assertions = lib.mkOption {
+                    type = lib.types.listOf lib.types.attrs;
+                    default = [ ];
+                  };
+                  warnings = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                  };
+                  home.packages = lib.mkOption {
+                    type = lib.types.listOf lib.types.package;
+                    default = [ ];
+                  };
+                  home.activation = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                  xdg.configHome = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/home/tester/.config";
+                  };
+                  xdg.stateHome = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/home/tester/.local/state";
+                  };
+                  xdg.cacheHome = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/home/tester/.cache";
+                  };
+                  xdg.configFile = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                  systemd.user.services = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                  systemd.user.timers = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                  launchd.agents = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                };
+                config._module.args = {
+                  pkgs = evalPkgs;
+                };
+              }
+            )
+            self.homeManagerModules.default
+          ]
+          ++ extraModules;
+        };
+
+      failedAssertions = eval: builtins.filter (a: !a.assertion) eval.config.assertions;
     in
     {
       packages = forAllSystems (pkgs: rec {
@@ -22,10 +99,300 @@
         default = agent-memory;
       });
 
-      checks = forAllSystems (pkgs: {
-        agent-memory = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-memory;
-        agent-memory-backup = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-memory-backup;
+      checks = forAllSystems (
+        pkgs:
+        let
+          inherit (pkgs)
+            deadnix
+            jq
+            nixfmt
+            shellcheck
+            ;
+          system = pkgs.stdenv.hostPlatform.system;
+          backupPkg = self.packages.${system}.agent-memory-backup;
+          backupTestInputs = [
+            backupPkg
+            pkgs.git
+            pkgs.sqlite
+            pkgs.zstd
+          ]
+          ++ (if pkgs.stdenv.hostPlatform.isLinux then [ pkgs.util-linux ] else [ pkgs.flock ]);
+
+          backupRepo = "git@github.com:example/backup.git";
+          expectedBackupSchedule = [
+            {
+              Hour = 3;
+              Minute = 0;
+            }
+          ];
+
+          hmLinuxEval = mkHmEval nixpkgs.legacyPackages.x86_64-linux [
+            {
+              programs.agent-memory = {
+                enable = true;
+                language = "en";
+                backup = {
+                  enable = true;
+                  repo = backupRepo;
+                };
+              };
+            }
+          ];
+
+          hmDarwinEval = mkHmEval nixpkgs.legacyPackages.aarch64-darwin [
+            {
+              programs.agent-memory = {
+                enable = true;
+                backup = {
+                  enable = true;
+                  repo = backupRepo;
+                };
+              };
+            }
+          ];
+
+          hmEmptyBackupRepoEval = mkHmEval pkgs [
+            {
+              programs.agent-memory.backup.enable = true;
+            }
+          ];
+
+          hmRemovedApiKeyEval = mkHmEval pkgs [
+            {
+              programs.agent-memory = {
+                enable = true;
+                apiKey = "sk-plaintext-not-allowed";
+              };
+            }
+          ];
+
+          linuxServices = hmLinuxEval.config.systemd.user.services;
+          linuxTimers = hmLinuxEval.config.systemd.user.timers;
+          linuxActivation = hmLinuxEval.config.home.activation.agentMemoryTargets;
+          darwinAgents = hmDarwinEval.config.launchd.agents;
+          darwinBackupCfg = darwinAgents.agent-memory-backup.config;
+          darwinBackupEnv = darwinBackupCfg.EnvironmentVariables;
+          linuxConfigJson = hmLinuxEval.config.xdg.configFile."agent-memory/config.json".text;
+          emptyRepoErrors = failedAssertions hmEmptyBackupRepoEval;
+          apiKeyErrors = failedAssertions hmRemovedApiKeyEval;
+        in
+        {
+          agent-memory = self.packages.${system}.agent-memory;
+          agent-memory-backup = backupPkg;
+
+          formatting = pkgs.runCommandLocal "formatting" { nativeBuildInputs = [ nixfmt ]; } ''
+            find ${self} -name '*.nix' -print0 | xargs -0 nixfmt --check
+            touch $out
+          '';
+
+          deadnix = pkgs.runCommandLocal "deadnix" { nativeBuildInputs = [ deadnix ]; } ''
+            deadnix --fail ${self}
+            touch $out
+          '';
+
+          shellcheck = pkgs.runCommandLocal "shellcheck" { nativeBuildInputs = [ shellcheck ]; } ''
+            shellcheck ${self}/pkgs/agent-memory-backup/agent-memory-backup.sh
+            touch $out
+          '';
+
+          home-manager-eval =
+            assert failedAssertions hmLinuxEval == [ ];
+            assert linuxServices ? agent-memory-archive;
+            assert linuxServices ? agent-memory-dream;
+            assert linuxServices ? agent-memory-backup;
+            assert linuxServices.agent-memory-archive.Service.UMask == "0077";
+            assert linuxServices.agent-memory-dream.Service.UMask == "0077";
+            assert linuxServices.agent-memory-backup.Service.UMask == "0077";
+            assert linuxTimers ? agent-memory-archive;
+            assert linuxTimers ? agent-memory-dream;
+            assert linuxTimers ? agent-memory-backup;
+            assert !(hmLinuxEval.config.launchd.agents ? agent-memory-archive);
+            assert !(hmLinuxEval.config.launchd.agents ? agent-memory-backup);
+            assert linuxActivation.after == [ "writeBoundary" ];
+            assert failedAssertions hmDarwinEval == [ ];
+            assert darwinAgents.agent-memory-archive.enable;
+            assert darwinAgents.agent-memory-dream.enable;
+            assert darwinAgents.agent-memory-backup.enable;
+            assert darwinBackupCfg.ProcessType == "Background";
+            assert darwinBackupCfg.Umask == 63;
+            assert darwinBackupCfg.StartCalendarInterval == expectedBackupSchedule;
+            assert darwinBackupEnv.AGENT_MEMORY_BACKUP_REPO == backupRepo;
+            assert !(hmDarwinEval.config.systemd.user.services ? agent-memory-backup);
+            assert lib.any (a: lib.hasInfix "backup.repo" a.message) emptyRepoErrors;
+            assert lib.any (a: lib.hasInfix "apiKey" a.message) apiKeyErrors;
+            pkgs.runCommandLocal "home-manager-eval" { nativeBuildInputs = [ jq ]; } ''
+              set -euo pipefail
+              printf '%s' ${lib.escapeShellArg linuxConfigJson} | jq -e '
+                .dataDir == "/home/tester/.local/state/agent-memory"
+                and .language == "en"
+                and .privacy.stripPrivateTags == true
+                and .targets.alma.enable == "auto"
+                and .targets.claude.enable == false
+                and .targets.codex.enable == false
+                and .targets.cursor.enable == false
+                and (has("apiKey") | not)
+              ' > /dev/null
+              touch $out
+            '';
+
+          agent-memory-backup-test =
+            pkgs.runCommandLocal "backup-test" { nativeBuildInputs = backupTestInputs; }
+              ''
+                set -euo pipefail
+
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                git config --global user.name "test-runner"
+                git config --global user.email "test-runner@local"
+                git config --global init.defaultBranch main
+
+                BARE_REPO="$TMPDIR/backup.git"
+                SEED_CLONE="$TMPDIR/seed-clone"
+                DATA_DIR="$TMPDIR/data"
+                CACHE_DIR="$TMPDIR/cache"
+
+                # 1. Seed a bare backup repo with an unrelated sibling directory (alma/) to test sparse isolation.
+                git init --bare "$BARE_REPO" >/dev/null
+                git clone "$BARE_REPO" "$SEED_CLONE" >/dev/null 2>&1
+                mkdir -p "$SEED_CLONE/alma"
+                printf 'keep-alma-intact\n' > "$SEED_CLONE/alma/keep.txt"
+                git -C "$SEED_CLONE" add -A
+                git -C "$SEED_CLONE" commit -m "seed alma sibling" >/dev/null
+                git -C "$SEED_CLONE" push origin main >/dev/null 2>&1
+
+                # 2. Seed DATA_DIR with Markdown, git history, excluded files, state files, and SQLite DB.
+                mkdir -p "$DATA_DIR/memory"
+                printf '# Memory v1\n' > "$DATA_DIR/memory/MEMORY.md"
+                printf 'lock-file\n' > "$DATA_DIR/memory/ephemeral.lock"
+                printf 'tmp-file\n' > "$DATA_DIR/memory/ephemeral.tmp"
+                git -C "$DATA_DIR/memory" init >/dev/null
+                git -C "$DATA_DIR/memory" add MEMORY.md
+                git -C "$DATA_DIR/memory" commit -m "memory v1" >/dev/null
+                printf '# Recent\n' > "$DATA_DIR/RECENT.md"
+                printf '{"ok":true}\n' > "$DATA_DIR/state.json"
+                sqlite3 "$DATA_DIR/archive.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello-backup');"
+
+                export AGENT_MEMORY_DATA_DIR="$DATA_DIR"
+                export AGENT_MEMORY_BACKUP_CACHE="$CACHE_DIR"
+                export AGENT_MEMORY_BACKUP_REPO="file://$BARE_REPO"
+                export AGENT_MEMORY_BACKUP_BRANCH="main"
+                export AGENT_MEMORY_BACKUP_SUBDIR="agent-memory"
+                export AGENT_MEMORY_BACKUP_RETRY_DELAY="0"
+
+                # 3. Clean backup commit + SQLite .backup/VACUUM/quick_check/zstd + rsync exclusions + sparse isolation.
+                agent-memory-backup
+                VERIFY_CLONE="$TMPDIR/verify-1"
+                git clone "$BARE_REPO" "$VERIFY_CLONE" >/dev/null 2>&1
+                test "$(cat "$VERIFY_CLONE/alma/keep.txt")" = "keep-alma-intact"
+                test "$(cat "$VERIFY_CLONE/agent-memory/memory/MEMORY.md")" = "# Memory v1"
+                test ! -e "$VERIFY_CLONE/agent-memory/memory/ephemeral.lock"
+                test ! -e "$VERIFY_CLONE/agent-memory/memory/ephemeral.tmp"
+                test ! -e "$VERIFY_CLONE/agent-memory/memory/.git"
+                test -f "$VERIFY_CLONE/agent-memory/memory.bundle"
+                test -f "$VERIFY_CLONE/agent-memory/RECENT.md"
+                test -f "$VERIFY_CLONE/agent-memory/state.json"
+                test -f "$VERIFY_CLONE/agent-memory/archive.sqlite.zst"
+                test ! -e "$VERIFY_CLONE/agent-memory/archive.sqlite"
+                zstd -q -d "$VERIFY_CLONE/agent-memory/archive.sqlite.zst" -o "$TMPDIR/restored.sqlite"
+                test "$(sqlite3 "$TMPDIR/restored.sqlite" "PRAGMA quick_check;")" = "ok"
+                test "$(sqlite3 "$TMPDIR/restored.sqlite" "SELECT body FROM t WHERE id = 1;")" = "hello-backup"
+
+                # 4. Idempotent no-change run.
+                HEAD_BEFORE="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
+                OUT_NOOP="$(agent-memory-backup)"
+                echo "$OUT_NOOP" | grep -q "no changes"
+                HEAD_AFTER="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
+                test "$HEAD_BEFORE" = "$HEAD_AFTER"
+
+                # 5. SUBDIR traversal rejection.
+                for bad_subdir in "../escape" "." ".." "a/../b" "/"; do
+                  if AGENT_MEMORY_BACKUP_SUBDIR="$bad_subdir" agent-memory-backup 2>"$TMPDIR/subdir.err"; then
+                    echo "Expected invalid subdir '$bad_subdir' to fail" >&2
+                    exit 1
+                  fi
+                  grep -q "invalid subdir" "$TMPDIR/subdir.err"
+                done
+
+                # 6. flock contention exits cleanly with 0 and logs message.
+                (
+                  exec 8>"$CACHE_DIR/lock"
+                  flock -x 8
+                  sleep 2
+                ) &
+                LOCK_PID=$!
+                sleep 0.2
+                agent-memory-backup 2>"$TMPDIR/lock.err"
+                grep -q "another instance is already running" "$TMPDIR/lock.err"
+                wait "$LOCK_PID"
+
+                # 7. Recovery from pre-existing wedged .git/rebase-merge state.
+                mkdir -p "$CACHE_DIR/repo/.git/rebase-merge"
+                printf '1\n' > "$CACHE_DIR/repo/.git/rebase-merge/msgnum"
+                printf '# Memory v2 (wedged recovery)\n' > "$DATA_DIR/memory/MEMORY.md"
+                agent-memory-backup 2>"$TMPDIR/wedged.err"
+                grep -q "aborting stale rebase state" "$TMPDIR/wedged.err"
+                test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
+
+                # 8. Recovery from simulated non-fast-forward push conflict + rebase conflict via one-shot pre-push hook.
+                SENTINEL="$TMPDIR/trigger-conflict"
+                touch "$SENTINEL"
+                cat > "$CACHE_DIR/repo/.git/hooks/pre-push" <<EOF
+                #!${lib.getExe pkgs.bash}
+                set -euo pipefail
+                if [[ -f "$SENTINEL" ]]; then
+                  rm -f "$SENTINEL"
+                  comp="$TMPDIR/competing-clone"
+                  rm -rf "\$comp"
+                  git clone "$BARE_REPO" "\$comp" >/dev/null 2>&1
+                  printf 'concurrent-alma\n' > "\$comp/alma/concurrent.txt"
+                  printf '# Competing Memory\n' > "\$comp/agent-memory/memory/MEMORY.md"
+                  git -C "\$comp" add -A
+                  git -C "\$comp" commit -m "competing push" >/dev/null
+                  git -C "\$comp" push origin main >/dev/null 2>&1
+                fi
+                EOF
+                chmod +x "$CACHE_DIR/repo/.git/hooks/pre-push"
+
+                printf '# Memory v3 (conflict recovery)\n' > "$DATA_DIR/memory/MEMORY.md"
+                agent-memory-backup 2>"$TMPDIR/conflict.err"
+                grep -q "non-fast-forward" "$TMPDIR/conflict.err"
+                test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
+                test ! -d "$CACHE_DIR/repo/.git/rebase-apply"
+
+                VERIFY_CONFLICT="$TMPDIR/verify-conflict"
+                git clone "$BARE_REPO" "$VERIFY_CONFLICT" >/dev/null 2>&1
+                test "$(cat "$VERIFY_CONFLICT/alma/concurrent.txt")" = "concurrent-alma"
+                test "$(cat "$VERIFY_CONFLICT/agent-memory/memory/MEMORY.md")" = "# Memory v3 (conflict recovery)"
+
+                # 9. Auth/network/remote error classification fails without rebasing.
+                rm -f "$CACHE_DIR/repo/.git/hooks/pre-push"
+                git -C "$CACHE_DIR/repo" remote set-url --push origin "/nonexistent/remote.git"
+                printf '# Memory v4 (auth error classification)\n' > "$DATA_DIR/memory/MEMORY.md"
+                if agent-memory-backup 2>"$TMPDIR/auth.err"; then
+                  echo "Expected push to nonexistent remote to fail" >&2
+                  exit 1
+                fi
+                grep -q "auth/network/remote error" "$TMPDIR/auth.err"
+
+                touch $out
+              '';
+        }
+      );
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            nodejs_24
+            git
+            sqlite
+            nixfmt
+            deadnix
+            shellcheck
+          ];
+        };
       });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
 
       homeManagerModules = {
         default = import ./modules/home-manager.nix self;

@@ -1,0 +1,1520 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import test, { mock } from "node:test";
+import { pathToFileURL } from "node:url";
+import { collectAll } from "../src/collectors.mjs";
+import { loadConfig } from "../src/config.mjs";
+import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
+import { handleMcpMessage } from "../src/mcp.mjs";
+import * as messageClean from "../src/message-clean.mjs";
+import * as recommenderMod from "../src/recommender.mjs";
+import { recommendContext, scoreHeuristic } from "../src/recommender.mjs";
+import {
+  createStoreApi,
+  ingestBatch,
+  withArchiveDb,
+  withReadonlyDb,
+} from "../src/store.mjs";
+import { searchObeliskWithDb } from "../src/store/obelisk.mjs";
+import { buildSessionIdFilterSql, searchLocalDb } from "../src/store/sqlite.mjs";
+import { derivePiExtensionTimeoutMs, installTargetIntegrations } from "../src/targets.mjs";
+import * as textSearch from "../src/text-search.mjs";
+import * as utils from "../src/utils.mjs";
+import {
+  MARKER_BEGIN,
+  MARKER_END,
+  atomicWriteText,
+  canonicalSessionKey,
+  makeTempDir,
+  redactSecret,
+  stripMemoryMarkers,
+  stripPrivateTags,
+  stripSystemWrappers,
+  upsertMarkerBlock,
+  withLock,
+} from "../src/utils.mjs";
+import { makeFixture, createObeliskFixtureDb } from "./helpers.mjs";
+
+test("stripJsonCodeFence strips optional json and bare markdown code fences", () => {
+  assert.equal(stripJsonCodeFence('  {"ok": true}  '), '{"ok": true}');
+  assert.equal(stripJsonCodeFence("```json\n{\"a\": 1}\n```"), '{"a": 1}');
+  assert.equal(stripJsonCodeFence("```\n{\"b\": 2}\n```"), '{"b": 2}');
+});
+
+test("callOpenAiJsonChat handles fenced JSON, HTTP 400 response_format fallback retry, non-response_format 400, and json()-only mocks", async () => {
+  // 1. Fenced JSON + headers + optional parameters
+  const seenRequests = [];
+  const parsed = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+    apiKey: "secret-key",
+    model: "test-model",
+    temperature: 0,
+    maxTokens: 600,
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async (url, init) => {
+      seenRequests.push({ url, init, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: "```json\n{\"selected\": [{\"idx\": 0}]}\n```" } }],
+          }),
+      };
+    },
+  });
+  assert.deepEqual(parsed, { selected: [{ idx: 0 }] });
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].init.headers.Authorization, "Bearer secret-key");
+  assert.equal(seenRequests[0].body.temperature, 0);
+  assert.equal(seenRequests[0].body.max_tokens, 600);
+  assert.deepEqual(seenRequests[0].body.response_format, { type: "json_object" });
+
+  // 2. HTTP 400 mentioning response_format retries once without response_format
+  const retryBodies = [];
+  let attempt = 0;
+  const retried = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+    model: "test-model",
+    messages: [{ role: "user", content: "hi" }],
+    errorPrefix: "Recommender",
+    fetchImpl: async (_url, init) => {
+      attempt += 1;
+      retryBodies.push(JSON.parse(init.body));
+      if (attempt === 1) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":"response_format is not supported by this model"}',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+      };
+    },
+  });
+  assert.deepEqual(retried, { ok: true });
+  assert.equal(retryBodies.length, 2);
+  assert.ok("response_format" in retryBodies[0]);
+  assert.equal("response_format" in retryBodies[1], false);
+
+  // 3. HTTP 400 NOT mentioning response_format throws immediately without retry
+  let nonRfAttempts = 0;
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+        model: "test-model",
+        messages: [{ role: "user", content: "hi" }],
+        errorPrefix: "Dreaming API",
+        fetchImpl: async () => {
+          nonRfAttempts += 1;
+          return {
+            ok: false,
+            status: 400,
+            text: async () => "invalid model parameter",
+          };
+        },
+      }),
+    /Dreaming API HTTP 400: invalid model parameter/,
+  );
+  assert.equal(nonRfAttempts, 1);
+
+  // 4. Compatible with mock fetchImpl implementing only json() (without text())
+  const jsonOnly = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:9999/v1/chat/completions",
+    model: "test-model",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: '{"fromJsonOnly": true}' } }] }),
+    }),
+  });
+  assert.deepEqual(jsonOnly, { fromJsonOnly: true });
+});
+
+test("src/utils.mjs preserves full compatibility re-exports for message-clean and text-search", () => {
+  const expectedExports = [
+    "MARKER_BEGIN",
+    "MARKER_END",
+    "safeChmodSync",
+    "atomicWriteText",
+    "withLock",
+    "sanitizeSingleLine",
+    "truncateText",
+    "toIsoAndMs",
+    "parseTimeBoundMs",
+    "canonicalSessionKey",
+    "isSyntheticUserMessage",
+    "isNoiseSession",
+    "stripMemoryMarkers",
+    "stripSystemWrappers",
+    "segmentForFts",
+    "isLowInformationQuery",
+    "extractQueryTerms",
+    "buildSafeFtsQuery",
+    "upsertMarkerBlock",
+    "extractFocusedSnippet",
+    "makeTempDir",
+  ];
+  for (const name of expectedExports) {
+    assert.ok(name in utils, `src/utils.mjs should export ${name}`);
+  }
+
+  // Verify re-exported symbols reference the exact functions from split modules
+  assert.equal(utils.canonicalSessionKey, messageClean.canonicalSessionKey);
+  assert.equal(utils.isSyntheticUserMessage, messageClean.isSyntheticUserMessage);
+  assert.equal(utils.isNoiseSession, messageClean.isNoiseSession);
+  assert.equal(utils.sanitizeSingleLine, messageClean.sanitizeSingleLine);
+  assert.equal(utils.stripMemoryMarkers, messageClean.stripMemoryMarkers);
+  assert.equal(utils.stripSystemWrappers, messageClean.stripSystemWrappers);
+
+  assert.equal(utils.segmentForFts, textSearch.segmentForFts);
+  assert.equal(utils.isLowInformationQuery, textSearch.isLowInformationQuery);
+  assert.equal(utils.extractQueryTerms, textSearch.extractQueryTerms);
+  assert.equal(utils.buildSafeFtsQuery, textSearch.buildSafeFtsQuery);
+  assert.equal(utils.extractFocusedSnippet, textSearch.extractFocusedSnippet);
+
+  // Verify sanitizeSingleLine semantics across nullish, non-string, multiline, and Unicode whitespace inputs
+  assert.equal(messageClean.sanitizeSingleLine(null), "");
+  assert.equal(messageClean.sanitizeSingleLine(undefined), "");
+  assert.equal(messageClean.sanitizeSingleLine(0), "0");
+  assert.equal(messageClean.sanitizeSingleLine(false), "false");
+  assert.equal(messageClean.sanitizeSingleLine(42), "42");
+  assert.equal(messageClean.sanitizeSingleLine("  line1\r\n\t line2 \n  line3  "), "line1 line2 line3");
+  assert.equal(messageClean.sanitizeSingleLine("\u00A0alpha\u3000\u2003beta\u2028gamma\u00A0"), "alpha beta gamma");
+});
+
+test("recommender no longer re-exports canonicalSessionKey and STOPWORDS has no duplicates", () => {
+  assert.equal("canonicalSessionKey" in recommenderMod, false);
+
+  const textSearchSrc = fs.readFileSync(path.resolve("src/text-search.mjs"), "utf8");
+  const match = /const STOPWORDS = new Set\(\[([\s\S]*?)\]\);/.exec(textSearchSrc);
+  assert.ok(match, "STOPWORDS set should exist in src/text-search.mjs");
+  const words = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(words.length, new Set(words).size, "STOPWORDS should not contain duplicate entries");
+});
+
+test("callOpenAiJsonChat enforces non-loopback API keys, allows keyless loopback calls, and wraps HTTP/JSON errors", async () => {
+  // 1. Rejects missing apiKey on non-loopback endpoint without calling fetchImpl
+  let remoteFetchCalls = 0;
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "https://api.openai.com/v1/chat/completions",
+        apiKey: null,
+        model: "gpt-4o-mini",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => {
+          remoteFetchCalls += 1;
+          throw new Error("should not be called");
+        },
+      }),
+    /Dreaming API requires an API key.*AGENT_MEMORY_API_KEY/,
+  );
+  assert.equal(remoteFetchCalls, 0);
+
+  // 2. Allows keyless calls to loopback hosts (127.0.0.1, localhost, [::1])
+  for (const loopbackUrl of [
+    "http://127.0.0.1:3425/v1/chat/completions",
+    "http://localhost:11434/v1/chat/completions",
+    "http://[::1]:8080/v1/chat/completions",
+  ]) {
+    let seenAuth;
+    const res = await callOpenAiJsonChat({
+      apiUrl: loopbackUrl,
+      apiKey: null,
+      model: "local-model",
+      messages: [{ role: "user", content: "hi" }],
+      fetchImpl: async (_url, init) => {
+        seenAuth = init.headers.Authorization;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ message: { content: '{"ok": true}' } }] }),
+        };
+      },
+    });
+    assert.deepEqual(res, { ok: true });
+    assert.equal(seenAuth, undefined);
+  }
+
+  // 3. Wraps HTTP 401 and invalid JSON parse errors with actionable guidance
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => "invalid_api_key",
+        }),
+      }),
+    /Dreaming API HTTP 401: invalid_api_key\. Check your API key/,
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => "<html>Bad Gateway</html>",
+        }),
+      }),
+    /Dreaming API returned invalid JSON response.*apiUrl/,
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ message: { content: "Sorry, I cannot comply." } }] }),
+        }),
+      }),
+    /Dreaming API returned non-JSON message\.content.*JSON-capable model/,
+  );
+});
+
+test("stripJsonCodeFence and callOpenAiJsonChat extract JSON from prose preamble, postamble, and embedded fences", async () => {
+  // 1. Embedded markdown code fence with prose preamble and postamble
+  const embeddedFence = [
+    "Sure! Here is the consolidated memory JSON:",
+    "",
+    "```json",
+    '{"memory_md": "## Profile\\n- NixOS", "index_md": "- item", "summary": "updated"}',
+    "```",
+    "",
+    "Let me know if you want any adjustments.",
+  ].join("\n");
+  assert.deepEqual(JSON.parse(stripJsonCodeFence(embeddedFence)), {
+    memory_md: "## Profile\n- NixOS",
+    index_md: "- item",
+    summary: "updated",
+  });
+
+  // 2. Raw JSON wrapped in prose preamble/postamble (including stray braces and braces inside strings)
+  const proseWrapped =
+    'Note {draft}: below is the payload:\n{"memory_md": "Handles } braces and \\"quotes\\"", "index_md": "- [2026-12-23] ok", "summary": "ok"}\nHope this helps!';
+  assert.deepEqual(JSON.parse(stripJsonCodeFence(proseWrapped)), {
+    memory_md: 'Handles } braces and "quotes"',
+    index_md: "- [2026-12-23] ok",
+    summary: "ok",
+  });
+
+  // 3. End-to-end through callOpenAiJsonChat
+  const parsed = await callOpenAiJsonChat({
+    apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+    model: "test-model",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: embeddedFence } }] }),
+    }),
+  });
+  assert.equal(parsed.summary, "updated");
+});
+
+test("recommendContext skips excluded cwd without searching or calling LLM, and strips <private> blocks from prompt", async () => {
+  const { root, cfg: baseCfg } = makeFixture();
+  try {
+    const secretDir = path.join(root, "confidential-repo");
+    const cfg = {
+      ...baseCfg,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      privacy: {
+        stripPrivateTags: true,
+        excludedProjects: [secretDir],
+      },
+    };
+    collectAll(cfg);
+
+    // 1. Excluded cwd skips search and external LLM completely
+    let llmCalls = 0;
+    const skippedRes = await recommendContext(cfg, {
+      prompt: "如何用 valgrind 复现 sing-box 内存泄漏？",
+      cwd: path.join(secretDir, "subdir"),
+      mode: "llm",
+      fetchImpl: async () => {
+        llmCalls += 1;
+        throw new Error("LLM should not be called for excluded cwd");
+      },
+    });
+    assert.equal(skippedRes.mode, "skipped");
+    assert.equal(skippedRes.memories.length, 0);
+    assert.equal(skippedRes.candidateCount, 0);
+    assert.equal(llmCalls, 0);
+
+    // 2. Prompt containing <private> block strips secret before search and LLM call
+    let capturedBody = "";
+    const redactedRes = await recommendContext(cfg, {
+      prompt: "如何用 valgrind 复现 <private>SUPER_SECRET_KEY=sk-live-999</private> sing-box 内存泄漏？",
+      cwd: path.join(root, "public-repo"),
+      mode: "llm",
+      fetchImpl: async (_url, opts) => {
+        llmCalls += 1;
+        capturedBody = String(opts?.body || "");
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "match", summary: "valgrind tip" }] }) } }],
+            }),
+        };
+      },
+    });
+    assert.equal(llmCalls, 1);
+    assert.equal(redactedRes.mode, "llm");
+    assert.ok(redactedRes.memories.length >= 1);
+    assert.ok(!capturedBody.includes("SUPER_SECRET_KEY"));
+    assert.ok(!capturedBody.includes("sk-live-999"));
+    assert.ok(capturedBody.includes("valgrind"));
+
+    // 3. Prompt containing ONLY <private> block skips search and LLM completely
+    const privateOnlyRes = await recommendContext(cfg, {
+      prompt: "<private>only secret prompt about valgrind sing-box</private>",
+      cwd: path.join(root, "public-repo"),
+      mode: "llm",
+      fetchImpl: async () => {
+        llmCalls += 1;
+        throw new Error("LLM should not be called for private-only prompt");
+      },
+    });
+    assert.equal(privateOnlyRes.mode, "skipped");
+    assert.equal(privateOnlyRes.memories.length, 0);
+    assert.equal(llmCalls, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension retains recommender fallback metadata and stays compatible with minimal pi.on-only hosts", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-fallback-"));
+  const pidsFile = path.join(root, "fb-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "fb-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        "    result: {",
+        "      structuredContent: {",
+        '        rendered: "- [alma | 2026-12-20 | fallback] heuristic match",',
+        '        memories: [{ id: "h1", content: "heuristic match" }, { id: "h2", content: "second match" }],',
+        '        mode: "heuristic",',
+        "        fallback: true,",
+        '        fallbackReason: "Recommender HTTP 503",',
+        "        candidateCount: 9,",
+        "      },",
+        "    },",
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?fb=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    // 1. Full Pi host with UI hooks and slash command
+    const handlers = new Map();
+    const commands = new Map();
+    const statuses = [];
+    const ui = {
+      setStatus(_key, text) {
+        statuses.push(text);
+      },
+      notify() {},
+    };
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2000 },
+    );
+
+    const sections = {};
+    await handlers.get("before_agent_start")(
+      { messageType: "user", prompt: "show fallback recall metadata", systemPromptOptions: { sections } },
+      { cwd: root, ui },
+    );
+    assert.equal(sections.recalled_memory, "- [alma | 2026-12-20 | fallback] heuristic match");
+    assert.equal(statuses.at(-1), "memory: fallback (2)");
+
+    const report = commands.get("memory-recall").handler("status", { ui });
+    assert.match(report, /Memory recall status: degraded/);
+    assert.match(report, /mode=heuristic, fallback=true, candidates=9, recalled=2/);
+    assert.match(report, /Fallback reason: Recommender HTTP 503/);
+
+    // 2. Minimal Pi host exposing only pi.on (no registerCommand, no ui)
+    const minimalHandlers = new Map();
+    agentMemoryExtension(
+      {
+        on(eventName, handler) {
+          minimalHandlers.set(eventName, handler);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2000 },
+    );
+    const minSections = {};
+    await minimalHandlers.get("before_agent_start")(
+      { messageType: "user", prompt: "minimal host fallback query", systemPromptOptions: { sections: minSections } },
+      { cwd: root },
+    );
+    assert.equal(minSections.recalled_memory, "- [alma | 2026-12-20 | fallback] heuristic match");
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installTargetIntegrations propagates recommender.timeoutMs with >= 2500ms headroom to Pi extension", async () => {
+  const { root, cfg, piDir } = makeFixture();
+  try {
+    // Unit-check timeout derivation helper
+    assert.equal(derivePiExtensionTimeoutMs(cfg), 7000);
+    assert.equal(derivePiExtensionTimeoutMs({ recommender: { timeoutMs: 8000 } }), 10500);
+    assert.equal(derivePiExtensionTimeoutMs({ recommender: { timeoutMs: 0 } }), 7000);
+    assert.equal(derivePiExtensionTimeoutMs({}), 7000);
+
+    // Install with custom recommender.timeoutMs = 8000 -> extension timeout = 10500ms
+    const cfgCustom = {
+      ...cfg,
+      recommender: { ...cfg.recommender, timeoutMs: 8000 },
+    };
+    const installed = await installTargetIntegrations(cfgCustom, {
+      mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(installed.piExtension.changed, true);
+
+    const extPath = path.join(piDir, "extensions", "agent-memory.ts");
+    const extContent = fs.readFileSync(extPath, "utf8");
+    assert.doesNotMatch(extContent, /__AGENT_MEMORY_MCP__/);
+    assert.doesNotMatch(extContent, /__AGENT_MEMORY_PI_TIMEOUT_MS__/);
+    assert.match(extContent, /Number\("10500"\)/);
+
+    const { default: installedExt } = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`);
+    const commands = new Map();
+    installedExt({
+      on() {},
+      registerCommand(name, def) {
+        commands.set(name, def);
+      },
+    });
+    const statusText = commands.get("memory-recall").handler("status");
+    assert.match(statusText, /Timeout: 10500ms/);
+
+    // Updating recommender.timeoutMs updates the installed Pi extension
+    const cfgUpdated = {
+      ...cfg,
+      recommender: { ...cfg.recommender, timeoutMs: 6000 },
+    };
+    const reinstalled = await installTargetIntegrations(cfgUpdated, {
+      mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
+      piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
+    });
+    assert.equal(reinstalled.piExtension.changed, true);
+    assert.match(fs.readFileSync(extPath, "utf8"), /Number\("8500"\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext and scoreHeuristic prioritize cwd project, boost matching hits, include project in manifest, and fall back globally when sparse", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cwd-rank-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: false, dbPath: path.join(root, "no-obelisk.sqlite") },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-alpha-1", source: "alma", title: "Alpha Build", project: "/work/alpha", created_at_ms: baseMs, updated_at_ms: baseMs },
+          { id: "s-beta-1", source: "alma", title: "Beta Build", project: "/work/beta", created_at_ms: baseMs + 3600_000, updated_at_ms: baseMs + 3600_000 },
+          { id: "s-beta-2", source: "alma", title: "Beta Deploy", project: "/work/beta", created_at_ms: baseMs + 7200_000, updated_at_ms: baseMs + 7200_000 },
+          { id: "s-host", source: "alma", title: "NixOS Host", project: null, created_at_ms: baseMs + 10_800_000, updated_at_ms: baseMs + 10_800_000 },
+        ],
+        messages: [
+          { id: "m-a1", session_id: "s-alpha-1", source: "alma", role: "user", content: "Fix webpack bundle timeout error", created_at_ms: baseMs },
+          { id: "m-b1", session_id: "s-beta-1", source: "alma", role: "user", content: "Fix webpack bundle timeout error in beta", created_at_ms: baseMs + 3600_000 },
+          { id: "m-b2", session_id: "s-beta-2", source: "alma", role: "user", content: "Fix webpack bundle timeout error in beta deploy", created_at_ms: baseMs + 7200_000 },
+          { id: "m-host", session_id: "s-host", source: "alma", role: "user", content: "Rebuild NixOS flake switch command", created_at_ms: baseMs + 10_800_000 },
+        ],
+      });
+    });
+
+    // 1. Direct scoreHeuristic test: same-project hit gets bounded boost and outranks newer other-project hit
+    const directHits = [
+      { id: "m-b1", session_id: "s-beta-1", session_title: "Beta Build", project: "/work/beta", source: "alma", role: "user", content: "Fix webpack timeout", created_at_ms: baseMs + 3600_000 },
+      { id: "m-a1", session_id: "s-alpha-1", session_title: "Alpha Build", project: "/work/alpha", source: "alma", role: "user", content: "Fix webpack timeout", created_at_ms: baseMs },
+    ];
+    const ranked = scoreHeuristic(directHits, "webpack timeout", { cwd: "/work/alpha/packages/ui", nowMs: baseMs + 7200_000 });
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].hit.session_id, "s-alpha-1");
+    assert.ok(ranked[0].score > ranked[1].score, `Expected alpha score (${ranked[0].score}) > beta score (${ranked[1].score})`);
+    assert.ok(ranked[0].score <= 1, "Score must remain bounded at <= 1");
+
+    // 2. Sparse local hits (1 in /work/alpha, limit=3): alpha ranks #1, beta backfills slots #2 and #3
+    const sparseRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      cwd: "/work/alpha/src",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(sparseRes.memories.length, 3);
+    assert.equal(sparseRes.memories[0].session_id, "s-alpha-1");
+    assert.deepEqual(
+      new Set(sparseRes.memories.slice(1).map((m) => m.session_id)),
+      new Set(["s-beta-1", "s-beta-2"]),
+    );
+
+    // 3. Sufficient local hits (2 in /work/beta, limit=2): stays within /work/beta without pulling /work/alpha
+    const localFullRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      cwd: "/work/beta",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(localFullRes.memories.length, 2);
+    assert.deepEqual(
+      new Set(localFullRes.memories.map((m) => m.session_id)),
+      new Set(["s-beta-1", "s-beta-2"]),
+    );
+
+    // 4. Zero local hits (host-level NixOS query from /work/alpha): gracefully falls back to global search
+    const hostFallbackRes = await recommendContext(cfg, {
+      prompt: "NixOS flake switch",
+      cwd: "/work/alpha",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(hostFallbackRes.memories.length, 1);
+    assert.equal(hostFallbackRes.memories[0].session_id, "s-host");
+
+    // 5. Explicit project filter is strict (no global backfill even when fewer than limit match)
+    const strictProjRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      project: "alpha",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(strictProjRes.memories.length, 1);
+    assert.equal(strictProjRes.memories[0].session_id, "s-alpha-1");
+
+    // 6. Side-model LLM candidate manifest includes project labels
+    let capturedUserMsg = "";
+    const llmRes = await recommendContext(cfg, {
+      prompt: "webpack bundle timeout",
+      cwd: "/work/alpha",
+      limit: 2,
+      mode: "llm",
+      explicit: true,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        capturedUserMsg = body.messages[1].content;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "same repo", summary: "alpha fix" }] }) } }],
+            }),
+        };
+      },
+    });
+    assert.equal(llmRes.mode, "llm");
+    assert.equal(llmRes.memories.length, 1);
+    assert.equal(llmRes.memories[0].session_id, "s-alpha-1");
+    assert.ok(capturedUserMsg.includes('"/work/alpha"'), "LLM manifest must include candidate project label");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Recommender defaults to English output and supports recommender.language='zh'", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lang-"));
+  try {
+    const baseCfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      apiKey: "test-key",
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    assert.equal(baseCfg.recommender.language, "en");
+
+    withArchiveDb(baseCfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "lang-s1",
+            source: "alma",
+            title: "Webpack config",
+            created_at: "2026-06-03T10:00:00.000Z",
+            updated_at: "2026-06-03T10:00:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "lang-m1",
+            session_id: "lang-s1",
+            source: "alma",
+            role: "user",
+            content: "Fix langalignwebpack timeout in production build",
+            created_at: "2026-06-03T10:00:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // 1. Default config emits English heuristic reason and rendered header
+    const enRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "langalignwebpack timeout", mode: "heuristic" } },
+      },
+      { cfg: baseCfg },
+    );
+    const enData = enRes.result.structuredContent;
+    assert.equal(enData.memories.length, 1);
+    assert.match(enData.memories[0].reason, /^Matched \d+ keywords? \(alma\)$/);
+    assert.match(enData.rendered, /automatically recalled for the current request/i);
+    assert.doesNotMatch(enData.rendered, /以下为系统/);
+
+    // 2. recommender.language = "zh" emits Chinese heuristic reason and rendered header
+    const zhCfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      apiKey: "test-key",
+      recommender: { language: "zh" },
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    assert.equal(zhCfg.recommender.language, "zh");
+
+    const zhRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "langalignwebpack timeout", mode: "heuristic" } },
+      },
+      { cfg: zhCfg },
+    );
+    const zhData = zhRes.result.structuredContent;
+    assert.equal(zhData.memories.length, 1);
+    assert.match(zhData.memories[0].reason, /命中 \d+ 个关键词（alma）/);
+    assert.match(zhData.rendered, /以下为系统根据当前提问自动召回的历史上下文/);
+
+    // 3. LLM mode sends English prompts by default and Chinese prompts when language='zh'
+    const capturedPrompts = [];
+    const mockFetch = async (_url, init) => {
+      capturedPrompts.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "ok", summary: "sum" }] }) } }],
+          }),
+      };
+    };
+
+    await recommendContext(baseCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
+    await recommendContext(zhCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
+
+    assert.equal(capturedPrompts.length, 2);
+    assert.match(capturedPrompts[0].messages[0].content, /real-time memory recommender/i);
+    assert.match(capturedPrompts[0].messages[1].content, /Current prompt:/);
+    assert.match(capturedPrompts[1].messages[0].content, /实时记忆推荐器/);
+    assert.match(capturedPrompts[1].messages[1].content, /当前提问：/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext preserves candidateCount parity across modes, caps LLM manifest at maxCandidates, and scores full rawHits on auto fallback", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-manifest-cap-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      recommender: {
+        maxCandidates: 5,
+        maxSelected: 2,
+      },
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    // Seed 5 unique sessions in local SQLite (including agy:shared-conv with 2 messages)
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const sessions = [
+        { id: "agy:shared-conv", source: "antigravity", title: "Local Shared Session", project: "/work/shared", created_at_ms: baseMs, updated_at_ms: baseMs },
+      ];
+      const messages = [
+        { id: "loc-shared-1", session_id: "agy:shared-conv", source: "antigravity", role: "user", content: "Investigate quantumcache eviction latency spike", created_at_ms: baseMs },
+        { id: "loc-shared-2", session_id: "agy:shared-conv", source: "antigravity", role: "assistant", content: "Second turn in same session about quantumcache eviction", created_at_ms: baseMs + 1000 },
+      ];
+      for (let i = 1; i <= 4; i += 1) {
+        const ts = baseMs + i * 60_000;
+        sessions.push({
+          id: `local-s-${i}`,
+          source: "alma",
+          title: `Local Session ${i}`,
+          project: `/work/local-${i}`,
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        });
+        messages.push({
+          id: `local-m-${i}`,
+          session_id: `local-s-${i}`,
+          source: "alma",
+          role: "user",
+          content: `Notes on quantumcache eviction behavior in local-${i}`,
+          created_at_ms: ts,
+        });
+      }
+      ingestBatch(db, { sessions, messages });
+    });
+
+    // Seed Obelisk DB with a duplicate canonicalSessionKey (antigravity-cli:shared-conv) + 4 distinct sessions.
+    // With maxCandidates=5, local returns 5 messages (2 in agy:shared-conv + 3 others = 4 unique sessions)
+    // and Obelisk returns 5 messages (1 canonical dup + 4 distinct sessions), yielding 10 raw hits -> 8 unique candidates (> 5).
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    const insertObFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+
+    const dupTs = new Date(baseMs + 5000).toISOString();
+    insertObSess.run("antigravity-cli:shared-conv", "antigravity-cli", "Obelisk Dup Copy", "/work/obelisk-dup", dupTs, dupTs, 1);
+    insertObMsg.run("ob-dup-1", "antigravity-cli:shared-conv", "user", "Obelisk duplicate quantumcache eviction note", dupTs);
+    insertObFts.run("ob-dup-1");
+
+    for (let i = 1; i <= 4; i += 1) {
+      const ts = new Date(baseMs + (10 + i) * 60_000).toISOString();
+      const isStrongest = i === 4;
+      insertObSess.run(
+        `ob-s-${i}`,
+        "pi",
+        isStrongest ? "quantumcache eviction tuning" : `Obelisk Session ${i}`,
+        isStrongest ? "/work/target-repo" : `/work/ob-${i}`,
+        ts,
+        ts,
+        1,
+      );
+      insertObMsg.run(
+        `ob-m-${i}`,
+        `ob-s-${i}`,
+        "user",
+        isStrongest
+          ? "Root cause of quantumcache eviction tuning latency spike fixed by raising slab watermark"
+          : `Discussion about quantumcache eviction in ob-${i}`,
+        ts,
+      );
+      insertObFts.run(`ob-m-${i}`);
+    }
+    obDb.close();
+
+    // 1. Heuristic mode skips manifest building yet returns exact deduplicated candidateCount (8)
+    const heurRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(heurRes.mode, "heuristic");
+    assert.equal(heurRes.fallback, false);
+    assert.equal(heurRes.candidateCount, 8);
+    assert.equal(heurRes.memories.length, 2);
+    // ob-s-4 sits beyond maxCandidates=5 in rawHits but has title + all terms match so heuristic selects it #1
+    assert.equal(heurRes.memories[0].session_id, "ob-s-4");
+
+    // 2. Auto fallback to heuristic produces identical memories, rendered block, and candidateCount (8)
+    const autoFbRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "auto",
+      explicit: true,
+      fetchImpl: async () => {
+        throw new Error("simulated timeout");
+      },
+    });
+    assert.equal(autoFbRes.mode, "heuristic");
+    assert.equal(autoFbRes.fallback, true);
+    assert.match(autoFbRes.fallbackReason, /simulated timeout/);
+    assert.equal(autoFbRes.candidateCount, heurRes.candidateCount);
+    assert.deepEqual(autoFbRes.memories, heurRes.memories);
+    assert.equal(autoFbRes.rendered, heurRes.rendered);
+
+    // 3. LLM mode caps manifest at maxCandidates=5 with contiguous idx 0..4 while preserving full candidateCount=8
+    let capturedManifest = null;
+    const llmRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "llm",
+      explicit: true,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const userContent = body.messages[1].content;
+        const jsonStart = userContent.indexOf("[");
+        capturedManifest = JSON.parse(userContent.slice(jsonStart));
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      selected: [
+                        { idx: 0, reason: "top local hit", summary: "picked idx 0" },
+                        { idx: 5, reason: "out of range hallucination", summary: "should be ignored" },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+        };
+      },
+    });
+
+    assert.ok(Array.isArray(capturedManifest), "Expected parsed JSON manifest in LLM user prompt");
+    assert.equal(capturedManifest.length, 5);
+    assert.deepEqual(
+      capturedManifest.map((entry) => entry.idx),
+      [0, 1, 2, 3, 4],
+    );
+    assert.ok(
+      capturedManifest.every((entry) => typeof entry.project === "string" && entry.project.startsWith("/work/")),
+      "All capped manifest entries must preserve project labels",
+    );
+    assert.equal(llmRes.mode, "llm");
+    assert.equal(llmRes.candidateCount, 8);
+    assert.equal(llmRes.memories.length, 1);
+    assert.equal(llmRes.memories[0].reason, "top local hit");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scoreHeuristic defers snippet extraction to selected items, avoids unnecessary content reads, and preserves category/project/terms parity", () => {
+  const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+  // 1. Content-only match: non-selected hits read content once (scoring), selected hits read content twice (scoring + snippet)
+  const contentReads = new Map();
+  const contentHits = Array.from({ length: 10 }, (_, i) => {
+    const id = `m-${i}`;
+    const rawContent = `${"filler ".repeat(80)}alpha beta gamma payload for hit ${i}`;
+    contentReads.set(id, 0);
+    return {
+      id,
+      session_id: `sess-${i}`,
+      session_title: `Unrelated Title ${i}`,
+      source: "alma",
+      role: "user",
+      created_at_ms: baseMs + i * 60_000,
+      get content() {
+        contentReads.set(id, contentReads.get(id) + 1);
+        return rawContent;
+      },
+    };
+  });
+
+  const selectedContent = scoreHeuristic(contentHits, "alpha beta gamma", {
+    maxSelected: 3,
+    nowMs: baseMs + 3_600_000,
+  });
+  assert.equal(selectedContent.length, 3);
+  const selectedIds = new Set(selectedContent.map((s) => s.hit.id));
+  for (const h of contentHits) {
+    if (selectedIds.has(h.id)) {
+      assert.equal(contentReads.get(h.id), 2, `Selected hit ${h.id} should read content twice (scoring + snippet)`);
+    } else {
+      assert.equal(contentReads.get(h.id), 1, `Non-selected hit ${h.id} must not trigger snippet extraction`);
+    }
+  }
+
+  // 2. Title-only match: non-selected hits never read content at all; selected hits read content once (for snippet only)
+  const titleReads = new Map();
+  const titleHits = Array.from({ length: 10 }, (_, i) => {
+    const id = `tm-${i}`;
+    const rawContent = `${"body text ".repeat(80)}details for title hit ${i}`;
+    titleReads.set(id, 0);
+    return {
+      id,
+      session_id: `tsess-${i}`,
+      session_title: `Alpha Beta Guide ${i}`,
+      source: "alma",
+      role: "user",
+      created_at_ms: baseMs + i * 60_000,
+      get content() {
+        titleReads.set(id, titleReads.get(id) + 1);
+        return rawContent;
+      },
+    };
+  });
+
+  const selectedTitle = scoreHeuristic(titleHits, "alpha beta", {
+    maxSelected: 3,
+    nowMs: baseMs + 3_600_000,
+  });
+  assert.equal(selectedTitle.length, 3);
+  const selectedTitleIds = new Set(selectedTitle.map((s) => s.hit.id));
+  for (const h of titleHits) {
+    if (selectedTitleIds.has(h.id)) {
+      assert.equal(titleReads.get(h.id), 1, `Selected title-matched hit ${h.id} should read content once for snippet`);
+    } else {
+      assert.equal(titleReads.get(h.id), 0, `Non-selected title-matched hit ${h.id} should avoid reading content`);
+    }
+  }
+
+  // 3. Category, project, and precomputed terms parity
+  const metaHits = [
+    {
+      id: "cat-1",
+      session_id: "s-cat",
+      session_title: "General",
+      category: "architecture",
+      project: "/work/my-service",
+      source: "explicit",
+      role: "user",
+      content: "no matching keywords in body",
+      created_at_ms: baseMs,
+    },
+  ];
+  const viaQuery = scoreHeuristic(metaHits, "architecture my-service", { nowMs: baseMs });
+  const viaPrecomputed = scoreHeuristic(metaHits, "", {
+    nowMs: baseMs,
+    terms: ["architecture", "my-service"],
+  });
+  assert.equal(viaQuery.length, 1);
+  assert.deepEqual(viaPrecomputed, viaQuery);
+});
+
+test("redactSecret redacts literal and URL-encoded secrets and handles edge cases safely", () => {
+  const canary = "sk-test/INERT+CANARY=987654";
+  const encodedUpper = encodeURIComponent(canary);
+  const encodedLower = encodedUpper.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+
+  assert.equal(
+    redactSecret(`key=${canary} again=${canary}`, `  ${canary}  `),
+    "key=[REDACTED] again=[REDACTED]",
+  );
+  assert.equal(
+    redactSecret(`url=?k=${encodedUpper}&alt=${encodedLower}`, canary),
+    "url=?k=[REDACTED]&alt=[REDACTED]",
+  );
+
+  // Empty, whitespace-only, and non-string secrets leave text unchanged and never throw
+  const msg = "LLM API HTTP 401: invalid_api_key";
+  assert.equal(redactSecret(msg, ""), msg);
+  assert.equal(redactSecret(msg, "   \t\n "), msg);
+  assert.equal(redactSecret(msg, null), msg);
+  assert.equal(redactSecret(msg, undefined), msg);
+  assert.equal(redactSecret(msg, 12345), msg);
+  assert.equal(redactSecret(msg, { key: "abc" }), msg);
+  assert.equal(redactSecret(null, canary), "");
+  assert.equal(redactSecret(undefined, canary), "");
+});
+
+test("callOpenAiJsonChat redacts API key across HTTP 401/400, invalid JSON, non-JSON content, and fetchImpl errors", async () => {
+  const canary = "sk-test-INERT-CANARY-987654";
+  const urlCanary = "sk-test/INERT+CANARY=987654";
+  const encodedCanary = encodeURIComponent(urlCanary);
+
+  // 1. HTTP 401 body echoing canary key (including boundary truncation past 300 chars)
+  const pad = "x".repeat(285);
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: `  ${canary}  `,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => `{"error":"Incorrect API key: ${canary}"}`,
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Recommender HTTP 401:/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.match(err.message, /Check your API key/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => `${pad} ${canary}`,
+        }),
+      }),
+    (err) => {
+      assert.equal(err.message.includes("sk-test-"), false, "partial secret prefix must not leak at slice boundary");
+      assert.equal(err.message.includes(canary), false);
+      assert.match(err.message, /\[REDACTED\]/);
+      return true;
+    },
+  );
+
+  // 2. HTTP 400 non-response_format body echoing canary key
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 400,
+          text: async () => `bad request for key ${canary}`,
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API HTTP 400:/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  // 3. HTTP 400 response_format retry still works and redacts errors from retry response
+  let retryCalls = 0;
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => {
+          retryCalls += 1;
+          if (retryCalls === 1) {
+            return {
+              ok: false,
+              status: 400,
+              text: async () => `response_format unsupported for ${canary}`,
+            };
+          }
+          return {
+            ok: false,
+            status: 500,
+            text: async () => `upstream failure with ${canary}`,
+          };
+        },
+      }),
+    (err) => {
+      assert.match(err.message, /Recommender HTTP 500:/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+  assert.equal(retryCalls, 2);
+
+  // 4. Invalid JSON response via res.text() and res.json() echoing canary key
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => `<html>Auth failed for ${canary}</html>`,
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API returned invalid JSON response/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new Error(`Unexpected token near ${canary}`);
+          },
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API returned invalid JSON response/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  // 5. Non-JSON message.content echoing canary key
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: `Invalid token ${canary} in reply` } }],
+            }),
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API returned non-JSON message\.content/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  // 6. Thrown fetchImpl error with literal and URL-encoded canary key (and cause)
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: urlCanary,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => {
+          const cause = new Error(`upstream rejected token=${encodedCanary}`);
+          throw new Error(`fetch failed for Bearer ${urlCanary}`, { cause });
+        },
+      }),
+    (err) => {
+      assert.match(err.message, /fetch failed for Bearer \[REDACTED\]/);
+      assert.equal(err.message.includes(urlCanary), false);
+      assert.equal(err.message.includes(encodedCanary), false);
+      assert.match(err.cause.message, /upstream rejected token=\[REDACTED\]/);
+      assert.equal(err.cause.message.includes(encodedCanary), false);
+      return true;
+    },
+  );
+
+  // 7. Empty/whitespace apiKey on loopback endpoint leaves error text unchanged
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: "   ",
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => "invalid_api_key",
+        }),
+      }),
+    /Recommender HTTP 401: invalid_api_key\. Check your API key/,
+  );
+});
+
+test("Pre-filtering short-circuits zero eligible sessions before FTS5, handles >500 sessions via json_each on read-only local/Obelisk DBs, and short-circuits unmatched cwd in recommendContext", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-prefilter-500-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const baseMs = Date.parse("2026-12-21T00:00:00.000Z");
+
+    // 1. Unit check: buildSessionIdFilterSql switches to json_each(?) above 500 sessions
+    const smallFilter = buildSessionIdFilterSql("m.session_id", ["s1", "s2"]);
+    assert.equal(smallFilter.clause, "m.session_id IN (?, ?)");
+    assert.deepEqual(smallFilter.params, ["s1", "s2"]);
+    const largeIds = Array.from({ length: 550 }, (_, i) => `s-${i}`);
+    const largeFilter = buildSessionIdFilterSql("m.session_id", largeIds);
+    assert.equal(largeFilter.clause, "m.session_id IN (SELECT value FROM json_each(?))");
+    assert.equal(largeFilter.params.length, 1);
+    assert.deepEqual(JSON.parse(largeFilter.params[0]), largeIds);
+
+    // 2. Seed local archive with 560 sessions (550 eligible + 10 excluded) to exercise >500 session json_each path
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false },
+      },
+      recommender: { mode: "heuristic" },
+    });
+
+    const localSessions = [];
+    const localMessages = [];
+    for (let i = 0; i < 550; i += 1) {
+      const sid = `loc-s-${i}`;
+      localSessions.push({
+        id: sid,
+        source: "alma",
+        title: `Session ${i}`,
+        project: `/repos/fleet/svc-${i}`,
+        created_at_ms: baseMs + i * 1000,
+        updated_at_ms: baseMs + i * 1000,
+      });
+      localMessages.push({
+        id: `loc-m-${i}`,
+        session_id: sid,
+        source: "alma",
+        role: "user",
+        content: i === 549 ? "quasar telemetry pipeline alert critical" : `quasar telemetry note ${i}`,
+        created_at_ms: baseMs + i * 1000,
+      });
+    }
+    for (let i = 0; i < 10; i += 1) {
+      const sid = `loc-excl-${i}`;
+      localSessions.push({
+        id: sid,
+        source: "alma",
+        title: `Secret ${i}`,
+        project: "/repos/secret-vault",
+        created_at_ms: baseMs + (600 + i) * 1000,
+        updated_at_ms: baseMs + (600 + i) * 1000,
+      });
+      localMessages.push({
+        id: `loc-em-${i}`,
+        session_id: sid,
+        source: "alma",
+        role: "user",
+        content: "quasar quasar quasar telemetry pipeline alert critical secret",
+        created_at_ms: baseMs + (600 + i) * 1000,
+      });
+    }
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions: localSessions, messages: localMessages });
+    });
+
+    // 3. Seed read-only Obelisk DB with 560 sessions (550 eligible + 10 excluded)
+    const ob = createObeliskFixtureDb(obeliskDbPath);
+    const insObSess = ob.prepare(
+      "INSERT INTO sessions (id, source, title, project_path, started_at, ended_at, message_count) VALUES (?, 'pi', ?, ?, ?, ?, 1)",
+    );
+    const insObMsg = ob.prepare(
+      "INSERT INTO messages (uuid, session_id, role, text, timestamp, visibility, is_meta) VALUES (?, ?, 'user', ?, ?, 'visible', 0)",
+    );
+    const insObFts = ob.prepare("INSERT INTO messages_fts (rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+    ob.exec("BEGIN;");
+    for (let i = 0; i < 550; i += 1) {
+      const sid = `ob-s-${i}`;
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      insObSess.run(sid, `Ob Session ${i}`, `/repos/fleet/svc-${i}`, ts, ts);
+      insObMsg.run(`ob-m-${i}`, sid, i === 549 ? "quasar telemetry pipeline alert critical" : `quasar telemetry ob ${i}`, ts);
+      insObFts.run(`ob-m-${i}`);
+    }
+    for (let i = 0; i < 10; i += 1) {
+      const sid = `ob-excl-${i}`;
+      const ts = new Date(baseMs + (600 + i) * 1000).toISOString();
+      insObSess.run(sid, `Ob Secret ${i}`, "/repos/secret-vault", ts, ts);
+      insObMsg.run(`ob-em-${i}`, sid, "quasar quasar quasar telemetry pipeline alert critical secret", ts);
+      insObFts.run(`ob-em-${i}`);
+    }
+    ob.exec("COMMIT;");
+    ob.close();
+    const obMtimeBefore = fs.statSync(obeliskDbPath).mtimeMs;
+
+    // 4. Verify zero-eligible-session short-circuit skips FTS5 MATCH completely on both local and Obelisk DBs
+    withReadonlyDb(cfg.archiveDbPath, (roDb) => {
+      let ftsQueries = 0;
+      const spiedLocal = {
+        prepare(sql) {
+          if (/messages_fts\s+MATCH/i.test(sql)) ftsQueries += 1;
+          return roDb.prepare(sql);
+        },
+      };
+      const emptyLocal = searchLocalDb(spiedLocal, {
+        query: "quasar telemetry",
+        project: "/repos/does-not-exist/sub",
+        allowAncestor: true,
+        limit: 10,
+      });
+      assert.deepEqual(emptyLocal, []);
+      assert.equal(ftsQueries, 0, "unmatched project must short-circuit before running FTS5 MATCH on local DB");
+
+      // Large (>500) eligible session set works under PRAGMA query_only = ON and excludes /repos/secret-vault
+      const largeLocal = searchLocalDb(roDb, {
+        query: "quasar telemetry pipeline alert critical",
+        project: "/repos/fleet",
+        excludedProjects: ["/repos/secret-vault"],
+        limit: 5,
+      });
+      assert.equal(largeLocal.length, 5);
+      assert.equal(largeLocal[0].session_id, "loc-s-549");
+      assert.ok(largeLocal.every((r) => r.project !== "/repos/secret-vault"));
+    });
+
+    withReadonlyDb(obeliskDbPath, (obRoDb) => {
+      let obFtsQueries = 0;
+      const spiedOb = {
+        prepare(sql) {
+          if (/messages_fts\s+MATCH/i.test(sql)) obFtsQueries += 1;
+          return obRoDb.prepare(sql);
+        },
+      };
+      const emptyOb = searchObeliskWithDb(spiedOb, {
+        query: "quasar telemetry",
+        project: "/repos/does-not-exist/sub",
+        allowAncestor: true,
+        limit: 10,
+      });
+      assert.deepEqual(emptyOb, []);
+      assert.equal(obFtsQueries, 0, "unmatched project must short-circuit before running FTS5 MATCH on Obelisk DB");
+
+      // Large (>500) eligible session set works on strictly read-only Obelisk DB
+      const largeOb = searchObeliskWithDb(obRoDb, {
+        query: "quasar telemetry pipeline alert critical",
+        project: "/repos/fleet",
+        excludedProjects: ["/repos/secret-vault"],
+        limit: 5,
+      });
+      assert.equal(largeOb.length, 5);
+      assert.equal(largeOb[0].session_id, "ob-s-549");
+      assert.ok(largeOb.every((r) => r.project !== "/repos/secret-vault"));
+    });
+    assert.equal(fs.statSync(obeliskDbPath).mtimeMs, obMtimeBefore, "Obelisk DB must never be mutated");
+
+    // 5. recommendContext with unmatched cwd short-circuits to global results, and sparse cwd merges with global hits
+    const store = createStoreApi(cfg);
+    const unmatchedRec = await recommendContext(cfg, {
+      prompt: "quasar telemetry pipeline alert critical",
+      cwd: "/repos/brand-new-unmatched/app",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+      store,
+    });
+    assert.equal(unmatchedRec.memories.length, 3);
+    assert.ok(unmatchedRec.memories.some((m) => m.session_id === "loc-s-549" || m.session_id === "ob-s-549"));
+
+    const sparseRec = await recommendContext(cfg, {
+      prompt: "quasar telemetry",
+      cwd: "/repos/fleet/svc-0/sub",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+      store,
+    });
+    assert.equal(sparseRec.memories.length, 3);
+    assert.ok(
+      sparseRec.memories.some((m) => m.session_id === "loc-s-0" || m.session_id === "ob-s-0"),
+      "sparse cwd hit must be included and merged with global backfill",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
