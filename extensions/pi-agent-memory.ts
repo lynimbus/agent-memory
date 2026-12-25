@@ -21,6 +21,9 @@ const DEFAULT_MAX_COOLDOWN_MS = 300_000;
 const DEFAULT_STDERR_MAX_BYTES = 4096;
 const DEFAULT_STDERR_MAX_LINES = 20;
 const STDERR_EXCERPT_MAX_CHARS = 240;
+const MAX_RECALLED_SUMMARIES = 3;
+const RECALLED_SUMMARY_MAX_CHARS = 160;
+const LAST_RENDERED_MAX_CHARS = 2400;
 const FATAL_SPAWN_ERROR_CODES = new Set(["ENOENT", "EACCES", "EISDIR", "ENOEXEC"]);
 
 // __AGENT_MEMORY_PROMPT_FILTER_BEGIN__
@@ -37,12 +40,28 @@ function isFatalSpawnError(err: any): boolean {
 function getFatalConfigError(mcpBin: string): string | null {
   const trimmed = String(mcpBin ?? "").trim();
   if (!trimmed) {
-    return "MCP binary path is empty";
+    return "Memory recall helper path is empty — run 'agent-memory install-targets'";
   }
   if (trimmed.includes(UNREPLACED_MCP_PLACEHOLDER)) {
-    return "Unreplaced MCP binary placeholder — run 'agent-memory install-targets'";
+    return "Unreplaced memory recall placeholder — run 'agent-memory install-targets'";
   }
   return null;
+}
+
+function formatSingleLineSummary(raw: unknown, maxChars = RECALLED_SUMMARY_MAX_CHARS): string {
+  const normalized = String(raw ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function truncateText(raw: string, maxChars = LAST_RENDERED_MAX_CHARS): string {
+  if (!raw || raw.length <= maxChars) return raw;
+  const suffix = "\n… (truncated)";
+  if (maxChars <= suffix.length) return raw.slice(0, Math.max(0, maxChars));
+  return `${raw.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
 }
 
 function trimTailUtf8(text: string, maxBytes: number): string {
@@ -136,7 +155,14 @@ type PendingRequest = {
 
 type McpWorkerChild = ChildProcessByStdio<Writable, Readable, Readable>;
 
-type RecallHealthState = "idle" | "healthy" | "degraded" | "cooldown" | "fatal" | "paused";
+type RecallHealthState =
+  | "idle"
+  | "healthy"
+  | "degraded"
+  | "cooldown"
+  | "fatal"
+  | "paused"
+  | "unsupported";
 
 type RecallMetadata = {
   mode: string | null;
@@ -145,6 +171,8 @@ type RecallMetadata = {
   candidateCount: number | null;
   recalledCount: number;
   skipReason: string | null;
+  summaries: string[];
+  rendered: string;
   updatedAt: number;
 };
 
@@ -238,7 +266,7 @@ function createMcpWorker(
     }
 
     if (child) {
-      resetWorker(child, new Error("MCP worker is no longer writable"), { kill: true });
+      resetWorker(child, new Error("Memory recall helper is no longer writable"), { kill: true });
     }
 
     stderrBuffer.clear();
@@ -284,9 +312,9 @@ function createMcpWorker(
       clearTimeout(entry.timer);
 
       if (msg.error) {
-        entry.reject(new Error(msg.error.message || "MCP error"));
+        entry.reject(new Error(msg.error.message || "Memory recall error"));
       } else if (msg.result?.isError) {
-        entry.reject(new Error("MCP tool error"));
+        entry.reject(new Error("Memory recall tool error"));
       } else {
         entry.resolve(msg.result);
       }
@@ -306,7 +334,7 @@ function createMcpWorker(
 
     proc.on("close", (code, signal) => {
       snapshotStderr();
-      resetWorker(proc, new Error(`MCP worker closed (code=${code}, signal=${signal})`));
+      resetWorker(proc, new Error(`Memory recall helper exited (code=${code}, signal=${signal})`));
     });
 
     return proc;
@@ -327,8 +355,8 @@ function createMcpWorker(
         if (!pending.has(id)) return;
         pending.delete(id);
         snapshotStderr();
-        reject(new Error(`MCP memory_search timed out after ${timeoutMs}ms`));
-        resetWorker(proc, new Error("MCP worker timed out"), { kill: true });
+        reject(new Error(`Memory recall timed out after ${timeoutMs}ms`));
+        resetWorker(proc, new Error("Memory recall helper timed out"), { kill: true });
       }, timeoutMs);
 
       pending.set(id, { resolve, reject, timer });
@@ -367,7 +395,7 @@ function createMcpWorker(
   }
 
   function closeWorker() {
-    resetWorker(null, new Error("MCP worker reset"), { kill: true });
+    resetWorker(null, new Error("Memory recall helper reset"), { kill: true });
   }
 
   function getLastStderr(): string {
@@ -414,6 +442,8 @@ export default function agentMemoryExtension(
   let lastError: string | null = null;
   let lastStderrExcerpt: string | null = null;
   let warnedForStreak = false;
+  let hostUnsupported = false;
+  let warnedUnsupportedHost = false;
   let lastRecall: RecallMetadata | null = null;
   let activeUi: any = pi?.ui ?? null;
 
@@ -423,8 +453,17 @@ export default function agentMemoryExtension(
     return ui;
   }
 
+  function deriveActiveHealth(currentNow = now()): RecallHealthState {
+    if (hostUnsupported) return "unsupported";
+    if (fatalReason) return "fatal";
+    if (cooldownUntil > currentNow) return "cooldown";
+    if (lastRecall) return lastRecall.fallback ? "degraded" : "healthy";
+    return "idle";
+  }
+
   function getStatusLabel(): string {
     if (!enabled) return "memory: paused";
+    if (hostUnsupported) return "memory: unsupported";
     if (fatalReason) return "memory: error";
     if (cooldownUntil > now()) return "memory: cooldown";
     if (health === "degraded") {
@@ -464,6 +503,11 @@ export default function agentMemoryExtension(
     notify(ui, message, "warning");
   }
 
+  function formatFatalWarning(reason: string): string {
+    const suffix = lastStderrExcerpt ? ` (details: ${lastStderrExcerpt})` : "";
+    return `Memory recall stopped: ${reason}${suffix}. Run /memory-recall status for details or /memory-recall reset after fixing the setup.`;
+  }
+
   function recordFatal(reason: string, ui: any) {
     fatalReason = reason;
     lastError = reason;
@@ -472,8 +516,7 @@ export default function agentMemoryExtension(
     health = "fatal";
     cooldownUntil = Number.POSITIVE_INFINITY;
     updateStatus(ui);
-    const suffix = lastStderrExcerpt ? ` | stderr: ${lastStderrExcerpt}` : "";
-    notifyWarningOnce(ui, `Memory recall disabled (fatal config error): ${reason}${suffix}`);
+    notifyWarningOnce(ui, formatFatalWarning(reason));
   }
 
   const worker = createMcpWorker(mcpBin, timeoutMs, {
@@ -481,7 +524,7 @@ export default function agentMemoryExtension(
     stderrMaxLines: options?.stderrMaxLines,
     onFatalSpawnError(err: any) {
       const code = err?.code || "SPAWN_ERROR";
-      recordFatal(`MCP executable failed to start (${code}): ${mcpBin}`, resolveUi());
+      recordFatal(`Memory recall helper could not start (${code}): ${mcpBin}`, resolveUi());
     },
   });
 
@@ -492,13 +535,12 @@ export default function agentMemoryExtension(
     if (fatalReason) {
       health = "fatal";
       updateStatus(ui);
-      const suffix = lastStderrExcerpt ? ` | stderr: ${lastStderrExcerpt}` : "";
-      notifyWarningOnce(ui, `Memory recall disabled (fatal config error): ${fatalReason}${suffix}`);
+      notifyWarningOnce(ui, formatFatalWarning(fatalReason));
       return;
     }
 
     if (isFatalSpawnError(err)) {
-      recordFatal(`MCP executable failed to start (${err.code}): ${mcpBin}`, ui);
+      recordFatal(`Memory recall helper could not start (${err.code}): ${mcpBin}`, ui);
       return;
     }
 
@@ -512,10 +554,10 @@ export default function agentMemoryExtension(
       health = "cooldown";
       updateStatus(ui);
       const secs = Math.max(1, Math.round(cooldownMs / 1000));
-      const suffix = lastStderrExcerpt ? ` | stderr: ${lastStderrExcerpt}` : "";
+      const suffix = lastStderrExcerpt ? ` (details: ${lastStderrExcerpt})` : "";
       notifyWarningOnce(
         ui,
-        `Memory recall paused for ${secs}s after ${consecutiveFailures} consecutive failures: ${lastError}${suffix}`,
+        `Memory recall temporarily paused for ${secs}s after ${consecutiveFailures} failed attempts: ${lastError}${suffix}. Run /memory-recall status for details or /memory-recall reset to retry now.`,
       );
       return;
     }
@@ -536,7 +578,17 @@ export default function agentMemoryExtension(
         ? result.structuredContent
         : {};
     const rendered = typeof sc.rendered === "string" ? sc.rendered.trim() : "";
-    const recalledCount = Array.isArray(sc.memories) ? sc.memories.length : rendered ? 1 : 0;
+    const rawMemories = Array.isArray(sc.memories) ? sc.memories : [];
+    const recalledCount = rawMemories.length > 0 ? rawMemories.length : rendered ? 1 : 0;
+    const summaries = rawMemories
+      .slice(0, MAX_RECALLED_SUMMARIES)
+      .map((item: any) =>
+        formatSingleLineSummary(
+          typeof item === "string" ? item : item?.content ?? item?.summary ?? "",
+        ),
+      )
+      .filter(Boolean);
+    const boundedRendered = truncateText(rendered, LAST_RENDERED_MAX_CHARS);
     const mode = typeof sc.mode === "string" ? sc.mode : null;
     const fallback = Boolean(sc.fallback);
     const fallbackReason =
@@ -556,6 +608,8 @@ export default function agentMemoryExtension(
       candidateCount,
       recalledCount,
       skipReason,
+      summaries,
+      rendered: boundedRendered,
       updatedAt: now(),
     };
     health = fallback ? "degraded" : "healthy";
@@ -573,7 +627,7 @@ export default function agentMemoryExtension(
     lastStderrExcerpt = null;
     worker.closeWorker();
     worker.clearStderr();
-    health = enabled ? "idle" : "paused";
+    health = !enabled ? "paused" : hostUnsupported ? "unsupported" : "idle";
     updateStatus(ui);
   }
 
@@ -581,31 +635,56 @@ export default function agentMemoryExtension(
     const currentNow = now();
     const effectiveState: RecallHealthState = !enabled
       ? "paused"
-      : fatalReason
-        ? "fatal"
-        : cooldownUntil > currentNow
-          ? "cooldown"
-          : health;
+      : hostUnsupported
+        ? "unsupported"
+        : fatalReason
+          ? "fatal"
+          : cooldownUntil > currentNow
+            ? "cooldown"
+            : health;
     const lines = [
       `Memory recall status: ${effectiveState}`,
       `Enabled: ${enabled ? "on" : "off"}`,
       `Timeout: ${timeoutMs}ms`,
     ];
 
-    if (fatalReason) {
-      lines.push(`Circuit breaker: open (fatal) — ${fatalReason}`);
+    if (hostUnsupported) {
+      lines.push(
+        "Host support: This Pi host does not expose systemPromptOptions.sections for memory injection.",
+      );
+      lines.push("Next step: Update Pi to a version that supports prompt sections.");
+    } else if (!enabled) {
+      lines.push("Next step: Run /memory-recall on to resume memory recall.");
+    } else if (fatalReason) {
+      lines.push(`Problem: ${fatalReason}`);
+      lines.push(
+        "Next step: Fix the setup (for example, run 'agent-memory install-targets'), then run /memory-recall reset.",
+      );
     } else if (cooldownUntil > currentNow) {
       const remainingMs = Math.max(0, cooldownUntil - currentNow);
       lines.push(
-        `Circuit breaker: open (cooldown ${Math.ceil(remainingMs / 1000)}s remaining, failures=${consecutiveFailures}, trips=${openCount})`,
+        `Cooldown: Temporarily paused for ${Math.ceil(remainingMs / 1000)}s after ${consecutiveFailures} consecutive failure${consecutiveFailures === 1 ? "" : "s"}.`,
       );
-    } else {
-      lines.push(`Circuit breaker: closed (failures=${consecutiveFailures})`);
+      lines.push("Next step: Wait for cooldown to finish or run /memory-recall reset to retry now.");
+    } else if (consecutiveFailures > 0) {
+      lines.push(
+        `Recent failures: ${consecutiveFailures} (will retry on the next turn, or run /memory-recall reset now).`,
+      );
     }
 
     if (lastRecall) {
+      const methodLabel = lastRecall.fallback
+        ? "heuristic fallback"
+        : lastRecall.mode === "llm"
+          ? "LLM recommender"
+          : lastRecall.mode || "default";
+      const memoryWord = lastRecall.recalledCount === 1 ? "memory" : "memories";
+      const candidatePart =
+        lastRecall.candidateCount !== null
+          ? `, ${lastRecall.candidateCount} candidates checked`
+          : "";
       lines.push(
-        `Last recall: mode=${lastRecall.mode ?? "unknown"}, fallback=${lastRecall.fallback}, candidates=${lastRecall.candidateCount ?? "n/a"}, recalled=${lastRecall.recalledCount}`,
+        `Last recall: ${lastRecall.recalledCount} ${memoryWord} recalled (${methodLabel}${candidatePart})`,
       );
       if (lastRecall.fallbackReason) {
         lines.push(`Fallback reason: ${lastRecall.fallbackReason}`);
@@ -613,23 +692,45 @@ export default function agentMemoryExtension(
       if (lastRecall.skipReason) {
         lines.push(`Skip reason: ${lastRecall.skipReason}`);
       }
+      if (lastRecall.summaries.length > 0) {
+        lines.push("Recalled memories:");
+        for (const summary of lastRecall.summaries) {
+          lines.push(`  - ${summary}`);
+        }
+        lines.push("Tip: Run /memory-recall last to view the full recalled context.");
+      } else if (lastRecall.rendered) {
+        lines.push("Tip: Run /memory-recall last to view the full recalled context.");
+      }
     } else {
-      lines.push("Last recall: none");
+      lines.push("Last recall: none yet");
     }
 
-    if (lastError) {
+    if (lastError && lastError !== fatalReason) {
       lines.push(`Last error: ${lastError}`);
     }
     const stderrExcerpt = lastStderrExcerpt || formatStderrExcerpt(worker.getLastStderr());
     if (stderrExcerpt) {
-      lines.push(`Stderr excerpt: ${stderrExcerpt}`);
+      lines.push(`Error details: ${stderrExcerpt}`);
     }
     return lines.join("\n");
   }
 
+  function formatLastRecallReport(): string {
+    if (!lastRecall) {
+      return "No memories have been injected in this session yet.";
+    }
+    if (!lastRecall.rendered) {
+      const reasonSuffix = lastRecall.skipReason ? ` (${lastRecall.skipReason})` : "";
+      return `No memories were injected on the last turn${reasonSuffix}.`;
+    }
+    const memoryWord = lastRecall.recalledCount === 1 ? "memory" : "memories";
+    return `Last recalled context (${lastRecall.recalledCount} ${memoryWord}):\n${lastRecall.rendered}`;
+  }
+
   if (typeof pi?.registerCommand === "function") {
     pi.registerCommand("memory-recall", {
-      description: "Inspect agent-memory recall health, toggle recall on/off, or reset/retry the circuit breaker",
+      description:
+        "Inspect agent-memory recall status, view last recalled memories, pause/resume recall, or retry after errors",
       handler(args?: string, ctx?: any) {
         const ui = resolveUi(ctx);
         const sub = String(args ?? "").trim().toLowerCase().split(/\s+/)[0] || "status";
@@ -637,9 +738,11 @@ export default function agentMemoryExtension(
         let message: string;
         if (sub === "status") {
           message = formatStatusReport();
+        } else if (sub === "last") {
+          message = formatLastRecallReport();
         } else if (sub === "on" || sub === "enable") {
           enabled = true;
-          if (health === "paused") health = fatalReason ? "fatal" : cooldownUntil > now() ? "cooldown" : "idle";
+          health = deriveActiveHealth();
           updateStatus(ui);
           message = `Memory recall enabled.\n${formatStatusReport()}`;
         } else if (sub === "off" || sub === "disable" || sub === "pause") {
@@ -649,24 +752,14 @@ export default function agentMemoryExtension(
           message = "Memory recall paused for this session.";
         } else if (sub === "toggle") {
           enabled = !enabled;
-          health = enabled
-            ? fatalReason
-              ? "fatal"
-              : cooldownUntil > now()
-                ? "cooldown"
-                : lastRecall
-                  ? lastRecall.fallback
-                    ? "degraded"
-                    : "healthy"
-                  : "idle"
-            : "paused";
+          health = enabled ? deriveActiveHealth() : "paused";
           updateStatus(ui);
           message = enabled ? "Memory recall enabled." : "Memory recall paused for this session.";
         } else if (sub === "reset" || sub === "retry") {
           resetCircuitBreaker(ui);
-          message = "Memory recall circuit breaker reset. Next user turn will retry the MCP worker.";
+          message = "Memory recall reset. The next user turn will try recalling memories again.";
         } else {
-          message = "Usage: /memory-recall [status|on|off|toggle|reset|retry]";
+          message = "Usage: /memory-recall [status|last|on|off|toggle|reset|retry]";
         }
 
         notify(ui, message, "info");
@@ -676,10 +769,28 @@ export default function agentMemoryExtension(
   }
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {
-    const sections = event?.systemPromptOptions?.sections;
-    if (!sections || typeof sections !== "object") return;
-
     const ui = resolveUi(ctx);
+    const sections = event?.systemPromptOptions?.sections;
+    if (!sections || typeof sections !== "object") {
+      hostUnsupported = true;
+      if (enabled) {
+        health = "unsupported";
+      }
+      updateStatus(ui);
+      if (!warnedUnsupportedHost) {
+        warnedUnsupportedHost = true;
+        notify(
+          ui,
+          "Memory recall is unavailable because this Pi host does not expose systemPromptOptions.sections. Run /memory-recall status for details.",
+          "warning",
+        );
+      }
+      return;
+    }
+
+    if (hostUnsupported) {
+      hostUnsupported = false;
+    }
 
     if (!enabled) {
       delete sections.recalled_memory;
