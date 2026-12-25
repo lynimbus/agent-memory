@@ -38,6 +38,7 @@ import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.m
 import {
   DEFAULT_CONFIG,
   buildConfigOverrides,
+  buildNormalizedProjectFilterSql,
   getTargetMode,
   isEnabled,
   isProjectExcluded,
@@ -133,6 +134,7 @@ import {
   buildLocalLiteralFtsPrefilterSql,
   queryLocalSessions,
   queryLocalUserMessagesForSessions,
+  buildSessionIdFilterSql,
   saveExplicitMemory,
   searchExplicitMemoriesDb,
   searchLocalDb,
@@ -16480,6 +16482,329 @@ test("MCP ping stays non-blocking while memory_read, memory_list, and resources/
       try { rl.close(); } catch {}
     }
     await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sessions.project_norm migration, idx_sessions_project_norm query plan, and unmigrated read-only archive fallback", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-proj-norm-"));
+  try {
+    // 1. Fresh DB creates project_norm column, idx_sessions_project_norm index, and uses it in EXPLAIN QUERY PLAN
+    const freshDbPath = path.join(root, "fresh.sqlite");
+    withArchiveDb(freshDbPath, (db) => {
+      const cols = db.prepare("PRAGMA table_info(sessions)").all().map((c) => c.name);
+      assert.ok(cols.includes("project_norm"), "fresh sessions table must include project_norm");
+      const indexes = db.prepare("PRAGMA index_list(sessions)").all().map((i) => i.name);
+      assert.ok(indexes.includes("idx_sessions_project_norm"), "fresh DB must include idx_sessions_project_norm");
+      assert.deepEqual(getMeta(db, "migration:sessions_project_norm_v1"), { completed: true });
+
+      const homeSub = path.join(os.homedir(), "repos", "alpha", "sub");
+      const normFilter = buildNormalizedProjectFilterSql("project_norm", homeSub, { allowAncestor: true });
+      const plan = db
+        .prepare(`EXPLAIN QUERY PLAN SELECT id, project FROM sessions WHERE ${normFilter.clause}`)
+        .all(...normFilter.params);
+      assert.ok(
+        plan.some((row) => /USING INDEX idx_sessions_project_norm/i.test(String(row.detail))),
+        `expected idx_sessions_project_norm index usage in plan: ${JSON.stringify(plan)}`,
+      );
+      assert.ok(
+        !normFilter.params.includes(os.homedir().replace(/\\/g, "/").replace(/\/+$/, "")),
+        "allowAncestor must exclude home directory from exact ancestor candidates",
+      );
+    });
+
+    // 2. Legacy archive DB without project_norm works in read-only mode (in-memory fallback) AND migrates cleanly on openArchiveDb
+    const legacyDbPath = path.join(root, "legacy.sqlite");
+    const legacy = new DatabaseSync(legacyDbPath);
+    legacy.exec(`
+      CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+        role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(
+        search_text,
+        content = 'messages',
+        content_rowid = 'rowid',
+        tokenize = 'unicode61'
+      );
+    `);
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const homeDir = os.homedir();
+    const homeRepo = path.join(homeDir, "repos", "alpha");
+    const homeRepoChild = path.join(homeRepo, "packages", "web");
+    const insSess = legacy.prepare(
+      "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count) VALUES (?, 'alma', ?, ?, '2026-12-20T00:00:00.000Z', ?, '2026-12-20T00:00:00.000Z', ?, 1)",
+    );
+    const insMsg = legacy.prepare(
+      "INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, 0, 'alma', 'user', ?, ?, NULL, '2026-12-20T00:00:00.000Z', ?)",
+    );
+    const insFts = legacy.prepare("INSERT INTO messages_fts (rowid, search_text) SELECT rowid, search_text FROM messages WHERE id = ?");
+
+    const legacyRows = [
+      ["s-root", "Alpha Root", `${homeRepo}/`, "m-root", "nebula routing cache in root"],
+      ["s-child", "Alpha Child", `${homeRepoChild}\\`, "m-child", "nebula routing cache in child"],
+      ["s-home", "Home Dir", homeDir, "m-home", "nebula routing cache in home dir"],
+      ["s-bare", "Bare Alpha", "alpha", "m-bare", "nebula routing cache in bare alpha"],
+      ["s-other", "Other Repo", "/repos/beta", "m-other", "nebula routing cache in beta"],
+      ["s-null", "Null Project", null, "m-null", "nebula routing cache in null"],
+    ];
+    for (let i = 0; i < legacyRows.length; i += 1) {
+      const [sid, title, proj, mid, text] = legacyRows[i];
+      insSess.run(sid, title, proj, baseMs + i * 1000, baseMs + i * 1000);
+      insMsg.run(mid, sid, text, text, baseMs + i * 1000);
+      insFts.run(mid);
+    }
+    legacy.close();
+
+    // Unmigrated read-only open must succeed via in-memory session filtering fallback
+    const roResults = withReadonlyDb(legacyDbPath, (roDb) => {
+      assert.equal(
+        roDb.prepare("PRAGMA table_info(sessions)").all().some((c) => c.name === "project_norm"),
+        false,
+        "legacy DB must still lack project_norm during read-only check",
+      );
+      return {
+        exact: searchLocalDb(roDb, { query: "nebula", project: homeRepo, limit: 10 }).map((r) => r.session_id).sort(),
+        ancestor: searchLocalDb(roDb, { query: "nebula", project: path.join(homeRepo, "sub"), allowAncestor: true, limit: 10 })
+          .map((r) => r.session_id)
+          .sort(),
+        basename: searchLocalDb(roDb, { query: "nebula", project: "alpha", limit: 10 }).map((r) => r.session_id).sort(),
+        excluded: searchLocalDb(roDb, { query: "nebula", excludedProjects: ["/repos/beta", homeRepo], limit: 10 })
+          .map((r) => r.session_id)
+          .sort(),
+      };
+    });
+    assert.deepEqual(roResults.exact, ["s-bare", "s-child", "s-root"]);
+    assert.deepEqual(roResults.ancestor, ["s-root"]);
+    assert.deepEqual(roResults.basename, ["s-bare", "s-root"]);
+    assert.deepEqual(roResults.excluded, ["s-bare", "s-home", "s-null"]);
+
+    // Migrating via openArchiveDb backfills project_norm, creates idx_sessions_project_norm, and returns identical sets
+    const migratedResults = withArchiveDb(legacyDbPath, (db) => {
+      const indexes = db.prepare("PRAGMA index_list(sessions)").all().map((i) => i.name);
+      assert.ok(indexes.includes("idx_sessions_project_norm"), "migrated DB must include idx_sessions_project_norm");
+      assert.deepEqual(getMeta(db, "migration:sessions_project_norm_v1"), { completed: true });
+
+      const normRows = db.prepare("SELECT id, project_norm FROM sessions ORDER BY id").all();
+      const byId = Object.fromEntries(normRows.map((r) => [r.id, r.project_norm]));
+      assert.equal(byId["s-root"], homeRepo.replace(/\\/g, "/").replace(/\/+$/, ""));
+      assert.equal(byId["s-child"], homeRepoChild.replace(/\\/g, "/").replace(/\/+$/, ""));
+      assert.equal(byId["s-bare"], "alpha");
+      assert.equal(byId["s-null"], null);
+
+      return {
+        exact: searchLocalDb(db, { query: "nebula", project: homeRepo, limit: 10 }).map((r) => r.session_id).sort(),
+        ancestor: searchLocalDb(db, { query: "nebula", project: path.join(homeRepo, "sub"), allowAncestor: true, limit: 10 })
+          .map((r) => r.session_id)
+          .sort(),
+        basename: searchLocalDb(db, { query: "nebula", project: "alpha", limit: 10 }).map((r) => r.session_id).sort(),
+        excluded: searchLocalDb(db, { query: "nebula", excludedProjects: ["/repos/beta", homeRepo], limit: 10 })
+          .map((r) => r.session_id)
+          .sort(),
+      };
+    });
+    assert.deepEqual(migratedResults, roResults);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pre-filtering short-circuits zero eligible sessions before FTS5, handles >500 sessions via json_each on read-only local/Obelisk DBs, and short-circuits unmatched cwd in recommendContext", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-prefilter-500-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const baseMs = Date.parse("2026-12-21T00:00:00.000Z");
+
+    // 1. Unit check: buildSessionIdFilterSql switches to json_each(?) above 500 sessions
+    const smallFilter = buildSessionIdFilterSql("m.session_id", ["s1", "s2"]);
+    assert.equal(smallFilter.clause, "m.session_id IN (?, ?)");
+    assert.deepEqual(smallFilter.params, ["s1", "s2"]);
+    const largeIds = Array.from({ length: 550 }, (_, i) => `s-${i}`);
+    const largeFilter = buildSessionIdFilterSql("m.session_id", largeIds);
+    assert.equal(largeFilter.clause, "m.session_id IN (SELECT value FROM json_each(?))");
+    assert.equal(largeFilter.params.length, 1);
+    assert.deepEqual(JSON.parse(largeFilter.params[0]), largeIds);
+
+    // 2. Seed local archive with 560 sessions (550 eligible + 10 excluded) to exercise >500 session json_each path
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false },
+      },
+      recommender: { mode: "heuristic" },
+    });
+
+    const localSessions = [];
+    const localMessages = [];
+    for (let i = 0; i < 550; i += 1) {
+      const sid = `loc-s-${i}`;
+      localSessions.push({
+        id: sid,
+        source: "alma",
+        title: `Session ${i}`,
+        project: `/repos/fleet/svc-${i}`,
+        created_at_ms: baseMs + i * 1000,
+        updated_at_ms: baseMs + i * 1000,
+      });
+      localMessages.push({
+        id: `loc-m-${i}`,
+        session_id: sid,
+        source: "alma",
+        role: "user",
+        content: i === 549 ? "quasar telemetry pipeline alert critical" : `quasar telemetry note ${i}`,
+        created_at_ms: baseMs + i * 1000,
+      });
+    }
+    for (let i = 0; i < 10; i += 1) {
+      const sid = `loc-excl-${i}`;
+      localSessions.push({
+        id: sid,
+        source: "alma",
+        title: `Secret ${i}`,
+        project: "/repos/secret-vault",
+        created_at_ms: baseMs + (600 + i) * 1000,
+        updated_at_ms: baseMs + (600 + i) * 1000,
+      });
+      localMessages.push({
+        id: `loc-em-${i}`,
+        session_id: sid,
+        source: "alma",
+        role: "user",
+        content: "quasar quasar quasar telemetry pipeline alert critical secret",
+        created_at_ms: baseMs + (600 + i) * 1000,
+      });
+    }
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions: localSessions, messages: localMessages });
+    });
+
+    // 3. Seed read-only Obelisk DB with 560 sessions (550 eligible + 10 excluded)
+    const ob = createObeliskFixtureDb(obeliskDbPath);
+    const insObSess = ob.prepare(
+      "INSERT INTO sessions (id, source, title, project_path, started_at, ended_at, message_count) VALUES (?, 'pi', ?, ?, ?, ?, 1)",
+    );
+    const insObMsg = ob.prepare(
+      "INSERT INTO messages (uuid, session_id, role, text, timestamp, visibility, is_meta) VALUES (?, ?, 'user', ?, ?, 'visible', 0)",
+    );
+    const insObFts = ob.prepare("INSERT INTO messages_fts (rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+    ob.exec("BEGIN;");
+    for (let i = 0; i < 550; i += 1) {
+      const sid = `ob-s-${i}`;
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      insObSess.run(sid, `Ob Session ${i}`, `/repos/fleet/svc-${i}`, ts, ts);
+      insObMsg.run(`ob-m-${i}`, sid, i === 549 ? "quasar telemetry pipeline alert critical" : `quasar telemetry ob ${i}`, ts);
+      insObFts.run(`ob-m-${i}`);
+    }
+    for (let i = 0; i < 10; i += 1) {
+      const sid = `ob-excl-${i}`;
+      const ts = new Date(baseMs + (600 + i) * 1000).toISOString();
+      insObSess.run(sid, `Ob Secret ${i}`, "/repos/secret-vault", ts, ts);
+      insObMsg.run(`ob-em-${i}`, sid, "quasar quasar quasar telemetry pipeline alert critical secret", ts);
+      insObFts.run(`ob-em-${i}`);
+    }
+    ob.exec("COMMIT;");
+    ob.close();
+    const obMtimeBefore = fs.statSync(obeliskDbPath).mtimeMs;
+
+    // 4. Verify zero-eligible-session short-circuit skips FTS5 MATCH completely on both local and Obelisk DBs
+    withReadonlyDb(cfg.archiveDbPath, (roDb) => {
+      let ftsQueries = 0;
+      const spiedLocal = {
+        prepare(sql) {
+          if (/messages_fts\s+MATCH/i.test(sql)) ftsQueries += 1;
+          return roDb.prepare(sql);
+        },
+      };
+      const emptyLocal = searchLocalDb(spiedLocal, {
+        query: "quasar telemetry",
+        project: "/repos/does-not-exist/sub",
+        allowAncestor: true,
+        limit: 10,
+      });
+      assert.deepEqual(emptyLocal, []);
+      assert.equal(ftsQueries, 0, "unmatched project must short-circuit before running FTS5 MATCH on local DB");
+
+      // Large (>500) eligible session set works under PRAGMA query_only = ON and excludes /repos/secret-vault
+      const largeLocal = searchLocalDb(roDb, {
+        query: "quasar telemetry pipeline alert critical",
+        project: "/repos/fleet",
+        excludedProjects: ["/repos/secret-vault"],
+        limit: 5,
+      });
+      assert.equal(largeLocal.length, 5);
+      assert.equal(largeLocal[0].session_id, "loc-s-549");
+      assert.ok(largeLocal.every((r) => r.project !== "/repos/secret-vault"));
+    });
+
+    withReadonlyDb(obeliskDbPath, (obRoDb) => {
+      let obFtsQueries = 0;
+      const spiedOb = {
+        prepare(sql) {
+          if (/messages_fts\s+MATCH/i.test(sql)) obFtsQueries += 1;
+          return obRoDb.prepare(sql);
+        },
+      };
+      const emptyOb = searchObeliskWithDb(spiedOb, {
+        query: "quasar telemetry",
+        project: "/repos/does-not-exist/sub",
+        allowAncestor: true,
+        limit: 10,
+      });
+      assert.deepEqual(emptyOb, []);
+      assert.equal(obFtsQueries, 0, "unmatched project must short-circuit before running FTS5 MATCH on Obelisk DB");
+
+      // Large (>500) eligible session set works on strictly read-only Obelisk DB
+      const largeOb = searchObeliskWithDb(obRoDb, {
+        query: "quasar telemetry pipeline alert critical",
+        project: "/repos/fleet",
+        excludedProjects: ["/repos/secret-vault"],
+        limit: 5,
+      });
+      assert.equal(largeOb.length, 5);
+      assert.equal(largeOb[0].session_id, "ob-s-549");
+      assert.ok(largeOb.every((r) => r.project !== "/repos/secret-vault"));
+    });
+    assert.equal(fs.statSync(obeliskDbPath).mtimeMs, obMtimeBefore, "Obelisk DB must never be mutated");
+
+    // 5. recommendContext with unmatched cwd short-circuits to global results, and sparse cwd merges with global hits
+    const store = createStoreApi(cfg);
+    const unmatchedRec = await recommendContext(cfg, {
+      prompt: "quasar telemetry pipeline alert critical",
+      cwd: "/repos/brand-new-unmatched/app",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+      store,
+    });
+    assert.equal(unmatchedRec.memories.length, 3);
+    assert.ok(unmatchedRec.memories.some((m) => m.session_id === "loc-s-549" || m.session_id === "ob-s-549"));
+
+    const sparseRec = await recommendContext(cfg, {
+      prompt: "quasar telemetry",
+      cwd: "/repos/fleet/svc-0/sub",
+      limit: 3,
+      mode: "heuristic",
+      explicit: true,
+      store,
+    });
+    assert.equal(sparseRec.memories.length, 3);
+    assert.ok(
+      sparseRec.memories.some((m) => m.session_id === "loc-s-0" || m.session_id === "ob-s-0"),
+      "sparse cwd hit must be included and merged with global backfill",
+    );
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

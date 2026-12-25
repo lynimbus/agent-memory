@@ -287,14 +287,15 @@ async function retrieveCandidates(searchFn, { cleanPrompt, cleanProject, cleanCw
     limit: candidateCap,
     includeObelisk: true,
   });
+  if (projectHits.length === 0) {
+    return await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+  }
   const uniqueProjectSessions = new Set(projectHits.map((h) => canonicalSessionKey(h.session_id))).size;
   if (uniqueProjectSessions >= safeLimit) {
     return projectHits;
   }
 
   const globalHits = await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
-  if (projectHits.length === 0) return globalHits;
-
   const merged = [...projectHits];
   const seenIds = new Set(projectHits.map((h) => candidateId(h)));
   const maxMerged = Math.max(candidateCap, projectHits.length);

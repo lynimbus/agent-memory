@@ -7,7 +7,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { buildProjectFilterSql, compileProjectMatcher } from "../config.mjs";
+import {
+  buildNormalizedProjectFilterSql,
+  buildProjectFilterSql,
+  compileProjectMatcher,
+  matchesProjectFilter,
+  normalizeProjectPath,
+} from "../config.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractFtsSubTokens, extractQueryTerms, formatFtsTerms,
   hasSymbolBearingTerms, hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs,
@@ -18,7 +24,7 @@ import {
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT, project_norm TEXT,
   created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
   updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
   message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
@@ -35,6 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_created_ms ON messages(created_at_ms, id
 CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sessions_last_user_ms ON sessions(last_user_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_project_norm ON sessions(project_norm);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   search_text,
   content = 'messages',
@@ -76,6 +83,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
 
 const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
 const MESSAGES_FTS_EXTERNAL_CONTENT_KEY = "migration:messages_fts_external_content_v1";
+const PROJECT_NORM_BACKFILL_KEY = "migration:sessions_project_norm_v1";
+const SESSION_ID_INLINE_THRESHOLD = 500;
+const SPARSE_SESSION_ROWID_SESSION_CAP = 5;
+const SPARSE_SESSION_ROWID_MSG_CAP = 200;
 
 function getSegmentedTitle(title, cache) {
   if (!title) return "";
@@ -149,6 +160,16 @@ function backfillLastUserAtMs(db) {
   setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
 }
 
+function backfillProjectNorm(db) {
+  const rows = db.prepare("SELECT id, project FROM sessions").all();
+  const updateStmt = db.prepare("UPDATE sessions SET project_norm = ? WHERE id = ?");
+  for (const row of rows) {
+    const norm = normalizeProjectPath(row.project) || null;
+    updateStmt.run(norm, row.id);
+  }
+  setMeta(db, PROJECT_NORM_BACKFILL_KEY, { completed: true });
+}
+
 function migrateMessagesFtsExternalContent(db) {
   const sessionsWithTitles = db
     .prepare("SELECT id, title FROM sessions WHERE title IS NOT NULL AND title != ''")
@@ -206,6 +227,7 @@ export function openArchiveDb(archiveDbPath) {
     db.exec(SCHEMA_SQL);
     setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
     setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
+    setMeta(db, PROJECT_NORM_BACKFILL_KEY, { completed: true });
     tightenSqlitePermissions(archiveDbPath);
     return db;
   }
@@ -217,9 +239,20 @@ export function openArchiveDb(archiveDbPath) {
       if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db);
     });
   }
+  if (!existingCols.some((col) => col.name === "project_norm")) {
+    runImmediateTx(db, () => {
+      db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+      const cols = db.prepare("PRAGMA table_info(sessions)").all();
+      if (!cols.some((col) => col.name === "project_norm")) db.exec("ALTER TABLE sessions ADD COLUMN project_norm TEXT;");
+      if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db);
+    });
+  }
   db.exec(SCHEMA_SQL);
   if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
     runImmediateTx(db, () => { if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db); });
+  }
+  if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) {
+    runImmediateTx(db, () => { if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db); });
   }
   if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) {
     runImmediateTx(db, () => { if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) migrateMessagesFtsExternalContent(db); });
@@ -246,10 +279,11 @@ export function setMeta(db, key, value) {
 
 function prepareIngestStatements(db) {
   return {
-    upsertSession: db.prepare(`INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET
+    upsertSession: db.prepare(`INSERT INTO sessions (id, source, title, project, project_norm, created_at, created_at_ms, updated_at, updated_at_ms, message_count)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET
         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
         project = COALESCE(excluded.project, sessions.project),
+        project_norm = CASE WHEN excluded.project IS NOT NULL THEN excluded.project_norm ELSE sessions.project_norm END,
         updated_at = CASE WHEN excluded.updated_at_ms >= sessions.updated_at_ms THEN excluded.updated_at ELSE sessions.updated_at END,
         updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)`),
     msgExists: db.prepare("SELECT 1 FROM messages WHERE id = ?"),
@@ -269,7 +303,9 @@ function ensureMessageSession(m, stmts, state) {
   if (row) { state.titleMap.set(m.session_id, sanitizeSingleLine(row.title || "")); return; }
   const c = toIsoAndMs(m.created_at_ms ?? m.created_at);
   const title = sanitizeSingleLine(m.session_title || "");
-  stmts.upsertSession.run(m.session_id, m.source, title, m.project ?? null, c.iso, c.ms, c.iso, c.ms);
+  const project = m.project ?? null;
+  const projectNorm = normalizeProjectPath(project) || null;
+  stmts.upsertSession.run(m.session_id, m.source, title, project, projectNorm, c.iso, c.ms, c.iso, c.ms);
   state.titleMap.set(m.session_id, title);
   state.sessionsUpserted += 1;
 }
@@ -321,7 +357,9 @@ export function ingestBatch(
       const c = toIsoAndMs(s.created_at_ms ?? s.created_at);
       const u = toIsoAndMs(s.updated_at_ms ?? s.updated_at ?? c.ms);
       const title = sanitizeSingleLine(s.title || "");
-      stmts.upsertSession.run(s.id, s.source, title, s.project ?? null, c.iso, c.ms, u.iso, u.ms);
+      const project = s.project ?? null;
+      const projectNorm = normalizeProjectPath(project) || null;
+      stmts.upsertSession.run(s.id, s.source, title, project, projectNorm, c.iso, c.ms, u.iso, u.ms);
       state.titleMap.set(s.id, title);
       state.sessionsUpserted += 1;
     }
@@ -353,7 +391,78 @@ export function ftsReachedCandidateCap(db, ftsExpr, candidateLimit) {
   );
 }
 
-function buildLocalSearchWhere({ since, until, source, project = null, allowAncestor = false }) {
+/**
+ * Build a session_id membership predicate that stays safely below SQLite's bound-parameter
+ * limit and works on strictly read-only connections (PRAGMA query_only = ON).
+ */
+export function buildSessionIdFilterSql(columnSql, sessionIds, { inlineThreshold = SESSION_ID_INLINE_THRESHOLD } = {}) {
+  if (!Array.isArray(sessionIds) || sessionIds.length === 0) {
+    return { clause: "1 = 0", params: [] };
+  }
+  if (sessionIds.length === 1) {
+    return { clause: `${columnSql} = ?`, params: [sessionIds[0]] };
+  }
+  if (sessionIds.length <= inlineThreshold) {
+    return {
+      clause: `${columnSql} IN (${sessionIds.map(() => "?").join(", ")})`,
+      params: sessionIds,
+    };
+  }
+  return {
+    clause: `${columnSql} IN (SELECT value FROM json_each(?))`,
+    params: [JSON.stringify(sessionIds)],
+  };
+}
+
+function hasColumn(db, tableName, columnName) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  return cols.some((col) => col.name === columnName);
+}
+
+function resolveEligibleLocalSessionIds(db, { project = null, allowAncestor = false, isExcluded = null } = {}) {
+  const normalizedProject = normalizeProjectPath(project);
+  if (!normalizedProject && !isExcluded) {
+    return { active: false, ids: null, totalSessions: 0 };
+  }
+
+  const hasProjectNorm = hasColumn(db, "sessions", "project_norm");
+  if (normalizedProject && hasProjectNorm) {
+    const projectSql = buildNormalizedProjectFilterSql("project_norm", normalizedProject, { allowAncestor });
+    const rows = db.prepare(`SELECT id, project FROM sessions WHERE ${projectSql.clause}`).all(...projectSql.params);
+    const ids = [];
+    for (const row of rows) {
+      if (isExcluded && isExcluded(row.project)) continue;
+      ids.push(row.id);
+    }
+    if (ids.length === 0) {
+      return { active: true, ids, totalSessions: 0 };
+    }
+    const totalSessions = Number(db.prepare("SELECT COUNT(*) AS c FROM sessions").get()?.c ?? rows.length);
+    return { active: true, ids, totalSessions };
+  }
+
+  // Fallback for unmigrated read-only archives (no project_norm column) or excludedProjects-only filtering
+  const rows = db.prepare("SELECT id, project FROM sessions").all();
+  const ids = [];
+  let excludedAny = false;
+  for (const row of rows) {
+    if (normalizedProject && !matchesProjectFilter(row.project, normalizedProject, { allowAncestor })) {
+      excludedAny = true;
+      continue;
+    }
+    if (isExcluded && isExcluded(row.project)) {
+      excludedAny = true;
+      continue;
+    }
+    ids.push(row.id);
+  }
+  if (!normalizedProject && !excludedAny) {
+    return { active: false, ids: null, totalSessions: rows.length };
+  }
+  return { active: true, ids, totalSessions: rows.length };
+}
+
+function buildLocalSearchWhere({ since, until, source, sessionIds = null }) {
   const where = [];
   const params = [];
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
@@ -361,8 +470,11 @@ function buildLocalSearchWhere({ since, until, source, project = null, allowAnce
   if (sinceMs !== null) { where.push("m.created_at_ms >= ?"); params.push(sinceMs); }
   if (untilMs !== null) { where.push("m.created_at_ms <= ?"); params.push(untilMs); }
   if (source) { where.push("m.source = ?"); params.push(source); }
-  const projectSql = buildProjectFilterSql("s.project", project, { allowAncestor });
-  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
+  if (sessionIds !== null) {
+    const sessSql = buildSessionIdFilterSql("m.session_id", sessionIds);
+    where.push(sessSql.clause);
+    params.push(...sessSql.params);
+  }
   return { where, params };
 }
 
@@ -402,27 +514,65 @@ export function runFilteredOrLimitedQuery(db, baseSql, params, limit, isExcluded
   return out;
 }
 
-function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded = null }) {
-  const hasFilters = where.length > 0 || Boolean(isExcluded);
-  const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
-  const fetchLimit = isExcluded ? candidateLimit : safeLimit;
-  let rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, fetchLimit);
-  if (isExcluded) {
-    rows = rows.filter((r) => !isExcluded(r.project)).slice(0, safeLimit);
+function isTinyLocalSessionMessageSet(db, sessionIds) {
+  if (!Array.isArray(sessionIds) || sessionIds.length === 0 || sessionIds.length > SPARSE_SESSION_ROWID_SESSION_CAP) {
+    return false;
   }
-  if (hasFilters && rows.length < safeLimit && ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
-    const fallbackWhere = where.length > 0 ? ` AND ${where.join(" AND ")}` : "";
-    rows = runFilteredOrLimitedQuery(
-      db,
+  const sessSql = buildSessionIdFilterSql("session_id", sessionIds);
+  const count = Number(
+    db.prepare(`SELECT COUNT(*) AS c FROM (SELECT 1 FROM messages WHERE ${sessSql.clause} LIMIT ?)`)
+      .get(...sessSql.params, SPARSE_SESSION_ROWID_MSG_CAP + 1)?.c ?? 0,
+  );
+  return count <= SPARSE_SESSION_ROWID_MSG_CAP;
+}
+
+function runLocalFtsPhase(
+  db,
+  ftsExpr,
+  { where, params, safeLimit, skipCtePass = false, sparseSessionIds = null, baseWhere = [], baseParams = [] },
+) {
+  // Fast FTS5 rowid pre-check for tiny eligible session sets (e.g., sparse cwd):
+  // avoids scanning 40k+ FTS5 postings when 0 or 1 rows match in the eligible sessions.
+  if (sparseSessionIds) {
+    const sessSql = buildSessionIdFilterSql("session_id", sparseSessionIds);
+    const matchedRowids = db
+      .prepare(
+        `SELECT rowid FROM messages_fts
+         WHERE messages_fts MATCH ? AND rowid IN (SELECT rowid FROM messages WHERE ${sessSql.clause})`,
+      )
+      .all(ftsExpr, ...sessSql.params);
+    if (matchedRowids.length === 0) {
+      return [];
+    }
+    if (matchedRowids.length === 1) {
+      const extraWhere = baseWhere.length > 0 ? ` AND ${baseWhere.join(" AND ")}` : "";
+      return db
+        .prepare(
+          `SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank
+           FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE m.rowid = ?${extraWhere} LIMIT 1`,
+        )
+        .all(matchedRowids[0].rowid, ...baseParams);
+    }
+  }
+
+  const hasFilters = where.length > 0;
+  if (!skipCtePass) {
+    const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
+    const rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
+    if (!hasFilters || rows.length >= safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+      return rows;
+    }
+  }
+
+  const fallbackWhere = where.length > 0 ? ` AND ${where.join(" AND ")}` : "";
+  return db
+    .prepare(
       `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
        FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
-       WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC`,
-      [ftsExpr, ...params],
-      safeLimit,
-      isExcluded,
-    );
-  }
-  return rows;
+       WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
+    )
+    .all(ftsExpr, ...params, safeLimit);
 }
 
 export const LITERAL_FALLBACK_SCAN_LIMIT = 5000;
@@ -573,36 +723,53 @@ export function searchLocalDb(
   if (!hasTable(db, "messages") || !hasTable(db, "sessions") || !hasTable(db, "messages_fts")) {
     return [];
   }
-  const { where, params } = buildLocalSearchWhere({ since, until, source, project, allowAncestor });
+  const cleanQuery = rawFts ? "" : sanitizeSingleLine(query);
+  if (!rawFts && cleanQuery && isStopwordOnlyQuery(cleanQuery)) {
+    return [];
+  }
+
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const sessionFilter = resolveEligibleLocalSessionIds(db, { project, allowAncestor, isExcluded });
+  if (sessionFilter.active && sessionFilter.ids.length === 0) {
+    return [];
+  }
+
+  const { where: baseWhere, params: baseParams } = buildLocalSearchWhere({ since, until, source });
+  const { where, params } = sessionFilter.active
+    ? buildLocalSearchWhere({ since, until, source, sessionIds: sessionFilter.ids })
+    : { where: baseWhere, params: baseParams };
+
+  const skipCtePass =
+    sessionFilter.active &&
+    (sessionFilter.ids.length <= SPARSE_SESSION_ROWID_SESSION_CAP ||
+      (sessionFilter.totalSessions > 0 && sessionFilter.ids.length * 2 < sessionFilter.totalSessions));
+  const sparseSessionIds =
+    sessionFilter.active && isTinyLocalSessionMessageSet(db, sessionFilter.ids) ? sessionFilter.ids : null;
+
+  const ftsOpts = { where, params, safeLimit, skipCtePass, sparseSessionIds, baseWhere, baseParams };
   let rows;
   if (rawFts) {
     const ftsExpr = String(query || "").trim();
     rows = ftsExpr
-      ? runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded })
-      : runLocalRecentFallback(db, { where, params, safeLimit, isExcluded });
+      ? runLocalFtsPhase(db, ftsExpr, ftsOpts)
+      : runLocalRecentFallback(db, { where, params, safeLimit });
+  } else if (!cleanQuery) {
+    rows = runLocalRecentFallback(db, { where, params, safeLimit });
   } else {
-    const cleanQuery = sanitizeSingleLine(query);
-    if (!cleanQuery) {
-      rows = runLocalRecentFallback(db, { where, params, safeLimit, isExcluded });
-    } else if (isStopwordOnlyQuery(cleanQuery)) {
-      rows = [];
+    const literalTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
+    const terms = extractQueryTerms(cleanQuery);
+    if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
+      rows = runLocalLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit });
+    } else if (terms.length === 1) {
+      rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
     } else {
-      const literalTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
-      const terms = extractQueryTerms(cleanQuery);
-      if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
-        rows = runLocalLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit, isExcluded });
-      } else if (terms.length === 1) {
-        rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
+      const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), ftsOpts);
+      if (andRows.length >= safeLimit) {
+        rows = andRows;
       } else {
-        const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), { where, params, safeLimit, isExcluded });
-        if (andRows.length >= safeLimit) {
-          rows = andRows;
-        } else {
-          const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), { where, params, safeLimit, isExcluded });
-          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
-        }
+        const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
+        rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
       }
     }
   }
@@ -642,7 +809,9 @@ export function queryLocalSessionsDb(
   if (source) { where.push("source = ?"); params.push(source); }
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
   if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
-  const projectSql = buildProjectFilterSql("project", project);
+  const projectSql = hasColumn(db, "sessions", "project_norm")
+    ? buildNormalizedProjectFilterSql("project_norm", project)
+    : buildProjectFilterSql("project", project);
   if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
   return runFilteredOrLimitedQuery(

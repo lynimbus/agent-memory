@@ -175,6 +175,57 @@ export function buildProjectFilterSql(columnSql, filterProject, { allowAncestor 
   };
 }
 
+/**
+ * Build an indexable parameterized SQLite WHERE predicate against a pre-normalized
+ * project column (stored via normalizeProjectPath(), with NULL for empty values).
+ * Mirrors matchesProjectFilter() exactly while enabling B-tree index lookups on
+ * exact paths, basenames, finite ancestor paths, and descendant prefix ranges.
+ */
+export function buildNormalizedProjectFilterSql(columnSql, filterProject, { allowAncestor = false } = {}) {
+  const filter = normalizeProjectPath(filterProject);
+  if (!filter) return null;
+
+  if (filter.includes("/")) {
+    if (filter === "/") {
+      return { clause: `${columnSql} = '/'`, params: [] };
+    }
+
+    const exactSet = new Set([filter]);
+    const filterBase = path.posix.basename(filter);
+    if (filterBase) {
+      exactSet.add(filterBase);
+    }
+    if (allowAncestor) {
+      const homeDir = normalizeProjectPath(os.homedir());
+      let idx = filter.lastIndexOf("/");
+      while (idx > 0) {
+        const ancestor = filter.slice(0, idx);
+        if (ancestor.includes("/") && ancestor !== "/" && ancestor !== homeDir) {
+          exactSet.add(ancestor);
+        }
+        idx = ancestor.lastIndexOf("/");
+      }
+    }
+
+    const exactValues = [...exactSet];
+    const exactClause =
+      exactValues.length === 1
+        ? `${columnSql} = ?`
+        : `${columnSql} IN (${exactValues.map(() => "?").join(", ")})`;
+    const rangeClause = `(${columnSql} >= ? AND ${columnSql} < ?)`;
+    return {
+      clause: `(${exactClause} OR ${rangeClause})`,
+      params: [...exactValues, `${filter}/`, `${filter}0`],
+    };
+  }
+
+  const suffix = `/${filter}`;
+  return {
+    clause: `(${columnSql} = ? OR SUBSTR(${columnSql}, -?) = ?)`,
+    params: [filter, suffix.length, suffix],
+  };
+}
+
 function hasExplicitLanguage(raw) {
   return typeof raw === "string" && raw.trim().length > 0;
 }
