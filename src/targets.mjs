@@ -16,8 +16,24 @@ import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
 import { getTargetMemoryTemplates } from "./i18n.mjs";
 import { readRecentConversations } from "./recent.mjs";
+import {
+  dirExists,
+  formatTargetReadinessLabel,
+  inspectTarget,
+  inspectTargets,
+  isTargetConfigDirDetected,
+  KNOWN_TARGETS,
+} from "./target-readiness.mjs";
 import { renderStandalonePromptFilter } from "./text-search.mjs";
 import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
+
+export {
+  formatTargetReadinessLabel,
+  inspectTarget,
+  inspectTargets,
+  isTargetConfigDirDetected,
+  KNOWN_TARGETS,
+};
 
 export function buildSharedMemoryBlock(cfg, { memoryOverride = null, language = cfg?.language } = {}) {
   const explicitMd = isEnabled(cfg.explicitMemories, true) ? readExplicitMemoriesMarkdown(cfg) : "";
@@ -96,15 +112,6 @@ function buildSkippedTargetResult(filePath, reason, { dryRun = false } = {}) {
   };
 }
 
-export const KNOWN_TARGETS = Object.freeze([
-  "alma",
-  "pi",
-  "antigravity",
-  "claude",
-  "codex",
-  "cursor",
-]);
-
 const KNOWN_TARGET_SET = new Set(KNOWN_TARGETS);
 
 export function normalizeTargetSelection(rawTargets) {
@@ -128,41 +135,6 @@ export function normalizeTargetSelection(rawTargets) {
     }
   }
   return out;
-}
-
-function dirExists(dirPath) {
-  if (!dirPath || typeof dirPath !== "string") return false;
-  try {
-    return fs.statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-export function isTargetConfigDirDetected(cfg, targetName) {
-  switch (targetName) {
-    case "alma":
-      return dirExists(cfg.targets?.alma?.dir);
-    case "pi":
-      return dirExists(cfg.targets?.pi?.dir);
-    case "antigravity": {
-      const mcpDir = cfg.targets?.antigravity?.mcpConfigPath
-        ? path.dirname(cfg.targets.antigravity.mcpConfigPath)
-        : null;
-      const geminiDir = cfg.targets?.antigravity?.geminiFile
-        ? path.dirname(cfg.targets.antigravity.geminiFile)
-        : null;
-      return dirExists(mcpDir) || dirExists(geminiDir);
-    }
-    case "claude":
-      return dirExists(cfg.targets?.claude?.dir);
-    case "codex":
-      return dirExists(cfg.targets?.codex?.dir);
-    case "cursor":
-      return dirExists(cfg.targets?.cursor?.dir);
-    default:
-      return false;
-  }
 }
 
 function resolveTargetBaseDir(name, targetCfg) {
