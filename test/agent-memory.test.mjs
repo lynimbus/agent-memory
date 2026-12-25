@@ -107,7 +107,7 @@ import {
   shutdownReadWorker,
   terminateReadWorker,
 } from "../src/store/read-worker.mjs";
-import { queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
+import { queryObeliskSessions, queryObeliskUserConversations, searchObeliskDb } from "../src/store/obelisk.mjs";
 import { queryLocalSessions, saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
 import {
   buildSharedMemoryBlock,
@@ -13311,6 +13311,214 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     assert.match(ttyDoctor, /Fix:/);
     assert.match(ttyDoctor, /Summary:/);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Obelisk and recent session titles strip <private> tags across sessions, search, turns, recentMessages, RECENT.md, and Dreaming", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-title-privacy-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const projectDir = path.join(root, "oss", "agent-memory");
+
+    const ob = new DatabaseSync(obeliskDbPath);
+    ob.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT,
+        started_at TEXT, ended_at TEXT, message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT,
+        timestamp TEXT, visibility TEXT, is_meta INTEGER
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    const insSess = ob.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insMsg = ob.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    const insFts = ob.prepare("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE uuid = ?");
+
+    insSess.run(
+      "ob-priv-mixed",
+      "claude",
+      "Debug <private>$TITLE_CANARY</private> issue",
+      projectDir,
+      "2026-12-23T09:00:00.000Z",
+      "2026-12-23T09:15:00.000Z",
+      1,
+    );
+    insMsg.run("ob-m-mixed", "ob-priv-mixed", "user", "hello world", "2026-12-23T09:10:00.000Z");
+    insFts.run("ob-m-mixed");
+
+    insSess.run(
+      "ob-priv-only",
+      "pi",
+      "  <private>$ONLY_SECRET_TITLE</private>  ",
+      projectDir,
+      "2026-12-23T08:00:00.000Z",
+      "2026-12-23T08:15:00.000Z",
+      1,
+    );
+    insMsg.run("ob-m-only", "ob-priv-only", "user", "visible turn for empty title", "2026-12-23T08:10:00.000Z");
+    insFts.run("ob-m-only");
+    ob.close();
+
+    const makeCfg = (stripPrivateTagsFlag) =>
+      loadConfig({
+        configPath: path.join(root, "none.json"),
+        dataDir,
+        privacy: { stripPrivateTags: stripPrivateTagsFlag, excludedProjects: [] },
+        sources: {
+          alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+          obelisk: { enable: true, dbPath: obeliskDbPath },
+          antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+        },
+      });
+
+    const cfgRedacted = makeCfg(true);
+    const cfgRaw = makeCfg(false);
+
+    // Seed a legacy local archive session whose stored title contains a <private> block
+    withArchiveDb(cfgRedacted.archiveDbPath, (db) => {
+      ingestBatch(
+        db,
+        {
+          sessions: [
+            {
+              id: "legacy-local",
+              source: "alma",
+              title: "Legacy <private>LEGACY_ARCHIVE_SECRET</private> notes",
+              project: projectDir,
+              created_at: "2026-12-23T07:00:00.000Z",
+              updated_at: "2026-12-23T07:10:00.000Z",
+            },
+          ],
+          messages: [
+            {
+              id: "legacy-m1",
+              session_id: "legacy-local",
+              source: "alma",
+              role: "user",
+              content: "legacy archive visible prompt",
+              created_at: "2026-12-23T07:10:00.000Z",
+            },
+          ],
+        },
+        { stripPrivateTags: false },
+      );
+    });
+
+    // --- 1. privacy.stripPrivateTags = true ---
+    const storeRedacted = createStoreApi(cfgRedacted);
+
+    const sessions = storeRedacted.sessions({ limit: 10 });
+    assert.equal(sessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug issue");
+    assert.equal(sessions.find((s) => s.id === "ob-priv-only")?.title, "(untitled)");
+
+    const asyncSessions = await storeRedacted.sessionsAsync({ limit: 10 });
+    assert.equal(asyncSessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug issue");
+    assert.equal(asyncSessions.find((s) => s.id === "ob-priv-only")?.title, "(untitled)");
+
+    const directSessions = queryObeliskSessions(obeliskDbPath, { limit: 10 });
+    assert.equal(directSessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug issue");
+    assert.equal(directSessions.find((s) => s.id === "ob-priv-only")?.title, "(untitled)");
+
+    const ftsHits = storeRedacted.search({ query: "hello", limit: 10 });
+    const mixedHit = ftsHits.find((h) => h.session_id === "ob-priv-mixed");
+    assert.ok(mixedHit);
+    assert.equal(mixedHit.content, "hello world");
+    assert.equal(mixedHit.session_title, "Debug issue");
+
+    const emptyTitleHits = storeRedacted.search({ query: "visible turn", limit: 10 });
+    const onlyHit = emptyTitleHits.find((h) => h.session_id === "ob-priv-only");
+    assert.ok(onlyHit);
+    assert.equal(onlyHit.session_title, "(untitled)");
+
+    // Literal fallback search targeting <private> blocks in sessions.title must return 0 hits
+    assert.deepEqual(storeRedacted.search({ query: "$TITLE_CANARY", limit: 10 }), []);
+    assert.deepEqual(storeRedacted.search({ query: "$ONLY_SECRET_TITLE", limit: 10 }), []);
+
+    const mixedTurns = storeRedacted.turns("ob-priv-mixed");
+    assert.ok(mixedTurns);
+    assert.equal(mixedTurns.session.title, "Debug issue");
+    assert.equal(mixedTurns.messages[0].content, "hello world");
+
+    const onlyTurns = storeRedacted.turns("ob-priv-only");
+    assert.ok(onlyTurns);
+    assert.equal(onlyTurns.session.title, "(untitled)");
+
+    const recentMsgs = storeRedacted.recentMessages({ sinceIso: "2026-12-23T00:00:00.000Z", limit: 10 });
+    assert.equal(recentMsgs.find((m) => m.session_id === "ob-priv-mixed")?.session_title, "Debug issue");
+    assert.equal(recentMsgs.find((m) => m.session_id === "ob-priv-only")?.session_title, "(untitled)");
+
+    const directUserConvs = queryObeliskUserConversations(obeliskDbPath, {
+      fetchLimit: 10,
+      existingSessionKeys: new Set(),
+    });
+    assert.equal(directUserConvs.sessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug issue");
+    assert.equal(directUserConvs.sessions.find((s) => s.id === "ob-priv-only")?.title, "(untitled)");
+
+    const recentMetas = storeRedacted.recentUserSessionMetadata({ limit: 10 });
+    assert.equal(recentMetas.find((m) => m.session_id === "ob-priv-mixed")?.title, "Debug issue");
+    assert.equal(recentMetas.find((m) => m.session_id === "ob-priv-only")?.title, "");
+    assert.equal(recentMetas.find((m) => m.session_id === "legacy-local")?.title, "Legacy notes");
+
+    const recentBuilt = buildRecentConversations(cfgRedacted);
+    assert.ok(!recentBuilt.markdown.includes("TITLE_CANARY"));
+    assert.ok(!recentBuilt.markdown.includes("ONLY_SECRET_TITLE"));
+    assert.ok(!recentBuilt.markdown.includes("LEGACY_ARCHIVE_SECRET"));
+    assert.ok(recentBuilt.markdown.includes("hello world"));
+    assert.ok(recentBuilt.markdown.includes("Debug issue"));
+    assert.ok(recentBuilt.markdown.includes("Legacy notes"));
+    // Empty title after stripping omits the title segment completely
+    assert.ok(recentBuilt.markdown.includes("- [2026-12-23 08:10 UTC | obelisk:pi] visible turn for empty title"));
+
+    const prepared = prepareDreaming(cfgRedacted, { lookbackHours: 24, now: new Date("2026-12-23T12:00:00.000Z") });
+    assert.equal(prepared.skipped, false);
+    assert.ok(!prepared.transcript.includes("TITLE_CANARY"));
+    assert.ok(!prepared.transcript.includes("ONLY_SECRET_TITLE"));
+    assert.ok(prepared.transcript.includes("Debug issue"));
+    assert.ok(prepared.transcript.includes("hello world"));
+
+    // --- 2. privacy.stripPrivateTags = false ---
+    const storeRaw = createStoreApi(cfgRaw);
+
+    const rawSessions = storeRaw.sessions({ limit: 10 });
+    assert.equal(rawSessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug <private>$TITLE_CANARY</private> issue");
+    assert.equal(rawSessions.find((s) => s.id === "ob-priv-only")?.title, "<private>$ONLY_SECRET_TITLE</private>");
+
+    const rawAsyncSessions = await storeRaw.sessionsAsync({ limit: 10 });
+    assert.equal(rawAsyncSessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawDirectSessions = queryObeliskSessions(obeliskDbPath, { limit: 10, stripPrivateTags: false });
+    assert.equal(rawDirectSessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawFtsHits = storeRaw.search({ query: "hello", limit: 10 });
+    assert.equal(rawFtsHits.find((h) => h.session_id === "ob-priv-mixed")?.session_title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawLiteralHits = storeRaw.search({ query: "$TITLE_CANARY", limit: 10 });
+    assert.equal(rawLiteralHits.length, 1);
+    assert.equal(rawLiteralHits[0].session_id, "ob-priv-mixed");
+    assert.equal(rawLiteralHits[0].session_title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawTurns = storeRaw.turns("ob-priv-mixed");
+    assert.equal(rawTurns?.session.title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawRecentMsgs = storeRaw.recentMessages({ sinceIso: "2026-12-23T00:00:00.000Z", limit: 10 });
+    assert.equal(rawRecentMsgs.find((m) => m.session_id === "ob-priv-mixed")?.session_title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawDirectUserConvs = queryObeliskUserConversations(obeliskDbPath, {
+      fetchLimit: 10,
+      existingSessionKeys: new Set(),
+      stripPrivateTags: false,
+    });
+    assert.equal(rawDirectUserConvs.sessions.find((s) => s.id === "ob-priv-mixed")?.title, "Debug <private>$TITLE_CANARY</private> issue");
+
+    const rawRecentBuilt = buildRecentConversations(cfgRaw);
+    assert.ok(rawRecentBuilt.markdown.includes("$TITLE_CANARY"));
+    assert.ok(rawRecentBuilt.markdown.includes("LEGACY_ARCHIVE_SECRET"));
+  } finally {
+    await shutdownReadWorker();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
