@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { isEnabled, loadConfig } from "./config.mjs";
 import { withReadonlyDb } from "./store.mjs";
-import { inspectLockFile, MARKER_BEGIN, MARKER_END } from "./utils.mjs";
+import { inspectLockFile, MARKER_BEGIN, MARKER_END, redactSecret } from "./utils.mjs";
 
 const MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
 const MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/i;
@@ -33,14 +33,6 @@ function isLoopbackUrl(apiUrl) {
   } catch {
     return false;
   }
-}
-
-function redactSecret(text, secret) {
-  const s = String(text ?? "");
-  if (!secret || typeof secret !== "string") return s;
-  const trimmed = secret.trim();
-  if (!trimmed) return s;
-  return s.replaceAll(trimmed, "[REDACTED]");
 }
 
 /**

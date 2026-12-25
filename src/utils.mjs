@@ -219,6 +219,33 @@ export function sanitizeSingleLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 
+export function redactSecret(text, secret) {
+  let out = String(text ?? "");
+  if (!secret || typeof secret !== "string") return out;
+  const trimmed = secret.trim();
+  if (!trimmed) return out;
+
+  const variants = new Set([trimmed]);
+  try {
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded && encoded !== trimmed) {
+      variants.add(encoded);
+      const lowerHex = encoded.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+      if (lowerHex !== encoded) {
+        variants.add(lowerHex);
+      }
+    }
+  } catch {
+    // Ignore URIError on malformed UTF-16 surrogate pairs
+  }
+
+  const ordered = [...variants].sort((a, b) => b.length - a.length);
+  for (const variant of ordered) {
+    out = out.replaceAll(variant, "[REDACTED]");
+  }
+  return out;
+}
+
 export function truncateText(text, maxChars = 1200) {
   const s = String(text ?? "").trim();
   if (s.length <= maxChars) return s;
