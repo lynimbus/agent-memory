@@ -66,6 +66,18 @@ export function getHeadCommit(repoDir) {
   }
 }
 
+function getLatestCommitTimestampMs(repoDir) {
+  if (!fs.existsSync(path.join(repoDir, ".git"))) return null;
+  try {
+    const out = runGit(repoDir, ["log", "-1", "--format=%ct"]);
+    if (!out) return null;
+    const sec = Number(out);
+    return Number.isFinite(sec) ? sec * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
 export function getHistory(repoDir, { limit = 15 } = {}) {
   if (!fs.existsSync(path.join(repoDir, ".git"))) return [];
   try {
@@ -281,12 +293,44 @@ function compactAssistantContent(content, maxChars) {
   return truncateText(parts.join("\n"), maxChars);
 }
 
-function formatTranscriptForDreaming(
+function getMessageTimestampMs(message) {
+  if (typeof message?.created_at_ms === "number" && Number.isFinite(message.created_at_ms)) {
+    return message.created_at_ms;
+  }
+  const parsed = Date.parse(String(message?.created_at ?? ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function trimSingleSessionBlockToBudget(header, turnLines, budget) {
+  const keptReversed = [];
+  let usedChars = header.length;
+  for (let i = turnLines.length - 1; i >= 0; i -= 1) {
+    const line = turnLines[i];
+    const nextUsed = usedChars + 1 + line.length;
+    if (nextUsed > budget) {
+      if (keptReversed.length === 0) {
+        if (budget > header.length + 1) {
+          keptReversed.push(truncateText(line, budget - header.length - 1));
+        } else {
+          return truncateText(`${header}\n${line}`, budget);
+        }
+      }
+      break;
+    }
+    keptReversed.push(line);
+    usedChars = nextUsed;
+  }
+  keptReversed.reverse();
+  return [header, ...keptReversed].join("\n");
+}
+
+export function formatTranscriptForDreaming(
   messages,
   { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = 450 } = {},
 ) {
+  const budget = Math.max(1, Number(maxInputChars) || 32_000);
   const bySession = new Map();
-  for (const m of messages) {
+  for (const m of messages || []) {
     let arr = bySession.get(m.session_id);
     if (!arr) {
       arr = [];
@@ -295,9 +339,10 @@ function formatTranscriptForDreaming(
     arr.push(m);
   }
 
-  const sections = [];
-  let total = 0;
-  for (const [sid, list] of bySession.entries()) {
+  const eligibleSessions = [];
+  let orderIndex = 0;
+  for (const [sid, rawList] of bySession.entries()) {
+    const list = [...rawList].sort((a, b) => getMessageTimestampMs(a) - getMessageTimestampMs(b));
     const first = list[0];
     const firstUser = list.find((m) => m.role === "user" && !isSyntheticUserMessage(m.content));
     if (!firstUser) continue;
@@ -306,7 +351,8 @@ function formatTranscriptForDreaming(
     }
 
     const header = `### [${first.source} | ${sid}] ${first.session_title || "(untitled)"}`;
-    const lines = [header];
+    const turnLines = [];
+    let latestTsMs = -Infinity;
     for (const m of list) {
       if (m.role === "user" && isSyntheticUserMessage(m.content)) continue;
       const date = String(m.created_at || "").slice(0, 16).replace("T", " ");
@@ -315,15 +361,70 @@ function formatTranscriptForDreaming(
           ? truncateText(m.content, maxMsgChars)
           : compactAssistantContent(m.content, Math.min(maxMsgChars, maxAssistantChars));
       if (!body) continue;
-      lines.push(`[${date}] ${m.role}: ${body}`);
+      turnLines.push(`[${date}] ${m.role}: ${body}`);
+      const ts = getMessageTimestampMs(m);
+      if (ts > latestTsMs) latestTsMs = ts;
     }
-    if (lines.length <= 1) continue;
-    const block = lines.join("\n");
-    if (total + block.length > maxInputChars && sections.length > 0) break;
-    sections.push(block);
-    total += block.length + 2;
+    if (turnLines.length === 0) continue;
+
+    eligibleSessions.push({
+      sid,
+      header,
+      turnLines,
+      block: [header, ...turnLines].join("\n"),
+      latestTsMs: Number.isFinite(latestTsMs) ? latestTsMs : 0,
+      orderIndex,
+    });
+    orderIndex += 1;
   }
-  return sections.join("\n\n");
+
+  if (eligibleSessions.length === 0) {
+    return {
+      transcript: "",
+      includedSessionCount: 0,
+      omittedSessionCount: 0,
+      truncated: false,
+    };
+  }
+
+  const byRecencyDesc = [...eligibleSessions].sort(
+    (a, b) => b.latestTsMs - a.latestTsMs || b.orderIndex - a.orderIndex,
+  );
+
+  const selected = [];
+  let totalChars = 0;
+  let truncated = false;
+
+  for (const session of byRecencyDesc) {
+    const sep = selected.length > 0 ? 2 : 0;
+    if (totalChars + sep + session.block.length <= budget) {
+      selected.push(session);
+      totalChars += sep + session.block.length;
+      continue;
+    }
+
+    truncated = true;
+    if (selected.length === 0) {
+      const trimmedBlock = trimSingleSessionBlockToBudget(session.header, session.turnLines, budget);
+      selected.push({ ...session, block: trimmedBlock });
+      totalChars = trimmedBlock.length;
+    }
+    break;
+  }
+
+  const omittedSessionCount = eligibleSessions.length - selected.length;
+  if (omittedSessionCount > 0) {
+    truncated = true;
+  }
+
+  selected.sort((a, b) => a.latestTsMs - b.latestTsMs || a.orderIndex - b.orderIndex);
+
+  return {
+    transcript: selected.map((s) => s.block).join("\n\n"),
+    includedSessionCount: selected.length,
+    omittedSessionCount,
+    truncated,
+  };
 }
 
 function formatExplicitConstraints(items, { includeForgottenAt = false } = {}) {
@@ -337,10 +438,6 @@ function formatExplicitConstraints(items, { includeForgottenAt = false } = {}) {
       return `- [${tags.join(" | ")}] ${sanitizeSingleLine(m.content)}`;
     })
     .join("\n");
-}
-
-function isNoOpSummary(summary) {
-  return /^no-?op$/i.test(String(summary ?? "").trim());
 }
 
 function validateDreamingOutput(result, { prevMemoryMd = "", prevIndexMd = "" } = {}) {
@@ -419,6 +516,17 @@ export async function callDreamingLlm(
   return validateDreamingOutput(obj, { prevMemoryMd: memoryMd, prevIndexMd: indexMd });
 }
 
+function hasExplicitChangesSinceCommit(explicitMemories, forgottenMemories, latestCommitMs) {
+  const isNewer = (ts) => ts > 0 && (latestCommitMs === null || ts > latestCommitMs);
+  const hasForgottenChange = forgottenMemories.some((m) =>
+    isNewer(Math.max(Number(m.forgotten_at_ms) || 0, Number(m.updated_at_ms) || 0)),
+  );
+  if (hasForgottenChange) return true;
+  return explicitMemories.some((m) =>
+    isNewer(Math.max(Number(m.updated_at_ms) || 0, Number(m.created_at_ms) || 0)),
+  );
+}
+
 export function prepareDreaming(
   cfg,
   { lookbackHours = cfg.dreaming.lookbackHours, now = new Date() } = {},
@@ -427,21 +535,18 @@ export function prepareDreaming(
   const sinceIso = new Date(now.getTime() - Math.max(1, lookbackHours) * 3_600_000).toISOString();
   const recent = store.recentMessages({ sinceIso, limit: 400 });
 
-  if (recent.length === 0) {
-    return { skipped: true, reason: "no recent messages in lookback window", messageCount: 0 };
-  }
-
-  const transcript = formatTranscriptForDreaming(recent, {
-    maxInputChars: cfg.dreaming.maxInputChars,
-    maxMsgChars: cfg.dreaming.maxMsgChars,
-    maxAssistantChars: cfg.dreaming.maxAssistantChars ?? 450,
-  });
-  if (!transcript) {
-    return { skipped: true, reason: "no substantive user conversations in lookback window", messageCount: recent.length };
-  }
+  const formatted =
+    recent.length > 0
+      ? formatTranscriptForDreaming(recent, {
+          maxInputChars: cfg.dreaming.maxInputChars,
+          maxMsgChars: cfg.dreaming.maxMsgChars,
+          maxAssistantChars: cfg.dreaming.maxAssistantChars ?? 450,
+        })
+      : { transcript: "", includedSessionCount: 0, omittedSessionCount: 0, truncated: false };
 
   const current = readCurrentMemory(cfg);
   const baseHead = getHeadCommit(cfg.repoDir);
+  const latestCommitMs = getLatestCommitTimestampMs(cfg.repoDir);
   const explicitMemories = store.listExplicit({ status: "active", limit: 200 });
   const forgottenDays = Math.max(1, Number(cfg.explicitMemories?.recentForgottenDays) || 30);
   const forgottenLimit = Math.max(1, Number(cfg.explicitMemories?.recentForgottenLimit) || 25);
@@ -450,16 +555,38 @@ export function prepareDreaming(
     limit: forgottenLimit,
   });
 
+  if (!formatted.transcript) {
+    const hasExistingMemory = Boolean(current.memoryMd || current.indexMd);
+    const needsQuietReconciliation =
+      hasExistingMemory && hasExplicitChangesSinceCommit(explicitMemories, forgottenMemories, latestCommitMs);
+    if (!needsQuietReconciliation) {
+      return {
+        skipped: true,
+        reason:
+          recent.length === 0
+            ? "no recent messages in lookback window"
+            : "no substantive user conversations in lookback window",
+        messageCount: recent.length,
+        includedSessionCount: 0,
+        omittedSessionCount: 0,
+        truncated: false,
+      };
+    }
+  }
+
   return {
     skipped: false,
     messageCount: recent.length,
+    includedSessionCount: formatted.includedSessionCount,
+    omittedSessionCount: formatted.omittedSessionCount,
+    truncated: formatted.truncated,
     baseHead,
     nowIso: now.toISOString(),
     memoryMd: current.memoryMd,
     indexMd: current.indexMd,
     explicitMemories,
     forgottenMemories,
-    transcript,
+    transcript: formatted.transcript,
   };
 }
 
@@ -495,15 +622,20 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   const prevIndexMd = String(prepared?.indexMd ?? "").trim();
   const validated = validateDreamingOutput(result, { prevMemoryMd, prevIndexMd });
   const unchangedNoOp =
-    isNoOpSummary(validated.summary) &&
     validated.memory_md === prevMemoryMd &&
     validated.index_md === prevIndexMd;
+  const truncationMeta = {
+    includedSessionCount: Number(prepared?.includedSessionCount) || 0,
+    omittedSessionCount: Number(prepared?.omittedSessionCount) || 0,
+    truncated: Boolean(prepared?.truncated),
+  };
 
   if (dryRun) {
     return {
       dryRun: true,
       ...(unchangedNoOp ? { skipped: true, reason: "no-op: memory and index unchanged" } : {}),
       messageCount: prepared.messageCount,
+      ...truncationMeta,
       summary: validated.summary,
       memoryChars: validated.memory_md.length,
       indexChars: validated.index_md.length,
@@ -521,6 +653,7 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
       baseHead: prepared.baseHead,
       currentHead,
       messageCount: prepared.messageCount,
+      ...truncationMeta,
       summary: validated.summary,
     };
   }
@@ -530,6 +663,7 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
       skipped: true,
       reason: "no-op: memory and index unchanged",
       messageCount: prepared.messageCount,
+      ...truncationMeta,
       summary: validated.summary,
       memoryChars: validated.memory_md.length,
       indexChars: validated.index_md.length,
@@ -545,6 +679,7 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   return {
     skipped: false,
     messageCount: prepared.messageCount,
+    ...truncationMeta,
     summary: validated.summary,
     memoryChars: validated.memory_md.length,
     indexChars: validated.index_md.length,
