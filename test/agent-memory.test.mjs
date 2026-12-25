@@ -8135,12 +8135,17 @@ test("Pi extension captures bounded stderr ring buffer and surfaces excerpts in 
     const warnings = notifications.filter((n) => n.level === "warning");
     assert.equal(warnings.length, 1);
     assert.match(warnings[0].message, /LATEST_STDERR_BOOM_99: database locked/);
+    assert.match(warnings[0].message, /\/memory-recall status/);
+    assert.match(warnings[0].message, /\/memory-recall reset/);
     assert.doesNotMatch(warnings[0].message, /OLD_STDERR_LINE_00/);
+    assert.doesNotMatch(warnings[0].message, /Circuit breaker|trips=|MCP worker/i);
 
     const statusOut = cmd.handler("status", { ui });
     assert.match(statusOut, /Memory recall status: cooldown/);
-    assert.match(statusOut, /Stderr excerpt:.*LATEST_STDERR_BOOM_99: database locked/);
+    assert.match(statusOut, /Error details:.*LATEST_STDERR_BOOM_99: database locked/);
+    assert.match(statusOut, /\/memory-recall reset/);
     assert.doesNotMatch(statusOut, /OLD_STDERR_LINE_00/);
+    assert.doesNotMatch(statusOut, /Circuit breaker|trips=|MCP worker/i);
     assert.equal(statuses.at(-1)?.text, "memory: cooldown");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -8331,6 +8336,9 @@ test("Pi extension detects fatal config errors (unreplaced placeholder and ENOEN
     assert.equal("recalled_memory" in p1, false);
     assert.equal(placeholderWarnings.length, 1);
     assert.match(placeholderWarnings[0], /placeholder/i);
+    assert.match(placeholderWarnings[0], /\/memory-recall status/);
+    assert.match(placeholderWarnings[0], /\/memory-recall reset/);
+    assert.doesNotMatch(placeholderWarnings[0], /Circuit breaker|trips=|MCP worker/i);
     assert.equal(placeholderStatuses.at(-1), "memory: error");
 
     // Subsequent turns skip immediately with no duplicate warnings
@@ -8341,7 +8349,9 @@ test("Pi extension detects fatal config errors (unreplaced placeholder and ENOEN
     assert.equal(placeholderWarnings.length, 1);
     const placeholderStatus = placeholderCmd.handler("status", { ui: placeholderUi });
     assert.match(placeholderStatus, /Memory recall status: fatal/);
-    assert.match(placeholderStatus, /Circuit breaker: open \(fatal\)/);
+    assert.match(placeholderStatus, /Problem:.*placeholder/i);
+    assert.match(placeholderStatus, /\/memory-recall reset/);
+    assert.doesNotMatch(placeholderStatus, /Circuit breaker|trips=|MCP worker/i);
 
     // 2. Missing executable (ENOENT)
     const missingBin = path.join(root, "does-not-exist-agent-memory-mcp");
@@ -8391,6 +8401,7 @@ test("Pi extension detects fatal config errors (unreplaced placeholder and ENOEN
     // Manual reset clears fatal state so next turn attempts retry and warns once for the new streak
     const resetMsg = enoentCmd.handler("reset", { ui: enoentUi });
     assert.match(resetMsg, /reset/i);
+    assert.doesNotMatch(resetMsg, /Circuit breaker|MCP worker/i);
     assert.match(enoentCmd.handler("status", { ui: enoentUi }), /Memory recall status: idle/);
 
     await enoentBefore(
@@ -8655,8 +8666,17 @@ test("Pi extension retains recommender fallback metadata and stays compatible wi
 
     const report = commands.get("memory-recall").handler("status", { ui });
     assert.match(report, /Memory recall status: degraded/);
-    assert.match(report, /mode=heuristic, fallback=true, candidates=9, recalled=2/);
+    assert.match(report, /Last recall: 2 memories recalled \(heuristic fallback, 9 candidates checked\)/);
     assert.match(report, /Fallback reason: Recommender HTTP 503/);
+    assert.match(report, /Recalled memories:/);
+    assert.match(report, /- heuristic match/);
+    assert.match(report, /- second match/);
+    assert.match(report, /\/memory-recall last/);
+    assert.doesNotMatch(report, /Circuit breaker|trips=|MCP worker|mode=heuristic/i);
+
+    const lastOut = commands.get("memory-recall").handler("last", { ui });
+    assert.match(lastOut, /Last recalled context \(2 memories\):/);
+    assert.match(lastOut, /- \[alma \| 2026-12-20 \| fallback\] heuristic match/);
 
     // 2. Minimal Pi host exposing only pi.on (no registerCommand, no ui)
     const minimalHandlers = new Map();
@@ -8674,6 +8694,242 @@ test("Pi extension retains recommender fallback metadata and stays compatible wi
       { cwd: root },
     );
     assert.equal(minSections.recalled_memory, "- [alma | 2026-12-20 | fallback] heuristic match");
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension bounds recalled summaries and rendered block, supports /memory-recall last, unifies on/toggle health, and warns once on missing sections", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-ux-"));
+  const pidsFile = path.join(root, "ux-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const longItem = "First\nline\twith   extra whitespace " + "A".repeat(260);
+    const longRendered = "Recalled header\n" + "R".repeat(3200);
+    const mockWorker = path.join(root, "ux-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query;",
+        "  let sc;",
+        '  if (query === "MANY_LONG") {',
+        "    sc = {",
+        `      rendered: ${JSON.stringify(longRendered)},`,
+        "      memories: [",
+        `        { id: "m1", content: ${JSON.stringify(longItem)} },`,
+        '        { id: "m2", content: "Second recalled item" },',
+        '        { id: "m3", content: "Third recalled item" },',
+        '        { id: "m4", content: "Fourth item should be dropped from summaries" },',
+        '        { id: "m5", content: "Fifth item should be dropped from summaries" },',
+        "      ],",
+        '      mode: "llm",',
+        "      fallback: false,",
+        "      candidateCount: 12,",
+        "    };",
+        '  } else if (query === "FALLBACK_ONE") {',
+        "    sc = {",
+        '      rendered: "- fallback snippet",',
+        '      memories: [{ id: "f1", content: "fallback snippet" }],',
+        '      mode: "heuristic",',
+        "      fallback: true,",
+        '      fallbackReason: "API offline",',
+        "      candidateCount: 3,",
+        "    };",
+        "  } else {",
+        "    sc = {",
+        '      rendered: "",',
+        "      memories: [],",
+        '      mode: "llm",',
+        "      fallback: false,",
+        '      skipReason: "no_candidates",',
+        "      candidateCount: 0,",
+        "    };",
+        "  }",
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        "    result: { structuredContent: sc },",
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?ux=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    const createHost = () => {
+      const handlers = new Map();
+      const commands = new Map();
+      const statuses = [];
+      const warnings = [];
+      const ui = {
+        setStatus(_key, text) {
+          statuses.push(text);
+        },
+        notify(message, level) {
+          if (level === "warning") warnings.push(message);
+        },
+      };
+      agentMemoryExtension(
+        {
+          ui,
+          on(eventName, handler) {
+            handlers.set(eventName, handler);
+          },
+          registerCommand(name, def) {
+            commands.set(name, def);
+          },
+        },
+        { mcpBin: mockWorker, timeoutMs: 2000 },
+      );
+      return {
+        before: handlers.get("before_agent_start"),
+        cmd: commands.get("memory-recall"),
+        statuses,
+        warnings,
+        ui,
+      };
+    };
+
+    // 1. Idle state: /memory-recall last reports nothing injected yet; on & toggle both restore idle
+    const idleHost = createHost();
+    assert.match(idleHost.cmd.handler("last", { ui: idleHost.ui }), /No memories have been injected/i);
+
+    idleHost.cmd.handler("off", { ui: idleHost.ui });
+    assert.equal(idleHost.statuses.at(-1), "memory: paused");
+    const onIdleReport = idleHost.cmd.handler("on", { ui: idleHost.ui });
+    assert.match(onIdleReport, /Memory recall status: idle/);
+    assert.equal(idleHost.statuses.at(-1), "memory: idle");
+
+    idleHost.cmd.handler("toggle", { ui: idleHost.ui });
+    assert.equal(idleHost.statuses.at(-1), "memory: paused");
+    idleHost.cmd.handler("toggle", { ui: idleHost.ui });
+    assert.match(idleHost.cmd.handler("status", { ui: idleHost.ui }), /Memory recall status: idle/);
+    assert.equal(idleHost.statuses.at(-1), "memory: idle");
+
+    // 2. Bounded recalled summaries (max 3, single-line, char-capped) & bounded rendered block
+    const sMany = {};
+    await idleHost.before(
+      { messageType: "user", prompt: "MANY_LONG", systemPromptOptions: { sections: sMany } },
+      { cwd: root, ui: idleHost.ui },
+    );
+    assert.equal(sMany.recalled_memory, longRendered);
+
+    const manyStatus = idleHost.cmd.handler("status", { ui: idleHost.ui });
+    assert.match(manyStatus, /Memory recall status: healthy/);
+    const summaryLines = manyStatus.split("\n").filter((line) => line.startsWith("  - "));
+    assert.equal(summaryLines.length, 3);
+    assert.ok(summaryLines[0].includes("First line with extra whitespace"));
+    assert.ok(summaryLines[0].length <= 164); // "  - " (4) + 160 char cap
+    assert.ok(summaryLines[0].endsWith("…"));
+    assert.doesNotMatch(manyStatus, /Fourth item should be dropped/);
+    assert.doesNotMatch(manyStatus, /Fifth item should be dropped/);
+
+    const manyLast = idleHost.cmd.handler("last", { ui: idleHost.ui });
+    assert.match(manyLast, /Last recalled context \(5 memories\):/);
+    assert.match(manyLast, /… \(truncated\)$/);
+    assert.ok(manyLast.length < longRendered.length);
+
+    // 3. Healthy state: on & toggle both restore healthy (and memory: ok (5))
+    idleHost.cmd.handler("off", { ui: idleHost.ui });
+    assert.equal(idleHost.statuses.at(-1), "memory: paused");
+    const onHealthyReport = idleHost.cmd.handler("on", { ui: idleHost.ui });
+    assert.match(onHealthyReport, /Memory recall status: healthy/);
+    assert.equal(idleHost.statuses.at(-1), "memory: ok (5)");
+
+    idleHost.cmd.handler("toggle", { ui: idleHost.ui });
+    assert.equal(idleHost.statuses.at(-1), "memory: paused");
+    idleHost.cmd.handler("toggle", { ui: idleHost.ui });
+    assert.match(idleHost.cmd.handler("status", { ui: idleHost.ui }), /Memory recall status: healthy/);
+    assert.equal(idleHost.statuses.at(-1), "memory: ok (5)");
+
+    // 4. Degraded state: on & toggle both restore degraded (and memory: fallback (1))
+    const sFallback = {};
+    await idleHost.before(
+      { messageType: "user", prompt: "FALLBACK_ONE", systemPromptOptions: { sections: sFallback } },
+      { cwd: root, ui: idleHost.ui },
+    );
+    assert.equal(idleHost.statuses.at(-1), "memory: fallback (1)");
+
+    idleHost.cmd.handler("off", { ui: idleHost.ui });
+    assert.equal(idleHost.statuses.at(-1), "memory: paused");
+    const onDegradedReport = idleHost.cmd.handler("on", { ui: idleHost.ui });
+    assert.match(onDegradedReport, /Memory recall status: degraded/);
+    assert.equal(idleHost.statuses.at(-1), "memory: fallback (1)");
+
+    idleHost.cmd.handler("toggle", { ui: idleHost.ui });
+    assert.equal(idleHost.statuses.at(-1), "memory: paused");
+    idleHost.cmd.handler("toggle", { ui: idleHost.ui });
+    assert.match(idleHost.cmd.handler("status", { ui: idleHost.ui }), /Memory recall status: degraded/);
+    assert.equal(idleHost.statuses.at(-1), "memory: fallback (1)");
+
+    // 5. Empty recall turn -> /memory-recall last clearly states no memories were injected
+    const sEmpty = { recalled_memory: "stale" };
+    await idleHost.before(
+      { messageType: "user", prompt: "EMPTY_TURN", systemPromptOptions: { sections: sEmpty } },
+      { cwd: root, ui: idleHost.ui },
+    );
+    assert.equal("recalled_memory" in sEmpty, false);
+    const emptyLast = idleHost.cmd.handler("last", { ui: idleHost.ui });
+    assert.match(emptyLast, /No memories were injected on the last turn/i);
+    assert.match(emptyLast, /no_candidates/);
+
+    // 6. Missing event.systemPromptOptions.sections -> unsupported status & single warning per session
+    const unsupportedHost = createHost();
+    await unsupportedHost.before(
+      { messageType: "user", prompt: "missing sections turn 1", systemPromptOptions: {} },
+      { cwd: root, ui: unsupportedHost.ui },
+    );
+    assert.equal(unsupportedHost.statuses.at(-1), "memory: unsupported");
+    assert.equal(unsupportedHost.warnings.length, 1);
+    assert.match(unsupportedHost.warnings[0], /systemPromptOptions\.sections/);
+    assert.match(unsupportedHost.warnings[0], /\/memory-recall status/);
+
+    await unsupportedHost.before(
+      { messageType: "user", prompt: "missing sections turn 2" },
+      { cwd: root, ui: unsupportedHost.ui },
+    );
+    assert.equal(unsupportedHost.warnings.length, 1);
+    const unsupportedStatus = unsupportedHost.cmd.handler("status", { ui: unsupportedHost.ui });
+    assert.match(unsupportedStatus, /Memory recall status: unsupported/);
+    assert.match(unsupportedStatus, /systemPromptOptions\.sections/);
+
+    // 7. Minimal pi.on-only host with missing sections does not throw
+    const minimalHandlers = new Map();
+    agentMemoryExtension(
+      {
+        on(eventName, handler) {
+          minimalHandlers.set(eventName, handler);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2000 },
+    );
+    await minimalHandlers.get("before_agent_start")(
+      { messageType: "user", prompt: "minimal missing sections" },
+      { cwd: root },
+    );
   } finally {
     for (const pid of readPids()) {
       try {
