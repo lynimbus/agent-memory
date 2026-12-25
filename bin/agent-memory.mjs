@@ -156,31 +156,38 @@ function formatHistoryTty(data) {
 }
 
 function formatSyncLikeTty(cmd, data) {
+  const isDryRun = Boolean(
+    data?.dryRun || data?.dream?.dryRun || data?.dreamed?.dryRun || data?.recent?.dryRun,
+  );
   const titleMap = {
     archive: "Archive complete",
     recent: "Recent conversations refresh",
     dream: "Dreaming synthesis",
-    sync: "Sync complete",
+    sync: isDryRun ? "Sync preview (dry-run)" : "Sync complete",
   };
   const lines = [titleMap[cmd] || `${cmd} complete`];
   if (data?.archive) {
     const a = data.archive;
-    const totalAdded = Object.values(a).reduce(
-      (sum, v) =>
-        sum +
-        (typeof v?.messagesInserted === "number"
-          ? v.messagesInserted
-          : typeof v?.messagesAdded === "number"
-            ? v.messagesAdded
-            : 0),
-      0,
-    );
-    const sourceParts = Object.entries(a)
-      .filter(([, v]) => v && typeof v === "object" && !v.skipped)
-      .map(([name, v]) => `${name}=+${v.messagesInserted ?? v.messagesAdded ?? 0}`);
-    lines.push(
-      `  Archive: ${totalAdded} new messages ingested${sourceParts.length > 0 ? ` (${sourceParts.join(", ")})` : ""}`,
-    );
+    if (a.skipped) {
+      lines.push(`  Archive: skipped (${a.reason || "skipped"})`);
+    } else {
+      const totalAdded = Object.values(a).reduce(
+        (sum, v) =>
+          sum +
+          (typeof v?.messagesInserted === "number"
+            ? v.messagesInserted
+            : typeof v?.messagesAdded === "number"
+              ? v.messagesAdded
+              : 0),
+        0,
+      );
+      const sourceParts = Object.entries(a)
+        .filter(([, v]) => v && typeof v === "object" && !v.skipped)
+        .map(([name, v]) => `${name}=+${v.messagesInserted ?? v.messagesAdded ?? 0}`);
+      lines.push(
+        `  Archive: ${totalAdded} new messages ingested${sourceParts.length > 0 ? ` (${sourceParts.join(", ")})` : ""}`,
+      );
+    }
   }
   if (data?.recent) {
     const r = data.recent;
@@ -487,6 +494,26 @@ export async function runSyncCommand(
     fetchImpl,
   } = {},
 ) {
+  if (dryRun) {
+    const archive = { skipped: true, reason: "dry-run" };
+    if (archiveOnly) {
+      return { dryRun: true, archive, recent: null, dream: null, inject: null };
+    }
+    const { dream, inject } = await runDreamingPipeline(cfg, {
+      lookbackHours,
+      dryRun: true,
+      now,
+      callApi,
+      fetchImpl,
+      degradeOnError: true,
+      finalize: (dreamRes) => ({
+        dream: dreamRes,
+        inject: null,
+      }),
+    });
+    return { dryRun: true, archive, recent: null, dream, inject };
+  }
+
   const [{ collectAll }, { withLock }, { refreshRecentConversations }, { injectTargets }] = await Promise.all([
     import("../src/collectors.mjs"),
     import("../src/utils.mjs"),
@@ -497,11 +524,10 @@ export async function runSyncCommand(
     cfg.lockPath,
     () => {
       const archiveRes = collectAll(cfg, { full });
-      const recentRes = dryRun ? null : refreshRecentConversations(cfg);
-      const injectRes = archiveOnly && !dryRun ? injectTargets(cfg) : null;
+      const recentRes = refreshRecentConversations(cfg);
+      const injectRes = archiveOnly ? injectTargets(cfg) : null;
       return { archive: archiveRes, recent: recentRes, inject: injectRes };
     },
-    { enabled: !dryRun },
   );
 
   if (archiveOnly) {
@@ -509,11 +535,11 @@ export async function runSyncCommand(
   }
 
   const { dream, inject } = await runDreamingPipeline(cfg, {
-    lookbackHours, dryRun, now, callApi, fetchImpl,
+    lookbackHours, dryRun: false, now, callApi, fetchImpl,
     degradeOnError: true,
-    finalize: (dreamRes, { dryRun: isDryRun }) => ({
+    finalize: (dreamRes) => ({
       dream: dreamRes,
-      inject: isDryRun ? null : injectTargets(cfg),
+      inject: injectTargets(cfg),
     }),
   });
 
