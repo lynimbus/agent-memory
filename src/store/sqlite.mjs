@@ -11,7 +11,8 @@ import { buildProjectFilterSql, compileProjectMatcher } from "../config.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractQueryTerms, formatFtsTerms, hasSymbolBearingTerms,
   hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
-  sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
+  sanitizeSingleLine, segmentForFts, stripPrivateTags as stripPrivateTagBlocks,
+  stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
 
 const SCHEMA_SQL = `
@@ -371,10 +372,15 @@ export function mergeFtsPhaseRows(primaryRows, fallbackRows, safeLimit) {
   return merged;
 }
 
-function collectFiltered(stmt, params, limit, isExcluded) {
+function collectFiltered(stmt, params, limit, isExcluded, offset = 0) {
   const out = [];
+  let skipped = 0;
   for (const row of stmt.iterate(...params)) {
     if (isExcluded(row.project)) continue;
+    if (skipped < offset) {
+      skipped += 1;
+      continue;
+    }
     out.push(row);
     if (out.length >= limit) break;
   }
@@ -783,15 +789,32 @@ const EXPLICIT_COLS =
 
 export function saveExplicitMemory(
   db,
-  { content, category = null, project = null, source = "explicit", id = null, now = new Date() } = {},
+  {
+    content,
+    category = null,
+    project = null,
+    source = "explicit",
+    id = null,
+    now = new Date(),
+    stripPrivateTags = true,
+  } = {},
 ) {
+  const shouldStripPrivate = stripPrivateTags !== false;
   const cleanSource = normalizeOptionalTag(source) || "explicit";
-  const cleanContent = stripSystemWrappers(String(content ?? ""), { source: cleanSource, role: "explicit" }).trim();
+  const cleanContent = stripSystemWrappers(String(content ?? ""), {
+    source: cleanSource,
+    role: "explicit",
+    stripPrivateTags: shouldStripPrivate,
+  }).trim();
   if (!cleanContent) {
     throw new Error("Explicit memory content must be a non-empty string");
   }
-  const cleanCategory = normalizeOptionalTag(category);
-  const cleanProject = normalizeOptionalTag(project);
+  const rawCategory =
+    shouldStripPrivate && category !== null && category !== undefined ? stripPrivateTagBlocks(category) : category;
+  const rawProject =
+    shouldStripPrivate && project !== null && project !== undefined ? stripPrivateTagBlocks(project) : project;
+  const cleanCategory = normalizeOptionalTag(rawCategory);
+  const cleanProject = normalizeOptionalTag(rawProject);
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
   const memId = id ? sanitizeSingleLine(id) : `mem_${crypto.randomBytes(6).toString("hex")}`;
   const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));
@@ -815,11 +838,12 @@ export function saveExplicitMemory(
 
 export function listExplicitMemories(
   db,
-  { status = "active", category = null, project = null, limit = 100, offset = 0 } = {},
+  { status = "active", category = null, project = null, limit = 100, offset = 0, excludedProjects = [] } = {},
 ) {
   const safeStatus = status === "forgotten" || status === "all" ? status : "active";
   const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offset) || 0);
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const where = [];
   const params = [];
 
@@ -839,6 +863,14 @@ export function listExplicitMemories(
   }
 
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  if (isExcluded) {
+    const stmt = db.prepare(
+      `SELECT ${EXPLICIT_COLS} FROM explicit_memories ${clause}
+       ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC`,
+    );
+    return collectFiltered(stmt, params, safeLimit, isExcluded, safeOffset).map(formatExplicitRow);
+  }
+
   const rows = db.prepare(
     `SELECT ${EXPLICIT_COLS} FROM explicit_memories ${clause}
      ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC LIMIT ? OFFSET ?`,
@@ -847,13 +879,22 @@ export function listExplicitMemories(
   return rows.map(formatExplicitRow);
 }
 
-export function listRecentForgottenMemories(db, { sinceMs = null, limit = 25 } = {}) {
+export function listRecentForgottenMemories(db, { sinceMs = null, limit = 25, excludedProjects = [] } = {}) {
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 25));
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const where = ["status = 'forgotten'"];
   const params = [];
   if (typeof sinceMs === "number" && Number.isFinite(sinceMs)) {
     where.push("forgotten_at_ms >= ?");
     params.push(sinceMs);
+  }
+  if (isExcluded) {
+    const stmt = db.prepare(
+      `SELECT ${EXPLICIT_COLS} FROM explicit_memories
+       WHERE ${where.join(" AND ")}
+       ORDER BY forgotten_at_ms DESC, id DESC`,
+    );
+    return collectFiltered(stmt, params, safeLimit, isExcluded).map(formatExplicitRow);
   }
   const rows = db.prepare(
     `SELECT ${EXPLICIT_COLS} FROM explicit_memories
