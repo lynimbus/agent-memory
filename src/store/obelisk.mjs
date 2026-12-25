@@ -11,7 +11,6 @@ import {
   extractQueryTerms,
   formatFtsTerms,
   hasSymbolBearingTerms,
-  hasSymbolToken,
   isStopwordOnlyQuery,
   parseTimeBoundMs,
   sanitizeSingleLine,
@@ -23,6 +22,8 @@ import {
   ftsReachedCandidateCap,
   LITERAL_FALLBACK_SCAN_LIMIT,
   mergeFtsPhaseRows,
+  runFilteredOrLimitedQuery,
+  runLiteralFallbackWithSymbols,
   withReadonlyDb,
 } from "./sqlite.mjs";
 
@@ -144,22 +145,13 @@ export function queryObeliskSessionsDb(
     params.push(...projectSql.params);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  if (isExcluded) {
-    const stmt = db.prepare(
-      `SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC`,
-    );
-    const rows = [];
-    for (const r of stmt.iterate(...params)) {
-      if (isExcluded(r.project)) continue;
-      rows.push(normalizeObeliskSession(r));
-      if (rows.length >= limit) break;
-    }
-    return rows;
-  }
-  const rows = db
-    .prepare(`SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC LIMIT ?`)
-    .all(...params, limit);
-  return rows.map(normalizeObeliskSession);
+  return runFilteredOrLimitedQuery(
+    db,
+    `SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC`,
+    params,
+    limit,
+    isExcluded,
+  ).map(normalizeObeliskSession);
 }
 
 export function queryObeliskSessions(
@@ -242,20 +234,6 @@ function runObeliskLiteralPhase(
   });
 }
 
-function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
-  const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
-  const primaryRows = runObeliskLiteralPhase(db, effectiveTerms, opts);
-  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
-    return primaryRows;
-  }
-  const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
-  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
-    const fallbackRows = runObeliskLiteralPhase(db, symbolTerms, opts);
-    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
-  }
-  return primaryRows;
-}
-
 export function searchObeliskWithDb(
   db,
   {
@@ -305,9 +283,11 @@ export function searchObeliskWithDb(
 
   const { where, params } = buildObeliskSearchWhere({ since, until, subSource, project, allowAncestor });
   if (useLiteralFallback) {
-    return runObeliskLiteralFallback(db, cleanQuery, literalTerms, {
-      where, params, safeLimit, isExcluded, stripPrivateTags,
-    });
+    return runLiteralFallbackWithSymbols(cleanQuery, literalTerms, safeLimit, (phaseTerms) =>
+      runObeliskLiteralPhase(db, phaseTerms, {
+        where, params, safeLimit, isExcluded, stripPrivateTags,
+      }),
+    );
   }
   if (andExpr) {
     const andRows = runObeliskFtsPhase(db, andExpr, {
@@ -384,29 +364,17 @@ export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { exc
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
     obeliskDbPath,
-    (db) => {
-      if (isExcluded) {
-        const stmt = db.prepare(
-          `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
-           FROM messages m JOIN sessions s ON s.id = m.session_id
-           WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-           GROUP BY m.session_id ORDER BY last_user_at DESC`,
-        );
-        const rows = [];
-        for (const r of stmt.iterate()) {
-          if (isExcluded(r.project)) continue;
-          rows.push(r);
-          if (rows.length >= fetchLimit) break;
-        }
-        return rows;
-      }
-      return db.prepare(
+    (db) =>
+      runFilteredOrLimitedQuery(
+        db,
         `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
          FROM messages m JOIN sessions s ON s.id = m.session_id
          WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-         GROUP BY m.session_id ORDER BY last_user_at DESC LIMIT ?`,
-      ).all(fetchLimit);
-    },
+         GROUP BY m.session_id ORDER BY last_user_at DESC`,
+        [],
+        fetchLimit,
+        isExcluded,
+      ),
     { fallback: [] },
   );
 }
