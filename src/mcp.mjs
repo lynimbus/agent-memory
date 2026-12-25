@@ -11,8 +11,10 @@ import readline from "node:readline";
 
 import { readCurrentMemory } from "./dreaming.mjs";
 import {
+  editExplicitMemoryAndRefresh,
   forgetExplicitMemoryAndRefresh,
   readExplicitMemoriesMarkdown,
+  restoreExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
 import { readRecentConversations } from "./recent.mjs";
@@ -186,9 +188,39 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "memory_edit",
+    description:
+      "Edit an active explicit memory in place by ID (updating content, category, and/or project while preserving id and created_at), refreshing full-text search and target prompt files without calling an LLM.",
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", maxLength: 128, description: "Exact active explicit memory ID to edit." },
+        content: { type: "string", maxLength: 4000, description: "Updated memory content." },
+        category: {
+          type: ["string", "null"],
+          maxLength: 100,
+          description: "Updated category tag (pass empty string or null to clear).",
+        },
+        project: {
+          type: ["string", "null"],
+          maxLength: 200,
+          description: "Updated project name or scope (pass empty string or null to clear).",
+        },
+        expected_updated_at: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional optimistic concurrency guard matching the memory's current updated_at ISO timestamp.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "memory_forget",
     description:
-      "Forget (soft-delete) one or more active explicit memories by ID or text match, removing them immediately from target prompt files and search.",
+      "Forget (soft-delete) one or more active explicit memories by ID or text match, removing them immediately from target prompt files and search. Pass dry_run: true to preview matching rows without mutating the database or target files.",
     annotations: DESTRUCTIVE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -197,6 +229,26 @@ export const MCP_TOOLS = [
         query: { type: "string", maxLength: 500, description: "Text query to match active explicit memories to forget." },
         category: { type: "string", maxLength: 100, description: "Optional category filter when forgetting by query." },
         project: { type: "string", maxLength: 200, description: "Optional project filter when forgetting by query." },
+        dry_run: {
+          type: "boolean",
+          description: "When true, preview matching active memories without modifying rows or refreshing target files.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_restore",
+    description:
+      "Restore one or more forgotten explicit memories by ID or text query (with optional category/project filters), returning them to active status, full-text search, and target prompt files.",
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", maxLength: 128, description: "Exact forgotten explicit memory ID to restore." },
+        query: { type: "string", maxLength: 500, description: "Text query to match forgotten explicit memories to restore." },
+        category: { type: "string", maxLength: 100, description: "Optional category filter when restoring by query." },
+        project: { type: "string", maxLength: 200, description: "Optional project filter when restoring by query." },
       },
       additionalProperties: false,
     },
@@ -260,6 +312,14 @@ function parseIntArg(value, name, { defaultValue, min, max } = {}) {
   }
   if (max !== undefined && value > max) {
     throw new Error(`Invalid parameter '${name}': must be <= ${max}`);
+  }
+  return value;
+}
+
+function parseBoolArg(value, name, { defaultValue = false } = {}) {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "boolean") {
+    throw new Error(`Invalid parameter '${name}': expected boolean`);
   }
   return value;
 }
@@ -437,7 +497,52 @@ async function handleMemorySave({ cfg, args }) {
   return { id: memory.id, memory, inject };
 }
 
+async function handleMemoryEdit({ cfg, args }) {
+  rejectUnknownKeys(args, new Set(["id", "content", "category", "project", "expected_updated_at"]));
+  const id = parseStringArg(args.id, "id", { required: true, maxLength: 128 });
+  const content = args.content !== undefined
+    ? parseStringArg(args.content, "content", { required: true, maxLength: 4000 })
+    : undefined;
+  const category = args.category === undefined
+    ? undefined
+    : args.category === null
+      ? null
+      : parseStringArg(args.category, "category", { maxLength: 100 });
+  const project = args.project === undefined
+    ? undefined
+    : args.project === null
+      ? null
+      : parseStringArg(args.project, "project", { maxLength: 200 });
+  const expectedUpdatedAt = args.expected_updated_at !== undefined
+    ? parseStringArg(args.expected_updated_at, "expected_updated_at", { required: true, maxLength: 64 })
+    : null;
+  if (content === undefined && category === undefined && project === undefined) {
+    throw new Error("At least one of 'content', 'category', or 'project' is required");
+  }
+  const { memory, inject } = await editExplicitMemoryAndRefresh(cfg, {
+    id,
+    content,
+    category,
+    project,
+    expectedUpdatedAt,
+  });
+  return { id: memory.id, memory, inject };
+}
+
 async function handleMemoryForget({ cfg, args }) {
+  rejectUnknownKeys(args, new Set(["id", "query", "category", "project", "dry_run"]));
+  const id = parseStringArg(args.id, "id", { defaultValue: null, maxLength: 128 });
+  const query = parseStringArg(args.query, "query", { defaultValue: null, maxLength: 500 });
+  if ((!id || !id.trim()) && (!query || !query.trim())) {
+    throw new Error("Either 'id' or 'query' is required");
+  }
+  const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
+  const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  const dryRun = parseBoolArg(args.dry_run, "dry_run", { defaultValue: false });
+  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project, dryRun });
+}
+
+async function handleMemoryRestore({ cfg, args }) {
   rejectUnknownKeys(args, new Set(["id", "query", "category", "project"]));
   const id = parseStringArg(args.id, "id", { defaultValue: null, maxLength: 128 });
   const query = parseStringArg(args.query, "query", { defaultValue: null, maxLength: 500 });
@@ -446,7 +551,7 @@ async function handleMemoryForget({ cfg, args }) {
   }
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
-  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project });
+  return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }
 
 function handleMemoryList({ store, args }) {
@@ -470,7 +575,9 @@ const MCP_TOOL_HANDLERS = Object.freeze({
   memory_sql: handleMemorySql,
   memory_read: handleMemoryRead,
   memory_save: handleMemorySave,
+  memory_edit: handleMemoryEdit,
   memory_forget: handleMemoryForget,
+  memory_restore: handleMemoryRestore,
   memory_list: handleMemoryList,
 });
 

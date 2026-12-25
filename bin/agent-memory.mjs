@@ -22,7 +22,12 @@ import {
   rollbackMemory,
   synthesizeDreaming,
 } from "../src/dreaming.mjs";
-import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "../src/explicit.mjs";
+import {
+  editExplicitMemoryAndRefresh,
+  forgetExplicitMemoryAndRefresh,
+  restoreExplicitMemoryAndRefresh,
+  saveExplicitMemoryAndRefresh,
+} from "../src/explicit.mjs";
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import { createStoreApi } from "../src/store.mjs";
@@ -221,9 +226,26 @@ function formatExplicitTty(cmd, data) {
   if (cmd === "remember") {
     return `Saved explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`;
   }
+  if (cmd === "edit") {
+    return `Updated explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`;
+  }
   if (cmd === "forget") {
-    const count = data?.forgottenCount ?? data?.forgotten?.length ?? 0;
+    const count = data?.count ?? data?.forgottenCount ?? data?.ids?.length ?? 0;
+    if (data?.dryRun) {
+      const items = Array.isArray(data?.memories) ? data.memories : [];
+      if (items.length === 0) return "Dry-run: would forget 0 explicit memories.\n";
+      const lines = [`Dry-run: would forget ${count} explicit memor${count === 1 ? "y" : "ies"}:`];
+      for (const m of items) {
+        const meta = [m.id, m.category, m.project ? `project:${m.project}` : null].filter(Boolean).join(" | ");
+        lines.push(`  - [${meta}] ${m.content}`);
+      }
+      return `${lines.join("\n")}\n`;
+    }
     return `Forgot ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`;
+  }
+  if (cmd === "restore") {
+    const count = data?.count ?? data?.ids?.length ?? 0;
+    return `Restored ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`;
   }
   if (cmd === "list") {
     const items = Array.isArray(data?.memories) ? data.memories : [];
@@ -281,7 +303,9 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
     case "sync":
       return formatSyncLikeTty(cmd, data);
     case "remember":
+    case "edit":
     case "forget":
+    case "restore":
     case "list":
       return formatExplicitTty(cmd, data);
     case "inject":
@@ -566,8 +590,41 @@ export async function runRememberCommand(cfg, { content, category = null, projec
   return { id: memory.id, memory, inject };
 }
 
-export async function runForgetCommand(cfg, { id = null, query = null, category = null, project = null } = {}) {
-  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project });
+export async function runEditCommand(
+  cfg,
+  {
+    id,
+    content = undefined,
+    category = undefined,
+    project = undefined,
+    clearCategory = false,
+    clearProject = false,
+    expectedUpdatedAt = null,
+  } = {},
+) {
+  const memId = String(id ?? "").trim();
+  if (!memId) throw new Error("memory id is required");
+  const { memory, inject } = await editExplicitMemoryAndRefresh(cfg, {
+    id: memId,
+    content,
+    category,
+    project,
+    clearCategory,
+    clearProject,
+    expectedUpdatedAt,
+  });
+  return { id: memory.id, memory, inject };
+}
+
+export async function runForgetCommand(
+  cfg,
+  { id = null, query = null, category = null, project = null, dryRun = false } = {},
+) {
+  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project, dryRun });
+}
+
+export async function runRestoreCommand(cfg, { id = null, query = null, category = null, project = null } = {}) {
+  return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }
 
 export function runListCommand(cfg, { category = null, project = null, status = "active", limit = 100, offset = 0 } = {}) {
@@ -746,6 +803,19 @@ function handleRemember({ cfg, positional, flags }) {
   });
 }
 
+function handleEdit({ cfg, positional, flags }) {
+  const id = optStr(flags, "id") || (positional[0] ? String(positional[0]).trim() : null);
+  return runEditCommand(cfg, {
+    id,
+    content: Object.hasOwn(flags, "content") ? String(flags.content) : undefined,
+    category: Object.hasOwn(flags, "category") ? String(flags.category) : undefined,
+    project: Object.hasOwn(flags, "project") ? String(flags.project) : undefined,
+    clearCategory: optBool(flags, "clear-category"),
+    clearProject: optBool(flags, "clear-project"),
+    expectedUpdatedAt: optStr(flags, "expected-updated-at"),
+  });
+}
+
 function handleForget({ cfg, positional, flags }) {
   let id = optStr(flags, "id");
   let query = optStr(flags, "query");
@@ -758,6 +828,26 @@ function handleForget({ cfg, positional, flags }) {
     }
   }
   return runForgetCommand(cfg, {
+    id,
+    query,
+    category: optStr(flags, "category"),
+    project: optStr(flags, "project"),
+    dryRun: optBool(flags, "dry-run"),
+  });
+}
+
+function handleRestore({ cfg, positional, flags }) {
+  let id = optStr(flags, "id");
+  let query = optStr(flags, "query");
+  if (!id && !query && positional.length > 0) {
+    const joined = positional.join(" ").trim();
+    if (positional.length === 1 && /^mem_[0-9a-f]+$/i.test(joined)) {
+      id = joined;
+    } else {
+      query = joined;
+    }
+  }
+  return runRestoreCommand(cfg, {
     id,
     query,
     category: optStr(flags, "category"),
@@ -878,7 +968,9 @@ export const COMMAND_HANDLERS = Object.freeze({
   history: handleHistory,
   rollback: handleRollback,
   remember: handleRemember,
+  edit: handleEdit,
   forget: handleForget,
+  restore: handleRestore,
   list: handleList,
   status: handleStatus,
   config: handleConfig,

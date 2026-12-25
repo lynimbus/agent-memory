@@ -25,7 +25,9 @@ export const COMMAND_ORDER = Object.freeze([
   "history",
   "rollback",
   "remember",
+  "edit",
   "forget",
+  "restore",
   "list",
   "config",
   "doctor",
@@ -470,6 +472,49 @@ export const COMMAND_REGISTRY = Object.freeze({
       'agent-memory remember "Use Nix flakes for reproducible dev shells" --category=tooling',
     ]),
   }),
+  edit: Object.freeze({
+    summary: "Edit an active explicit memory in place by ID and refresh targets",
+    usage: "<id>",
+    flags: Object.freeze({
+      id: Object.freeze({
+        type: "string",
+        valueLabel: "<id>",
+        description: "Explicit memory ID (e.g. mem_...) to edit (alternative to positional <id>)",
+      }),
+      content: Object.freeze({
+        type: "string",
+        valueLabel: "<text>",
+        description: "Updated explicit memory content",
+      }),
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Updated category label (pass empty string to clear)",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Updated project scope (pass empty string to clear)",
+      }),
+      "clear-category": Object.freeze({
+        type: "boolean",
+        description: "Clear the memory's category metadata",
+      }),
+      "clear-project": Object.freeze({
+        type: "boolean",
+        description: "Clear the memory's project metadata",
+      }),
+      "expected-updated-at": Object.freeze({
+        type: "string",
+        valueLabel: "<iso>",
+        description: "Optimistic concurrency check matching the current updated_at timestamp",
+      }),
+    }),
+    examples: Object.freeze([
+      'agent-memory edit mem_abc123def456 --content "Updated rule" --category convention',
+      "agent-memory edit mem_abc123def456 --clear-project --expected-updated-at 2026-12-24T00:00:00.000Z",
+    ]),
+  }),
   forget: Object.freeze({
     summary: "Forget explicit memories by ID, query, category, or project and refresh targets",
     usage: "[id-or-query...]",
@@ -494,8 +539,42 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<name>",
         description: "Filter by project",
       }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview matching active memories without modifying the database or target files",
+      }),
     }),
-    examples: Object.freeze(["agent-memory forget mem_abc123def456", 'agent-memory forget "stale note"']),
+    examples: Object.freeze([
+      "agent-memory forget mem_abc123def456",
+      'agent-memory forget "stale note" --dry-run',
+    ]),
+  }),
+  restore: Object.freeze({
+    summary: "Restore forgotten explicit memories by ID or query and refresh targets",
+    usage: "[id-or-query...]",
+    flags: Object.freeze({
+      id: Object.freeze({
+        type: "string",
+        valueLabel: "<id>",
+        description: "Explicit memory ID (e.g. mem_...) to restore",
+      }),
+      query: Object.freeze({
+        type: "string",
+        valueLabel: "<text>",
+        description: "Text query matching forgotten explicit memories to restore",
+      }),
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by category",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by project",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory restore mem_abc123def456", 'agent-memory restore "stale note"']),
   }),
   list: Object.freeze({
     summary: "List saved explicit memories",
