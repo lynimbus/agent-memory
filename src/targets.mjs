@@ -75,6 +75,16 @@ function runTargetStep(filePath, fn) {
   }
 }
 
+function buildSkippedTargetResult(filePath, reason, { dryRun = false } = {}) {
+  return {
+    path: filePath,
+    changed: false,
+    skipped: true,
+    reason,
+    ...(dryRun ? { dryRun: true } : {}),
+  };
+}
+
 export const KNOWN_TARGETS = Object.freeze([
   "alma",
   "pi",
@@ -241,13 +251,7 @@ export function injectTargets(
   for (const [name, targetPath, targetCfg] of targets) {
     const check = shouldSkipMissingTarget(name, targetCfg, { force });
     if (check.skip) {
-      results[name] = {
-        path: targetPath,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
+      results[name] = buildSkippedTargetResult(targetPath, check.reason, { dryRun });
       continue;
     }
     results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, shared, { dryRun }));
@@ -601,10 +605,19 @@ function findTomlKeySpan(lines, startIdx, endIdx, keyName) {
   return null;
 }
 
+function splitTomlLines(text) {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  if (text.endsWith("\n") && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return { eol, lines };
+}
+
 export function upsertCodexMcpToml(tomlPath, serverName, entry, { dryRun = false } = {}) {
   const exists = fs.existsSync(tomlPath);
   const prev = exists ? fs.readFileSync(tomlPath, "utf8") : "";
-  const eol = prev.includes("\r\n") ? "\r\n" : "\n";
+  const { eol, lines: rawLines } = splitTomlLines(prev);
   const commandLine = `command = ${formatTomlString(entry.command)}`;
   const argsLine = `args = ${formatTomlStringArray(entry.args)}`;
 
@@ -613,11 +626,6 @@ export function upsertCodexMcpToml(tomlPath, serverName, entry, { dryRun = false
     const header = `[mcp_servers.${formatTomlKeySegment(serverName)}]`;
     next = `${header}${eol}${commandLine}${eol}${argsLine}${eol}`;
   } else {
-    const hasTrailingNewline = prev.endsWith("\n");
-    const rawLines = prev.split(/\r?\n/);
-    if (hasTrailingNewline && rawLines[rawLines.length - 1] === "") {
-      rawLines.pop();
-    }
     const { headerIdx, sectionEnd } = findTomlSectionBounds(rawLines, serverName);
     if (headerIdx === -1) {
       const header = `[mcp_servers.${formatTomlKeySegment(serverName)}]`;
@@ -677,12 +685,7 @@ export function removeCodexMcpToml(tomlPath, serverName, { dryRun = false } = {}
     return { path: tomlPath, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
   }
   const prev = fs.readFileSync(tomlPath, "utf8");
-  const eol = prev.includes("\r\n") ? "\r\n" : "\n";
-  const hasTrailingNewline = prev.endsWith("\n");
-  const rawLines = prev.split(/\r?\n/);
-  if (hasTrailingNewline && rawLines[rawLines.length - 1] === "") {
-    rawLines.pop();
-  }
+  const { eol, lines: rawLines } = splitTomlLines(prev);
   const { headerIdx, sectionEnd } = findTomlSectionBounds(rawLines, serverName);
   if (headerIdx === -1) {
     return { path: tomlPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
@@ -889,6 +892,100 @@ function resolveInstallTargetSet(cfg, { targets = null, detect = false } = {}) {
   };
 }
 
+function getMcpServerName(targetCfg) {
+  return targetCfg.mcpServerName || "agent-memory";
+}
+
+function createJsonMcpTargetDescriptor(name, resultKey, { installOptions, ...extra } = {}) {
+  return {
+    name,
+    resultKey,
+    resolvePath: (targetCfg) => targetCfg.mcpConfigPath,
+    install: (targetPath, targetCfg, ctx) =>
+      upsertMcpJson(targetPath, getMcpServerName(targetCfg), ctx.mcpEntry, {
+        dryRun: ctx.dryRun,
+        ...(installOptions ? installOptions(ctx) : {}),
+      }),
+    uninstall: (targetPath, targetCfg, ctx) =>
+      removeMcpJsonEntry(targetPath, getMcpServerName(targetCfg), { dryRun: ctx.dryRun }),
+    ...extra,
+  };
+}
+
+const TARGET_DESCRIPTORS = Object.freeze([
+  createJsonMcpTargetDescriptor("alma", "almaMcp", {
+    resolvePath: (targetCfg) => path.join(targetCfg.dir, "mcp.json"),
+    installOptions: (ctx) => ({ removeKeys: ctx.removeLegacyAlmaMemory ? ["alma-memory"] : [] }),
+    onSkip: (out, check, ctx) => {
+      out.almaSettings = {
+        skipped: true,
+        reason: check.reason,
+        ...(ctx.dryRun ? { dryRun: true } : {}),
+      };
+    },
+    afterInstall: async (out, targetCfg, ctx) => {
+      out.almaSettings = await configureAlmaAutoRetrieve(targetCfg, {
+        fetchImpl: ctx.fetchImpl,
+        snapshotPath: ctx.snapshotPath,
+        dryRun: ctx.dryRun,
+      });
+    },
+    afterUninstall: async (out, targetCfg, ctx) => {
+      out.almaSettings = await restoreAlmaSettingsSnapshot(targetCfg, {
+        fetchImpl: ctx.fetchImpl,
+        snapshotPath: ctx.snapshotPath,
+        dryRun: ctx.dryRun,
+      });
+    },
+  }),
+  createJsonMcpTargetDescriptor("antigravity", "antigravityMcp"),
+  {
+    name: "pi",
+    resultKey: "piExtension",
+    resolvePath: (targetCfg) => path.join(targetCfg.dir, "extensions", "agent-memory.ts"),
+    canInstall: (ctx) => Boolean(ctx.piExtensionSrc && fs.existsSync(ctx.piExtensionSrc)),
+    install: (extDest, _targetCfg, ctx) => {
+      const piTimeoutMs = derivePiExtensionTimeoutMs(ctx.cfg);
+      const raw = fs
+        .readFileSync(ctx.piExtensionSrc, "utf8")
+        .replaceAll("__AGENT_MEMORY_MCP__", () => ctx.mcpCommand)
+        .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs))
+        .replace(PI_PROMPT_FILTER_PLACEHOLDER_RE, () => renderStandalonePromptFilter());
+      const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
+      if (prev === raw) {
+        return { path: extDest, changed: false, ...(ctx.dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+      }
+      if (ctx.dryRun) {
+        return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
+      }
+      const mode = existingFileMode(extDest);
+      atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
+      return { path: extDest, changed: true };
+    },
+    uninstall: (extDest, _targetCfg, ctx) => {
+      if (!fs.existsSync(extDest)) {
+        return { path: extDest, changed: false, ...(ctx.dryRun ? { dryRun: true, action: "absent" } : {}) };
+      }
+      if (ctx.dryRun) {
+        return { path: extDest, changed: true, dryRun: true, action: "remove" };
+      }
+      fs.unlinkSync(extDest);
+      return { path: extDest, changed: true, removed: true };
+    },
+  },
+  createJsonMcpTargetDescriptor("claude", "claudeMcp"),
+  {
+    name: "codex",
+    resultKey: "codexMcp",
+    resolvePath: (targetCfg) => targetCfg.configPath,
+    install: (tomlPath, targetCfg, ctx) =>
+      upsertCodexMcpToml(tomlPath, getMcpServerName(targetCfg), ctx.mcpEntry, { dryRun: ctx.dryRun }),
+    uninstall: (tomlPath, targetCfg, ctx) =>
+      removeCodexMcpToml(tomlPath, getMcpServerName(targetCfg), { dryRun: ctx.dryRun }),
+  },
+  createJsonMcpTargetDescriptor("cursor", "cursorMcp"),
+]);
+
 export async function installTargetIntegrations(
   cfg,
   {
@@ -903,134 +1000,38 @@ export async function installTargetIntegrations(
   } = {},
 ) {
   const out = dryRun ? { dryRun: true } : {};
-  const mcpEntry = { command: mcpCommand, args: [] };
-  const snapshotPath = resolveAlmaSnapshotPath(cfg);
+  const ctx = {
+    cfg,
+    mcpCommand,
+    mcpEntry: { command: mcpCommand, args: [] },
+    piExtensionSrc,
+    fetchImpl,
+    snapshotPath: resolveAlmaSnapshotPath(cfg),
+    dryRun,
+    removeLegacyAlmaMemory,
+  };
   const { selected, explicitlySelected } = resolveInstallTargetSet(cfg, { targets, detect });
 
-  if (selected.has("alma") && cfg.targets?.alma) {
-    const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
-    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("alma", cfg.targets.alma, { force });
-    if (check.skip) {
-      out.almaMcp = {
-        path: mcpPath,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-      out.almaSettings = {
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    } else {
-      const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-      const removeKeys = removeLegacyAlmaMemory ? ["alma-memory"] : [];
-      out.almaMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { removeKeys, dryRun }));
-      out.almaSettings = await configureAlmaAutoRetrieve(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
-    }
-  }
+  for (const descriptor of TARGET_DESCRIPTORS) {
+    const targetCfg = cfg.targets?.[descriptor.name];
+    if (!selected.has(descriptor.name) || !targetCfg) continue;
+    if (descriptor.canInstall && !descriptor.canInstall(ctx)) continue;
 
-  if (selected.has("antigravity") && cfg.targets?.antigravity) {
-    const mcpPath = cfg.targets.antigravity.mcpConfigPath;
+    const targetPath = descriptor.resolvePath(targetCfg);
     const check = explicitlySelected
       ? { skip: false }
-      : shouldSkipMissingTarget("antigravity", cfg.targets.antigravity, { force });
+      : shouldSkipMissingTarget(descriptor.name, targetCfg, { force });
     if (check.skip) {
-      out.antigravityMcp = {
-        path: mcpPath,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    } else {
-      const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-      out.antigravityMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+      out[descriptor.resultKey] = buildSkippedTargetResult(targetPath, check.reason, { dryRun });
+      descriptor.onSkip?.(out, check, ctx);
+      continue;
     }
-  }
 
-  if (selected.has("pi") && cfg.targets?.pi && piExtensionSrc && fs.existsSync(piExtensionSrc)) {
-    const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("pi", cfg.targets.pi, { force });
-    if (check.skip) {
-      out.piExtension = {
-        path: extDest,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    } else {
-      const piTimeoutMs = derivePiExtensionTimeoutMs(cfg);
-      out.piExtension = runTargetStep(extDest, () => {
-        const raw = fs
-          .readFileSync(piExtensionSrc, "utf8")
-          .replaceAll("__AGENT_MEMORY_MCP__", () => mcpCommand)
-          .replaceAll("__AGENT_MEMORY_PI_TIMEOUT_MS__", () => String(piTimeoutMs))
-          .replace(PI_PROMPT_FILTER_PLACEHOLDER_RE, () => renderStandalonePromptFilter());
-        const prev = fs.existsSync(extDest) ? fs.readFileSync(extDest, "utf8") : null;
-        if (prev === raw) {
-          return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
-        }
-        if (dryRun) {
-          return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
-        }
-        const mode = existingFileMode(extDest);
-        atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
-        return { path: extDest, changed: true };
-      });
-    }
-  }
-
-  if (selected.has("claude") && cfg.targets?.claude) {
-    const mcpPath = cfg.targets.claude.mcpConfigPath;
-    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("claude", cfg.targets.claude, { force });
-    if (check.skip) {
-      out.claudeMcp = {
-        path: mcpPath,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    } else {
-      const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
-      out.claudeMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
-    }
-  }
-
-  if (selected.has("codex") && cfg.targets?.codex) {
-    const tomlPath = cfg.targets.codex.configPath;
-    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("codex", cfg.targets.codex, { force });
-    if (check.skip) {
-      out.codexMcp = {
-        path: tomlPath,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    } else {
-      const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
-      out.codexMcp = runTargetStep(tomlPath, () => upsertCodexMcpToml(tomlPath, serverName, mcpEntry, { dryRun }));
-    }
-  }
-
-  if (selected.has("cursor") && cfg.targets?.cursor) {
-    const mcpPath = cfg.targets.cursor.mcpConfigPath;
-    const check = explicitlySelected ? { skip: false } : shouldSkipMissingTarget("cursor", cfg.targets.cursor, { force });
-    if (check.skip) {
-      out.cursorMcp = {
-        path: mcpPath,
-        changed: false,
-        skipped: true,
-        reason: check.reason,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    } else {
-      const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
-      out.cursorMcp = runTargetStep(mcpPath, () => upsertMcpJson(mcpPath, serverName, mcpEntry, { dryRun }));
+    out[descriptor.resultKey] = runTargetStep(targetPath, () =>
+      descriptor.install(targetPath, targetCfg, ctx),
+    );
+    if (descriptor.afterInstall) {
+      await descriptor.afterInstall(out, targetCfg, ctx);
     }
   }
 
@@ -1042,7 +1043,12 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
     ...(dryRun ? { dryRun: true } : {}),
     markers: {},
   };
-  const snapshotPath = resolveAlmaSnapshotPath(cfg);
+  const ctx = {
+    cfg,
+    fetchImpl,
+    snapshotPath: resolveAlmaSnapshotPath(cfg),
+    dryRun,
+  };
 
   for (const [name, targetPath] of enabledMarkerTargets(cfg)) {
     if (!fs.existsSync(targetPath)) {
@@ -1056,49 +1062,17 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
     out.markers[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, "", { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.alma, false)) {
-    const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
-    const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    out.almaMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
-    out.almaSettings = await restoreAlmaSettingsSnapshot(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
-  }
+  for (const descriptor of TARGET_DESCRIPTORS) {
+    const targetCfg = cfg.targets?.[descriptor.name];
+    if (!isEnabled(targetCfg, false)) continue;
 
-  if (isEnabled(cfg.targets?.antigravity, false)) {
-    const mcpPath = cfg.targets.antigravity.mcpConfigPath;
-    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-    out.antigravityMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
-  }
-
-  if (isEnabled(cfg.targets?.pi, false)) {
-    const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    out.piExtension = runTargetStep(extDest, () => {
-      if (!fs.existsSync(extDest)) {
-        return { path: extDest, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
-      }
-      if (dryRun) {
-        return { path: extDest, changed: true, dryRun: true, action: "remove" };
-      }
-      fs.unlinkSync(extDest);
-      return { path: extDest, changed: true, removed: true };
-    });
-  }
-
-  if (isEnabled(cfg.targets?.claude, false)) {
-    const mcpPath = cfg.targets.claude.mcpConfigPath;
-    const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
-    out.claudeMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
-  }
-
-  if (isEnabled(cfg.targets?.codex, false)) {
-    const tomlPath = cfg.targets.codex.configPath;
-    const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
-    out.codexMcp = runTargetStep(tomlPath, () => removeCodexMcpToml(tomlPath, serverName, { dryRun }));
-  }
-
-  if (isEnabled(cfg.targets?.cursor, false)) {
-    const mcpPath = cfg.targets.cursor.mcpConfigPath;
-    const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
-    out.cursorMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
+    const targetPath = descriptor.resolvePath(targetCfg);
+    out[descriptor.resultKey] = runTargetStep(targetPath, () =>
+      descriptor.uninstall(targetPath, targetCfg, ctx),
+    );
+    if (descriptor.afterUninstall) {
+      await descriptor.afterUninstall(out, targetCfg, ctx);
+    }
   }
 
   return out;
