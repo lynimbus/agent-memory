@@ -37,10 +37,20 @@ function getTargetMode(section, defaultMode = false) {
   return defaultMode;
 }
 
+function formatConfigTargetMode(tgt) {
+  const mode = tgt?.mode !== undefined ? tgt.mode : getTargetMode(tgt, false);
+  if (mode === "auto") {
+    if (tgt?.detected === true) return "auto (detected)";
+    if (tgt?.detected === false) return "auto (not detected)";
+    return "auto";
+  }
+  if (mode === true) return "enabled";
+  return "disabled";
+}
 /**
  * Produce a strictly redacted view of the effective resolved configuration.
  */
-export function formatConfigView(cfg) {
+export function formatConfigView(cfg, { targetInspection = null } = {}) {
   const { apiKey, configWarnings, ...rest } = cfg;
   return {
     configPath: rest.configPath,
@@ -86,14 +96,27 @@ export function formatConfigView(cfg) {
       ]),
     ),
     targets: Object.fromEntries(
-      Object.entries(rest.targets || {}).map(([name, section]) => [
-        name,
-        {
-          ...section,
-          mode: getTargetMode(section, false),
-          enabled: isEnabled(section, false),
-        },
-      ]),
+      Object.entries(rest.targets || {}).map(([name, section]) => {
+        const inspected = targetInspection?.[name] ?? null;
+        const mode = inspected?.mode ?? getTargetMode(section, false);
+        const enabled = inspected?.enabled ?? isEnabled(section, false);
+        const detected =
+          typeof inspected?.detected === "boolean"
+            ? inspected.detected
+            : typeof section?.detected === "boolean"
+              ? section.detected
+              : undefined;
+        return [
+          name,
+          {
+            ...section,
+            mode,
+            enabled,
+            ...(detected !== undefined ? { detected } : {}),
+            ...(inspected?.readiness !== undefined ? { readiness: inspected.readiness } : {}),
+          },
+        ];
+      }),
     ),
     warnings: Array.isArray(configWarnings) ? configWarnings : [],
   };
@@ -140,13 +163,7 @@ export function formatConfigTty(data) {
         tgt?.configPath ??
         tgt?.dir ??
         "unset";
-      const statusLabel =
-        tgt?.mode === "auto"
-          ? "auto"
-          : (tgt?.mode ?? tgt?.enabled)
-            ? "enabled"
-            : "disabled";
-      return `  ${label} ${statusLabel} (${loc})`;
+      return `  ${label} ${formatConfigTargetMode(tgt)} (${loc})`;
     }),
   ];
 

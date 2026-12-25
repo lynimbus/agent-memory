@@ -60,22 +60,66 @@ function formatTargetResultsTty(results) {
   return lines.length > 0 ? lines : ["  (no target changes)"];
 }
 
+function formatStatusTargetReadiness(target) {
+  const mode = target?.mode;
+  const detected = target?.detected;
+  if (mode === "auto") {
+    if (detected === true) return "auto (detected)";
+    if (detected === false) return "auto (not detected)";
+    return "auto";
+  }
+  if (mode === true) {
+    if (detected === true) return "enabled (detected)";
+    if (detected === false) return "enabled (not detected)";
+    return "enabled";
+  }
+  if (mode === false) {
+    if (detected === true) return "disabled (detected)";
+    if (detected === false) return "disabled (not detected)";
+    return "disabled";
+  }
+  return target?.enabled ? "enabled" : "disabled";
+}
+
+function getStatusTargetPrimaryPath(target) {
+  if (target?.memoryFile) return { path: target.memoryFile, exists: Boolean(target.memoryFileExists) };
+  if (target?.agentsFile) return { path: target.agentsFile, exists: Boolean(target.agentsFileExists) };
+  if (target?.geminiFile) return { path: target.geminiFile, exists: Boolean(target.geminiFileExists) };
+  if (target?.claudeFile) return { path: target.claudeFile, exists: Boolean(target.claudeFileExists) };
+  if (target?.rulesFile) return { path: target.rulesFile, exists: Boolean(target.rulesFileExists) };
+  if (target?.mcpConfigPath) return { path: target.mcpConfigPath, exists: Boolean(target.mcpConfigExists) };
+  if (target?.configPath) return { path: target.configPath, exists: Boolean(target.configExists) };
+  if (target?.dir) return { path: target.dir, exists: Boolean(target.dirExists) };
+  return { path: null, exists: false };
+}
+
 function formatStatusTty(data) {
-  const apiKeyStatus = data.apiKeyConfigured
-    ? `configured (${data.apiKeySource || "unknown"})`
-    : `not configured (${data.apiKeySource || "none"})`;
-  const lines = [
-    "Agent Memory Status",
-    `  Data directory: ${data.dataDir}`,
-    `  API endpoint: ${data.apiUrl}`,
-    `  API key: ${apiKeyStatus}`,
+  const lines = ["Agent Memory Status"];
+
+  if (data.configPath) {
+    lines.push(
+      `  Config file: ${data.configPath} (${data.configLoaded ? "loaded" : "not found, using defaults"})`,
+    );
+  }
+  lines.push(`  Data directory: ${data.dataDir}`);
+  if (data.language) {
+    lines.push(`  Language: ${data.language}`);
+  }
+  lines.push(`  API endpoint: ${data.apiUrl}`);
+  if (data.apiKeyConfigured !== undefined || data.apiKeySource !== undefined) {
+    const keySource = data.apiKeySource || (data.apiKeyConfigured ? "configured" : "none");
+    lines.push(
+      `  API key: ${data.apiKeyConfigured ? `configured (${keySource})` : `not configured (${keySource})`}`,
+    );
+  }
+  lines.push(
     `  Dreaming model: ${data.dreamingModel}`,
     `  Recommender model: ${data.recommenderModel}`,
     `  Core memory (MEMORY.md): ${data.l0MemoryChars ?? 0} chars`,
     `  Recent conversations (RECENT.md): ${data.recentConversationsChars ?? 0} chars (${data.recentConversationsLines ?? 0} lines)`,
     `  Topic index (INDEX.md): ${data.l1IndexChars ?? 0} chars`,
     `  Memory history HEAD: ${data.gitHead ? String(data.gitHead).slice(0, 12) : "none"}`,
-  ];
+  );
 
   const commits = Array.isArray(data.recentCommits) ? data.recentCommits : [];
   if (commits.length > 0) {
@@ -124,64 +168,39 @@ function formatStatusTty(data) {
   }
 
   if (data.sources && typeof data.sources === "object") {
-    const sourceEntries = Object.entries(data.sources)
-      .filter(([, s]) => s && typeof s === "object")
-      .map(([name, s]) => `${name}=${!s.enabled ? "disabled" : s.exists ? "found" : "missing"}`);
-    if (sourceEntries.length > 0) {
-      lines.push(`  Sources: ${sourceEntries.join(", ")}`);
-    }
-  }
-
-  if (data.targets && typeof data.targets === "object") {
-    const targetEntries = Object.entries(data.targets).filter(
-      ([, t]) => t && typeof t === "object",
-    );
-    if (targetEntries.length > 0) {
-      lines.push("  Targets:");
-      for (const [name, t] of targetEntries) {
-        const modeLabel =
-          t.mode === "auto"
-            ? "auto"
-            : (t.mode ?? t.enabled)
-              ? "enabled"
-              : "disabled";
-        const details = [];
-        if (typeof t.dirExists === "boolean") {
-          details.push(`dir=${t.dirExists ? "found" : "missing"}`);
-        }
-        if (typeof t.memoryFileExists === "boolean") {
-          details.push(`memory=${t.memoryFileExists ? "found" : "missing"}`);
-        }
-        if (typeof t.agentsFileExists === "boolean") {
-          details.push(`agents=${t.agentsFileExists ? "found" : "missing"}`);
-        }
-        if (typeof t.geminiFileExists === "boolean") {
-          details.push(`gemini=${t.geminiFileExists ? "found" : "missing"}`);
-        }
-        if (typeof t.claudeFileExists === "boolean") {
-          details.push(`claude=${t.claudeFileExists ? "found" : "missing"}`);
-        }
-        if (typeof t.rulesFileExists === "boolean") {
-          details.push(`rules=${t.rulesFileExists ? "found" : "missing"}`);
-        }
-        if (typeof t.mcpConfigExists === "boolean") {
-          details.push(`mcp=${t.mcpConfigExists ? "found" : "missing"}`);
-        }
-        if (typeof t.configExists === "boolean") {
-          details.push(`config=${t.configExists ? "found" : "missing"}`);
-        }
-        lines.push(
-          `    - ${name}: ${modeLabel}${details.length > 0 ? ` (${details.join(", ")})` : ""}`,
-        );
+    const entries = Object.entries(data.sources).filter(([, s]) => s && typeof s === "object");
+    if (entries.length > 0) {
+      lines.push("  Sources:");
+      for (const [name, s] of entries) {
+        const label = `${name}:`.padEnd(12);
+        const state = s.enabled ? (s.exists ? "found" : "missing") : "disabled";
+        const loc = s.path ? ` (${s.path})` : "";
+        lines.push(`    ${label} ${state}${loc}`);
       }
     }
   }
 
-  if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+  if (data.targets && typeof data.targets === "object") {
+    const entries = Object.entries(data.targets).filter(([, t]) => t && typeof t === "object");
+    if (entries.length > 0) {
+      lines.push("  Targets:");
+      for (const [name, t] of entries) {
+        const label = `${name}:`.padEnd(12);
+        const readiness = formatStatusTargetReadiness(t);
+        const primary = getStatusTargetPrimaryPath(t);
+        const pathInfo = primary.path
+          ? ` (${primary.path}, ${primary.exists ? "found" : "missing"})`
+          : "";
+        lines.push(`    ${label} ${readiness}${pathInfo}`);
+      }
+    }
+  }
+
+  const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+  if (warnings.length > 0) {
     lines.push("  Warnings:");
-    for (const w of data.warnings) {
-      const msg = typeof w === "string" ? w : w?.message || String(w);
-      lines.push(`    - ${msg}`);
+    for (const w of warnings) {
+      lines.push(`    - ${w?.message || String(w)}`);
     }
   }
 
@@ -982,11 +1001,13 @@ async function handleStatus({ cfg }) {
     { getHeadCommit, getHistory, readCurrentMemory },
     { readRecentConversations },
     { createStoreApi },
+    { inspectTargets },
   ] = await Promise.all([
     import("../src/config.mjs"),
     import("../src/dreaming.mjs"),
     import("../src/recent.mjs"),
     import("../src/store.mjs"),
+    import("../src/target-readiness.mjs"),
   ]);
   const store = createStoreApi(cfg);
   const cur = readCurrentMemory(cfg);
@@ -1042,64 +1063,7 @@ async function handleStatus({ cfg }) {
         exists: pathExists(cfg.sources?.cursor?.storageDir),
       },
     },
-    targets: {
-      alma: {
-        mode: getTargetMode(cfg.targets?.alma, false),
-        enabled: isEnabled(cfg.targets?.alma, false),
-        dir: cfg.targets?.alma?.dir ?? null,
-        dirExists: pathExists(cfg.targets?.alma?.dir),
-        memoryFile: cfg.targets?.alma?.memoryFile ?? null,
-        memoryFileExists: pathExists(cfg.targets?.alma?.memoryFile),
-      },
-      pi: {
-        mode: getTargetMode(cfg.targets?.pi, false),
-        enabled: isEnabled(cfg.targets?.pi, false),
-        dir: cfg.targets?.pi?.dir ?? null,
-        dirExists: pathExists(cfg.targets?.pi?.dir),
-        agentsFile: cfg.targets?.pi?.agentsFile ?? null,
-        agentsFileExists: pathExists(cfg.targets?.pi?.agentsFile),
-      },
-      antigravity: {
-        mode: getTargetMode(cfg.targets?.antigravity, false),
-        enabled: isEnabled(cfg.targets?.antigravity, false),
-        dir: antigravityDir,
-        dirExists: pathExists(antigravityDir),
-        geminiFile: cfg.targets?.antigravity?.geminiFile ?? null,
-        geminiFileExists: pathExists(cfg.targets?.antigravity?.geminiFile),
-        mcpConfigPath: cfg.targets?.antigravity?.mcpConfigPath ?? null,
-        mcpConfigExists: pathExists(cfg.targets?.antigravity?.mcpConfigPath),
-      },
-      claude: {
-        mode: getTargetMode(cfg.targets?.claude, false),
-        enabled: isEnabled(cfg.targets?.claude, false),
-        dir: cfg.targets?.claude?.dir ?? null,
-        dirExists: pathExists(cfg.targets?.claude?.dir),
-        claudeFile: cfg.targets?.claude?.claudeFile ?? null,
-        claudeFileExists: pathExists(cfg.targets?.claude?.claudeFile),
-        mcpConfigPath: cfg.targets?.claude?.mcpConfigPath ?? null,
-        mcpConfigExists: pathExists(cfg.targets?.claude?.mcpConfigPath),
-      },
-      codex: {
-        mode: getTargetMode(cfg.targets?.codex, false),
-        enabled: isEnabled(cfg.targets?.codex, false),
-        dir: cfg.targets?.codex?.dir ?? null,
-        dirExists: pathExists(cfg.targets?.codex?.dir),
-        agentsFile: cfg.targets?.codex?.agentsFile ?? null,
-        agentsFileExists: pathExists(cfg.targets?.codex?.agentsFile),
-        configPath: cfg.targets?.codex?.configPath ?? null,
-        configExists: pathExists(cfg.targets?.codex?.configPath),
-      },
-      cursor: {
-        mode: getTargetMode(cfg.targets?.cursor, false),
-        enabled: isEnabled(cfg.targets?.cursor, false),
-        dir: cfg.targets?.cursor?.dir ?? null,
-        dirExists: pathExists(cfg.targets?.cursor?.dir),
-        rulesFile: cfg.targets?.cursor?.rulesFile ?? null,
-        rulesFileExists: pathExists(cfg.targets?.cursor?.rulesFile),
-        mcpConfigPath: cfg.targets?.cursor?.mcpConfigPath ?? null,
-        mcpConfigExists: pathExists(cfg.targets?.cursor?.mcpConfigPath),
-      },
-    },
+    targets: inspectTargets(cfg),
     dreamingModel: cfg.dreaming.model,
     recommenderModel: cfg.recommender.model,
     l0MemoryChars: cur.memoryMd.length,
@@ -1112,8 +1076,9 @@ async function handleStatus({ cfg }) {
   };
 }
 
-function handleConfig({ cfg }) {
-  return formatConfigView(cfg);
+async function handleConfig({ cfg }) {
+  const { inspectTargets } = await import("../src/target-readiness.mjs");
+  return formatConfigView(cfg, { targetInspection: inspectTargets(cfg) });
 }
 
 async function handleDoctor({ configPath, language = null, flags }) {
