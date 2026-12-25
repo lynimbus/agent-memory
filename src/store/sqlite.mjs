@@ -734,17 +734,6 @@ export function queryLocalTurnsDb(
   };
 }
 
-export function queryLocalTurns(
-  archiveDbPath,
-  sessionId,
-  { messageId = null, before = 3, after = 3, limit = 30, offset = 0, excludedProjects = [] } = {},
-) {
-  if (!fs.existsSync(archiveDbPath)) return null;
-  return withArchiveDb(archiveDbPath, (db) =>
-    queryLocalTurnsDb(db, sessionId, { messageId, before, after, limit, offset, excludedProjects }),
-  );
-}
-
 function normalizeOptionalTag(value) {
   if (value === null || value === undefined) return null;
   const trimmed = sanitizeSingleLine(value);

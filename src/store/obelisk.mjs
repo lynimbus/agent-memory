@@ -572,15 +572,3 @@ export function queryObeliskTurnsDb(
     has_more: safeOffset + slice.length < totalMessages,
   };
 }
-
-export function queryObeliskTurns(
-  obeliskDbPath,
-  sessionId,
-  opts = {},
-) {
-  return withObeliskDb(
-    obeliskDbPath,
-    (db) => queryObeliskTurnsDb(db, sessionId, opts),
-    { fallback: null, onWarning: opts.onWarning ?? null },
-  );
-}
