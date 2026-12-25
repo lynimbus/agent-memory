@@ -15,6 +15,7 @@ import { parentPort } from "node:worker_threads";
 import { compileProjectMatcher } from "./config.mjs";
 import {
   getTurnsWithProviders,
+  listExplicitWithProviders,
   listSessionsWithProviders,
   searchArchiveWithProviders,
 } from "./store/index.mjs";
@@ -170,6 +171,9 @@ function handleReadRequest(op, rawCtx, opts = {}) {
       break;
     case "turns":
       result = getTurnsWithProviders(ctx, opts.sessionId, opts.turnOpts, workerProviders);
+      break;
+    case "listExplicit":
+      result = listExplicitWithProviders(ctx, opts, workerProviders);
       break;
     default:
       throw new Error(`Unknown read worker operation: ${op}`);

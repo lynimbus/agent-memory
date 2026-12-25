@@ -346,12 +346,21 @@ function saveExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opt
   );
 }
 
-function listExplicit({ archiveDbPath, excludedProjects, isExcludedProject }, opts = {}) {
-  if (!fs.existsSync(archiveDbPath)) return [];
-  const rows = withArchiveDb(archiveDbPath, (db) =>
-    listExplicitMemories(db, { ...opts, excludedProjects }),
+export function listExplicitWithProviders(
+  { archiveDbPath, excludedProjects = [], isExcludedProject = null },
+  opts = {},
+  providers = syncReadProviders,
+) {
+  const rows = providers.withArchiveRead(
+    archiveDbPath,
+    (db) => listExplicitMemories(db, { ...opts, excludedProjects }),
+    { fallback: [] },
   );
-  return rows.filter((row) => !isExcludedProject(row.project));
+  return isExcludedProject ? rows.filter((row) => !isExcludedProject(row.project)) : rows;
+}
+
+function listExplicit(ctx, opts = {}) {
+  return listExplicitWithProviders(ctx, opts, syncReadProviders);
 }
 
 function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
@@ -515,6 +524,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     turnsAsync: (sessionId, opts) => runReadInWorker("turns", ctx, { sessionId, turnOpts: opts }),
     saveExplicit: (opts) => saveExplicit(ctx, opts),
     listExplicit: (opts) => listExplicit(ctx, opts),
+    listExplicitAsync: (opts) => runReadInWorker("listExplicit", ctx, opts),
     forgetExplicit: (opts) => forgetExplicit(ctx, opts),
     recentForgotten: (opts) => recentForgotten(ctx, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),

@@ -63,14 +63,26 @@ export function renderExplicitMemoriesMarkdown(
   return lines.join("\n").slice(0, totalCap).trimEnd();
 }
 
+export function formatExplicitMemoriesMarkdown(cfg, memories) {
+  if (!isEnabled(cfg?.explicitMemories, true)) return "";
+  return renderExplicitMemoriesMarkdown(memories, {
+    maxTotalChars: cfg?.explicitMemories?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
+    maxEntryChars: cfg?.explicitMemories?.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
+  });
+}
+
 export function readExplicitMemoriesMarkdown(cfg) {
   if (!isEnabled(cfg?.explicitMemories, true)) return "";
   const store = createStoreApi(cfg);
   const active = store.listExplicit({ status: "active", limit: 200 });
-  return renderExplicitMemoriesMarkdown(active, {
-    maxTotalChars: cfg?.explicitMemories?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
-    maxEntryChars: cfg?.explicitMemories?.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
-  });
+  return formatExplicitMemoriesMarkdown(cfg, active);
+}
+
+export async function readExplicitMemoriesMarkdownAsync(cfg, { store = null } = {}) {
+  if (!isEnabled(cfg?.explicitMemories, true)) return "";
+  const activeStore = store ?? createStoreApi(cfg);
+  const active = await activeStore.listExplicitAsync({ status: "active", limit: 200 });
+  return formatExplicitMemoriesMarkdown(cfg, active);
 }
 
 export async function saveExplicitMemoryAndRefresh(

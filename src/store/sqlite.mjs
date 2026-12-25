@@ -872,6 +872,7 @@ export function listExplicitMemories(
   db,
   { status = "active", category = null, project = null, limit = 100, offset = 0, excludedProjects = [] } = {},
 ) {
+  if (!hasTable(db, "explicit_memories")) return [];
   const safeStatus = status === "forgotten" || status === "all" ? status : "active";
   const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offset) || 0);
