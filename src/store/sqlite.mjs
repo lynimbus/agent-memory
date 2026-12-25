@@ -231,6 +231,45 @@ export function withArchiveDb(archiveDbPath, fn) {
   try { return fn(db); } finally { db.close(); tightenSqlitePermissions(archiveDbPath); }
 }
 
+/**
+ * Rebuild FTS5 indexes (`messages_fts` and `explicit_memories_fts`) inside an
+ * immediate transaction without dropping or resetting the underlying archive tables.
+ */
+export function rebuildArchiveFts(archiveDbPath) {
+  return withArchiveDb(archiveDbPath, (db) => {
+    let messagesCount = 0;
+    let explicitMemoriesCount = 0;
+    runImmediateTx(db, () => {
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+      messagesCount = Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0);
+
+      db.exec("DELETE FROM explicit_memories_fts;");
+      const activeRows = db
+        .prepare(
+          `SELECT id, category, project, content, search_text
+           FROM explicit_memories
+           WHERE status = 'active'`,
+        )
+        .all();
+      const insertExplicitFts = db.prepare(
+        `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const row of activeRows) {
+        insertExplicitFts.run(
+          row.id,
+          row.category || "",
+          row.project || "",
+          row.content,
+          row.search_text,
+        );
+      }
+      explicitMemoriesCount = activeRows.length;
+    });
+    return { messagesCount, explicitMemoriesCount };
+  });
+}
+
 export function getMeta(db, key) {
   const row = db.prepare("SELECT value FROM ingest_meta WHERE key = ?").get(key);
   if (!row) return null;

@@ -14,6 +14,7 @@ export {
   listExplicitMemories,
   listRecentForgottenMemories,
   openArchiveDb,
+  rebuildArchiveFts,
   saveExplicitMemory,
   searchExplicitMemoriesDb,
   setMeta,

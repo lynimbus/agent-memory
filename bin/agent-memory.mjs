@@ -720,8 +720,10 @@ async function handleInstallTargets({ cfg, flags }) {
 }
 
 async function handleUninstallTargets({ cfg, flags }) {
+  const targets = parseInstallTargetFlags(flags);
   const res = await uninstallTargetIntegrations(cfg, {
     dryRun: optBool(flags, "dry-run"),
+    targets,
   });
   warnTargetErrors(res);
   return res;
@@ -859,6 +861,8 @@ function handleDoctor({ configPath, language = null, flags }) {
     configPath,
     language,
     checkApi: optBool(flags, "check-api"),
+    fix: optBool(flags, "fix"),
+    piExtensionSrc: DEFAULT_PI_EXT,
   });
 }
 

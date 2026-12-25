@@ -179,27 +179,30 @@ function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
   return { disabled: false, skip: false, baseDir, reason: null };
 }
 
-function enabledMarkerTargets(cfg) {
+function enabledMarkerTargets(cfg, { targets = null } = {}) {
+  const requested = normalizeTargetSelection(targets);
+  const explicitSet = requested && requested.length > 0 ? new Set(requested) : null;
+  const include = (name) => (explicitSet ? explicitSet.has(name) : isEnabled(cfg.targets?.[name], false));
   const list = [];
-  if (isEnabled(cfg.targets?.alma, false) && cfg.targets?.alma?.memoryFile) {
+  if (include("alma") && cfg.targets?.alma?.memoryFile) {
     list.push(["alma", cfg.targets.alma.memoryFile, cfg.targets.alma]);
   }
-  if (isEnabled(cfg.targets?.pi, false) && cfg.targets?.pi?.agentsFile) {
+  if (include("pi") && cfg.targets?.pi?.agentsFile) {
     list.push(["pi", cfg.targets.pi.agentsFile, cfg.targets.pi]);
   }
-  if (isEnabled(cfg.targets?.antigravity, false) && cfg.targets?.antigravity?.geminiFile) {
+  if (include("antigravity") && cfg.targets?.antigravity?.geminiFile) {
     list.push(["antigravity", cfg.targets.antigravity.geminiFile, cfg.targets.antigravity]);
   }
   if (
-    isEnabled(cfg.targets?.claude, false) &&
-    cfg.targets?.claude?.injectPrompt !== false &&
+    include("claude") &&
+    (explicitSet || cfg.targets?.claude?.injectPrompt !== false) &&
     cfg.targets?.claude?.claudeFile
   ) {
     list.push(["claude", cfg.targets.claude.claudeFile, cfg.targets.claude]);
   }
   if (
-    isEnabled(cfg.targets?.codex, false) &&
-    cfg.targets?.codex?.injectPrompt !== false &&
+    include("codex") &&
+    (explicitSet || cfg.targets?.codex?.injectPrompt !== false) &&
     cfg.targets?.codex?.agentsFile
   ) {
     list.push(["codex", cfg.targets.codex.agentsFile, cfg.targets.codex]);
@@ -1035,14 +1038,22 @@ export async function installTargetIntegrations(
   return out;
 }
 
-export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryRun = false } = {}) {
+export async function uninstallTargetIntegrations(
+  cfg,
+  { fetchImpl = fetch, dryRun = false, targets = null } = {},
+) {
   const out = {
     ...(dryRun ? { dryRun: true } : {}),
     markers: {},
   };
   const snapshotPath = resolveAlmaSnapshotPath(cfg);
+  const requested = normalizeTargetSelection(targets);
+  const selected =
+    requested && requested.length > 0
+      ? new Set(requested)
+      : new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false)));
 
-  for (const [name, targetPath] of enabledMarkerTargets(cfg)) {
+  for (const [name, targetPath] of enabledMarkerTargets(cfg, { targets: requested })) {
     if (!fs.existsSync(targetPath)) {
       out.markers[name] = {
         path: targetPath,
@@ -1054,20 +1065,20 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
     out.markers[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, "", { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.alma, false)) {
+  if (selected.has("alma") && cfg.targets?.alma) {
     const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
     out.almaMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
     out.almaSettings = await restoreAlmaSettingsSnapshot(cfg.targets.alma, { fetchImpl, snapshotPath, dryRun });
   }
 
-  if (isEnabled(cfg.targets?.antigravity, false)) {
+  if (selected.has("antigravity") && cfg.targets?.antigravity) {
     const mcpPath = cfg.targets.antigravity.mcpConfigPath;
     const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
     out.antigravityMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.pi, false)) {
+  if (selected.has("pi") && cfg.targets?.pi) {
     const extDest = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
     out.piExtension = runTargetStep(extDest, () => {
       if (!fs.existsSync(extDest)) {
@@ -1081,19 +1092,19 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
     });
   }
 
-  if (isEnabled(cfg.targets?.claude, false)) {
+  if (selected.has("claude") && cfg.targets?.claude) {
     const mcpPath = cfg.targets.claude.mcpConfigPath;
     const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
     out.claudeMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.codex, false)) {
+  if (selected.has("codex") && cfg.targets?.codex) {
     const tomlPath = cfg.targets.codex.configPath;
     const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
     out.codexMcp = runTargetStep(tomlPath, () => removeCodexMcpToml(tomlPath, serverName, { dryRun }));
   }
 
-  if (isEnabled(cfg.targets?.cursor, false)) {
+  if (selected.has("cursor") && cfg.targets?.cursor) {
     const mcpPath = cfg.targets.cursor.mcpConfigPath;
     const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
     out.cursorMcp = runTargetStep(mcpPath, () => removeMcpJsonEntry(mcpPath, serverName, { dryRun }));
