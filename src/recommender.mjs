@@ -22,6 +22,7 @@ import {
   DEFAULT_LANGUAGE,
   formatHeuristicReason,
   getRecallIntroHeader,
+  getRecommenderFallbackReason,
   getRecommenderSystemPrompt,
   normalizeLanguage,
 } from "./i18n.mjs";
@@ -394,7 +395,7 @@ async function selectWithLlmOrFallback({
           if (!hit) return null;
           return formatMemoryItem(hit, {
             summary: p.summary || extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
-            reason: sanitizeSingleLine(p.reason || "side-model selected"),
+            reason: sanitizeSingleLine(p.reason || getRecommenderFallbackReason(language)),
             score: 0.9,
           });
         })

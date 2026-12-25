@@ -17,6 +17,7 @@ import {
   restoreExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
+import { getMcpResourceEmptyState } from "./i18n.mjs";
 import { SERVER_INFO } from "./meta.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
@@ -378,26 +379,26 @@ async function readOptionalMarkdownFile(filePath) {
 const MCP_RESOURCE_READERS = Object.freeze({
   "memory://EXPLICIT.md": async (cfg) => {
     const text = await readExplicitMemoriesMarkdownAsync(cfg);
-    return text || "No explicit pinned memories have been saved yet. Use memory_save or `agent-memory remember` to add one.";
+    return text || getMcpResourceEmptyState("memory://EXPLICIT.md", cfg?.language);
   },
   "memory://MEMORY.md": async (cfg) => {
     const { exists, text } = await readOptionalMarkdownFile(cfg.memoryMdPath);
     if (!exists) {
-      return "MEMORY.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.";
+      return getMcpResourceEmptyState("memory://MEMORY.md", cfg?.language);
     }
     return text;
   },
   "memory://RECENT.md": async (cfg) => {
     const { exists, text } = await readOptionalMarkdownFile(cfg.recentMdPath);
     if (!exists) {
-      return "RECENT.md has not been initialized yet. Run `agent-memory sync` or `agent-memory recent` to generate it.";
+      return getMcpResourceEmptyState("memory://RECENT.md", cfg?.language);
     }
     return text;
   },
   "memory://INDEX.md": async (cfg) => {
     const { exists, text } = await readOptionalMarkdownFile(cfg.indexMdPath);
     if (!exists) {
-      return "INDEX.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.";
+      return getMcpResourceEmptyState("memory://INDEX.md", cfg?.language);
     }
     return text;
   },

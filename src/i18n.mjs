@@ -284,3 +284,52 @@ export function getTargetMemoryTemplates(language = DEFAULT_LANGUAGE) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
   return TARGET_MEMORY_TEMPLATES[locale.templateKey];
 }
+
+const MCP_RESOURCE_EMPTY_STATES = Object.freeze({
+  zh: Object.freeze({
+    "memory://EXPLICIT.md": "尚未保存任何置顶显式记忆。可使用 `memory_save` 或 `agent-memory remember` 添加。",
+    "memory://MEMORY.md": "MEMORY.md 尚未初始化。请运行 `agent-memory sync` 或 `agent-memory dream` 生成。",
+    "memory://RECENT.md": "RECENT.md 尚未初始化。请运行 `agent-memory sync` 或 `agent-memory recent` 生成。",
+    "memory://INDEX.md": "INDEX.md 尚未初始化。请运行 `agent-memory sync` 或 `agent-memory dream` 生成。",
+  }),
+  en: Object.freeze({
+    "memory://EXPLICIT.md":
+      "No explicit pinned memories have been saved yet. Use memory_save or `agent-memory remember` to add one.",
+    "memory://MEMORY.md":
+      "MEMORY.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.",
+    "memory://RECENT.md":
+      "RECENT.md has not been initialized yet. Run `agent-memory sync` or `agent-memory recent` to generate it.",
+    "memory://INDEX.md":
+      "INDEX.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.",
+  }),
+});
+
+export function getMcpResourceEmptyState(uri, language = DEFAULT_LANGUAGE) {
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  const table = MCP_RESOURCE_EMPTY_STATES[locale.templateKey];
+  return Object.hasOwn(table, uri) ? table[uri] : "";
+}
+
+export function getRecommenderFallbackReason(language = DEFAULT_LANGUAGE) {
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  if (locale.templateKey === "zh") {
+    return "由侧模型选中";
+  }
+  return "side-model selected";
+}
+
+export function formatOmittedTurnsMarker(omittedCount, language = DEFAULT_LANGUAGE) {
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  if (locale.templateKey === "zh") {
+    return `[... 已省略 ${omittedCount} 条 ...]`;
+  }
+  return `[... ${omittedCount} omitted ...]`;
+}
+
+export function formatExplicitMemoryBudgetFooter(omittedCount, language = DEFAULT_LANGUAGE) {
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  if (locale.templateKey === "zh") {
+    return `- …（因字符预算限制，另有 ${omittedCount} 条置顶记忆未显示）`;
+  }
+  return `- … (+${omittedCount} more pinned memories omitted due to budget)`;
+}
