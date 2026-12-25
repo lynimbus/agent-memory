@@ -165,33 +165,79 @@ function formatSyncLikeTty(cmd, data) {
   const lines = [titleMap[cmd] || `${cmd} complete`];
   if (data?.archive) {
     const a = data.archive;
-    const totalAdded = Object.values(a).reduce(
-      (sum, v) =>
+    const entries = Object.entries(a).filter(([, v]) => v && typeof v === "object");
+    const totalAdded = entries.reduce(
+      (sum, [, v]) =>
         sum +
-        (typeof v?.messagesInserted === "number"
+        (typeof v.messagesInserted === "number"
           ? v.messagesInserted
-          : typeof v?.messagesAdded === "number"
+          : typeof v.messagesAdded === "number"
             ? v.messagesAdded
             : 0),
       0,
     );
-    const sourceParts = Object.entries(a)
-      .filter(([, v]) => v && typeof v === "object" && !v.skipped)
-      .map(([name, v]) => `${name}=+${v.messagesInserted ?? v.messagesAdded ?? 0}`);
-    lines.push(
-      `  Archive: ${totalAdded} new messages ingested${sourceParts.length > 0 ? ` (${sourceParts.join(", ")})` : ""}`,
+    const totalSessions = entries.reduce(
+      (sum, [, v]) => sum + (typeof v.sessionsUpserted === "number" ? v.sessionsUpserted : 0),
+      0,
     );
+    const sourceParts = entries
+      .filter(([, v]) => !v.skipped)
+      .map(([name, v]) => {
+        if (typeof v.error === "string" && v.error.trim()) {
+          return `${name}=error`;
+        }
+        return `${name}=+${v.messagesInserted ?? v.messagesAdded ?? 0}`;
+      });
+    const sessionsSuffix =
+      totalSessions > 0 ? `, ${totalSessions} session${totalSessions === 1 ? "" : "s"} upserted` : "";
+    lines.push(
+      `  Archive: ${totalAdded} new messages ingested${sessionsSuffix}${sourceParts.length > 0 ? ` (${sourceParts.join(", ")})` : ""}`,
+    );
+    for (const [name, v] of entries) {
+      const errorText = typeof v.error === "string" && v.error.trim() ? v.error.trim() : null;
+      const issueCounts = [];
+      if (typeof v.parseErrors === "number" && v.parseErrors > 0) {
+        issueCounts.push(`${v.parseErrors} parse error${v.parseErrors === 1 ? "" : "s"}`);
+      }
+      if (typeof v.ioErrors === "number" && v.ioErrors > 0) {
+        issueCounts.push(`${v.ioErrors} I/O error${v.ioErrors === 1 ? "" : "s"}`);
+      }
+      if (errorText) {
+        lines.push(
+          `    - ${name}: error (${errorText})${issueCounts.length > 0 ? ` [${issueCounts.join(", ")}]` : ""}`,
+        );
+      } else if (issueCounts.length > 0) {
+        lines.push(`    - ${name}: warning (${issueCounts.join(", ")})`);
+      }
+    }
   }
   if (data?.recent) {
     const r = data.recent;
-    lines.push(
-      `  Recent conversations: ${r.skipped ? `skipped (${r.reason || "no changes"})` : `${r.sessionCount ?? 0} sessions${r.changed ? " (updated)" : " (unchanged)"}`}`,
-    );
+    if (r.skipped) {
+      lines.push(`  Recent conversations: skipped (${r.reason || "no changes"})`);
+    } else if (r.dryRun) {
+      const sessions = r.sessionCount ?? 0;
+      const chars = r.totalChars ?? (typeof r.markdown === "string" ? r.markdown.length : 0);
+      lines.push(
+        `  Recent conversations: preview (dry-run — ${sessions} session${sessions === 1 ? "" : "s"}, ${chars} chars)`,
+      );
+      if (typeof r.markdown === "string" && r.markdown.trim()) {
+        lines.push("");
+        lines.push(r.markdown.replace(/\n+$/, ""));
+      }
+    } else {
+      lines.push(
+        `  Recent conversations: ${r.sessionCount ?? 0} sessions${r.changed ? " (updated)" : " (unchanged)"}`,
+      );
+    }
   }
   const dream = data?.dream ?? data?.dreamed;
   if (dream) {
     if (dream.degraded) {
       lines.push(`  Dreaming: degraded (${dream.error || dream.reason || "failed"})`);
+      if (typeof dream.recovery === "string" && dream.recovery.trim()) {
+        lines.push(`    Recovery: ${dream.recovery.trim()}`);
+      }
     } else if (dream.skipped) {
       lines.push(`  Dreaming: skipped (${dream.reason || "no updates"})`);
     } else {
@@ -236,9 +282,14 @@ function formatExplicitTty(cmd, data) {
   if (cmd === "list") {
     const items = Array.isArray(data?.memories) ? data.memories : [];
     if (items.length === 0) return "No explicit memories found.\n";
+    const statuses = new Set(items.map((m) => m?.status).filter(Boolean));
+    const showStatusForAll = statuses.size > 1;
     const lines = [`Explicit memories (${items.length})`];
     for (const m of items) {
-      const meta = [m.id, m.category, m.project ? `project:${m.project}` : null].filter(Boolean).join(" | ");
+      const statusTag = m.status && (showStatusForAll || m.status !== "active") ? m.status : null;
+      const meta = [m.id, statusTag, m.category, m.project ? `project:${m.project}` : null]
+        .filter(Boolean)
+        .join(" | ");
       lines.push(`  - [${meta}] ${m.content}`);
     }
     return `${lines.join("\n")}\n`;
