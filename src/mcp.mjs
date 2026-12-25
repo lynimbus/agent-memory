@@ -15,6 +15,7 @@ import {
   readExplicitMemoriesMarkdown,
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
+import { SERVER_INFO } from "./meta.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
@@ -22,7 +23,7 @@ import { shutdownReadWorker } from "./store/read-worker.mjs";
 import { parseTimeBoundMs } from "./utils.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
-export const SERVER_INFO = { name: "agent-memory", version: "0.1.0" };
+export { SERVER_INFO };
 
 export const READ_ONLY_TOOL_ANNOTATIONS = Object.freeze({
   readOnlyHint: true,
