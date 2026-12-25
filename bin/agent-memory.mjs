@@ -6,6 +6,13 @@ import path from "node:path";
 import { formatBackupTty, formatRestoreTty } from "../src/backup-format.mjs";
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { formatConfigTty, formatConfigView, formatDoctorTty } from "../src/doctor-format.mjs";
+import {
+  formatRecommendTty,
+  formatSearchTty,
+  formatSessionsTty,
+  formatSqlTty,
+  formatTurnsTty,
+} from "../src/query-format.mjs";
 
 const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
 
@@ -306,6 +313,16 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatBackupTty(data);
     case "restore":
       return formatRestoreTty(data);
+    case "recommend":
+      return formatRecommendTty(data);
+    case "search":
+      return formatSearchTty(data);
+    case "sessions":
+      return formatSessionsTty(data);
+    case "turns":
+      return formatTurnsTty(data);
+    case "sql":
+      return formatSqlTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }

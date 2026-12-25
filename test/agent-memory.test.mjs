@@ -10537,6 +10537,268 @@ test("formatOutput and CLI status render plain-language labels in TTY mode while
   }
 });
 
+test("formatOutput formats search, sessions, turns, recommend, and sql for TTY while preserving exact JSON in non-TTY and --json modes", () => {
+  // 1. search
+  const searchHits = [
+    {
+      id: "msg-101",
+      session_id: "sess-abc",
+      turn_index: 4,
+      source: "claude-code",
+      role: "assistant",
+      content: "Line one of answer\nLine two of answer\r\nLine three",
+      created_at: "2026-12-20T14:30:00.000Z",
+      session_title: "Refactor auth middleware",
+      project: "/repo/webapp",
+    },
+    {
+      id: "mem-42",
+      session_id: "explicit:mem-42",
+      turn_index: 0,
+      source: "explicit",
+      role: "explicit",
+      content: "Always run migrations before deploying",
+      created_at: "2026-12-21T09:00:00Z",
+      session_title: "Pinned Memory (ops)",
+      project: "/repo/webapp",
+      category: "ops",
+      explicit: true,
+    },
+  ];
+  const ttySearch = formatOutput("search", searchHits, { isTTY: true, json: false });
+  assert.match(ttySearch, /Search results \(2 matches\)/);
+  assert.match(ttySearch, /claude-code \| 2026-12-20 14:30 \| assistant/);
+  assert.match(ttySearch, /Refactor auth middleware/);
+  assert.match(ttySearch, /Session: sess-abc/);
+  assert.match(ttySearch, /Project: \/repo\/webapp/);
+  assert.match(ttySearch, /Category: ops/);
+  assert.match(ttySearch, /Line one of answer\n\s+Line two of answer\n\s+Line three/);
+  assert.doesNotMatch(ttySearch, /\\n/);
+  assert.doesNotMatch(ttySearch, /\[object Object\]/);
+  assert.equal(formatOutput("search", [], { isTTY: true, json: false }), "No matching memories or messages found.\n");
+  assert.doesNotMatch(formatOutput("search", [{}], { isTTY: true, json: false }), /\[object Object\]/);
+  assert.equal(formatOutput("search", searchHits, { isTTY: false, json: false }), `${JSON.stringify(searchHits, null, 2)}\n`);
+  assert.equal(formatOutput("search", searchHits, { isTTY: true, json: true }), `${JSON.stringify(searchHits, null, 2)}\n`);
+
+  // 2. sessions
+  const sessionRows = [
+    {
+      id: "sess-1",
+      source: "codex",
+      title: "Fix SQLite WAL locking",
+      project: "/repo/agent-memory",
+      updated_at: "2026-12-22T18:45:00Z",
+      message_count: 12,
+    },
+    {
+      id: "sess-2",
+      source: "cursor",
+      title: "",
+      project: null,
+      updated_at: "2026-12-21T08:00:00Z",
+      message_count: 0,
+    },
+  ];
+  const ttySessions = formatOutput("sessions", sessionRows, { isTTY: true, json: false });
+  assert.match(ttySessions, /Sessions \(2\)/);
+  assert.match(ttySessions, /sess-1/);
+  assert.match(ttySessions, /codex \| 2026-12-22 18:45 \| 12 msgs \| project:\/repo\/agent-memory/);
+  assert.match(ttySessions, /Fix SQLite WAL locking/);
+  assert.match(ttySessions, /sess-2.*0 msgs.*\(untitled\)/);
+  assert.doesNotMatch(ttySessions, /\[object Object\]/);
+  assert.equal(formatOutput("sessions", [], { isTTY: true, json: false }), "No sessions found.\n");
+  assert.equal(formatOutput("sessions", sessionRows, { isTTY: false, json: false }), `${JSON.stringify(sessionRows, null, 2)}\n`);
+  assert.equal(formatOutput("sessions", sessionRows, { isTTY: true, json: true }), `${JSON.stringify(sessionRows, null, 2)}\n`);
+
+  // 3. turns
+  const turnsData = {
+    session: {
+      id: "sess-1",
+      source: "claude-code",
+      title: "Debug FTS5 tokenizer",
+      project: "/repo/agent-memory",
+    },
+    messages: [
+      {
+        id: "m-1",
+        turn_index: 1,
+        role: "user",
+        content: "Why does hyphenated search fail?\nHere is an example: foo-bar",
+        created_at: "2026-12-22T10:00:00Z",
+      },
+      {
+        id: "m-2",
+        turn_index: 2,
+        role: "assistant",
+        content: "FTS5 treats hyphen as NOT unless quoted.\nWrap the token in double quotes.",
+        created_at: "2026-12-22T10:01:00Z",
+      },
+    ],
+    anchor_found: true,
+    anchor_id: "m-2",
+    total_messages: 10,
+    has_more: true,
+  };
+  const ttyTurns = formatOutput("turns", turnsData, { isTTY: true, json: false });
+  assert.match(ttyTurns, /Session: Debug FTS5 tokenizer/);
+  assert.match(ttyTurns, /ID: sess-1 \| Source: claude-code \| Project: \/repo\/agent-memory/);
+  assert.match(ttyTurns, /Messages: showing 2 of 10/);
+  assert.match(ttyTurns, /Anchor: m-2/);
+  assert.match(ttyTurns, /\[#1\] USER/);
+  assert.match(ttyTurns, /\[#2\] ASSISTANT .* \[ANCHOR\]/);
+  assert.match(ttyTurns, /Why does hyphenated search fail\?\n\s+Here is an example: foo-bar/);
+  assert.match(ttyTurns, /More turns available/);
+  assert.doesNotMatch(ttyTurns, /\\n/);
+  assert.doesNotMatch(ttyTurns, /\[object Object\]/);
+
+  const turnsAnchorMissing = {
+    session: { id: "sess-1", source: "claude-code", title: "Debug FTS5 tokenizer" },
+    messages: [],
+    anchor_found: false,
+    anchor_id: "m-999",
+    total_messages: 10,
+    has_more: true,
+  };
+  const ttyTurnsAnchorMissing = formatOutput("turns", turnsAnchorMissing, { isTTY: true, json: false });
+  assert.match(ttyTurnsAnchorMissing, /Anchor message m-999 was not found in this session\./);
+
+  assert.equal(formatOutput("turns", null, { isTTY: true, json: false }), "Session not found.\n");
+  assert.equal(formatOutput("turns", null, { isTTY: false, json: false }), "null\n");
+  assert.equal(formatOutput("turns", turnsData, { isTTY: false, json: false }), `${JSON.stringify(turnsData, null, 2)}\n`);
+  assert.equal(formatOutput("turns", turnsData, { isTTY: true, json: true }), `${JSON.stringify(turnsData, null, 2)}\n`);
+
+  // 4. recommend
+  const recommendData = {
+    memories: [
+      {
+        id: "cand-1",
+        content: "[claude-code | 2026-12-20 | Deploy checklist] Run smoke tests\nVerify rollback script (session=sess-9)",
+        source: "claude-code",
+        session_id: "sess-9",
+        message_id: "m-9",
+        timestamp: "2026-12-20T12:00:00Z",
+        score: 0.92,
+        reason: "Directly matches deployment checklist query",
+      },
+    ],
+    rendered: "Recalled:\n- ...",
+    mode: "heuristic",
+    fallback: true,
+    fallbackReason: "llm timeout",
+    candidateCount: 8,
+    warnings: ["Obelisk DB unavailable"],
+  };
+  const ttyRecommend = formatOutput("recommend", recommendData, { isTTY: true, json: false });
+  assert.match(ttyRecommend, /Recommended Memories/);
+  assert.match(ttyRecommend, /Mode: heuristic \| Candidates: 8 \| Selected: 1/);
+  assert.match(ttyRecommend, /Fallback: yes \(llm timeout\)/);
+  assert.match(ttyRecommend, /Warnings:\n\s+- Obelisk DB unavailable/);
+  assert.match(ttyRecommend, /claude-code \| 2026-12-20 12:00 \| score=0\.92 \| session=sess-9/);
+  assert.match(ttyRecommend, /Reason: Directly matches deployment checklist query/);
+  assert.match(ttyRecommend, /Run smoke tests\n\s+Verify rollback script/);
+  assert.doesNotMatch(ttyRecommend, /\\n/);
+  assert.doesNotMatch(ttyRecommend, /\[object Object\]/);
+
+  const skippedRecommend = {
+    memories: [],
+    rendered: "",
+    mode: "skipped",
+    skipReason: "low_information",
+    fallback: false,
+    candidateCount: 0,
+  };
+  const ttySkippedRecommend = formatOutput("recommend", skippedRecommend, { isTTY: true, json: false });
+  assert.match(ttySkippedRecommend, /Skipped: low_information/);
+  assert.match(ttySkippedRecommend, /No recommended memories found\./);
+  assert.equal(formatOutput("recommend", recommendData, { isTTY: false, json: false }), `${JSON.stringify(recommendData, null, 2)}\n`);
+  assert.equal(formatOutput("recommend", recommendData, { isTTY: true, json: true }), `${JSON.stringify(recommendData, null, 2)}\n`);
+
+  // 5. sql
+  const sqlRows = [
+    { id: 1, title: "First row", note: null, count: 0, active: false },
+    { id: 2, title: "Second row", note: "Line A\nLine B", meta: { nested: true } },
+  ];
+  const ttySql = formatOutput("sql", sqlRows, { isTTY: true, json: false });
+  assert.match(ttySql, /SQL Results \(2 rows\)/);
+  assert.match(ttySql, /Row 1:/);
+  assert.match(ttySql, /note: NULL/);
+  assert.match(ttySql, /count: 0/);
+  assert.match(ttySql, /active: false/);
+  assert.match(ttySql, /Row 2:/);
+  assert.match(ttySql, /note:\n\s+Line A\n\s+Line B/);
+  assert.match(ttySql, /meta: \{"nested":true\}/);
+  assert.doesNotMatch(ttySql, /\\n/);
+  assert.doesNotMatch(ttySql, /\[object Object\]/);
+  assert.equal(formatOutput("sql", [], { isTTY: true, json: false }), "Query returned 0 rows.\n");
+  assert.equal(formatOutput("sql", sqlRows, { isTTY: false, json: false }), `${JSON.stringify(sqlRows, null, 2)}\n`);
+  assert.equal(formatOutput("sql", sqlRows, { isTTY: true, json: true }), `${JSON.stringify(sqlRows, null, 2)}\n`);
+});
+
+test("formatOutput has an explicit TTY formatter case for every command in COMMAND_ORDER", () => {
+  const cliSource = fs.readFileSync(path.resolve("bin/agent-memory.mjs"), "utf8");
+  const formatOutputBlock = cliSource.slice(
+    cliSource.indexOf("export function formatOutput"),
+    cliSource.indexOf("function optBool"),
+  );
+
+  const samplePayloads = {
+    sync: { archive: {}, recent: { sessionCount: 1, changed: false }, dream: { skipped: true, reason: "up to date" } },
+    archive: { archive: {} },
+    recent: { recent: { sessionCount: 2, changed: true } },
+    dream: { dream: { skipped: true, reason: "no new messages" } },
+    recommend: { memories: [], rendered: "", mode: "heuristic", fallback: false, candidateCount: 0 },
+    search: [],
+    sessions: [],
+    turns: null,
+    sql: [],
+    inject: { results: {} },
+    "install-targets": { markers: {} },
+    "uninstall-targets": { markers: {} },
+    status: { dataDir: "/tmp/data", apiUrl: "http://localhost", dreamingModel: "m", recommenderModel: "m" },
+    history: [],
+    rollback: { git: { committed: false, head: "abc1234" }, injected: { results: {} } },
+    remember: { id: "mem-1", memory: { content: "hello" } },
+    edit: { id: "mem-1", memory: { content: "updated" } },
+    forget: { count: 1, ids: ["mem-1"] },
+    unforget: { count: 1, ids: ["mem-1"] },
+    list: { count: 0, memories: [] },
+    config: {
+      configPath: "/tmp/config.json",
+      configLoaded: false,
+      configDir: "/tmp",
+      dataDir: "/tmp/data",
+      apiUrl: "http://localhost",
+      apiKeyConfigured: false,
+      apiKeySource: "none",
+      sources: {},
+      targets: {},
+      warnings: [],
+    },
+    doctor: { ok: true, checks: [], summary: { pass: 0, warn: 0, fail: 0 } },
+    backup: { action: "status", backupDir: "/tmp/backups", snapshotCount: 0, totalBytes: 0, preRestoreCount: 0 },
+    restore: { snapshotId: "snap-1", restored: { archiveSqlite: true, gitHistory: false }, inject: true },
+  };
+
+  for (const cmd of COMMAND_ORDER) {
+    assert.ok(
+      formatOutputBlock.includes(`case "${cmd}":`),
+      `formatOutput switch must have an explicit case for "${cmd}"`,
+    );
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(samplePayloads, cmd),
+      `samplePayloads in test must include "${cmd}"`,
+    );
+
+    const payload = samplePayloads[cmd];
+    const expectedJson = `${JSON.stringify(payload, null, 2)}\n`;
+    const ttyOut = formatOutput(cmd, payload, { isTTY: true, json: false });
+    assert.notEqual(ttyOut, expectedJson, `TTY output for "${cmd}" must not fall through to raw JSON`);
+    assert.doesNotMatch(ttyOut, /\[object Object\]/, `TTY output for "${cmd}" must not contain [object Object]`);
+    assert.equal(formatOutput(cmd, payload, { isTTY: false, json: false }), expectedJson);
+    assert.equal(formatOutput(cmd, payload, { isTTY: true, json: true }), expectedJson);
+  }
+});
+
 test("recommendContext preserves candidateCount parity across modes, caps LLM manifest at maxCandidates, and scores full rawHits on auto fallback", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-manifest-cap-"));
   try {
@@ -19231,6 +19493,7 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
   // 1. Zero-dependency leaf modules
   assert.deepEqual(collectStaticGraph("src/meta.mjs"), { localFiles: [], builtins: [] });
   assert.deepEqual(collectStaticGraph("src/doctor-format.mjs"), { localFiles: [], builtins: [] });
+  assert.deepEqual(collectStaticGraph("src/query-format.mjs"), { localFiles: [], builtins: [] });
 
   // 2. src/cli.mjs statically imports only src/meta.mjs (not src/mcp.mjs, src/store.mjs, or src/doctor.mjs)
   const cliGraph = collectStaticGraph("src/cli.mjs");
@@ -19246,7 +19509,13 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
 
   // 4. bin/agent-memory.mjs statically imports only lightweight CLI/meta/formatter modules and core built-ins
   const cliBinGraph = collectStaticGraph("bin/agent-memory.mjs");
-  assert.deepEqual(cliBinGraph.localFiles, ["src/backup-format.mjs", "src/cli.mjs", "src/doctor-format.mjs", "src/meta.mjs"]);
+  assert.deepEqual(cliBinGraph.localFiles, [
+    "src/backup-format.mjs",
+    "src/cli.mjs",
+    "src/doctor-format.mjs",
+    "src/meta.mjs",
+    "src/query-format.mjs",
+  ]);
   assert.ok(!cliBinGraph.localFiles.includes("src/mcp.mjs"));
   assert.ok(!cliBinGraph.localFiles.includes("src/store.mjs"));
   assert.ok(!cliBinGraph.localFiles.includes("src/doctor.mjs"));
