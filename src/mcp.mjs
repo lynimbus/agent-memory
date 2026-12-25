@@ -9,13 +9,12 @@
 import fs from "node:fs";
 import readline from "node:readline";
 
-import { readCurrentMemory } from "./dreaming.mjs";
 import {
   forgetExplicitMemoryAndRefresh,
-  readExplicitMemoriesMarkdown,
+  formatExplicitMemoriesMarkdown,
+  readExplicitMemoriesMarkdownAsync,
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
-import { readRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 import { shutdownReadWorker } from "./store/read-worker.mjs";
@@ -284,37 +283,53 @@ function parseStringArg(value, name, { required = false, defaultValue = null, en
   return value;
 }
 
+async function readOptionalMarkdownFile(filePath) {
+  if (!filePath) return { exists: false, text: "" };
+  try {
+    const raw = await fs.promises.readFile(filePath, "utf8");
+    return { exists: true, text: raw.trim() };
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { exists: false, text: "" };
+    }
+    throw err;
+  }
+}
+
 const MCP_RESOURCE_READERS = Object.freeze({
-  "memory://EXPLICIT.md": (cfg) => {
-    const text = readExplicitMemoriesMarkdown(cfg);
+  "memory://EXPLICIT.md": async (cfg) => {
+    const text = await readExplicitMemoriesMarkdownAsync(cfg);
     return text || "No explicit pinned memories have been saved yet. Use memory_save or `agent-memory remember` to add one.";
   },
-  "memory://MEMORY.md": (cfg) => {
-    if (!cfg.memoryMdPath || !fs.existsSync(cfg.memoryMdPath)) {
+  "memory://MEMORY.md": async (cfg) => {
+    const { exists, text } = await readOptionalMarkdownFile(cfg.memoryMdPath);
+    if (!exists) {
       return "MEMORY.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.";
     }
-    return readCurrentMemory(cfg).memoryMd;
+    return text;
   },
-  "memory://RECENT.md": (cfg) => {
-    if (!cfg.recentMdPath || !fs.existsSync(cfg.recentMdPath)) {
+  "memory://RECENT.md": async (cfg) => {
+    const { exists, text } = await readOptionalMarkdownFile(cfg.recentMdPath);
+    if (!exists) {
       return "RECENT.md has not been initialized yet. Run `agent-memory sync` or `agent-memory recent` to generate it.";
     }
-    return readRecentConversations(cfg);
+    return text;
   },
-  "memory://INDEX.md": (cfg) => {
-    if (!cfg.indexMdPath || !fs.existsSync(cfg.indexMdPath)) {
+  "memory://INDEX.md": async (cfg) => {
+    const { exists, text } = await readOptionalMarkdownFile(cfg.indexMdPath);
+    if (!exists) {
       return "INDEX.md has not been initialized yet. Run `agent-memory sync` or `agent-memory dream` to generate it.";
     }
-    return readCurrentMemory(cfg).indexMd;
+    return text;
   },
 });
 
-function handleResourceRead(uri, cfg, { ok, fail }) {
+async function handleResourceRead(uri, cfg, { ok, fail }) {
   const reader = Object.hasOwn(MCP_RESOURCE_READERS, uri) ? MCP_RESOURCE_READERS[uri] : null;
   if (!reader) {
     return fail(-32602, `Unknown resource URI: ${uri}`);
   }
-  return ok({ contents: [{ uri, mimeType: "text/markdown", text: reader(cfg) }] });
+  return ok({ contents: [{ uri, mimeType: "text/markdown", text: await reader(cfg) }] });
 }
 
 function handleMemorySearch({ cfg, store, args, fetchImpl }) {
@@ -404,20 +419,24 @@ async function handleMemorySql({ store, args, sqlOptions }) {
     : { count: rows.length, truncated: false, rows };
 }
 
-function handleMemoryRead({ cfg, store, args }) {
+async function handleMemoryRead({ cfg, store, args }) {
   rejectUnknownKeys(args, new Set());
-  const missingFiles = [
-    ["MEMORY.md", cfg.memoryMdPath],
-    ["INDEX.md", cfg.indexMdPath],
-    ["RECENT.md", cfg.recentMdPath],
-  ]
-    .filter(([, filePath]) => !filePath || !fs.existsSync(filePath))
-    .map(([name]) => name);
+  const [memoryFile, indexFile, recentFile, explicitMemories] = await Promise.all([
+    readOptionalMarkdownFile(cfg.memoryMdPath),
+    readOptionalMarkdownFile(cfg.indexMdPath),
+    readOptionalMarkdownFile(cfg.recentMdPath),
+    store.listExplicitAsync({ status: "active", limit: 200 }),
+  ]);
+  const missingFiles = [];
+  if (!memoryFile.exists) missingFiles.push("MEMORY.md");
+  if (!indexFile.exists) missingFiles.push("INDEX.md");
+  if (!recentFile.exists) missingFiles.push("RECENT.md");
   return {
-    ...readCurrentMemory(cfg),
-    recentMd: readRecentConversations(cfg),
-    explicitMd: readExplicitMemoriesMarkdown(cfg),
-    explicitMemories: store.listExplicit({ status: "active", limit: 200 }),
+    memoryMd: memoryFile.text,
+    indexMd: indexFile.text,
+    recentMd: recentFile.text,
+    explicitMd: formatExplicitMemoriesMarkdown(cfg, explicitMemories),
+    explicitMemories,
     initialized: missingFiles.length === 0,
     missingFiles,
   };
@@ -449,7 +468,7 @@ async function handleMemoryForget({ cfg, args }) {
   return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }
 
-function handleMemoryList({ store, args }) {
+async function handleMemoryList({ store, args }) {
   rejectUnknownKeys(args, new Set(["category", "project", "status", "limit", "offset"]));
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
@@ -459,7 +478,7 @@ function handleMemoryList({ store, args }) {
   });
   const limit = parseIntArg(args.limit, "limit", { defaultValue: 100, min: 1, max: 200 });
   const offset = parseIntArg(args.offset, "offset", { defaultValue: 0, min: 0 });
-  const memories = store.listExplicit({ category, project, status, limit, offset });
+  const memories = await store.listExplicitAsync({ category, project, status, limit, offset });
   return { count: memories.length, memories };
 }
 
@@ -521,7 +540,7 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions
       case "resources/list":
         return ok({ resources: MCP_RESOURCES });
       case "resources/read":
-        return handleResourceRead(msg.params?.uri, cfg, { ok, fail });
+        return await handleResourceRead(msg.params?.uri, cfg, { ok, fail });
       case "tools/call":
         return ok(await handleToolCall(msg.params, { cfg, fetchImpl, sqlOptions }));
       default:

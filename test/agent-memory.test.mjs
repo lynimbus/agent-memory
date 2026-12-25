@@ -7,9 +7,10 @@ import path from "node:path";
 import readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 
 const execFileAsync = promisify(execFile);
 
@@ -62,7 +63,9 @@ import {
 } from "../src/dreaming.mjs";
 import {
   forgetExplicitMemoryAndRefresh,
+  formatExplicitMemoriesMarkdown,
   readExplicitMemoriesMarkdown,
+  readExplicitMemoriesMarkdownAsync,
   renderExplicitMemoriesMarkdown,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
@@ -92,6 +95,7 @@ import {
   createStoreApi,
   getMeta,
   ingestBatch,
+  listExplicitMemories,
   openArchiveDb,
   setMeta,
   withArchiveDb,
@@ -13314,3 +13318,259 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("listExplicitAsync offloads to read worker and handles unmigrated DBs without explicit_memories table", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    await shutdownReadWorker();
+
+    // 1. Unmigrated archive.sqlite lacking explicit_memories table returns [] on read-only handles
+    const legacyDbPath = path.join(root, "legacy-archive.sqlite");
+    const legacyDb = new DatabaseSync(legacyDbPath);
+    legacyDb.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT);");
+    legacyDb.close();
+
+    const roDb = new DatabaseSync(legacyDbPath, { readOnly: true });
+    try {
+      assert.deepEqual(listExplicitMemories(roDb), []);
+    } finally {
+      roDb.close();
+    }
+
+    const legacyStore = createStoreApi({ ...cfg, archiveDbPath: legacyDbPath });
+    assert.deepEqual(await legacyStore.listExplicitAsync({ status: "active", limit: 50 }), []);
+    const tid1 = getReadWorkerThreadId();
+    assert.ok(Number.isInteger(tid1) && tid1 > 0, "listExplicitAsync must execute on the read worker thread");
+
+    // 2. Missing archive.sqlite returns [] without creating the DB file
+    const missingDbPath = path.join(root, "does-not-exist.sqlite");
+    const missingStore = createStoreApi({ ...cfg, archiveDbPath: missingDbPath });
+    assert.deepEqual(await missingStore.listExplicitAsync(), []);
+    assert.equal(fs.existsSync(missingDbPath), false, "read-only listExplicitAsync must not create missing archive.sqlite");
+
+    // 3. Populated DB matches sync listExplicit across filters, statuses, and pagination
+    const store = createStoreApi(cfg);
+    const m1 = store.saveExplicit({ content: "Always use Nix flakes", category: "workflow", project: "agent-memory" });
+    const m2 = store.saveExplicit({ content: "Prefer concise PR summaries", category: "style", project: "agent-memory" });
+    const m3 = store.saveExplicit({ content: "Temporary note to forget", category: "temp", project: "other" });
+    store.forgetExplicit({ id: m3.id });
+
+    assert.deepEqual(await store.listExplicitAsync(), store.listExplicit());
+    assert.deepEqual(
+      await store.listExplicitAsync({ category: "workflow", project: "agent-memory" }),
+      store.listExplicit({ category: "workflow", project: "agent-memory" }),
+    );
+    assert.deepEqual(
+      await store.listExplicitAsync({ status: "forgotten" }),
+      store.listExplicit({ status: "forgotten" }),
+    );
+    assert.deepEqual(
+      await store.listExplicitAsync({ status: "all", limit: 2, offset: 1 }),
+      store.listExplicit({ status: "all", limit: 2, offset: 1 }),
+    );
+    assert.equal(getReadWorkerThreadId(), tid1, "subsequent listExplicitAsync calls must reuse the read worker");
+
+    // 4. readExplicitMemoriesMarkdownAsync matches sync readExplicitMemoriesMarkdown and formatExplicitMemoriesMarkdown
+    const syncMd = readExplicitMemoriesMarkdown(cfg);
+    const asyncMd = await readExplicitMemoriesMarkdownAsync(cfg);
+    assert.equal(asyncMd, syncMd);
+    assert.equal(formatExplicitMemoriesMarkdown(cfg, [m2, m1]), syncMd);
+    assert.equal(await readExplicitMemoriesMarkdownAsync({ ...cfg, explicitMemories: { enable: false } }), "");
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("handleMemoryRead queries explicit memories once without sync file I/O and propagates non-ENOENT errors", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    await shutdownReadWorker();
+
+    fs.mkdirSync(cfg.repoDir, { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "# Memory\nCore facts\n", "utf8");
+    fs.writeFileSync(cfg.indexMdPath, "# Index\nTopic list\n", "utf8");
+    fs.writeFileSync(cfg.recentMdPath, "# Recent\nLatest session\n", "utf8");
+
+    const store = createStoreApi(cfg);
+    store.saveExplicit({ content: "Use read worker for explicit queries", category: "perf", project: "agent-memory" });
+    store.saveExplicit({ content: "Keep event loop responsive", category: "perf", project: "agent-memory" });
+
+    // Warm up the read worker so Worker construction doesn't count as file I/O
+    await store.listExplicitAsync({ status: "active", limit: 10 });
+
+    const postMessageSpy = mock.method(Worker.prototype, "postMessage");
+    const readFileSyncSpy = mock.method(fs, "readFileSync");
+    const existsSyncSpy = mock.method(fs, "existsSync");
+
+    let res;
+    try {
+      res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+        { cfg },
+      );
+    } finally {
+      postMessageSpy.mock.restore();
+      readFileSyncSpy.mock.restore();
+      existsSyncSpy.mock.restore();
+    }
+
+    const listExplicitWorkerCalls = postMessageSpy.mock.calls.filter(
+      (call) => call.arguments[0]?.type === "request" && call.arguments[0]?.op === "listExplicit",
+    );
+
+    assert.equal(res.result.isError, undefined);
+    assert.equal(listExplicitWorkerCalls.length, 1, "handleMemoryRead must issue exactly one listExplicit worker query");
+    assert.equal(readFileSyncSpy.mock.callCount(), 0, "handleMemoryRead must not call fs.readFileSync");
+    assert.equal(existsSyncSpy.mock.callCount(), 0, "handleMemoryRead must not call fs.existsSync");
+
+    const data = res.result.structuredContent;
+    assert.equal(data.initialized, true);
+    assert.deepEqual(data.missingFiles, []);
+    assert.equal(data.memoryMd, "# Memory\nCore facts");
+    assert.equal(data.indexMd, "# Index\nTopic list");
+    assert.equal(data.recentMd, "# Recent\nLatest session");
+    assert.equal(data.explicitMd, readExplicitMemoriesMarkdown(cfg));
+    assert.deepEqual(data.explicitMemories, store.listExplicit({ status: "active", limit: 200 }));
+
+    // Disabled explicitMemories: explicitMd is empty, explicitMemories still returned, EXPLICIT.md resource gives fallback
+    const disabledCfg = { ...cfg, explicitMemories: { enable: false } };
+    const disabledRead = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg: disabledCfg },
+    );
+    assert.equal(disabledRead.result.structuredContent.explicitMd, "");
+    assert.equal(disabledRead.result.structuredContent.explicitMemories.length, 2);
+
+    const disabledResource = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
+      { cfg: disabledCfg },
+    );
+    assert.match(disabledResource.result.contents[0].text, /No explicit pinned memories/);
+
+    // Non-ENOENT filesystem error (EISDIR) propagates as tool error and JSON-RPC error
+    const dirAsMemoryFile = path.join(root, "memory-dir-error");
+    fs.mkdirSync(dirAsMemoryFile, { recursive: true });
+    const badPathCfg = { ...cfg, memoryMdPath: dirAsMemoryFile };
+
+    const badRead = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg: badPathCfg },
+    );
+    assert.equal(badRead.result.isError, true);
+    assert.match(badRead.result.content[0].text, /EISDIR|illegal operation on a directory/i);
+
+    const badResource = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "memory://MEMORY.md" } },
+      { cfg: badPathCfg },
+    );
+    assert.equal(badResource.error.code, -32603);
+    assert.match(badResource.error.message, /EISDIR|illegal operation on a directory/i);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP ping stays non-blocking while memory_read, memory_list, and resources/read contend with an exclusive SQLite write lock", async () => {
+  const { root, cfg } = makeFixture();
+  const lockDb = null;
+  let heldLockDb = lockDb;
+  let rl = null;
+  try {
+    await shutdownReadWorker();
+
+    fs.mkdirSync(cfg.repoDir, { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "# Memory\nLocked test\n", "utf8");
+    fs.writeFileSync(cfg.indexMdPath, "# Index\nLocked test\n", "utf8");
+    fs.writeFileSync(cfg.recentMdPath, "# Recent\nLocked test\n", "utf8");
+
+    const store = createStoreApi(cfg);
+    store.saveExplicit({ content: "Concurrent ping must not stall", category: "perf", project: "agent-memory" });
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const pending = new Map();
+    const outRl = readline.createInterface({ input: output, crlfDelay: Infinity });
+    outRl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      const waiter = pending.get(msg.id);
+      if (waiter) {
+        pending.delete(msg.id);
+        waiter.resolve({ msg, receivedAt: performance.now() });
+      }
+    });
+
+    const sendReq = (id, method, params = {}) =>
+      new Promise((resolve) => {
+        pending.set(id, { resolve });
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+
+    rl = startMcpStdioServer(cfg, { input, output });
+
+    // Acquire an exclusive SQLite lock before the read worker opens archive.sqlite so reads contend on the lock
+    heldLockDb = new DatabaseSync(cfg.archiveDbPath);
+    heldLockDb.exec("PRAGMA locking_mode = EXCLUSIVE;");
+    heldLockDb.exec("BEGIN EXCLUSIVE;");
+    heldLockDb.exec("UPDATE explicit_memories SET updated_at_ms = updated_at_ms;");
+
+    const lockDurationMs = 350;
+    const lockStartedAt = performance.now();
+    const lockReleaseTimer = setTimeout(() => {
+      try {
+        heldLockDb.exec("COMMIT;");
+        heldLockDb.exec("PRAGMA locking_mode = NORMAL;");
+        heldLockDb.prepare("SELECT 1").get();
+      } finally {
+        heldLockDb.close();
+        heldLockDb = null;
+      }
+    }, lockDurationMs);
+
+    try {
+      const readPromise = sendReq("read-1", "tools/call", { name: "memory_read", arguments: {} });
+      const listPromise = sendReq("list-1", "tools/call", { name: "memory_list", arguments: {} });
+      const resPromise = sendReq("res-1", "resources/read", { uri: "memory://EXPLICIT.md" });
+
+      // Give the worker requests a tick to enter SQLite lock contention, then measure ping latency
+      await new Promise((r) => setTimeout(r, 30));
+      const pingStart = performance.now();
+      const pingRes = await sendReq("ping-1", "ping");
+      const pingLatencyMs = pingRes.receivedAt - pingStart;
+
+      assert.deepEqual(pingRes.msg.result, {});
+      assert.ok(
+        pingLatencyMs < 100,
+        `MCP ping stalled during exclusive SQLite lock (${pingLatencyMs.toFixed(2)} ms; expected < 100 ms)`,
+      );
+
+      const [readRes, listRes, explicitRes] = await Promise.all([readPromise, listPromise, resPromise]);
+      assert.ok(
+        readRes.receivedAt - lockStartedAt >= 250,
+        "memory_read should have contended on the exclusive lock inside the worker thread",
+      );
+      assert.equal(readRes.msg.result.isError, undefined);
+      assert.equal(readRes.msg.result.structuredContent.explicitMemories.length, 1);
+      assert.equal(listRes.msg.result.isError, undefined);
+      assert.equal(listRes.msg.result.structuredContent.count, 1);
+      assert.match(explicitRes.msg.result.contents[0].text, /Concurrent ping must not stall/);
+    } finally {
+      clearTimeout(lockReleaseTimer);
+      outRl.close();
+      input.end();
+    }
+  } finally {
+    if (heldLockDb) {
+      try { heldLockDb.exec("ROLLBACK;"); } catch {}
+      try { heldLockDb.close(); } catch {}
+    }
+    if (rl) {
+      try { rl.close(); } catch {}
+    }
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

@@ -341,9 +341,12 @@ function saveExplicit({ archiveDbPath }, opts = {}) {
   return withArchiveDb(archiveDbPath, (db) => saveExplicitMemory(db, opts));
 }
 
-function listExplicit({ archiveDbPath }, opts = {}) {
-  if (!fs.existsSync(archiveDbPath)) return [];
-  return withArchiveDb(archiveDbPath, (db) => listExplicitMemories(db, opts));
+export function listExplicitWithProviders({ archiveDbPath }, opts = {}, providers = syncReadProviders) {
+  return providers.withArchiveRead(archiveDbPath, (db) => listExplicitMemories(db, opts), { fallback: [] });
+}
+
+function listExplicit(ctx, opts = {}) {
+  return listExplicitWithProviders(ctx, opts, syncReadProviders);
 }
 
 function forgetExplicit({ archiveDbPath }, opts = {}) {
@@ -502,6 +505,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     turnsAsync: (sessionId, opts) => runReadInWorker("turns", ctx, { sessionId, turnOpts: opts }),
     saveExplicit: (opts) => saveExplicit(ctx, opts),
     listExplicit: (opts) => listExplicit(ctx, opts),
+    listExplicitAsync: (opts) => runReadInWorker("listExplicit", ctx, opts),
     forgetExplicit: (opts) => forgetExplicit(ctx, opts),
     recentForgotten: (opts) => recentForgotten(ctx, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),
