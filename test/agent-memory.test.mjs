@@ -3252,6 +3252,202 @@ test("collectAntigravity handles missing trailing newline and half-written multi
   }
 });
 
+test("collectAntigravity parses multi-line trailing JSONL records without trailing newline and handles follow-up appends", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-multiline-tail"]);
+  try {
+    const fp = transcriptPaths["conv-multiline-tail"];
+    const line0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T12:10:00.000Z",
+      content: "First question",
+    });
+    const line1 = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T12:11:00.000Z",
+      content: "Trailing answer without newline",
+    });
+
+    // 1. Multi-line transcript lacking a trailing newline
+    fs.writeFileSync(fp, `${line0}\n${line1}`);
+    const stat1 = fs.statSync(fp);
+    const r1 = collectAntigravity(cfg);
+    assert.equal(r1.filesScanned, 1);
+    assert.equal(r1.messagesInserted, 2);
+    assert.equal(r1.parseErrors, 0);
+
+    const c1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(c1["conv-multiline-tail"].offset, stat1.size);
+
+    // Unchanged file with offset === size is skipped on fast path
+    const rIdle = collectAntigravity(cfg);
+    assert.equal(rIdle.filesScanned, 0);
+    assert.equal(rIdle.messagesInserted, 0);
+
+    // 2. Follow-up append after a consumed trailing object (newline + new record without trailing newline)
+    const line2 = JSON.stringify({
+      step_index: 2,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T12:12:00.000Z",
+      content: "Follow-up after consumed tail",
+    });
+    fs.appendFileSync(fp, `\n${line2}`);
+    const stat2 = fs.statSync(fp);
+    const r2 = collectAntigravity(cfg);
+    assert.equal(r2.filesScanned, 1);
+    assert.equal(r2.messagesInserted, 1);
+    assert.equal(r2.parseErrors, 0);
+
+    const c2 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(c2["conv-multiline-tail"].offset, stat2.size);
+
+    // 3. Another follow-up append with trailing newline
+    const line3 = JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T12:13:00.000Z",
+      content: "Final newline-terminated reply",
+    });
+    fs.appendFileSync(fp, `\n${line3}\n`);
+    const stat3 = fs.statSync(fp);
+    const r3 = collectAntigravity(cfg);
+    assert.equal(r3.filesScanned, 1);
+    assert.equal(r3.messagesInserted, 1);
+    assert.equal(r3.parseErrors, 0);
+
+    const c3 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(c3["conv-multiline-tail"].offset, stat3.size);
+
+    const store = createStoreApi(cfg);
+    const rows = store.sql(
+      "SELECT id, content FROM messages WHERE session_id = ? ORDER BY created_at_ms ASC",
+      ["agy:conv-multiline-tail"],
+    );
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.content]),
+      [
+        ["agy:conv-multiline-tail:0", "First question"],
+        ["agy:conv-multiline-tail:1", "Trailing answer without newline"],
+        ["agy:conv-multiline-tail:2", "Follow-up after consumed tail"],
+        ["agy:conv-multiline-tail:3", "Final newline-terminated reply"],
+      ],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written multi-line tails and recovers stranded cursors", () => {
+  const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-half-tail", "conv-stranded"]);
+  try {
+    // 1. Multi-line write whose tail is half-written mid-UTF-8 character
+    const fpHalf = transcriptPaths["conv-half-tail"];
+    const line0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T12:20:00.000Z",
+      content: "Complete first line",
+    });
+    const line1Full = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T12:21:00.000Z",
+      content: "多行尾部截断测试：确保UTF8完整恢复",
+    });
+    const line1Buf = Buffer.from(line1Full, "utf8");
+    const cjkIdx = line1Buf.indexOf(Buffer.from("测", "utf8"));
+    assert.ok(cjkIdx > 0);
+    const headBuf = Buffer.from(`${line0}\n`, "utf8");
+    const partialTail = line1Buf.subarray(0, cjkIdx + 1);
+    const remainingTail = line1Buf.subarray(cjkIdx + 1);
+
+    fs.writeFileSync(fpHalf, Buffer.concat([headBuf, partialTail]));
+    const rHalf1 = collectAntigravity(cfg);
+    assert.equal(rHalf1.filesScanned, 1);
+    assert.equal(rHalf1.messagesInserted, 1);
+    assert.equal(rHalf1.parseErrors, 0);
+
+    const cHalf1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cHalf1["conv-half-tail"].offset, headBuf.length);
+
+    // Re-running while tail is still incomplete leaves offset at lastNewlineIdx + 1 with 0 parseErrors
+    const rHalfRepeat = collectAntigravity(cfg);
+    assert.equal(rHalfRepeat.filesScanned, 1);
+    assert.equal(rHalfRepeat.messagesInserted, 0);
+    assert.equal(rHalfRepeat.parseErrors, 0);
+    const cHalfRepeat = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cHalfRepeat["conv-half-tail"].offset, headBuf.length);
+
+    // Completing the trailing line (even without a trailing newline) ingests it and advances offset to EOF
+    fs.appendFileSync(fpHalf, remainingTail);
+    const statHalfDone = fs.statSync(fpHalf);
+    const rHalfDone = collectAntigravity(cfg);
+    assert.equal(rHalfDone.filesScanned, 1);
+    assert.equal(rHalfDone.messagesInserted, 1);
+    assert.equal(rHalfDone.parseErrors, 0);
+    const cHalfDone = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cHalfDone["conv-half-tail"].offset, statHalfDone.size);
+
+    // 2. Stranded cursor recovery: cursor has matching ino/size/mtimeMs but offset < size
+    const fpStranded = transcriptPaths["conv-stranded"];
+    const sLine0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-20T12:30:00.000Z",
+      content: "Already ingested line",
+    });
+    const sLine1 = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-20T12:31:00.000Z",
+      content: "Previously stranded trailing record",
+    });
+    fs.writeFileSync(fpStranded, `${sLine0}\n${sLine1}`);
+    const statStranded = fs.statSync(fpStranded);
+    const strandedOffset = Buffer.byteLength(`${sLine0}\n`, "utf8");
+    assert.ok(strandedOffset < statStranded.size);
+
+    // Seed archive with line0 ingested and a stranded cursor where offset < size,
+    // while ino, size, and mtimeMs match statStranded (simulating the pre-fix bug).
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const existing = getMeta(db, "cursor:antigravity") || {};
+      setMeta(db, "cursor:antigravity", {
+        ...existing,
+        "conv-stranded": {
+          offset: strandedOffset,
+          size: statStranded.size,
+          mtimeMs: statStranded.mtimeMs,
+          ino: statStranded.ino,
+          firstTitle: "Already ingested line",
+          firstTs: { iso: "2026-12-20T12:30:00.000Z", ms: Date.parse("2026-12-20T12:30:00.000Z") },
+        },
+      });
+    });
+
+    const rRecover = collectAntigravity(cfg);
+    assert.equal(rRecover.filesScanned, 1);
+    assert.equal(rRecover.messagesInserted, 1);
+    assert.equal(rRecover.parseErrors, 0);
+
+    const cRecover = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    assert.equal(cRecover["conv-stranded"].offset, statStranded.size);
+
+    // Subsequent incremental run now hits the fast-path skip since offset === size
+    const rAfterRecover = collectAntigravity(cfg);
+    assert.equal(rAfterRecover.filesScanned, 0);
+    assert.equal(rAfterRecover.messagesInserted, 0);
+
+    const store = createStoreApi(cfg);
+    const halfRow = store.sql("SELECT content FROM messages WHERE id = ?", ["agy:conv-half-tail:1"]);
+    assert.equal(halfRow[0].content, "多行尾部截断测试：确保UTF8完整恢复");
+    const strandedRow = store.sql("SELECT content FROM messages WHERE id = ?", ["agy:conv-stranded:1"]);
+    assert.equal(strandedRow[0].content, "Previously stranded trailing record");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("collectAntigravity commits multiple transcripts in one transaction and preserves cursor on failure", () => {
   const { root, cfg, transcriptPaths } = makeAgyFixture(["conv-a", "conv-b", "conv-c"]);
   try {
