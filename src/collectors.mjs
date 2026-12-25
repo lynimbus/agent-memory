@@ -441,6 +441,7 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
 
       if (
         hasValidPrevOffset &&
+        prev.offset === stat.size &&
         prev.ino === stat.ino &&
         prev.size === stat.size &&
         prev.mtimeMs === stat.mtimeMs
@@ -501,6 +502,21 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
         messages.push(msg);
       };
 
+      const parseTrailingSlice = (slice) => {
+        if (!slice || slice.length === 0) return;
+        const trimmed = slice.toString("utf8").trim();
+        if (!trimmed) return;
+        try {
+          const obj = JSON.parse(trimmed);
+          if (obj && typeof obj === "object") {
+            pushParsedObj(obj);
+            nextOffset = startOffset + chunk.length;
+          }
+        } catch {
+          // Incomplete trailing JSON line; leave offset unadvanced until more bytes arrive.
+        }
+      };
+
       if (chunk.length > 0) {
         const lastNewlineIdx = chunk.lastIndexOf(0x0a);
         if (lastNewlineIdx !== -1) {
@@ -526,19 +542,11 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
             }
             pushParsedObj(obj);
           }
-        } else {
-          const trimmed = chunk.toString("utf8").trim();
-          if (trimmed) {
-            try {
-              const obj = JSON.parse(trimmed);
-              if (obj && typeof obj === "object") {
-                pushParsedObj(obj);
-                nextOffset = startOffset + chunk.length;
-              }
-            } catch {
-              // Incomplete trailing JSON line; leave offset unadvanced until more bytes arrive.
-            }
+          if (lastNewlineIdx + 1 < chunk.length) {
+            parseTrailingSlice(chunk.subarray(lastNewlineIdx + 1));
           }
+        } else {
+          parseTrailingSlice(chunk);
         }
       }
 
