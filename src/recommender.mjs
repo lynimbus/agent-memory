@@ -267,35 +267,73 @@ function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = In
   return { hitByIdx, manifest, candidateCount };
 }
 
-async function retrieveCandidates(searchFn, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap }) {
+async function retrieveCandidates(
+  searchFn,
+  {
+    cleanPrompt,
+    cleanProject,
+    cleanCwd,
+    since = null,
+    until = null,
+    source = null,
+    safeLimit,
+    candidateCap,
+    rawMode = false,
+  },
+) {
+  const filterOpts = {
+    ...(since ? { since } : {}),
+    ...(until ? { until } : {}),
+    ...(source ? { source } : {}),
+  };
   if (cleanProject) {
     return await searchFn({
       query: cleanPrompt,
       project: cleanProject,
+      ...filterOpts,
       limit: candidateCap,
       includeObelisk: true,
     });
   }
   if (!cleanCwd) {
-    return await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+    return await searchFn({
+      query: cleanPrompt,
+      ...filterOpts,
+      limit: candidateCap,
+      includeObelisk: true,
+    });
   }
 
   const projectHits = await searchFn({
     query: cleanPrompt,
     project: cleanCwd,
     allowAncestor: true,
+    ...filterOpts,
     limit: candidateCap,
     includeObelisk: true,
   });
   if (projectHits.length === 0) {
-    return await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+    return await searchFn({
+      query: cleanPrompt,
+      ...filterOpts,
+      limit: candidateCap,
+      includeObelisk: true,
+    });
   }
-  const uniqueProjectSessions = new Set(projectHits.map((h) => canonicalSessionKey(h.session_id))).size;
-  if (uniqueProjectSessions >= safeLimit) {
+  const sufficientProjectHits = rawMode
+    ? projectHits.length >= safeLimit
+    : new Set(projectHits.map((h) => canonicalSessionKey(h.session_id))).size >= safeLimit;
+  if (sufficientProjectHits) {
     return projectHits;
   }
 
-  const globalHits = await searchFn({ query: cleanPrompt, limit: candidateCap, includeObelisk: true });
+  const globalHits = await searchFn({
+    query: cleanPrompt,
+    ...filterOpts,
+    limit: candidateCap,
+    includeObelisk: true,
+  });
+
   const merged = [...projectHits];
   const seenIds = new Set(projectHits.map((h) => candidateId(h)));
   const maxMerged = Math.max(candidateCap, projectHits.length);
@@ -393,6 +431,9 @@ export async function recommendContext(
     prompt = "",
     cwd = null,
     project = null,
+    source = null,
+    since = null,
+    until = null,
     limit = cfg.recommender.maxSelected,
     mode = cfg.recommender.mode,
     timeoutMs = cfg.recommender.timeoutMs,
@@ -408,28 +449,36 @@ export async function recommendContext(
   const cleanPrompt = sanitizeSingleLine(sanitizedPrompt);
   const cleanCwd = normalizeProjectPath(cwd) || null;
   const cleanProject = normalizeProjectPath(project) || null;
+  const cleanSource = typeof source === "string" ? source.trim() || null : null;
+  const cleanSince = typeof since === "string" ? since.trim() || null : since ?? null;
+  const cleanUntil = typeof until === "string" ? until.trim() || null : until ?? null;
+  const isRawMode = mode === "raw";
+  const hasRawFilter = Boolean(cleanSince || cleanUntil || cleanSource || cleanProject);
   let skipReason = null;
   if (
     (cleanCwd && isProjectExcluded(cleanCwd, excludedProjects)) ||
     (cleanProject && isProjectExcluded(cleanProject, excludedProjects))
   ) {
     skipReason = "excluded_project";
-  } else if (!isEnabled(cfg.recommender)) {
+  } else if (!isRawMode && !isEnabled(cfg.recommender)) {
     skipReason = "disabled";
   } else if (mode === "off") {
     skipReason = "mode_off";
-  } else if (!cleanPrompt) {
+  } else if (!cleanPrompt && !(isRawMode && hasRawFilter)) {
     skipReason = "empty_query";
-  } else if (!explicit && isLowInformationQuery(cleanPrompt)) {
+  } else if (!explicit && !isRawMode && isLowInformationQuery(cleanPrompt)) {
     skipReason = "low_information";
   }
   if (skipReason) {
     return { memories: [], rendered: "", mode: "skipped", skipReason, fallback: false, candidateCount: 0 };
   }
 
-  const safeLimit = Math.max(1, Math.min(20, Math.trunc(Number(limit) || cfg.recommender.maxSelected || 3)));
+  const maxLimit = isRawMode ? 100 : 20;
+  const safeLimit = Math.max(1, Math.min(maxLimit, Math.trunc(Number(limit) || cfg.recommender.maxSelected || 3)));
   const baseCandidates = Math.max(1, Math.trunc(Number(cfg.recommender.maxCandidates) || 14));
-  const candidateCap = Math.min(MAX_CANDIDATE_CAP, Math.max(baseCandidates, safeLimit * 2));
+  const candidateCap = isRawMode
+    ? safeLimit
+    : Math.min(MAX_CANDIDATE_CAP, Math.max(baseCandidates, safeLimit * 2));
   const language = normalizeLanguage(cfg?.recommender?.language ?? cfg?.language, DEFAULT_LANGUAGE);
 
   const warnings = [];
@@ -445,8 +494,12 @@ export async function recommendContext(
     cleanPrompt,
     cleanProject,
     cleanCwd,
+    since: cleanSince,
+    until: cleanUntil,
+    source: cleanSource,
     safeLimit,
     candidateCap,
+    rawMode: isRawMode,
   });
   if (rawHits.length === 0) {
     return {
@@ -456,6 +509,36 @@ export async function recommendContext(
       skipReason: "no_candidates",
       fallback: false,
       candidateCount: 0,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  if (isRawMode) {
+    const terms = resolveScoringTerms(cleanPrompt);
+    const seenIds = new Set();
+    const dedupedHits = [];
+    for (const hit of rawHits) {
+      const id = candidateId(hit);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      dedupedHits.push(hit);
+    }
+    const selectedItems = dedupedHits.slice(0, safeLimit).map((hit) =>
+      formatMemoryItem(hit, {
+        summary:
+          terms.length > 0
+            ? extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars)
+            : hit.content,
+        reason: "raw FTS match",
+        score: null,
+      }),
+    );
+    return {
+      memories: selectedItems,
+      rendered: renderRecalledBlock(selectedItems, { language }),
+      mode: "raw",
+      fallback: false,
+      candidateCount: dedupedHits.length,
       ...(warnings.length > 0 ? { warnings } : {}),
     };
   }

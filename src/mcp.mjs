@@ -60,8 +60,25 @@ export const MCP_TOOLS = [
           maxLength: 500,
           description: "Optional project path or basename filter (restricts search to matching project).",
         },
-        limit: { type: "integer", minimum: 1, maximum: 20 },
-        mode: { type: "string", enum: ["auto", "llm", "heuristic", "off"] },
+        source: {
+          type: "string",
+          description: "Optional source filter (explicit, alma, antigravity, obelisk:pi, etc.).",
+        },
+        since: {
+          type: "string",
+          description: "Optional start date (YYYY-MM-DD) or ISO-8601 timestamp.",
+        },
+        until: {
+          type: "string",
+          description: "Optional end date (YYYY-MM-DD) or ISO-8601 timestamp.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of results (1-20 for recommender modes; 1-100 for mode 'raw').",
+        },
+        mode: { type: "string", enum: ["auto", "llm", "heuristic", "off", "raw"] },
       },
       additionalProperties: false,
     },
@@ -75,6 +92,7 @@ export const MCP_TOOLS = [
       properties: {
         source: { type: "string", description: "Optional source filter (alma, antigravity, obelisk:pi, etc.)." },
         since: { type: "string", description: "Optional start date (YYYY-MM-DD) or ISO-8601 timestamp." },
+        until: { type: "string", description: "Optional end date (YYYY-MM-DD) or ISO-8601 timestamp." },
         project: { type: "string", maxLength: 500, description: "Optional project path or basename filter." },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
@@ -332,21 +350,53 @@ async function handleResourceRead(uri, cfg, { ok, fail }) {
   return ok({ contents: [{ uri, mimeType: "text/markdown", text: await reader(cfg) }] });
 }
 
+function parseDateRangeArgs(args) {
+  const rawSince = parseStringArg(args.since, "since", { defaultValue: null });
+  const rawUntil = parseStringArg(args.until, "until", { defaultValue: null });
+  let sinceMs = null;
+  let untilMs = null;
+  let since = null;
+  let until = null;
+  if (rawSince !== null) {
+    sinceMs = parseTimeBoundMs(rawSince, { isEnd: false });
+    if (sinceMs === null) {
+      throw new Error("Invalid parameter 'since': expected YYYY-MM-DD or an ISO-8601 timestamp");
+    }
+    since = new Date(sinceMs).toISOString();
+  }
+  if (rawUntil !== null) {
+    untilMs = parseTimeBoundMs(rawUntil, { isEnd: true });
+    if (untilMs === null) {
+      throw new Error("Invalid parameter 'until': expected YYYY-MM-DD or an ISO-8601 timestamp");
+    }
+    until = new Date(untilMs).toISOString();
+  }
+  if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) {
+    throw new Error("Invalid date range: 'since' must be <= 'until'");
+  }
+  return { since, until };
+}
+
 function handleMemorySearch({ cfg, store, args, fetchImpl }) {
-  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "limit", "mode"]));
+  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "source", "since", "until", "limit", "mode"]));
+  const mode = parseStringArg(args.mode, "mode", {
+    defaultValue: cfg.recommender.mode,
+    enumValues: ["auto", "llm", "heuristic", "off", "raw"],
+  });
+  const { since, until } = parseDateRangeArgs(args);
   return recommendContext(cfg, {
     prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
     cwd: parseStringArg(args.cwd, "cwd", { defaultValue: null }),
     project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
+    source: parseStringArg(args.source, "source", { defaultValue: null }),
+    since,
+    until,
     limit: parseIntArg(args.limit, "limit", {
       defaultValue: cfg.recommender.maxSelected,
       min: 1,
-      max: 20,
+      max: mode === "raw" ? 100 : 20,
     }),
-    mode: parseStringArg(args.mode, "mode", {
-      defaultValue: cfg.recommender.mode,
-      enumValues: ["auto", "llm", "heuristic", "off"],
-    }),
+    mode,
     fetchImpl,
     explicit: true,
     store,
@@ -355,19 +405,12 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
 }
 
 async function handleMemorySessions({ store, args, warnings }) {
-  rejectUnknownKeys(args, new Set(["source", "since", "project", "limit"]));
-  const rawSince = parseStringArg(args.since, "since", { defaultValue: null });
-  let since = null;
-  if (rawSince !== null) {
-    const sinceMs = parseTimeBoundMs(rawSince, { isEnd: false });
-    if (sinceMs === null) {
-      throw new Error("Invalid parameter 'since': expected YYYY-MM-DD or an ISO-8601 timestamp");
-    }
-    since = new Date(sinceMs).toISOString();
-  }
+  rejectUnknownKeys(args, new Set(["source", "since", "until", "project", "limit"]));
+  const { since, until } = parseDateRangeArgs(args);
   const sessions = await store.sessionsAsync({
     source: parseStringArg(args.source, "source", { defaultValue: null }),
     since,
+    until,
     project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
     limit: parseIntArg(args.limit, "limit", { defaultValue: 25, min: 1, max: 100 }),
   });
