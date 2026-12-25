@@ -1087,60 +1087,193 @@ export function listRecentForgottenMemories(db, { sinceMs = null, limit = 25, ex
   return runFilteredOrLimitedQuery(db, baseSql, params, safeLimit, isExcluded).map(formatExplicitRow);
 }
 
+function matchExplicitRowsByCriteria(
+  db,
+  { status, id = null, query = null, category = null, project = null, useFtsFallback = false },
+) {
+  const cleanId = normalizeOptionalTag(id);
+  const cleanQuery = String(query ?? "").trim();
+  const cleanCategory = normalizeOptionalTag(category);
+  const cleanProject = normalizeOptionalTag(project);
+
+  if (cleanId) {
+    const row = db.prepare(
+      `SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ? AND status = ?`,
+    ).get(cleanId, status);
+    return row ? [row] : [];
+  }
+
+  const extraWhere = ["e.status = ?"];
+  const extraParams = [status];
+  if (cleanCategory) {
+    extraWhere.push("LOWER(e.category) = LOWER(?)");
+    extraParams.push(cleanCategory);
+  }
+  if (cleanProject) {
+    extraWhere.push("LOWER(e.project) = LOWER(?)");
+    extraParams.push(cleanProject);
+  }
+
+  const likePattern = `%${escapeSqlLike(cleanQuery.toLowerCase())}%`;
+  let matchedRows = db.prepare(
+    `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
+     WHERE ${extraWhere.join(" AND ")} AND LOWER(e.content) LIKE ? ESCAPE '\\'
+     ORDER BY e.updated_at_ms DESC, e.id DESC`,
+  ).all(...extraParams, likePattern);
+
+  if (matchedRows.length === 0) {
+    if (useFtsFallback) {
+      const ftsExpr = buildSafeFtsQuery(cleanQuery, { mode: "and" }) || buildSafeFtsQuery(cleanQuery, { mode: "or" });
+      if (ftsExpr) {
+        matchedRows = db.prepare(
+          `SELECT e.id, e.content, e.category, e.project, e.source, e.status,
+                  e.created_at, e.created_at_ms, e.updated_at, e.updated_at_ms,
+                  e.forgotten_at, e.forgotten_at_ms
+           FROM explicit_memories_fts f
+           JOIN explicit_memories e ON e.id = f.memory_id
+           WHERE explicit_memories_fts MATCH ? AND ${extraWhere.join(" AND ")}
+           ORDER BY bm25(explicit_memories_fts) ASC, e.updated_at_ms DESC`,
+        ).all(ftsExpr, ...extraParams);
+      }
+    } else {
+      const terms = extractQueryTerms(cleanQuery);
+      if (terms.length > 0) {
+        const { clause: litClause, params: litParams } = buildLiteralMatchClause(terms, [
+          "e.content",
+          "e.category",
+          "e.project",
+          "e.search_text",
+        ]);
+        matchedRows = db.prepare(
+          `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
+           WHERE ${extraWhere.join(" AND ")} AND ${litClause}
+           ORDER BY e.updated_at_ms DESC, e.id DESC`,
+        ).all(...extraParams, ...litParams);
+      }
+    }
+  }
+
+  return matchedRows;
+}
+
+export function editExplicitMemory(
+  db,
+  {
+    id,
+    content = undefined,
+    category = undefined,
+    project = undefined,
+    clearCategory = false,
+    clearProject = false,
+    expectedUpdatedAt = null,
+    now = new Date(),
+  } = {},
+) {
+  const cleanId = normalizeOptionalTag(id);
+  if (!cleanId) {
+    throw new Error("Explicit memory 'id' is required to edit a memory");
+  }
+  const hasContent = content !== undefined;
+  const hasCategory = Boolean(clearCategory) || category !== undefined;
+  const hasProject = Boolean(clearProject) || project !== undefined;
+  if (!hasContent && !hasCategory && !hasProject) {
+    throw new Error("At least one of 'content', 'category', or 'project' must be provided to edit a memory");
+  }
+  const cleanExpected = expectedUpdatedAt !== null && expectedUpdatedAt !== undefined
+    ? String(expectedUpdatedAt).trim()
+    : "";
+  const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
+
+  let updatedRow = null;
+  runImmediateTx(db, () => {
+    const existing = db.prepare(`SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ?`).get(cleanId);
+    if (!existing) {
+      throw new Error(`Explicit memory not found: ${cleanId}`);
+    }
+    if (existing.status !== "active") {
+      throw new Error(
+        `Cannot edit forgotten explicit memory '${cleanId}'. Restore it first before editing.`,
+      );
+    }
+    if (cleanExpected && existing.updated_at !== cleanExpected) {
+      throw new Error(
+        `Conflict editing explicit memory '${cleanId}': expected updated_at '${cleanExpected}', but current updated_at is '${existing.updated_at}'`,
+      );
+    }
+
+    const nextContent = hasContent
+      ? stripSystemWrappers(String(content ?? ""), { source: existing.source || "explicit", role: "explicit" }).trim()
+      : existing.content;
+    if (hasContent && (content === null || !nextContent)) {
+      throw new Error("Explicit memory content must be a non-empty string");
+    }
+    const nextCategory = hasCategory
+      ? (clearCategory || category === null ? null : normalizeOptionalTag(category))
+      : (existing.category || null);
+    const nextProject = hasProject
+      ? (clearProject || project === null ? null : normalizeOptionalTag(project))
+      : (existing.project || null);
+    const searchText = segmentForFts([nextContent, nextCategory, nextProject].filter(Boolean).join(" "));
+
+    db.prepare(
+      `UPDATE explicit_memories
+       SET content = ?, search_text = ?, category = ?, project = ?, updated_at = ?, updated_at_ms = ?
+       WHERE id = ?`,
+    ).run(nextContent, searchText, nextCategory, nextProject, ts.iso, ts.ms, cleanId);
+
+    db.prepare("DELETE FROM explicit_memories_fts WHERE memory_id = ?").run(cleanId);
+    db.prepare(
+      `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(cleanId, nextCategory || "", nextProject || "", nextContent, searchText);
+
+    updatedRow = db.prepare(`SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ?`).get(cleanId);
+  });
+
+  return formatExplicitRow(updatedRow);
+}
+
 export function forgetExplicitMemory(
   db,
-  { id = null, query = null, category = null, project = null, now = new Date() } = {},
+  { id = null, query = null, category = null, project = null, dryRun = false, now = new Date() } = {},
 ) {
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
   if (!cleanId && !cleanQuery) {
     throw new Error("Either 'id' or 'query' is required to forget a memory");
   }
-  const cleanCategory = normalizeOptionalTag(category);
-  const cleanProject = normalizeOptionalTag(project);
+
+  if (dryRun) {
+    const matchedRows = matchExplicitRowsByCriteria(db, {
+      status: "active",
+      id: cleanId,
+      query: cleanQuery,
+      category,
+      project,
+      useFtsFallback: true,
+    });
+    const memories = matchedRows.map(formatExplicitRow);
+    return {
+      dryRun: true,
+      forgotten: false,
+      count: memories.length,
+      ids: memories.map((m) => m.id),
+      memories,
+    };
+  }
+
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
 
   let matchedRows = [];
   runImmediateTx(db, () => {
-    if (cleanId) {
-      const row = db.prepare(
-        `SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ? AND status = 'active'`,
-      ).get(cleanId);
-      if (row) matchedRows = [row];
-    } else {
-      const extraWhere = ["e.status = 'active'"];
-      const extraParams = [];
-      if (cleanCategory) {
-        extraWhere.push("LOWER(e.category) = LOWER(?)");
-        extraParams.push(cleanCategory);
-      }
-      if (cleanProject) {
-        extraWhere.push("LOWER(e.project) = LOWER(?)");
-        extraParams.push(cleanProject);
-      }
-
-      const likePattern = `%${escapeSqlLike(cleanQuery.toLowerCase())}%`;
-      matchedRows = db.prepare(
-        `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
-         WHERE ${extraWhere.join(" AND ")} AND LOWER(e.content) LIKE ? ESCAPE '\\'
-         ORDER BY e.updated_at_ms DESC, e.id DESC`,
-      ).all(...extraParams, likePattern);
-
-      if (matchedRows.length === 0) {
-        const ftsExpr = buildSafeFtsQuery(cleanQuery, { mode: "and" }) || buildSafeFtsQuery(cleanQuery, { mode: "or" });
-        if (ftsExpr) {
-          matchedRows = db.prepare(
-            `SELECT e.id, e.content, e.category, e.project, e.source, e.status,
-                    e.created_at, e.created_at_ms, e.updated_at, e.updated_at_ms,
-                    e.forgotten_at, e.forgotten_at_ms
-             FROM explicit_memories_fts f
-             JOIN explicit_memories e ON e.id = f.memory_id
-             WHERE explicit_memories_fts MATCH ? AND ${extraWhere.join(" AND ")}
-             ORDER BY bm25(explicit_memories_fts) ASC, e.updated_at_ms DESC`,
-          ).all(ftsExpr, ...extraParams);
-        }
-      }
-    }
+    matchedRows = matchExplicitRowsByCriteria(db, {
+      status: "active",
+      id: cleanId,
+      query: cleanQuery,
+      category,
+      project,
+      useFtsFallback: true,
+    });
 
     if (matchedRows.length > 0) {
       const markStmt = db.prepare(
@@ -1169,6 +1302,67 @@ export function forgetExplicitMemory(
 
   return {
     forgotten: updated.length > 0,
+    count: updated.length,
+    ids: updated.map((m) => m.id),
+    memories: updated,
+  };
+}
+
+export function restoreExplicitMemory(
+  db,
+  { id = null, query = null, category = null, project = null, now = new Date() } = {},
+) {
+  const cleanId = normalizeOptionalTag(id);
+  const cleanQuery = String(query ?? "").trim();
+  if (!cleanId && !cleanQuery) {
+    throw new Error("Either 'id' or 'query' is required to restore a memory");
+  }
+  const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
+
+  let matchedRows = [];
+  runImmediateTx(db, () => {
+    matchedRows = matchExplicitRowsByCriteria(db, {
+      status: "forgotten",
+      id: cleanId,
+      query: cleanQuery,
+      category,
+      project,
+      useFtsFallback: false,
+    });
+
+    if (matchedRows.length > 0) {
+      const restoreStmt = db.prepare(
+        `UPDATE explicit_memories
+         SET status = 'active', search_text = ?, updated_at = ?, updated_at_ms = ?, forgotten_at = NULL, forgotten_at_ms = NULL
+         WHERE id = ?`,
+      );
+      const delFtsStmt = db.prepare("DELETE FROM explicit_memories_fts WHERE memory_id = ?");
+      const insFtsStmt = db.prepare(
+        `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const r of matchedRows) {
+        const searchText = segmentForFts([r.content, r.category, r.project].filter(Boolean).join(" "));
+        restoreStmt.run(searchText, ts.iso, ts.ms, r.id);
+        delFtsStmt.run(r.id);
+        insFtsStmt.run(r.id, r.category || "", r.project || "", r.content, searchText);
+      }
+    }
+  });
+
+  const updated = matchedRows.map((r) =>
+    formatExplicitRow({
+      ...r,
+      status: "active",
+      updated_at: ts.iso,
+      updated_at_ms: ts.ms,
+      forgotten_at: null,
+      forgotten_at_ms: null,
+    }),
+  );
+
+  return {
+    restored: updated.length > 0,
     count: updated.length,
     ids: updated.map((m) => m.id),
     memories: updated,

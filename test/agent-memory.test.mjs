@@ -19,10 +19,12 @@ import {
   formatOutput,
   runArchiveCommand,
   runDreamCommand,
+  runEditCommand,
   runForgetCommand,
   runListCommand,
   runRecentCommand,
   runRememberCommand,
+  runRestoreCommand,
   runRollbackCommand,
   runSyncCommand,
 } from "../bin/agent-memory.mjs";
@@ -64,11 +66,13 @@ import {
   synthesizeDreaming,
 } from "../src/dreaming.mjs";
 import {
+  editExplicitMemoryAndRefresh,
   forgetExplicitMemoryAndRefresh,
   formatExplicitMemoriesMarkdown,
   readExplicitMemoriesMarkdown,
   readExplicitMemoriesMarkdownAsync,
   renderExplicitMemoriesMarkdown,
+  restoreExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
 import {
@@ -96,10 +100,13 @@ import {
   buildLocalFtsSearchSql,
   buildObeliskFtsSearchSql,
   createStoreApi,
+  editExplicitMemory,
+  forgetExplicitMemory,
   getMeta,
   ingestBatch,
   listExplicitMemories,
   openArchiveDb,
+  restoreExplicitMemory,
   setMeta,
   withArchiveDb,
   withReadonlyDb,
@@ -1262,10 +1269,10 @@ test("buildRecentConversations batches full-history fallback queries per 16-sess
   }
 });
 
-test("MCP handleMcpMessage dispatches all 8 tools, 4 resources, notifications, and error contracts", async () => {
+test("MCP handleMcpMessage dispatches all 10 tools, 4 resources, notifications, and error contracts", async () => {
   assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
   assert.equal(SERVER_INFO.name, "agent-memory");
-  assert.equal(MCP_TOOLS.length, 8);
+  assert.equal(MCP_TOOLS.length, 10);
   assert.equal(MCP_RESOURCES.length, 4);
   assert.equal(typeof startMcpStdioServer, "function");
 
@@ -1340,6 +1347,18 @@ test("MCP handleMcpMessage dispatches all 8 tools, 4 resources, notifications, a
       );
     }
     assert.deepEqual(toolsByName.get("memory_save")?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+    assert.deepEqual(toolsByName.get("memory_edit")?.annotations, {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+    assert.deepEqual(toolsByName.get("memory_restore")?.annotations, {
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -1445,7 +1464,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list \| config \| doctor\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| restore \| list \| config \| doctor\n$/,
       );
     }
     assert.equal(failed, true);
@@ -17199,6 +17218,403 @@ test("MCP memory_search supports since, until, source, and raw mode (multi-hit, 
 
     const directObelisk = queryObeliskSessions(obeliskDbPath, { until: "2026-07-10" });
     assert.deepEqual(directObelisk.map((s) => s.id), ["ob-mid"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Explicit memory store: in-place edit, optimistic concurrency, FTS5 update, forget dryRun, and restore", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const store = createStoreApi(cfg);
+
+    // Missing DB fast paths
+    assert.throws(
+      () => store.editExplicit({ id: "mem_missing", content: "updated" }),
+      /Explicit memory not found: mem_missing/,
+    );
+    const missingForgetDry = store.forgetExplicit({ query: "anything", dryRun: true });
+    assert.deepEqual(missingForgetDry, { dryRun: true, forgotten: false, count: 0, ids: [], memories: [] });
+    const missingRestore = store.restoreExplicit({ query: "anything" });
+    assert.deepEqual(missingRestore, { restored: false, count: 0, ids: [], memories: [] });
+    assert.equal(fs.existsSync(cfg.archiveDbPath), false, "dryRun/missing paths should not create archive DB");
+
+    // 1. Save two explicit memories with distinct timestamps
+    const t0 = new Date("2026-12-20T10:00:00.000Z");
+    const t1 = new Date("2026-12-20T10:05:00.000Z");
+    const t2 = new Date("2026-12-20T10:10:00.000Z");
+    const t3 = new Date("2026-12-20T10:15:00.000Z");
+    const t4 = new Date("2026-12-20T10:20:00.000Z");
+
+    const m1 = store.saveExplicit({
+      content: "Use legacy-alpha-token for staging deployments",
+      category: "convention",
+      project: "repo-a",
+      source: "cli",
+      now: t0,
+    });
+    const m2 = store.saveExplicit({
+      content: "Keep staging deployments fast with caching",
+      category: "tooling",
+      project: "repo-b",
+      source: "mcp",
+      now: t0,
+    });
+
+    // 2. Edit in place: preserves id, created_at, created_at_ms, source; updates content, updated_at, FTS5
+    const edited1 = store.editExplicit({
+      id: m1.id,
+      content: "Use modern-beta-token for staging deployments",
+      expectedUpdatedAt: m1.updated_at,
+      now: t1,
+    });
+    assert.equal(edited1.id, m1.id);
+    assert.equal(edited1.created_at, m1.created_at);
+    assert.equal(edited1.created_at_ms, m1.created_at_ms);
+    assert.equal(edited1.source, "cli");
+    assert.equal(edited1.category, "convention");
+    assert.equal(edited1.project, "repo-a");
+    assert.equal(edited1.content, "Use modern-beta-token for staging deployments");
+    assert.equal(edited1.updated_at, t1.toISOString());
+    assert.equal(edited1.updated_at_ms, t1.getTime());
+
+    // Old FTS token should no longer match; new FTS token should match
+    const oldSearch = store.search({ query: "legacy-alpha-token", source: "explicit" });
+    assert.equal(oldSearch.length, 0);
+    const newSearch = store.search({ query: "modern-beta-token", source: "explicit" });
+    assert.equal(newSearch.length, 1);
+    assert.equal(newSearch[0].session_id, `explicit:${m1.id}`);
+
+    // 3. Optimistic concurrency conflict leaves DB untouched
+    assert.throws(
+      () =>
+        store.editExplicit({
+          id: m1.id,
+          content: "Should not overwrite",
+          expectedUpdatedAt: m1.updated_at, // stale timestamp (t0 instead of t1)
+          now: t2,
+        }),
+      /Conflict editing explicit memory/,
+    );
+    const afterConflict = store.listExplicit({ status: "active" }).find((m) => m.id === m1.id);
+    assert.equal(afterConflict.content, "Use modern-beta-token for staging deployments");
+    assert.equal(afterConflict.updated_at, t1.toISOString());
+
+    // 4. Clear optional category & project metadata without passing unchanged content
+    const clearedCat = store.editExplicit({
+      id: m1.id,
+      category: "",
+      now: t2,
+    });
+    assert.equal(clearedCat.content, "Use modern-beta-token for staging deployments");
+    assert.equal(clearedCat.category, null);
+    assert.equal(clearedCat.project, "repo-a");
+
+    const clearedProj = store.editExplicit({
+      id: m1.id,
+      clearProject: true,
+      now: t2,
+    });
+    assert.equal(clearedProj.category, null);
+    assert.equal(clearedProj.project, null);
+
+    // 5. Forget dry-run previews all matching active rows without mutating DB
+    const dryRes = store.forgetExplicit({ query: "staging deployments", dryRun: true });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.forgotten, false);
+    assert.equal(dryRes.count, 2);
+    assert.deepEqual([...dryRes.ids].sort(), [m1.id, m2.id].sort());
+    assert.ok(dryRes.memories.every((m) => m.status === "active" && m.forgotten_at === null));
+    assert.equal(store.listExplicit({ status: "active" }).length, 2);
+
+    // 6. Real forget soft-deletes both; editing forgotten memory is rejected with clear restore guidance
+    const realForget = store.forgetExplicit({ query: "staging deployments", now: t3 });
+    assert.equal(realForget.forgotten, true);
+    assert.equal(realForget.count, 2);
+    assert.equal(store.listExplicit({ status: "active" }).length, 0);
+    assert.equal(store.listExplicit({ status: "forgotten" }).length, 2);
+
+    assert.throws(
+      () => store.editExplicit({ id: m1.id, content: "Edit while forgotten" }),
+      /Cannot edit forgotten explicit memory.*Restore it first/i,
+    );
+
+    // 7. Restore by ID reactivates memory, clears forgotten_at, and re-inserts FTS5 row
+    const restoredById = store.restoreExplicit({ id: m1.id, now: t4 });
+    assert.equal(restoredById.restored, true);
+    assert.equal(restoredById.count, 1);
+    assert.deepEqual(restoredById.ids, [m1.id]);
+    assert.equal(restoredById.memories[0].status, "active");
+    assert.equal(restoredById.memories[0].forgotten_at, null);
+    assert.equal(restoredById.memories[0].forgotten_at_ms, null);
+    assert.equal(store.search({ query: "modern-beta-token", source: "explicit" }).length, 1);
+
+    // 8. Restore by query with category + project filter restores only matching forgotten memory
+    const wrongFilterRestore = store.restoreExplicit({
+      query: "caching",
+      category: "wrong-cat",
+      project: "repo-b",
+      now: t4,
+    });
+    assert.equal(wrongFilterRestore.restored, false);
+    assert.equal(wrongFilterRestore.count, 0);
+
+    const restoredByQuery = store.restoreExplicit({
+      query: "staging caching",
+      category: "tooling",
+      project: "repo-b",
+      now: t4,
+    });
+    assert.equal(restoredByQuery.restored, true);
+    assert.equal(restoredByQuery.count, 1);
+    assert.deepEqual(restoredByQuery.ids, [m2.id]);
+    assert.equal(store.listExplicit({ status: "active" }).length, 2);
+    assert.equal(store.search({ query: "caching", source: "explicit" }).length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI edit, forget --dry-run, and restore commands work with --json, flags, help, and target refresh", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    const piAgentsPath = cfg.targets.pi.agentsFile;
+    fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+    fs.writeFileSync(piAgentsPath, "# Pi Agent\n", "utf8");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        targets: {
+          alma: { enable: false },
+          antigravity: { enable: false },
+          pi: { enable: true, dir: cfg.targets.pi.dir, agentsFile: piAgentsPath },
+        },
+      }),
+      "utf8",
+    );
+
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const runCli = (args) =>
+      spawnSync(process.execPath, [cliPath, "--config", cfgPath, ...args], {
+        encoding: "utf8",
+      });
+
+    // 1. Registry & help checks
+    assert.ok(COMMAND_ORDER.includes("edit"));
+    assert.ok(COMMAND_ORDER.includes("restore"));
+    assert.match(formatCommandHelp("edit"), /--expected-updated-at/);
+    assert.match(formatCommandHelp("edit"), /--clear-category/);
+    assert.match(formatCommandHelp("edit"), /--clear-project/);
+    assert.match(formatCommandHelp("forget"), /--dry-run/);
+    assert.match(formatCommandHelp("restore"), /--query/);
+
+    // 2. Remember a memory via CLI
+    const remRes = runCli(["remember", "Initial pinned CLI rule", "--category", "ops", "--project", "alpha", "--json"]);
+    assert.equal(remRes.status, 0, remRes.stderr);
+    const remJson = JSON.parse(remRes.stdout);
+    const memId = remJson.id;
+    assert.ok(memId.startsWith("mem_"));
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Initial pinned CLI rule/);
+
+    // 3. Edit via CLI preserving id/created_at, updating content & category, and refreshing targets
+    const editRes = runCli([
+      "edit",
+      memId,
+      "--content",
+      "Updated pinned CLI rule",
+      "--category",
+      "security",
+      "--expected-updated-at",
+      remJson.memory.updated_at,
+      "--json",
+    ]);
+    assert.equal(editRes.status, 0, editRes.stderr);
+    const editJson = JSON.parse(editRes.stdout);
+    assert.equal(editJson.id, memId);
+    assert.equal(editJson.memory.created_at, remJson.memory.created_at);
+    assert.equal(editJson.memory.content, "Updated pinned CLI rule");
+    assert.equal(editJson.memory.category, "security");
+    assert.equal(editJson.memory.project, "alpha");
+    const afterEditTarget = fs.readFileSync(piAgentsPath, "utf8");
+    assert.match(afterEditTarget, /Updated pinned CLI rule/);
+    assert.doesNotMatch(afterEditTarget, /Initial pinned CLI rule/);
+
+    // 4. Stale --expected-updated-at fails with conflict error
+    const conflictRes = runCli([
+      "edit",
+      memId,
+      "--content",
+      "Conflicting update",
+      "--expected-updated-at",
+      "2000-01-01T00:00:00.000Z",
+      "--json",
+    ]);
+    assert.notEqual(conflictRes.status, 0);
+    assert.match(conflictRes.stderr, /Conflict editing explicit memory/);
+
+    // 5. Clear metadata via empty string and --clear-project
+    const clearRes = runCli([
+      "edit",
+      memId,
+      "--category",
+      "",
+      "--clear-project",
+      "--json",
+    ]);
+    assert.equal(clearRes.status, 0, clearRes.stderr);
+    const clearJson = JSON.parse(clearRes.stdout);
+    assert.equal(clearJson.memory.category, null);
+    assert.equal(clearJson.memory.project, null);
+    assert.equal(clearJson.memory.content, "Updated pinned CLI rule");
+
+    // 6. Forget --dry-run returns preview without modifying DB or target file
+    const beforeDryTarget = fs.readFileSync(piAgentsPath, "utf8");
+    const dryForgetRes = runCli(["forget", "Updated pinned CLI", "--dry-run", "--json"]);
+    assert.equal(dryForgetRes.status, 0, dryForgetRes.stderr);
+    const dryForgetJson = JSON.parse(dryForgetRes.stdout);
+    assert.equal(dryForgetJson.dryRun, true);
+    assert.equal(dryForgetJson.forgotten, false);
+    assert.equal(dryForgetJson.count, 1);
+    assert.deepEqual(dryForgetJson.ids, [memId]);
+    assert.equal(dryForgetJson.inject, null);
+    assert.equal(fs.readFileSync(piAgentsPath, "utf8"), beforeDryTarget);
+
+    // 7. Real forget removes from targets; restore brings it back to active and re-injects targets
+    const forgetRes = runCli(["forget", memId, "--json"]);
+    assert.equal(forgetRes.status, 0, forgetRes.stderr);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /Updated pinned CLI rule/);
+
+    // Editing while forgotten fails
+    const editForgottenRes = runCli(["edit", memId, "--content", "Nope", "--json"]);
+    assert.notEqual(editForgottenRes.status, 0);
+    assert.match(editForgottenRes.stderr, /Restore it first/i);
+
+    const restoreRes = runCli(["restore", memId, "--json"]);
+    assert.equal(restoreRes.status, 0, restoreRes.stderr);
+    const restoreJson = JSON.parse(restoreRes.stdout);
+    assert.equal(restoreJson.restored, true);
+    assert.equal(restoreJson.count, 1);
+    assert.deepEqual(restoreJson.ids, [memId]);
+    assert.equal(restoreJson.memories[0].status, "active");
+    assert.equal(restoreJson.memories[0].forgotten_at, null);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Updated pinned CLI rule/);
+
+    // 8. TTY formatting for edit, forget dry-run, forget, and restore
+    assert.match(formatOutput("edit", editJson, { isTTY: true }), /Updated explicit memory/);
+    assert.match(formatOutput("forget", dryForgetJson, { isTTY: true }), /Dry-run: would forget 1 explicit memory/);
+    assert.match(formatOutput("forget", JSON.parse(forgetRes.stdout), { isTTY: true }), /Forgot 1 explicit memory/);
+    assert.match(formatOutput("restore", restoreJson, { isTTY: true }), /Restored 1 explicit memory/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP memory_edit, memory_forget dry_run, and memory_restore enforce validation, concurrency, FTS5, and target refresh", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const piAgentsPath = cfg.targets.pi.agentsFile;
+    fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+    fs.writeFileSync(piAgentsPath, "# Pi Agent\n", "utf8");
+
+    const callTool = (id, name, args) =>
+      handleMcpMessage(
+        { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+        { cfg },
+      );
+
+    // 1. Save an explicit memory via MCP
+    const saveRes = await callTool(1, "memory_save", {
+      content: "Use zx-omega-old workflow for releases",
+      category: "release",
+      project: "agent-memory",
+    });
+    assert.equal(saveRes.result.isError, undefined);
+    const saved = saveRes.result.structuredContent.memory;
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /zx-omega-old/);
+
+    // 2. Edit in place via memory_edit with expected_updated_at
+    const editRes = await callTool(2, "memory_edit", {
+      id: saved.id,
+      content: "Use zx-omega-new workflow for releases",
+      category: "",
+      project: null,
+      expected_updated_at: saved.updated_at,
+    });
+    assert.equal(editRes.result.isError, undefined);
+    const edited = editRes.result.structuredContent.memory;
+    assert.equal(edited.id, saved.id);
+    assert.equal(edited.created_at, saved.created_at);
+    assert.equal(edited.content, "Use zx-omega-new workflow for releases");
+    assert.equal(edited.category, null);
+    assert.equal(edited.project, null);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /zx-omega-new/);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /zx-omega-old/);
+
+    // Verify memory_search reflects updated FTS5 index
+    const searchNew = await callTool(3, "memory_search", { query: "zx-omega-new", mode: "heuristic" });
+    assert.ok(searchNew.result.structuredContent.memories.some((m) => m.content.includes("zx-omega-new")));
+    const searchOld = await callTool(4, "memory_search", { query: "zx-omega-old", mode: "heuristic" });
+    assert.equal(searchOld.result.structuredContent.memories.length, 0);
+
+    // 3. Stale expected_updated_at fails cleanly
+    const conflictRes = await callTool(5, "memory_edit", {
+      id: saved.id,
+      content: "Stale write",
+      expected_updated_at: "1999-01-01T00:00:00.000Z",
+    });
+    assert.equal(conflictRes.result.isError, true);
+    assert.match(conflictRes.result.content[0].text, /Conflict editing explicit memory/);
+
+    // 4. memory_forget with dry_run: true previews without mutating DB or target file
+    const targetBeforeDry = fs.readFileSync(piAgentsPath, "utf8");
+    const dryRes = await callTool(6, "memory_forget", { query: "zx-omega-new", dry_run: true });
+    assert.equal(dryRes.result.isError, undefined);
+    assert.equal(dryRes.result.structuredContent.dryRun, true);
+    assert.equal(dryRes.result.structuredContent.forgotten, false);
+    assert.equal(dryRes.result.structuredContent.count, 1);
+    assert.deepEqual(dryRes.result.structuredContent.ids, [saved.id]);
+    assert.equal(dryRes.result.structuredContent.inject, null);
+    assert.equal(fs.readFileSync(piAgentsPath, "utf8"), targetBeforeDry);
+
+    // 5. Real memory_forget soft-deletes; memory_edit rejects forgotten memory; memory_restore brings it back
+    const forgetRes = await callTool(7, "memory_forget", { id: saved.id });
+    assert.equal(forgetRes.result.structuredContent.forgotten, true);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /zx-omega-new/);
+
+    const editForgotten = await callTool(8, "memory_edit", { id: saved.id, content: "Should fail" });
+    assert.equal(editForgotten.result.isError, true);
+    assert.match(editForgotten.result.content[0].text, /Restore it first/i);
+
+    const restoreRes = await callTool(9, "memory_restore", { query: "zx-omega-new" });
+    assert.equal(restoreRes.result.isError, undefined);
+    assert.equal(restoreRes.result.structuredContent.restored, true);
+    assert.equal(restoreRes.result.structuredContent.count, 1);
+    assert.deepEqual(restoreRes.result.structuredContent.ids, [saved.id]);
+    assert.equal(restoreRes.result.structuredContent.memories[0].status, "active");
+    assert.equal(restoreRes.result.structuredContent.memories[0].forgotten_at, null);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /zx-omega-new/);
+
+    // 6. Strict argument validation for memory_edit, memory_forget dry_run, and memory_restore
+    const invalidCalls = [
+      { name: "memory_edit", args: {} },
+      { name: "memory_edit", args: { id: saved.id } },
+      { name: "memory_edit", args: { id: saved.id, content: "   " } },
+      { name: "memory_edit", args: { id: saved.id, content: "ok", unknownKey: true } },
+      { name: "memory_edit", args: { id: saved.id, content: "x".repeat(4001) } },
+      { name: "memory_edit", args: { id: saved.id, content: "ok", expected_updated_at: "   " } },
+      { name: "memory_forget", args: { id: saved.id, dry_run: "true" } },
+      { name: "memory_restore", args: {} },
+      { name: "memory_restore", args: { id: "   " } },
+      { name: "memory_restore", args: { id: saved.id, extra: 1 } },
+    ];
+    for (let i = 0; i < invalidCalls.length; i += 1) {
+      const { name, args } = invalidCalls[i];
+      const res = await callTool(100 + i, name, args);
+      assert.equal(res.result.isError, true, `Expected error for ${name}(${JSON.stringify(args)})`);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

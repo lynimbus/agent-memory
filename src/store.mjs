@@ -8,12 +8,14 @@ export { buildObeliskFtsSearchSql } from "./store/obelisk.mjs";
 export { SQL_LIMITS, executeReadonlySql } from "./store/sql.mjs";
 export {
   buildLocalFtsSearchSql,
+  editExplicitMemory,
   forgetExplicitMemory,
   getMeta,
   ingestBatch,
   listExplicitMemories,
   listRecentForgottenMemories,
   openArchiveDb,
+  restoreExplicitMemory,
   saveExplicitMemory,
   searchExplicitMemoriesDb,
   setMeta,

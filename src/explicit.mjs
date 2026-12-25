@@ -97,14 +97,60 @@ export async function saveExplicitMemoryAndRefresh(
   });
 }
 
+export async function editExplicitMemoryAndRefresh(
+  cfg,
+  {
+    id,
+    content = undefined,
+    category = undefined,
+    project = undefined,
+    clearCategory = false,
+    clearProject = false,
+    expectedUpdatedAt = null,
+    now = new Date(),
+  } = {},
+) {
+  return await withLock(cfg.lockPath, () => {
+    const store = createStoreApi(cfg);
+    const memory = store.editExplicit({
+      id,
+      content,
+      category,
+      project,
+      clearCategory,
+      clearProject,
+      expectedUpdatedAt,
+      now,
+    });
+    const inject = injectTargets(cfg);
+    return { memory, inject };
+  });
+}
+
 export async function forgetExplicitMemoryAndRefresh(
+  cfg,
+  { id = null, query = null, category = null, project = null, dryRun = false, now = new Date() } = {},
+) {
+  return await withLock(
+    cfg.lockPath,
+    () => {
+      const store = createStoreApi(cfg);
+      const result = store.forgetExplicit({ id, query, category, project, dryRun, now });
+      const inject = !dryRun && result.forgotten ? injectTargets(cfg, { clearIfEmpty: true }) : null;
+      return { ...result, inject };
+    },
+    { enabled: !dryRun },
+  );
+}
+
+export async function restoreExplicitMemoryAndRefresh(
   cfg,
   { id = null, query = null, category = null, project = null, now = new Date() } = {},
 ) {
   return await withLock(cfg.lockPath, () => {
     const store = createStoreApi(cfg);
-    const result = store.forgetExplicit({ id, query, category, project, now });
-    const inject = result.forgotten ? injectTargets(cfg, { clearIfEmpty: true }) : null;
+    const result = store.restoreExplicit({ id, query, category, project, now });
+    const inject = result.restored ? injectTargets(cfg) : null;
     return { ...result, inject };
   });
 }
