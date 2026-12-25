@@ -212,6 +212,45 @@ args = []
 }
 ```
 
+## Pi Extension (`/memory-recall`)
+
+When installed via `agent-memory install-targets`, the Pi extension automatically injects up to 3 relevant memories into each substantive user turn without blocking on errors.
+
+### Slash Commands
+
+Use `/memory-recall` inside Pi to inspect recalled context, pause/resume recall for the current session, or recover from errors:
+
+| Command | Description |
+| --- | --- |
+| `/memory-recall` or `/memory-recall status` | Show current recall state, recovery guidance (if any), and compact one-line summaries of the latest recalled memories |
+| `/memory-recall last` | Display the full recalled context block injected on the previous turn (or confirm that none was injected) |
+| `/memory-recall on` (alias: `enable`) | Resume automatic memory recall for this session |
+| `/memory-recall off` (aliases: `disable`, `pause`) | Pause automatic memory recall for this session |
+| `/memory-recall toggle` | Toggle automatic memory recall between paused and active |
+| `/memory-recall reset` (alias: `retry`) | Clear error/cooldown state and retry memory recall on the next user turn |
+
+### Status Bar Labels
+
+The Pi status bar displays an `agent-memory` indicator reflecting the current recall state:
+
+| Status Bar Label | Meaning |
+| --- | --- |
+| `memory: idle` | Extension is loaded and waiting for the next substantive user turn |
+| `memory: ok` / `memory: ok (N)` | Recall succeeded (`N` memories injected on the last turn) |
+| `memory: fallback` / `memory: fallback (N)` | Recall succeeded using local heuristic fallback instead of the LLM recommender |
+| `memory: paused` | Recall was manually paused for this session via `/memory-recall off` or `/memory-recall toggle` |
+| `memory: cooldown` | Recall is temporarily paused after consecutive failures and will retry automatically once cooldown ends |
+| `memory: error` | Recall stopped due to a configuration or startup error (for example, a missing helper binary) |
+| `memory: unsupported` | The current Pi host does not expose `systemPromptOptions.sections`, so memories cannot be injected |
+
+### Quick Troubleshooting
+
+- **Verify what was injected:** Run `/memory-recall status` for one-line summaries, or `/memory-recall last` to inspect the full recalled block from the previous turn.
+- **Recover from `memory: error`:** Run `agent-memory install-targets` to refresh the Pi extension path, then run `/memory-recall reset` in Pi.
+- **Recover from `memory: cooldown`:** Run `/memory-recall status` to see the error details, run `agent-memory doctor` to check local health, and run `/memory-recall reset` to retry immediately.
+- **Investigate `memory: fallback`:** Run `/memory-recall status` to view the fallback reason, and verify API connectivity with `agent-memory doctor --check-api`.
+- **Resolve `memory: unsupported`:** Update Pi to a version that exposes `systemPromptOptions.sections` to extensions.
+
 ## CLI Commands
 
 Run `agent-memory --help` (or `-h` / `help`) for the full command list, `agent-memory <command> --help` (or `agent-memory help <command>`) for command-specific flags, and `agent-memory --version` / `-V` for the installed version.
