@@ -118,6 +118,14 @@
           ]
           ++ (if pkgs.stdenv.hostPlatform.isLinux then [ pkgs.util-linux ] else [ pkgs.flock ]);
 
+          backupRepo = "git@github.com:example/backup.git";
+          expectedBackupSchedule = [
+            {
+              Hour = 3;
+              Minute = 0;
+            }
+          ];
+
           hmLinuxEval = mkHmEval nixpkgs.legacyPackages.x86_64-linux [
             {
               programs.agent-memory = {
@@ -125,7 +133,7 @@
                 language = "en";
                 backup = {
                   enable = true;
-                  repo = "git@github.com:example/backup.git";
+                  repo = backupRepo;
                 };
               };
             }
@@ -137,7 +145,7 @@
                 enable = true;
                 backup = {
                   enable = true;
-                  repo = "git@github.com:example/backup.git";
+                  repo = backupRepo;
                 };
               };
             }
@@ -160,8 +168,10 @@
 
           linuxServices = hmLinuxEval.config.systemd.user.services;
           linuxTimers = hmLinuxEval.config.systemd.user.timers;
+          linuxActivation = hmLinuxEval.config.home.activation.agentMemoryTargets;
           darwinAgents = hmDarwinEval.config.launchd.agents;
           darwinBackupCfg = darwinAgents.agent-memory-backup.config;
+          darwinBackupEnv = darwinBackupCfg.EnvironmentVariables;
           linuxConfigJson = hmLinuxEval.config.xdg.configFile."agent-memory/config.json".text;
           emptyRepoErrors = failedAssertions hmEmptyBackupRepoEval;
           apiKeyErrors = failedAssertions hmRemovedApiKeyEval;
@@ -198,23 +208,15 @@
             assert linuxTimers ? agent-memory-backup;
             assert !(hmLinuxEval.config.launchd.agents ? agent-memory-archive);
             assert !(hmLinuxEval.config.launchd.agents ? agent-memory-backup);
-            assert hmLinuxEval.config.home.activation.agentMemoryTargets.after == [ "writeBoundary" ];
+            assert linuxActivation.after == [ "writeBoundary" ];
             assert failedAssertions hmDarwinEval == [ ];
             assert darwinAgents.agent-memory-archive.enable;
             assert darwinAgents.agent-memory-dream.enable;
             assert darwinAgents.agent-memory-backup.enable;
             assert darwinBackupCfg.ProcessType == "Background";
             assert darwinBackupCfg.Umask == 63;
-            assert
-              darwinBackupCfg.StartCalendarInterval == [
-                {
-                  Hour = 3;
-                  Minute = 0;
-                }
-              ];
-            assert
-              darwinBackupCfg.EnvironmentVariables.AGENT_MEMORY_BACKUP_REPO
-              == "git@github.com:example/backup.git";
+            assert darwinBackupCfg.StartCalendarInterval == expectedBackupSchedule;
+            assert darwinBackupEnv.AGENT_MEMORY_BACKUP_REPO == backupRepo;
             assert !(hmDarwinEval.config.systemd.user.services ? agent-memory-backup);
             assert lib.any (a: lib.hasInfix "backup.repo" a.message) emptyRepoErrors;
             assert lib.any (a: lib.hasInfix "apiKey" a.message) apiKeyErrors;
