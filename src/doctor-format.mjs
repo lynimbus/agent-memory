@@ -29,6 +29,14 @@ function isEnabled(section, defaultValue = true) {
   return defaultValue;
 }
 
+function getTargetMode(section, defaultMode = false) {
+  if (!section || typeof section !== "object") return defaultMode;
+  if (section.enable === false || section.enabled === false) return false;
+  if (section.enable === true || section.enabled === true) return true;
+  if (section.enable === "auto" || section.enabled === "auto") return "auto";
+  return defaultMode;
+}
+
 /**
  * Produce a strictly redacted view of the effective resolved configuration.
  */
@@ -82,6 +90,7 @@ export function formatConfigView(cfg) {
         name,
         {
           ...section,
+          mode: getTargetMode(section, false),
           enabled: isEnabled(section, false),
         },
       ]),
@@ -131,7 +140,13 @@ export function formatConfigTty(data) {
         tgt?.configPath ??
         tgt?.dir ??
         "unset";
-      return `  ${label} ${tgt?.enabled ? "enabled" : "disabled"} (${loc})`;
+      const statusLabel =
+        tgt?.mode === "auto"
+          ? "auto"
+          : (tgt?.mode ?? tgt?.enabled)
+            ? "enabled"
+            : "disabled";
+      return `  ${label} ${statusLabel} (${loc})`;
     }),
   ];
 
