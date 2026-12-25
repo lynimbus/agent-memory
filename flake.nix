@@ -328,7 +328,7 @@
                 # 7. Recovery from pre-existing wedged .git/rebase-merge state.
                 mkdir -p "$CACHE_DIR/repo/.git/rebase-merge"
                 printf '1\n' > "$CACHE_DIR/repo/.git/rebase-merge/msgnum"
-                printf '# Memory v2\n' > "$DATA_DIR/memory/MEMORY.md"
+                printf '# Memory v2 (wedged recovery)\n' > "$DATA_DIR/memory/MEMORY.md"
                 agent-memory-backup 2>"$TMPDIR/wedged.err"
                 grep -q "aborting stale rebase state" "$TMPDIR/wedged.err"
                 test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
@@ -353,7 +353,7 @@
                 EOF
                 chmod +x "$CACHE_DIR/repo/.git/hooks/pre-push"
 
-                printf '# Memory v3\n' > "$DATA_DIR/memory/MEMORY.md"
+                printf '# Memory v3 (conflict recovery)\n' > "$DATA_DIR/memory/MEMORY.md"
                 agent-memory-backup 2>"$TMPDIR/conflict.err"
                 grep -q "non-fast-forward" "$TMPDIR/conflict.err"
                 test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
@@ -362,12 +362,12 @@
                 VERIFY_CONFLICT="$TMPDIR/verify-conflict"
                 git clone "$BARE_REPO" "$VERIFY_CONFLICT" >/dev/null 2>&1
                 test "$(cat "$VERIFY_CONFLICT/alma/concurrent.txt")" = "concurrent-alma"
-                test "$(cat "$VERIFY_CONFLICT/agent-memory/memory/MEMORY.md")" = "# Memory v3"
+                test "$(cat "$VERIFY_CONFLICT/agent-memory/memory/MEMORY.md")" = "# Memory v3 (conflict recovery)"
 
                 # 9. Auth/network/remote error classification fails without rebasing.
                 rm -f "$CACHE_DIR/repo/.git/hooks/pre-push"
                 git -C "$CACHE_DIR/repo" remote set-url --push origin "/nonexistent/remote.git"
-                printf '# Memory v4\n' > "$DATA_DIR/memory/MEMORY.md"
+                printf '# Memory v4 (auth error classification)\n' > "$DATA_DIR/memory/MEMORY.md"
                 if agent-memory-backup 2>"$TMPDIR/auth.err"; then
                   echo "Expected push to nonexistent remote to fail" >&2
                   exit 1
