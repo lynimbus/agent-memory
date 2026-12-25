@@ -19175,6 +19175,13 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(backupSh, /git -C "\$DATA_DIR\/memory" bundle create "\$tmp_bundle" HEAD --all/);
   assert.match(backupSh, /mv -f "\$tmp_bundle" "\$DEST\/memory\.bundle"/);
   assert.match(backupSh, /rm -f "\$DEST\/memory\.bundle"/);
+  assert.match(backupSh, /sqlite3 "\$tmp_db" "VACUUM;"/);
+  assert.match(backupSh, /zstd -q -f -T0 "\$tmp_db" -o "\$tmp_zst"/);
+  assert.match(backupSh, /mv -f "\$tmp_zst" "\$DEST\/archive\.sqlite\.zst"/);
+  assert.match(backupSh, /rm -f "\$DEST\/archive\.sqlite"/);
+
+  const backupNix = fs.readFileSync(path.resolve("pkgs/agent-memory-backup/default.nix"), "utf8");
+  assert.match(backupNix, /\bzstd\b/);
 
   const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
   assert.match(hmNix, /launchdStartCalendarInterval\s*=\s*lib\.mkOption/);

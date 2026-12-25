@@ -49,8 +49,9 @@ flock -n 9 || {
 }
 
 tmp_db=""
+tmp_zst=""
 tmp_bundle=""
-trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi; if [[ -n "$tmp_bundle" ]]; then rm -f "$tmp_bundle"; fi' EXIT
+trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi; if [[ -n "$tmp_zst" ]]; then rm -f "$tmp_zst"; fi; if [[ -n "$tmp_bundle" ]]; then rm -f "$tmp_bundle"; fi' EXIT
 
 clone_repo() {
   rm -rf "$REPO_DIR"
@@ -108,15 +109,21 @@ for f in "${STATE_FILES[@]}"; do
   fi
 done
 
-# Export active SQLite database safely via online backup API instead of copying live DB/WAL files.
+# Export active SQLite database safely via online backup API, compact via VACUUM, and compress with zstd.
 if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
   tmp_db="$(mktemp "$CACHE_DIR/archive.sqlite.XXXXXX")"
+  tmp_zst="$(mktemp "$CACHE_DIR/archive.sqlite.zst.XXXXXX")"
   sqlite3 "$DATA_DIR/archive.sqlite" ".timeout 10000" ".backup '$tmp_db'"
+  sqlite3 "$tmp_db" "VACUUM;"
   sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"
-  mv -f "$tmp_db" "$DEST/archive.sqlite"
+  zstd -q -f -T0 "$tmp_db" -o "$tmp_zst"
+  rm -f "$tmp_db"
   tmp_db=""
-else
+  mv -f "$tmp_zst" "$DEST/archive.sqlite.zst"
+  tmp_zst=""
   rm -f "$DEST/archive.sqlite"
+else
+  rm -f "$DEST/archive.sqlite" "$DEST/archive.sqlite.zst"
 fi
 
 # Stage only the target subdirectory so sibling directories (e.g. alma/) are never touched.

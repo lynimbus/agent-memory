@@ -10,6 +10,7 @@
   rsync,
   sqlite,
   util-linux,
+  zstd,
 }:
 writeShellApplication {
   name = "agent-memory-backup";
@@ -20,6 +21,7 @@ writeShellApplication {
     openssh
     rsync
     sqlite
+    zstd
   ]
   ++ (if stdenv.hostPlatform.isLinux then [ util-linux ] else [ flock ]);
   text = builtins.readFile ./agent-memory-backup.sh;
