@@ -190,27 +190,30 @@ function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
   return { disabled: false, skip: false, baseDir, reason: null };
 }
 
-function enabledMarkerTargets(cfg) {
+function enabledMarkerTargets(cfg, { targets = null } = {}) {
+  const requested = normalizeTargetSelection(targets);
+  const explicitSet = requested && requested.length > 0 ? new Set(requested) : null;
+  const include = (name) => (explicitSet ? explicitSet.has(name) : isEnabled(cfg.targets?.[name], false));
   const list = [];
-  if (isEnabled(cfg.targets?.alma, false) && cfg.targets?.alma?.memoryFile) {
+  if (include("alma") && cfg.targets?.alma?.memoryFile) {
     list.push(["alma", cfg.targets.alma.memoryFile, cfg.targets.alma]);
   }
-  if (isEnabled(cfg.targets?.pi, false) && cfg.targets?.pi?.agentsFile) {
+  if (include("pi") && cfg.targets?.pi?.agentsFile) {
     list.push(["pi", cfg.targets.pi.agentsFile, cfg.targets.pi]);
   }
-  if (isEnabled(cfg.targets?.antigravity, false) && cfg.targets?.antigravity?.geminiFile) {
+  if (include("antigravity") && cfg.targets?.antigravity?.geminiFile) {
     list.push(["antigravity", cfg.targets.antigravity.geminiFile, cfg.targets.antigravity]);
   }
   if (
-    isEnabled(cfg.targets?.claude, false) &&
-    cfg.targets?.claude?.injectPrompt !== false &&
+    include("claude") &&
+    (explicitSet || cfg.targets?.claude?.injectPrompt !== false) &&
     cfg.targets?.claude?.claudeFile
   ) {
     list.push(["claude", cfg.targets.claude.claudeFile, cfg.targets.claude]);
   }
   if (
-    isEnabled(cfg.targets?.codex, false) &&
-    cfg.targets?.codex?.injectPrompt !== false &&
+    include("codex") &&
+    (explicitSet || cfg.targets?.codex?.injectPrompt !== false) &&
     cfg.targets?.codex?.agentsFile
   ) {
     list.push(["codex", cfg.targets.codex.agentsFile, cfg.targets.codex]);
@@ -1191,7 +1194,10 @@ export async function installTargetIntegrations(
   return out;
 }
 
-export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryRun = false } = {}) {
+export async function uninstallTargetIntegrations(
+  cfg,
+  { fetchImpl = fetch, dryRun = false, targets = null } = {},
+) {
   const out = {
     ...(dryRun ? { dryRun: true } : {}),
     markers: {},
@@ -1202,8 +1208,13 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
     snapshotPath: resolveAlmaSnapshotPath(cfg),
     dryRun,
   };
+  const requested = normalizeTargetSelection(targets);
+  const selected =
+    requested && requested.length > 0
+      ? new Set(requested)
+      : new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false)));
 
-  for (const [name, targetPath] of enabledMarkerTargets(cfg)) {
+  for (const [name, targetPath] of enabledMarkerTargets(cfg, { targets: requested })) {
     if (!fs.existsSync(targetPath)) {
       out.markers[name] = {
         path: targetPath,
@@ -1217,7 +1228,7 @@ export async function uninstallTargetIntegrations(cfg, { fetchImpl = fetch, dryR
 
   for (const descriptor of TARGET_DESCRIPTORS) {
     const targetCfg = cfg.targets?.[descriptor.name];
-    if (!isEnabled(targetCfg, false)) continue;
+    if (!selected.has(descriptor.name) || !targetCfg) continue;
 
     const targetPath = descriptor.resolvePath(targetCfg);
     out[descriptor.resultKey] = runTargetStep(targetPath, () =>

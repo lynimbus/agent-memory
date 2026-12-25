@@ -406,12 +406,21 @@ export const COMMAND_REGISTRY = Object.freeze({
     summary: "Remove agent-memory markers and integrations from configured agent targets",
     usage: "",
     flags: Object.freeze({
+      target: Object.freeze({
+        type: "string",
+        multiple: true,
+        valueLabel: "<name>",
+        description: "Target client(s) to uninstall (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+      }),
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Preview target removal without modifying files",
       }),
     }),
-    examples: Object.freeze(["agent-memory uninstall-targets --dry-run"]),
+    examples: Object.freeze([
+      "agent-memory uninstall-targets --dry-run",
+      "agent-memory uninstall-targets --target claude,codex",
+    ]),
   }),
   history: Object.freeze({
     summary: "Show Git commit history for MEMORY.md and INDEX.md",
@@ -612,18 +621,23 @@ export const COMMAND_REGISTRY = Object.freeze({
     examples: Object.freeze(["agent-memory config", "agent-memory config --json"]),
   }),
   doctor: Object.freeze({
-    summary: "Run read-only environment, storage, source, and target health diagnostics",
+    summary: "Run read-only environment, storage, source, and target health diagnostics (with opt-in --fix)",
     usage: "",
     flags: Object.freeze({
       "check-api": Object.freeze({
         type: "boolean",
         description: "Opt-in live HTTP reachability probe against apiUrl",
       }),
+      fix: Object.freeze({
+        type: "boolean",
+        description: "Opt-in safe automatic repairs (create dataDir, clear stale locks, rebuild drifted FTS5, install missing enabled targets)",
+      }),
     }),
     examples: Object.freeze([
       "agent-memory doctor",
       "agent-memory doctor --json",
       "agent-memory doctor --check-api",
+      "agent-memory doctor --fix",
     ]),
   }),
 });

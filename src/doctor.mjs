@@ -1,9 +1,9 @@
 /**
  * Read-only configuration inspection (`config`) and environment/health
- * diagnostics (`doctor`).
+ * diagnostics (`doctor`, with opt-in `--fix` for safe remediations).
  *
  * Guardrails:
- *   - Strictly read-only: never creates directories/files or mutates state.
+ *   - Strictly read-only by default: never creates directories/files or mutates state unless `fix: true`.
  *   - Never prints or returns raw API keys or bearer tokens.
  *   - Offline and fast by default; network probes run only with `checkApi: true`.
  */
@@ -14,13 +14,16 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
-import { buildConfigOverrides, isEnabled, loadConfig } from "./config.mjs";
+import { buildConfigOverrides, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
-import { withReadonlyDb } from "./store.mjs";
-import { inspectCodexMcpToml } from "./targets.mjs";
-import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END, redactSecret } from "./utils.mjs";
+import { rebuildArchiveFts, withReadonlyDb } from "./store.mjs";
+import { inspectCodexMcpToml, installTargetIntegrations, isTargetConfigDirDetected } from "./targets.mjs";
+import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END, redactSecret, safeChmodSync } from "./utils.mjs";
+
+const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
 
 const execFileAsync = promisify(execFile);
+const FTS_PROBE_TERM = "agent_memory_fts_probe";
 
 /**
  * Produce a strictly redacted view of the effective resolved configuration.
@@ -296,69 +299,216 @@ function checkDataDirWritability(dataDir) {
   }
 }
 
-function checkArchiveDb(archiveDbPath) {
+function runQuickCheck(db) {
+  const rows = db.prepare("PRAGMA quick_check").all();
+  const values = rows
+    .map((row) => String(row?.quick_check ?? Object.values(row || {})[0] ?? "").trim())
+    .filter(Boolean);
+  if (values.length === 1 && values[0].toLowerCase() === "ok") {
+    return { ok: true, details: "ok" };
+  }
+  return {
+    ok: false,
+    details: values.join("; ") || "PRAGMA quick_check returned unexpected result",
+  };
+}
+
+function inspectArchiveDb(archiveDbPath) {
   if (!archiveDbPath || !fs.existsSync(archiveDbPath)) {
-    return makeCheck(
-      "storage.archiveDb",
-      "storage",
-      "warn",
-      `archive.sqlite not initialized yet: ${archiveDbPath}`,
-      {
-        path: archiveDbPath,
-        remediation: "agent-memory archive",
-      },
-    );
+    return {
+      exists: false,
+      quickCheckOk: false,
+      hasCoreTables: false,
+      ftsDrifted: false,
+      check: makeCheck(
+        "storage.archiveDb",
+        "storage",
+        "warn",
+        `archive.sqlite not initialized yet: ${archiveDbPath}`,
+        {
+          path: archiveDbPath,
+          remediation: "agent-memory archive",
+        },
+      ),
+    };
   }
 
   try {
     const info = probeSqliteReadonly(archiveDbPath, (db) => {
+      const quickCheck = runQuickCheck(db);
+      if (!quickCheck.ok) {
+        return { quickCheckOk: false, quickCheckDetails: quickCheck.details };
+      }
+
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all()
         .map((r) => r.name);
       const tableSet = new Set(tables);
       const hasCoreTables = tableSet.has("sessions") && tableSet.has("messages");
-      const sessionCount = hasCoreTables
-        ? Number(db.prepare("SELECT COUNT(*) AS c FROM sessions").get()?.c ?? 0)
-        : 0;
-      const messageCount = hasCoreTables
-        ? Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0)
-        : 0;
-      return { hasCoreTables, sessionCount, messageCount };
+      if (!hasCoreTables) {
+        return { quickCheckOk: true, hasCoreTables: false };
+      }
+
+      const sessionCount = Number(db.prepare("SELECT COUNT(*) AS c FROM sessions").get()?.c ?? 0);
+      const messageCount = Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0);
+
+      // Verify FTS5 indexes using strictly read-only queries (never run FTS5
+      // `integrity-check` under `PRAGMA query_only = ON` because SQLite treats
+      // it as a write statement).
+      const ftsIssues = [];
+
+      if (!tableSet.has("messages_fts")) {
+        ftsIssues.push("missing messages_fts virtual table");
+      } else {
+        const msgFtsCountTable = tableSet.has("messages_fts_docsize")
+          ? "messages_fts_docsize"
+          : "messages_fts";
+        const msgFtsCount = Number(
+          db.prepare(`SELECT COUNT(*) AS c FROM ${msgFtsCountTable}`).get()?.c ?? 0,
+        );
+        if (msgFtsCount !== messageCount) {
+          ftsIssues.push(
+            `messages_fts row count mismatch (${msgFtsCount} indexed vs ${messageCount} messages)`,
+          );
+        }
+        try {
+          db.prepare("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1").get(
+            FTS_PROBE_TERM,
+          );
+        } catch (err) {
+          ftsIssues.push(`messages_fts MATCH probe failed: ${err?.message || err}`);
+        }
+      }
+
+      if (!tableSet.has("explicit_memories_fts")) {
+        ftsIssues.push("missing explicit_memories_fts virtual table");
+      } else {
+        const activeExplicitCount = tableSet.has("explicit_memories")
+          ? Number(
+              db
+                .prepare("SELECT COUNT(*) AS c FROM explicit_memories WHERE status = 'active'")
+                .get()?.c ?? 0,
+            )
+          : 0;
+        const explicitFtsCount = Number(
+          db.prepare("SELECT COUNT(*) AS c FROM explicit_memories_fts").get()?.c ?? 0,
+        );
+        if (explicitFtsCount !== activeExplicitCount) {
+          ftsIssues.push(
+            `explicit_memories_fts row count mismatch (${explicitFtsCount} indexed vs ${activeExplicitCount} active explicit_memories)`,
+          );
+        }
+        try {
+          db.prepare(
+            "SELECT rowid FROM explicit_memories_fts WHERE explicit_memories_fts MATCH ? LIMIT 1",
+          ).get(FTS_PROBE_TERM);
+        } catch (err) {
+          ftsIssues.push(`explicit_memories_fts MATCH probe failed: ${err?.message || err}`);
+        }
+      }
+
+      return {
+        quickCheckOk: true,
+        hasCoreTables: true,
+        sessionCount,
+        messageCount,
+        ftsIssues,
+      };
     });
 
-    if (!info.hasCoreTables) {
-      return makeCheck(
-        "storage.archiveDb",
-        "storage",
-        "warn",
-        `archive.sqlite is readable but schema is not initialized: ${archiveDbPath}`,
-        {
-          path: archiveDbPath,
-          remediation: "agent-memory archive",
-        },
-      );
+    if (!info.quickCheckOk) {
+      return {
+        exists: true,
+        quickCheckOk: false,
+        hasCoreTables: false,
+        ftsDrifted: false,
+        check: makeCheck(
+          "storage.archiveDb",
+          "storage",
+          "fail",
+          `archive.sqlite failed PRAGMA quick_check: ${info.quickCheckDetails}`,
+          {
+            path: archiveDbPath,
+            remediation: `Inspect or back up "${archiveDbPath}" and re-run \`agent-memory archive --full\`.`,
+          },
+        ),
+      };
     }
 
-    return makeCheck(
-      "storage.archiveDb",
-      "storage",
-      "pass",
-      `archive.sqlite is readable (${info.sessionCount} sessions, ${info.messageCount} messages)`,
-      { path: archiveDbPath },
-    );
+    if (!info.hasCoreTables) {
+      return {
+        exists: true,
+        quickCheckOk: true,
+        hasCoreTables: false,
+        ftsDrifted: false,
+        check: makeCheck(
+          "storage.archiveDb",
+          "storage",
+          "warn",
+          `archive.sqlite is readable but schema is not initialized: ${archiveDbPath}`,
+          {
+            path: archiveDbPath,
+            remediation: "agent-memory archive",
+          },
+        ),
+      };
+    }
+
+    if (info.ftsIssues.length > 0) {
+      return {
+        exists: true,
+        quickCheckOk: true,
+        hasCoreTables: true,
+        ftsDrifted: true,
+        check: makeCheck(
+          "storage.archiveDb",
+          "storage",
+          "fail",
+          `archive.sqlite FTS5 index error: ${info.ftsIssues.join("; ")}`,
+          {
+            path: archiveDbPath,
+            remediation: "agent-memory doctor --fix",
+          },
+        ),
+      };
+    }
+
+    return {
+      exists: true,
+      quickCheckOk: true,
+      hasCoreTables: true,
+      ftsDrifted: false,
+      check: makeCheck(
+        "storage.archiveDb",
+        "storage",
+        "pass",
+        `archive.sqlite is readable (${info.sessionCount} sessions, ${info.messageCount} messages, quick_check ok, FTS5 ok)`,
+        { path: archiveDbPath },
+      ),
+    };
   } catch (err) {
-    return makeCheck(
-      "storage.archiveDb",
-      "storage",
-      "fail",
-      `archive.sqlite is unreadable or corrupt: ${err?.message || err}`,
-      {
-        path: archiveDbPath,
-        remediation: `Inspect or back up "${archiveDbPath}" and re-run \`agent-memory archive --full\`.`,
-      },
-    );
+    return {
+      exists: true,
+      quickCheckOk: false,
+      hasCoreTables: false,
+      ftsDrifted: false,
+      check: makeCheck(
+        "storage.archiveDb",
+        "storage",
+        "fail",
+        `archive.sqlite is unreadable or corrupt: ${err?.message || err}`,
+        {
+          path: archiveDbPath,
+          remediation: `Inspect or back up "${archiveDbPath}" and re-run \`agent-memory archive --full\`.`,
+        },
+      ),
+    };
   }
+}
+
+function checkArchiveDb(archiveDbPath) {
+  return inspectArchiveDb(archiveDbPath).check;
 }
 
 async function checkMemoryRepo(repoDir) {
@@ -512,7 +662,7 @@ function checkLocks(cfg, { killFn = process.kill } = {}) {
   return checks;
 }
 
-function checkApiCredentials(cfg) {
+function checkApiCredentials(cfg, { checkApi = false } = {}) {
   const hasKey = Boolean(cfg.apiKey);
   const loopback = isLoopbackUrl(cfg.apiUrl);
 
@@ -530,6 +680,17 @@ function checkApiCredentials(cfg) {
       "api",
       "pass",
       `No API key configured; loopback endpoint (${cfg.apiUrl}) allows keyless requests`,
+    );
+  }
+  if (!checkApi) {
+    return makeCheck(
+      "api.credentials",
+      "api",
+      "warn",
+      `No API key configured for non-loopback endpoint (${cfg.apiUrl}); local archive, recent, and search work offline, while dream/sync require an API key`,
+      {
+        remediation: `export AGENT_MEMORY_API_KEY="<your-api-key>" # or set apiKeyFile in "${cfg.configPath}"`,
+      },
     );
   }
   return makeCheck(
@@ -642,17 +803,38 @@ function checkSources(cfg) {
       );
     } else {
       try {
-        const hasThreads = probeSqliteReadonly(dbPath, (db) => {
+        const almaInfo = probeSqliteReadonly(dbPath, (db) => {
+          const quickCheck = runQuickCheck(db);
+          if (!quickCheck.ok) {
+            return { quickCheckOk: false, quickCheckDetails: quickCheck.details, hasThreads: false };
+          }
           const row = db
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_threads'")
             .get();
-          return Boolean(row);
+          return { quickCheckOk: true, hasThreads: Boolean(row) };
         });
-        if (hasThreads) {
+        if (!almaInfo.quickCheckOk) {
           checks.push(
-            makeCheck("source.alma", "sources", "pass", `Alma SQLite database is readable: ${dbPath}`, {
-              path: dbPath,
-            }),
+            makeCheck(
+              "source.alma",
+              "sources",
+              "fail",
+              `Alma SQLite database failed PRAGMA quick_check: ${almaInfo.quickCheckDetails}`,
+              {
+                path: dbPath,
+                remediation: `Check SQLite integrity of "${dbPath}", or disable sources.alma in "${cfg.configPath}".`,
+              },
+            ),
+          );
+        } else if (almaInfo.hasThreads) {
+          checks.push(
+            makeCheck(
+              "source.alma",
+              "sources",
+              "pass",
+              `Alma SQLite database is readable (quick_check ok): ${dbPath}`,
+              { path: dbPath },
+            ),
           );
         } else {
           checks.push(
@@ -702,18 +884,38 @@ function checkSources(cfg) {
       );
     } else {
       try {
-        probeSqliteReadonly(dbPath, (db) => {
+        const obeliskInfo = probeSqliteReadonly(dbPath, (db) => {
+          const quickCheck = runQuickCheck(db);
+          if (!quickCheck.ok) {
+            return { quickCheckOk: false, quickCheckDetails: quickCheck.details };
+          }
           db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+          return { quickCheckOk: true };
         });
-        checks.push(
-          makeCheck(
-            "source.obelisk",
-            "sources",
-            "pass",
-            `Obelisk SQLite database is readable: ${dbPath}`,
-            { path: dbPath },
-          ),
-        );
+        if (!obeliskInfo.quickCheckOk) {
+          checks.push(
+            makeCheck(
+              "source.obelisk",
+              "sources",
+              "fail",
+              `Obelisk SQLite database failed PRAGMA quick_check: ${obeliskInfo.quickCheckDetails}`,
+              {
+                path: dbPath,
+                remediation: `Check SQLite integrity of "${dbPath}", or disable sources.obelisk in "${cfg.configPath}".`,
+              },
+            ),
+          );
+        } else {
+          checks.push(
+            makeCheck(
+              "source.obelisk",
+              "sources",
+              "pass",
+              `Obelisk SQLite database is readable (quick_check ok): ${dbPath}`,
+              { path: dbPath },
+            ),
+          );
+        }
       } catch (err) {
         checks.push(
           makeCheck(
@@ -958,6 +1160,136 @@ function checkMarkerFile(id, targetLabel, filePath) {
   );
 }
 
+function validateBasicTomlSyntax(raw) {
+  const lines = String(raw || "").split(/\r?\n/);
+  let inMulti = null;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const lineNo = idx + 1;
+    const trimmed = line.trim();
+
+    if (!inMulti) {
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (bracketDepth === 0 && braceDepth === 0) {
+        if (trimmed.startsWith("[")) {
+          const isArrayTable = trimmed.startsWith("[[");
+          const closeToken = isArrayTable ? "]]" : "]";
+          const openLen = isArrayTable ? 2 : 1;
+          let inQuote = null;
+          let escaped = false;
+          let closeIdx = -1;
+          for (let i = openLen; i < trimmed.length; i += 1) {
+            const ch = trimmed[i];
+            if (inQuote === '"') {
+              if (escaped) escaped = false;
+              else if (ch === "\\") escaped = true;
+              else if (ch === '"') inQuote = null;
+            } else if (inQuote === "'") {
+              if (ch === "'") inQuote = null;
+            } else if (ch === '"' || ch === "'") {
+              inQuote = ch;
+            } else if (ch === "#") {
+              break;
+            } else if (trimmed.startsWith(closeToken, i)) {
+              closeIdx = i;
+              break;
+            }
+          }
+          if (closeIdx === -1) {
+            return { ok: false, error: `unclosed table header on line ${lineNo}` };
+          }
+          const inner = trimmed.slice(openLen, closeIdx).trim();
+          const after = trimmed.slice(closeIdx + closeToken.length).trim();
+          if (!inner || (after && !after.startsWith("#"))) {
+            return { ok: false, error: `malformed table header on line ${lineNo}` };
+          }
+          continue;
+        }
+        if (!trimmed.includes("=")) {
+          return { ok: false, error: `expected key = value or table header on line ${lineNo}` };
+        }
+      }
+    }
+
+    let i = 0;
+    while (i < line.length) {
+      if (inMulti) {
+        if (inMulti === '"""' && line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (line.startsWith(inMulti, i)) {
+          inMulti = null;
+          i += 3;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      const ch = line[i];
+      if (ch === "#") break;
+      if (line.startsWith('"""', i)) {
+        inMulti = '"""';
+        i += 3;
+        continue;
+      }
+      if (line.startsWith("'''", i)) {
+        inMulti = "'''";
+        i += 3;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        let closed = false;
+        while (i < line.length) {
+          if (line[i] === "\\") i += 2;
+          else if (line[i] === '"') {
+            i += 1;
+            closed = true;
+            break;
+          } else {
+            i += 1;
+          }
+        }
+        if (!closed) {
+          return { ok: false, error: `unclosed double-quoted string on line ${lineNo}` };
+        }
+        continue;
+      }
+      if (ch === "'") {
+        const end = line.indexOf("'", i + 1);
+        if (end === -1) {
+          return { ok: false, error: `unclosed single-quoted string on line ${lineNo}` };
+        }
+        i = end + 1;
+        continue;
+      }
+      if (ch === "[") bracketDepth += 1;
+      else if (ch === "]") {
+        bracketDepth -= 1;
+        if (bracketDepth < 0) {
+          return { ok: false, error: `unexpected ']' on line ${lineNo}` };
+        }
+      } else if (ch === "{") braceDepth += 1;
+      else if (ch === "}") {
+        braceDepth -= 1;
+        if (braceDepth < 0) {
+          return { ok: false, error: `unexpected '}' on line ${lineNo}` };
+        }
+      }
+      i += 1;
+    }
+  }
+
+  if (inMulti) return { ok: false, error: `unclosed multiline string (${inMulti})` };
+  if (bracketDepth !== 0) return { ok: false, error: "unclosed array bracket '['" };
+  if (braceDepth !== 0) return { ok: false, error: "unclosed inline table brace '{'" };
+  return { ok: true };
+}
+
 function checkCodexMcpToml(id, targetLabel, tomlPath, serverName) {
   if (!tomlPath || !fs.existsSync(tomlPath)) {
     return makeCheck(
@@ -986,6 +1318,19 @@ function checkCodexMcpToml(id, targetLabel, tomlPath, serverName) {
       },
     );
   }
+  const syntax = validateBasicTomlSyntax(raw);
+  if (!syntax.ok) {
+    return makeCheck(
+      id,
+      "targets",
+      "fail",
+      `${targetLabel} MCP config contains invalid TOML: ${syntax.error}`,
+      {
+        path: tomlPath,
+        remediation: `Fix TOML syntax in "${tomlPath}" and run \`agent-memory install-targets --target codex\`.`,
+      },
+    );
+  }
   const { found, command: commandValue } = inspectCodexMcpToml(raw, serverName);
   if (!found || !commandValue) {
     return makeCheck(
@@ -1008,104 +1353,585 @@ function checkCodexMcpToml(id, targetLabel, tomlPath, serverName) {
   );
 }
 
+function checkPiExtension(extPath) {
+  if (!extPath || !fs.existsSync(extPath)) {
+    return makeCheck(
+      "target.pi.extension",
+      "targets",
+      "warn",
+      `Pi extension not installed: ${extPath}`,
+      {
+        path: extPath,
+        remediation: "agent-memory install-targets",
+      },
+    );
+  }
+  try {
+    fs.accessSync(extPath, fs.constants.R_OK);
+    return makeCheck(
+      "target.pi.extension",
+      "targets",
+      "pass",
+      `Pi extension installed and readable: ${extPath}`,
+      { path: extPath },
+    );
+  } catch (err) {
+    return makeCheck(
+      "target.pi.extension",
+      "targets",
+      "fail",
+      `Pi extension exists but is unreadable: ${err?.message || err}`,
+      {
+        path: extPath,
+        remediation: `Check read permissions on "${extPath}" or re-run \`agent-memory install-targets\`.`,
+      },
+    );
+  }
+}
+
+function hasMcpJsonServerEntry(jsonPath, serverName) {
+  if (!jsonPath || !fs.existsSync(jsonPath)) return false;
+  try {
+    const raw = fs.readFileSync(jsonPath, "utf8").trim();
+    if (!raw) return false;
+    const doc = JSON.parse(raw);
+    return Boolean(
+      doc &&
+        typeof doc === "object" &&
+        !Array.isArray(doc) &&
+        doc.mcpServers &&
+        typeof doc.mcpServers === "object" &&
+        Object.hasOwn(doc.mcpServers, serverName),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasCodexTomlServerEntry(tomlPath, serverName) {
+  if (!tomlPath || !fs.existsSync(tomlPath)) return false;
+  try {
+    const raw = fs.readFileSync(tomlPath, "utf8");
+    const escaped = String(serverName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const headerRe = new RegExp(
+      `^\\s*\\[\\s*mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\s*\\]\\s*(?:#.*)?$`,
+      "m",
+    );
+    return headerRe.test(raw);
+  } catch {
+    return false;
+  }
+}
+
+function hasMarkerTag(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    return MARKER_BEGIN_RE.test(raw) || MARKER_END_RE.test(raw);
+  } catch {
+    return false;
+  }
+}
+
+function toUnmanagedTargetCheck(check, targetName, configPath) {
+  const unmanagedRemediation = `Enable targets.${targetName} in "${configPath}" or run \`agent-memory uninstall-targets --target ${targetName}\``;
+  if (check.status === "pass") {
+    return makeCheck(
+      check.id,
+      "targets",
+      "warn",
+      `${check.message} (installed on disk but targets.${targetName} is disabled in config)`,
+      {
+        ...(check.path ? { path: check.path } : {}),
+        unmanaged: true,
+        remediation: unmanagedRemediation,
+      },
+    );
+  }
+  return makeCheck(
+    check.id,
+    "targets",
+    check.status,
+    `${check.message} (targets.${targetName} is disabled in config)`,
+    {
+      ...(check.path ? { path: check.path } : {}),
+      unmanaged: true,
+      remediation: check.remediation
+        ? `${check.remediation} — or ${unmanagedRemediation}`
+        : unmanagedRemediation,
+    },
+  );
+}
+
 function checkTargets(cfg) {
   const checks = [];
 
-  if (isEnabled(cfg.targets?.alma, false)) {
-    const mcpPath = path.join(cfg.targets.alma.dir, "mcp.json");
+  // Alma
+  if (cfg.targets?.alma) {
+    const mcpPath = cfg.targets.alma.dir ? path.join(cfg.targets.alma.dir, "mcp.json") : null;
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    checks.push(checkMcpConfig("target.alma.mcp", "Alma", mcpPath, serverName));
-    if (cfg.targets.alma.memoryFile) {
-      checks.push(checkMarkerFile("target.alma.markers", "Alma", cfg.targets.alma.memoryFile));
-    }
-  }
-
-  if (isEnabled(cfg.targets?.antigravity, false)) {
-    const mcpPath = cfg.targets.antigravity.mcpConfigPath;
-    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-    checks.push(checkMcpConfig("target.antigravity.mcp", "Antigravity", mcpPath, serverName));
-    if (cfg.targets.antigravity.geminiFile) {
-      checks.push(
-        checkMarkerFile("target.antigravity.markers", "Antigravity", cfg.targets.antigravity.geminiFile),
-      );
-    }
-  }
-
-  if (isEnabled(cfg.targets?.pi, false)) {
-    const extPath = path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts");
-    if (!fs.existsSync(extPath)) {
-      checks.push(
-        makeCheck(
-          "target.pi.extension",
-          "targets",
-          "warn",
-          `Pi extension not installed: ${extPath}`,
-          {
-            path: extPath,
-            remediation: "agent-memory install-targets",
-          },
-        ),
-      );
+    const markerPath = cfg.targets.alma.memoryFile;
+    if (isEnabled(cfg.targets.alma, false)) {
+      checks.push(checkMcpConfig("target.alma.mcp", "Alma", mcpPath, serverName));
+      if (markerPath) {
+        checks.push(checkMarkerFile("target.alma.markers", "Alma", markerPath));
+      }
     } else {
-      try {
-        fs.accessSync(extPath, fs.constants.R_OK);
+      if (hasMcpJsonServerEntry(mcpPath, serverName)) {
         checks.push(
-          makeCheck(
-            "target.pi.extension",
-            "targets",
-            "pass",
-            `Pi extension installed and readable: ${extPath}`,
-            { path: extPath },
+          toUnmanagedTargetCheck(
+            checkMcpConfig("target.alma.mcp", "Alma", mcpPath, serverName),
+            "alma",
+            cfg.configPath,
           ),
         );
-      } catch (err) {
+      }
+      if (hasMarkerTag(markerPath)) {
         checks.push(
-          makeCheck(
-            "target.pi.extension",
-            "targets",
-            "fail",
-            `Pi extension exists but is unreadable: ${err?.message || err}`,
-            {
-              path: extPath,
-              remediation: `Check read permissions on "${extPath}" or re-run \`agent-memory install-targets\`.`,
-            },
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.alma.markers", "Alma", markerPath),
+            "alma",
+            cfg.configPath,
           ),
         );
       }
     }
-    if (cfg.targets.pi.agentsFile) {
-      checks.push(checkMarkerFile("target.pi.markers", "Pi", cfg.targets.pi.agentsFile));
+  }
+
+  // Antigravity
+  if (cfg.targets?.antigravity) {
+    const mcpPath = cfg.targets.antigravity.mcpConfigPath;
+    const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
+    const markerPath = cfg.targets.antigravity.geminiFile;
+    if (isEnabled(cfg.targets.antigravity, false)) {
+      checks.push(checkMcpConfig("target.antigravity.mcp", "Antigravity", mcpPath, serverName));
+      if (markerPath) {
+        checks.push(checkMarkerFile("target.antigravity.markers", "Antigravity", markerPath));
+      }
+    } else {
+      if (hasMcpJsonServerEntry(mcpPath, serverName)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMcpConfig("target.antigravity.mcp", "Antigravity", mcpPath, serverName),
+            "antigravity",
+            cfg.configPath,
+          ),
+        );
+      }
+      if (hasMarkerTag(markerPath)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.antigravity.markers", "Antigravity", markerPath),
+            "antigravity",
+            cfg.configPath,
+          ),
+        );
+      }
     }
   }
 
-  if (isEnabled(cfg.targets?.claude, false)) {
+  // Pi
+  if (cfg.targets?.pi) {
+    const extPath = cfg.targets.pi.dir
+      ? path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts")
+      : null;
+    const markerPath = cfg.targets.pi.agentsFile;
+    if (isEnabled(cfg.targets.pi, false)) {
+      checks.push(checkPiExtension(extPath));
+      if (markerPath) {
+        checks.push(checkMarkerFile("target.pi.markers", "Pi", markerPath));
+      }
+    } else {
+      if (extPath && fs.existsSync(extPath)) {
+        checks.push(toUnmanagedTargetCheck(checkPiExtension(extPath), "pi", cfg.configPath));
+      }
+      if (hasMarkerTag(markerPath)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.pi.markers", "Pi", markerPath),
+            "pi",
+            cfg.configPath,
+          ),
+        );
+      }
+    }
+  }
+
+  // Claude
+  if (cfg.targets?.claude) {
     const mcpPath = cfg.targets.claude.mcpConfigPath;
     const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
-    checks.push(checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName));
-    if (cfg.targets.claude.injectPrompt !== false && cfg.targets.claude.claudeFile) {
-      checks.push(checkMarkerFile("target.claude.markers", "Claude", cfg.targets.claude.claudeFile));
+    const markerPath = cfg.targets.claude.claudeFile;
+    if (isEnabled(cfg.targets.claude, false)) {
+      checks.push(checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName));
+      if (cfg.targets.claude.injectPrompt !== false && markerPath) {
+        checks.push(checkMarkerFile("target.claude.markers", "Claude", markerPath));
+      }
+    } else {
+      if (hasMcpJsonServerEntry(mcpPath, serverName)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName),
+            "claude",
+            cfg.configPath,
+          ),
+        );
+      }
+      if (hasMarkerTag(markerPath)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.claude.markers", "Claude", markerPath),
+            "claude",
+            cfg.configPath,
+          ),
+        );
+      }
     }
   }
 
-  if (isEnabled(cfg.targets?.codex, false)) {
+  // Codex
+  if (cfg.targets?.codex) {
     const tomlPath = cfg.targets.codex.configPath;
     const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
-    checks.push(checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName));
-    if (cfg.targets.codex.injectPrompt !== false && cfg.targets.codex.agentsFile) {
-      checks.push(checkMarkerFile("target.codex.markers", "Codex", cfg.targets.codex.agentsFile));
+    const markerPath = cfg.targets.codex.agentsFile;
+    if (isEnabled(cfg.targets.codex, false)) {
+      checks.push(checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName));
+      if (cfg.targets.codex.injectPrompt !== false && markerPath) {
+        checks.push(checkMarkerFile("target.codex.markers", "Codex", markerPath));
+      }
+    } else {
+      if (hasCodexTomlServerEntry(tomlPath, serverName)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName),
+            "codex",
+            cfg.configPath,
+          ),
+        );
+      }
+      if (hasMarkerTag(markerPath)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.codex.markers", "Codex", markerPath),
+            "codex",
+            cfg.configPath,
+          ),
+        );
+      }
     }
   }
 
-  if (isEnabled(cfg.targets?.cursor, false)) {
+  // Cursor
+  if (cfg.targets?.cursor) {
     const mcpPath = cfg.targets.cursor.mcpConfigPath;
     const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
-    checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
+    if (isEnabled(cfg.targets.cursor, false)) {
+      checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
+    } else if (hasMcpJsonServerEntry(mcpPath, serverName)) {
+      checks.push(
+        toUnmanagedTargetCheck(
+          checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName),
+          "cursor",
+          cfg.configPath,
+        ),
+      );
+    }
   }
 
   return checks;
 }
 
-function summarizeChecks(checks) {
+async function applyDoctorFixes(
+  cfg,
+  { killFn = process.kill, fetchImpl = fetch, piExtensionSrc = DEFAULT_PI_EXT } = {},
+) {
+  const applied = [];
+  const skipped = [];
+
+  // 1. Create missing dataDir with mode 0o700
+  if (cfg.dataDir && !fs.existsSync(cfg.dataDir)) {
+    try {
+      fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+      safeChmodSync(cfg.dataDir, 0o700);
+      applied.push({
+        id: "storage.dataDir",
+        action: "create_data_dir",
+        path: cfg.dataDir,
+        message: `Created missing dataDir with mode 0700: ${cfg.dataDir}`,
+      });
+    } catch (err) {
+      skipped.push({
+        id: "storage.dataDir",
+        action: "create_data_dir",
+        path: cfg.dataDir,
+        reason: err?.message || String(err),
+        message: `Failed to create dataDir (${cfg.dataDir}): ${err?.message || err}`,
+      });
+    }
+  }
+
+  // 2. Remove stale lock files where isStale is true (never remove active locks)
+  const lockSpecs = [
+    { id: "storage.lock.main", label: "agent-memory.lock", lockPath: cfg.lockPath },
+    { id: "storage.lock.dream", label: "dream.lock", lockPath: cfg.dreamLockPath },
+  ];
+  let hasActiveLock = false;
+  for (const spec of lockSpecs) {
+    const info = inspectLockFile(spec.lockPath, { killFn });
+    if (!info.exists) continue;
+    if (info.isStale) {
+      try {
+        fs.unlinkSync(spec.lockPath);
+        applied.push({
+          id: spec.id,
+          action: "remove_stale_lock",
+          path: spec.lockPath,
+          message: `Removed stale lock file ${spec.label} (${spec.lockPath})`,
+        });
+      } catch (err) {
+        hasActiveLock = true;
+        skipped.push({
+          id: spec.id,
+          action: "remove_stale_lock",
+          path: spec.lockPath,
+          reason: err?.message || String(err),
+          message: `Failed to remove stale lock file ${spec.label}: ${err?.message || err}`,
+        });
+      }
+    } else {
+      hasActiveLock = true;
+      const reason = info.unreadable
+        ? `lock file is unreadable (${info.error})`
+        : `active lock held by PID ${info.pid ?? "unknown"}`;
+      skipped.push({
+        id: spec.id,
+        action: "remove_stale_lock",
+        path: spec.lockPath,
+        reason,
+        message: `Skipped ${spec.label}: ${reason}`,
+      });
+    }
+  }
+
+  // 3. Rebuild drifted FTS5 indexes when PRAGMA quick_check passes and no active lock is held
+  if (cfg.archiveDbPath && fs.existsSync(cfg.archiveDbPath)) {
+    const archiveInfo = inspectArchiveDb(cfg.archiveDbPath);
+    if (!archiveInfo.quickCheckOk) {
+      skipped.push({
+        id: "storage.archiveDb",
+        action: "rebuild_fts5",
+        path: cfg.archiveDbPath,
+        reason: "PRAGMA quick_check failed",
+        message: `Skipped FTS5 rebuild because archive.sqlite failed PRAGMA quick_check: ${archiveInfo.check.message}`,
+      });
+    } else if (archiveInfo.hasCoreTables && archiveInfo.ftsDrifted) {
+      if (hasActiveLock) {
+        skipped.push({
+          id: "storage.archiveDb",
+          action: "rebuild_fts5",
+          path: cfg.archiveDbPath,
+          reason: "active lock held",
+          message: "Skipped FTS5 rebuild because an active lock file is held",
+        });
+      } else {
+        try {
+          const rebuilt = rebuildArchiveFts(cfg.archiveDbPath);
+          applied.push({
+            id: "storage.archiveDb",
+            action: "rebuild_fts5",
+            path: cfg.archiveDbPath,
+            message: `Rebuilt FTS5 indexes (${rebuilt.messagesCount} messages, ${rebuilt.explicitMemoriesCount} active explicit memories)`,
+          });
+        } catch (err) {
+          skipped.push({
+            id: "storage.archiveDb",
+            action: "rebuild_fts5",
+            path: cfg.archiveDbPath,
+            reason: err?.message || String(err),
+            message: `Failed to rebuild FTS5 indexes: ${err?.message || err}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 4. Repair enabled targets missing MCP or Pi extension registrations,
+  //    skipping targets with syntactically corrupt JSON, TOML, or marker files.
+  const targetDefs = [
+    {
+      name: "alma",
+      resultKey: "almaMcp",
+      primaryCheck: () =>
+        checkMcpConfig(
+          "target.alma.mcp",
+          "Alma",
+          cfg.targets.alma.dir ? path.join(cfg.targets.alma.dir, "mcp.json") : null,
+          cfg.targets.alma.mcpServerName || "agent-memory",
+        ),
+      markerCheck: () =>
+        cfg.targets.alma.memoryFile
+          ? checkMarkerFile("target.alma.markers", "Alma", cfg.targets.alma.memoryFile)
+          : null,
+    },
+    {
+      name: "antigravity",
+      resultKey: "antigravityMcp",
+      primaryCheck: () =>
+        checkMcpConfig(
+          "target.antigravity.mcp",
+          "Antigravity",
+          cfg.targets.antigravity.mcpConfigPath,
+          cfg.targets.antigravity.mcpServerName || "agent-memory",
+        ),
+      markerCheck: () =>
+        cfg.targets.antigravity.geminiFile
+          ? checkMarkerFile(
+              "target.antigravity.markers",
+              "Antigravity",
+              cfg.targets.antigravity.geminiFile,
+            )
+          : null,
+    },
+    {
+      name: "pi",
+      resultKey: "piExtension",
+      primaryCheck: () =>
+        checkPiExtension(
+          cfg.targets.pi.dir
+            ? path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts")
+            : null,
+        ),
+      markerCheck: () =>
+        cfg.targets.pi.agentsFile
+          ? checkMarkerFile("target.pi.markers", "Pi", cfg.targets.pi.agentsFile)
+          : null,
+    },
+    {
+      name: "claude",
+      resultKey: "claudeMcp",
+      primaryCheck: () =>
+        checkMcpConfig(
+          "target.claude.mcp",
+          "Claude",
+          cfg.targets.claude.mcpConfigPath,
+          cfg.targets.claude.mcpServerName || "agent-memory",
+        ),
+      markerCheck: () =>
+        cfg.targets.claude.injectPrompt !== false && cfg.targets.claude.claudeFile
+          ? checkMarkerFile("target.claude.markers", "Claude", cfg.targets.claude.claudeFile)
+          : null,
+    },
+    {
+      name: "codex",
+      resultKey: "codexMcp",
+      primaryCheck: () =>
+        checkCodexMcpToml(
+          "target.codex.mcp",
+          "Codex",
+          cfg.targets.codex.configPath,
+          cfg.targets.codex.mcpServerName || "agent-memory",
+        ),
+      markerCheck: () =>
+        cfg.targets.codex.injectPrompt !== false && cfg.targets.codex.agentsFile
+          ? checkMarkerFile("target.codex.markers", "Codex", cfg.targets.codex.agentsFile)
+          : null,
+    },
+    {
+      name: "cursor",
+      resultKey: "cursorMcp",
+      primaryCheck: () =>
+        checkMcpConfig(
+          "target.cursor.mcp",
+          "Cursor",
+          cfg.targets.cursor.mcpConfigPath,
+          cfg.targets.cursor.mcpServerName || "agent-memory",
+        ),
+      markerCheck: () => null,
+    },
+  ];
+
+  const targetsToInstall = [];
+  for (const def of targetDefs) {
+    const targetCfg = cfg.targets?.[def.name];
+    if (!isEnabled(targetCfg, false)) continue;
+
+    const primary = def.primaryCheck();
+    const marker = def.markerCheck();
+
+    if (primary.status === "fail") {
+      skipped.push({
+        id: primary.id,
+        action: "install_target",
+        target: def.name,
+        path: primary.path,
+        reason: "corrupt or unreadable target config",
+        message: `Skipped ${def.name} repair to avoid overwriting corrupt/unreadable config: ${primary.message}`,
+      });
+      continue;
+    }
+
+    if (marker && marker.status === "fail") {
+      skipped.push({
+        id: marker.id,
+        action: "install_target",
+        target: def.name,
+        path: marker.path,
+        reason: "corrupt or unreadable marker file",
+        message: `Skipped ${def.name} repair because marker file is corrupt/unreadable: ${marker.message}`,
+      });
+      continue;
+    }
+
+    if (primary.status === "warn") {
+      if (getTargetMode(targetCfg, false) === "auto" && !isTargetConfigDirDetected(cfg, def.name)) {
+        skipped.push({
+          id: primary.id,
+          action: "install_target",
+          target: def.name,
+          path: primary.path,
+          reason: "auto-mode target directory does not exist",
+          message: `Skipped ${def.name} repair because auto-mode target directory does not exist`,
+        });
+        continue;
+      }
+      targetsToInstall.push(def);
+    }
+  }
+
+  if (targetsToInstall.length > 0) {
+    const res = await installTargetIntegrations(cfg, {
+      targets: targetsToInstall.map((d) => d.name),
+      piExtensionSrc,
+      fetchImpl,
+    });
+    for (const def of targetsToInstall) {
+      const step = res?.[def.resultKey];
+      const checkId = def.name === "pi" ? "target.pi.extension" : `target.${def.name}.mcp`;
+      if (step?.error) {
+        skipped.push({
+          id: checkId,
+          action: "install_target",
+          target: def.name,
+          path: step.path,
+          reason: step.error,
+          message: `Failed to repair ${def.name}: ${step.error}`,
+        });
+      } else if (step?.changed) {
+        applied.push({
+          id: checkId,
+          action: "install_target",
+          target: def.name,
+          path: step.path,
+          message: `Installed missing ${def.name} integration (${step.path})`,
+        });
+      }
+    }
+  }
+
+  return { applied, skipped };
+}
+
+function summarizeChecks(checks, { fixes = null } = {}) {
   let pass = 0;
   let warn = 0;
   let fail = 0;
@@ -1118,6 +1944,7 @@ function summarizeChecks(checks) {
     ok: fail === 0,
     summary: { total: checks.length, pass, warn, fail },
     checks,
+    ...(fixes ? { fixes } : {}),
   };
 }
 
@@ -1126,6 +1953,8 @@ export async function runDoctor({
   language = null,
   cfg = null,
   checkApi = false,
+  fix = false,
+  piExtensionSrc = DEFAULT_PI_EXT,
   fetchImpl = fetch,
   killFn = process.kill,
 } = {}) {
@@ -1155,8 +1984,15 @@ export async function runDoctor({
               : "Verify your config.json syntax or unset AGENT_MEMORY_CONFIG.",
           },
         ),
-      ]);
+      ], {
+        fixes: fix ? { applied: [], skipped: [] } : null,
+      });
     }
+  }
+
+  let fixes = null;
+  if (fix) {
+    fixes = await applyDoctorFixes(resolvedCfg, { killFn, fetchImpl, piExtensionSrc });
   }
 
   // Kick off async API probe (optional) and memory repo git check before sync local checks
@@ -1193,7 +2029,7 @@ export async function runDoctor({
       : makeCheck("config.warnings", "config", "pass", "No configuration warnings");
 
   // 3. API credentials
-  const apiCredentialsCheck = checkApiCredentials(resolvedCfg);
+  const apiCredentialsCheck = checkApiCredentials(resolvedCfg, { checkApi });
 
   // 4. Synchronous storage, archive DB, and lock file checks
   const dataDirCheck = checkDataDirWritability(resolvedCfg.dataDir);
@@ -1226,7 +2062,7 @@ export async function runDoctor({
     ...targetChecks,
   ];
 
-  return summarizeChecks(checks);
+  return summarizeChecks(checks, { fixes });
 }
 
 export function formatDoctorTty(report) {
@@ -1238,6 +2074,18 @@ export function formatDoctorTty(report) {
     lines.push(`  [${tag}] ${check.id}: ${check.message}`);
     if (check.remediation && check.status !== "pass") {
       lines.push(`         Fix: ${check.remediation}`);
+    }
+  }
+
+  const applied = Array.isArray(report.fixes?.applied) ? report.fixes.applied : [];
+  const skipped = Array.isArray(report.fixes?.skipped) ? report.fixes.skipped : [];
+  if (applied.length > 0 || skipped.length > 0) {
+    lines.push("", "Fixes:");
+    for (const item of applied) {
+      lines.push(`  [FIXED] ${item.id}: ${item.message}`);
+    }
+    for (const item of skipped) {
+      lines.push(`  [SKIPPED] ${item.id}: ${item.message}`);
     }
   }
 

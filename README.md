@@ -208,9 +208,9 @@ Run `agent-memory --help` (or `-h` / `help`) for the full command list, `agent-m
 ```bash
 agent-memory status                                              # Config, API key readiness, and detected sources/targets
 agent-memory config [--json]                                     # Inspect effective resolved config (API keys strictly redacted)
-agent-memory doctor [--json] [--check-api]                       # Read-only health check for runtime, storage, sources, and targets
+agent-memory doctor [--json] [--check-api] [--fix]               # Health diagnostics (read-only by default; --fix for safe repairs)
 agent-memory install-targets [--force] [--target ...] [--detect] # Connect detected or explicitly selected agents
-agent-memory uninstall-targets                                   # Remove managed markers, MCP entries, and Pi extension
+agent-memory uninstall-targets [--target ...] [--dry-run]        # Remove managed markers, MCP entries, and Pi extension
 agent-memory archive                       # Zero-LLM SQLite archive + Recent Conversations + inject
 agent-memory recent                        # Refresh Recent Conversations (user-only window) + inject
 agent-memory sync                          # Archive + Recent Conversations + Dreaming synthesis + inject
@@ -254,32 +254,37 @@ All commands accept these flags before or after the subcommand:
 | `sql` | `agent-memory sql [statement...] [--sql <query>] [--target <local\|obelisk>]` | Run a read-only SQL query against the archive database (default `--target local`) |
 | `inject` | `agent-memory inject [--dry-run] [--force]` | Inject `MEMORY.md`, `RECENT.md`, and explicit memories into configured targets |
 | `install-targets` | `agent-memory install-targets [--mcp-cmd <cmd>] [--pi-ext <path>] [--target <name>] [--detect] [--force] [--dry-run] [--remove-legacy-alma-memory]` | Install MCP, Pi extension, and memory markers into configured agent targets |
-| `uninstall-targets` | `agent-memory uninstall-targets [--dry-run]` | Remove `agent-memory` markers and integrations from configured agent targets |
+| `uninstall-targets` | `agent-memory uninstall-targets [--target <name>] [--dry-run]` | Remove `agent-memory` markers and integrations from configured or explicitly selected agent targets |
 | `history` | `agent-memory history [--limit <n>]` | Show Git commit history for `MEMORY.md` and `INDEX.md` (default `--limit 15`) |
 | `rollback` | `agent-memory rollback <commit> [--commit <ref>] [--dry-run]` | Roll back `MEMORY.md` and `INDEX.md` to a previous commit and re-inject targets |
 | `remember` | `agent-memory remember <content...> [--content <text>] [--category <name>] [--project <name>]` | Save an explicit memory and refresh targets |
 | `forget` | `agent-memory forget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>]` | Forget explicit memories by ID, query, category, or project and refresh targets |
 | `list` | `agent-memory list [--category <name>] [--project <name>] [--status <active\|forgotten\|all>] [--limit <n>] [--offset <n>]` | List saved explicit memories (defaults: `--status active`, `--limit 100`, `--offset 0`) |
 | `config` | `agent-memory config [--json]` | Inspect effective resolved configuration (with API keys strictly redacted) |
-| `doctor` | `agent-memory doctor [--json] [--check-api]` | Run read-only environment, storage, source, and target health diagnostics |
+| `doctor` | `agent-memory doctor [--json] [--check-api] [--fix]` | Run environment, SQLite/FTS5, source, and target health diagnostics (read-only by default; `--fix` for safe repairs) |
 | `help` | `agent-memory help [command]` | Show top-level usage or detailed help for a specific command |
 
 ## Troubleshooting (`config` & `doctor`)
 
-Both `agent-memory config` and `agent-memory doctor` are strictly read-only (safe with Nix Home Manager read-only symlinks) and never print raw API keys or bearer tokens.
+Both `agent-memory config` and `agent-memory doctor` are strictly read-only by default (safe with Nix Home Manager read-only symlinks) and never print raw API keys or bearer tokens.
 
 - Inspect active config paths, language, models, enabled sources/targets, warnings, and API key source:
   ```bash
   agent-memory config
   agent-memory config --json
   ```
-- Diagnose missing API keys, unreadable source databases, broken MCP JSON/TOML, unmatched marker blocks, unwritable `dataDir`, or stale locks:
+- Diagnose SQLite `PRAGMA quick_check` / FTS5 drift, missing API keys, unreadable source databases, broken MCP JSON/TOML, unmanaged disabled targets, unmatched marker blocks, unwritable `dataDir`, or stale locks:
   ```bash
   agent-memory doctor
   agent-memory doctor --json
   agent-memory doctor --check-api           # Opt-in live HTTP reachability probe against apiUrl
+  agent-memory doctor --fix                 # Opt-in safe repairs (create dataDir, clear stale locks, rebuild drifted FTS5, install missing enabled targets)
   ```
-  `doctor` exits with code `0` when all critical checks pass and `1` when any critical check fails, with copy-pasteable remediation commands for warnings and failures.
+  `doctor` warns (instead of failing) when no API key is configured in offline local mode, and exits with code `0` when all critical checks pass and `1` when any critical check fails, with copy-pasteable remediation commands for warnings and failures.
+- Clean up targets previously installed via `install-targets --target` even when disabled (`enable: false`) in `config.json`:
+  ```bash
+  agent-memory uninstall-targets --target claude,codex
+  ```
 
 ## Environment Variables
 
