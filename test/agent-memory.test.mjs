@@ -6088,8 +6088,8 @@ test("MCP explicit memory_search handles short terms/symbols, exposes skipReason
       },
       { cfg: authedCfg },
     );
-    assert.equal(skipEmpty.result.structuredContent.mode, "skipped");
-    assert.equal(skipEmpty.result.structuredContent.skipReason, "empty_query");
+    assert.equal(skipEmpty.result.isError, true);
+    assert.match(skipEmpty.result.content[0].text, /query.*non-empty string/i);
 
     // 3. Zero-candidate queries skip side-model LLM call completely
     let llmCalls = 0;
@@ -10061,10 +10061,158 @@ test("memory_read reports initialized/missingFiles and resources/read returns cl
     const initData = initRead.result.structuredContent;
     assert.equal(initData.initialized, true);
     assert.deepEqual(initData.missingFiles, []);
+    assert.deepEqual(initData.disabledFiles, []);
     assert.match(initData.memoryMd, /Ready/);
     assert.match(initData.indexMd, /Ready/);
     assert.match(initData.recentMd, /Ready/);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP search validation and config-aware read states handle disabled features cleanly", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-config-states-"));
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      apiKey: "test-key",
+      recommender: { enabled: false, mode: "auto" },
+      recentConversations: { enabled: false },
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "s-disabled-rec",
+            source: "alma",
+            title: "Offline heuristic recall",
+            created_at: "2026-12-22T10:00:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "m-disabled-rec",
+            session_id: "s-disabled-rec",
+            source: "alma",
+            role: "user",
+            content: "Configure offlinetoken heuristic retrieval for MCP search",
+            created_at: "2026-12-22T10:00:05.000Z",
+          },
+        ],
+      });
+    });
+
+    // 1. tools/list advertises required: ["query"] and minLength: 1 on memory_search
+    const toolsResp = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { cfg });
+    const searchTool = toolsResp.result.tools.find((t) => t.name === "memory_search");
+    assert.deepEqual(searchTool.inputSchema.required, ["query"]);
+    assert.equal(searchTool.inputSchema.properties.query.minLength, 1);
+
+    // 2. Missing {} and whitespace-only { query: "   " } calls return isError: true
+    const missingQuery = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_search", arguments: {} } },
+      { cfg },
+    );
+    assert.equal(missingQuery.result.isError, true);
+    assert.match(missingQuery.result.content[0].text, /Missing required parameter 'query'/i);
+
+    const blankQuery = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_search", arguments: { query: "   " } } },
+      { cfg },
+    );
+    assert.equal(blankQuery.result.isError, true);
+    assert.match(blankQuery.result.content[0].text, /Invalid parameter 'query'.*non-empty string/i);
+
+    // 3. Explicit memory_search runs local heuristic retrieval without calling fetchImpl when recommender.enabled is false
+    let fetchCalls = 0;
+    const failFetch = async () => {
+      fetchCalls += 1;
+      throw new Error("fetchImpl must not be called when recommender.enabled is false");
+    };
+    const explicitSearch = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "offlinetoken" } },
+      },
+      { cfg, fetchImpl: failFetch },
+    );
+    assert.equal(explicitSearch.result.isError, undefined);
+    const sc = explicitSearch.result.structuredContent;
+    assert.equal(sc.mode, "heuristic");
+    assert.equal(sc.fallback, false);
+    assert.ok(sc.memories.length >= 1);
+    assert.equal(sc.memories[0].message_id, "m-disabled-rec");
+
+    // Even if caller asks for mode: "llm" while recommender.enabled is false, never invoke fetchImpl
+    const explicitLlmSearch = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "offlinetoken", mode: "llm" } },
+      },
+      { cfg, fetchImpl: failFetch },
+    );
+    assert.equal(explicitLlmSearch.result.isError, undefined);
+    assert.equal(explicitLlmSearch.result.structuredContent.mode, "heuristic");
+    assert.equal(fetchCalls, 0);
+
+    // Explicit mode: "off" still skips with mode_off
+    const explicitOff = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "offlinetoken", mode: "off" } },
+      },
+      { cfg, fetchImpl: failFetch },
+    );
+    assert.equal(explicitOff.result.structuredContent.mode, "skipped");
+    assert.equal(explicitOff.result.structuredContent.skipReason, "mode_off");
+
+    // 4. Automatic recommendContext (explicit: false) still skips with skipReason: "disabled"
+    const autoDisabled = await recommendContext(cfg, { prompt: "offlinetoken", explicit: false, fetchImpl: failFetch });
+    assert.equal(autoDisabled.mode, "skipped");
+    assert.equal(autoDisabled.skipReason, "disabled");
+    assert.equal(fetchCalls, 0);
+
+    // 5. memory_read with recentConversations.enabled: false stays initialized: true when MEMORY.md and INDEX.md exist
+    fs.mkdirSync(cfg.repoDir, { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "# Memory\nReady\n", "utf8");
+    fs.writeFileSync(cfg.indexMdPath, "# Index\nReady\n", "utf8");
+
+    const readResp = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_read", arguments: {} } },
+      { cfg },
+    );
+    const readData = readResp.result.structuredContent;
+    assert.equal(readData.initialized, true);
+    assert.deepEqual(readData.missingFiles, []);
+    assert.deepEqual(readData.disabledFiles, ["RECENT.md"]);
+    assert.equal(readData.recentMd, "");
+
+    // 6. resources/read for memory://RECENT.md and memory://EXPLICIT.md return config.json disabled notices
+    const recentRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 8, method: "resources/read", params: { uri: "memory://RECENT.md" } },
+      { cfg },
+    );
+    assert.match(recentRes.result.contents[0].text, /disabled.*config\.json/i);
+    assert.doesNotMatch(recentRes.result.contents[0].text, /agent-memory recent/);
+
+    const explicitDisabledCfg = { ...cfg, explicitMemories: { enabled: false } };
+    const explicitRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 9, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
+      { cfg: explicitDisabledCfg },
+    );
+    assert.match(explicitRes.result.contents[0].text, /disabled.*config\.json/i);
+    assert.doesNotMatch(explicitRes.result.contents[0].text, /agent-memory remember/);
+  } finally {
+    await shutdownReadWorker();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -16398,7 +16546,7 @@ test("handleMemoryRead queries explicit memories once without sync file I/O and 
     assert.equal(data.explicitMd, readExplicitMemoriesMarkdown(cfg));
     assert.deepEqual(data.explicitMemories, store.listExplicit({ status: "active", limit: 200 }));
 
-    // Disabled explicitMemories: explicitMd is empty, explicitMemories still returned, EXPLICIT.md resource gives fallback
+    // Disabled explicitMemories: explicitMd is empty, explicitMemories still returned, EXPLICIT.md resource gives disabled notice
     const disabledCfg = { ...cfg, explicitMemories: { enable: false } };
     const disabledRead = await handleMcpMessage(
       { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: {} } },
@@ -16406,12 +16554,14 @@ test("handleMemoryRead queries explicit memories once without sync file I/O and 
     );
     assert.equal(disabledRead.result.structuredContent.explicitMd, "");
     assert.equal(disabledRead.result.structuredContent.explicitMemories.length, 2);
+    assert.deepEqual(disabledRead.result.structuredContent.disabledFiles, ["EXPLICIT.md"]);
 
     const disabledResource = await handleMcpMessage(
       { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
       { cfg: disabledCfg },
     );
-    assert.match(disabledResource.result.contents[0].text, /No explicit pinned memories/);
+    assert.match(disabledResource.result.contents[0].text, /disabled.*config\.json/i);
+    assert.doesNotMatch(disabledResource.result.contents[0].text, /agent-memory remember/);
 
     // Non-ENOENT filesystem error (EISDIR) propagates as tool error and JSON-RPC error
     const dirAsMemoryFile = path.join(root, "memory-dir-error");
