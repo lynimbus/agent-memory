@@ -66,27 +66,111 @@ function cleanUserMessages(rawMessages, { filterNoise }) {
   return cleaned;
 }
 
+function formatHeadTailTurns(headMessage, tailMessages, { maxMsgChars, maxMsgsPerSession, omissionMarker }) {
+  if (maxMsgsPerSession <= 1) {
+    const head = truncateText(headMessage, maxMsgChars);
+    return head ? { parts: [head], turnCount: 1 } : { parts: [], turnCount: 0 };
+  }
+  const head = truncateText(headMessage, maxMsgChars);
+  const tail = tailMessages
+    .slice(-(maxMsgsPerSession - 1))
+    .map((line) => truncateText(line, maxMsgChars))
+    .filter(Boolean);
+  const parts = [head, omissionMarker, ...tail].filter(Boolean);
+  return { parts, turnCount: (head ? 1 : 0) + tail.length };
+}
+
 function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
   const cleaned = cleanUserMessages(rawMessages, { filterNoise });
   if (cleaned.length === 0) return { parts: [], turnCount: 0 };
 
   if (cleaned.length > maxMsgsPerSession) {
-    if (maxMsgsPerSession <= 1) {
-      const head = truncateText(cleaned[0], maxMsgChars);
-      return head ? { parts: [head], turnCount: 1 } : { parts: [], turnCount: 0 };
-    }
     // Keep the opening turn (topic anchor) plus the most recent turns, marking omitted middle turns.
     const omittedCount = cleaned.length - maxMsgsPerSession;
-    const head = truncateText(cleaned[0], maxMsgChars);
-    const tail = cleaned
-      .slice(-(maxMsgsPerSession - 1))
-      .map((line) => truncateText(line, maxMsgChars))
-      .filter(Boolean);
-    const parts = [head, `[... ${omittedCount} omitted ...]`, ...tail].filter(Boolean);
-    return { parts, turnCount: (head ? 1 : 0) + tail.length };
+    return formatHeadTailTurns(cleaned[0], cleaned, {
+      maxMsgChars,
+      maxMsgsPerSession,
+      omissionMarker: `[... ${omittedCount} omitted ...]`,
+    });
   }
   const parts = cleaned.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
   return { parts, turnCount: parts.length };
+}
+
+function classifySessionBatch(batch, loadedBatch, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
+  const prepared = [];
+  const fallbackConvs = [];
+  for (const conv of batch) {
+    const loaded = loadedBatch.get(conv.session_id);
+    if (!loaded || (!loaded.truncated && loaded.messages.length === 0)) {
+      continue;
+    }
+
+    if (!loaded.truncated) {
+      prepared.push({ conv, mode: "full", loaded });
+      continue;
+    }
+
+    const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
+    const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
+    // Require >= maxMsgsPerSession (not maxMsgsPerSession - 1) clean tail turns so the last
+    // (maxMsgsPerSession - 1) turns are guaranteed disjoint from headCleaned[0] with at least
+    // one omitted middle turn, allowing us to emit `[...]` and skip full-history fallback.
+    if (
+      maxMsgsPerSession >= 2 &&
+      loaded.headMessages.length > 0 &&
+      headCleaned.length >= 1 &&
+      tailCleaned.length >= maxMsgsPerSession
+    ) {
+      const firstRaw = loaded.headMessages[0].content;
+      if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
+        continue;
+      }
+      const { parts: userTurns, turnCount } = formatHeadTailTurns(headCleaned[0], tailCleaned, {
+        maxMsgChars,
+        maxMsgsPerSession,
+        omissionMarker: "[...]",
+      });
+      prepared.push({ conv, mode: "windowed", userTurns, turnCount });
+    } else {
+      // Defer full-history query so all fallback sessions in this batch load in one call.
+      fallbackConvs.push(conv);
+      prepared.push({ conv, mode: "fallback" });
+    }
+  }
+  return { prepared, fallbackConvs };
+}
+
+function resolveSessionTurns(item, fullBatch, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
+  if (item.mode === "windowed") {
+    return { userTurns: item.userTurns, turnCount: item.turnCount };
+  }
+
+  const { conv } = item;
+  const loaded = item.mode === "fallback" ? fullBatch.get(conv.session_id) : item.loaded;
+  if (!loaded || loaded.messages.length === 0) return null;
+
+  const firstRaw = loaded.messages[0]?.content || "";
+  if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
+    return null;
+  }
+  const selected = selectSessionUserMessages(loaded.messages, {
+    maxMsgChars,
+    maxMsgsPerSession,
+    filterNoise,
+  });
+  return { userTurns: selected.parts, turnCount: selected.turnCount };
+}
+
+function formatRecentSessionLine(conv, userTurns) {
+  const ts = formatTimestampUtc(conv.last_user_at);
+  const title = sanitizeSingleLine(conv.title || "");
+  const headerParts = [ts, conv.source];
+  if (!isRedundantTitle(title, userTurns[0] || "")) {
+    headerParts.push(truncateText(title, 48));
+  }
+  const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
+  return { line, title };
 }
 
 export function buildRecentConversations(
@@ -106,6 +190,8 @@ export function buildRecentConversations(
   const metas = filterNoise
     ? allMetas.filter((meta) => !isNoiseSession({ title: meta.title, firstUserMessage: "" }))
     : allMetas;
+  // Fetch 2x maxMsgsPerSession turns from each edge so noise/dedupe filtering still leaves
+  // >= 1 clean head turn and >= maxMsgsPerSession clean tail turns for the window fast path.
   const edgeTurnLimit = Math.max(1, maxMsgsPerSession * 2);
 
   const entries = [];
@@ -122,44 +208,11 @@ export function buildRecentConversations(
     const loadedBatch = store.loadUserMessagesForSessions(batch, { edgeTurnLimit });
 
     // Pass 1: classify each session in the batch and collect sessions needing full-history fallback.
-    const prepared = [];
-    const fallbackConvs = [];
-    for (const conv of batch) {
-      const loaded = loadedBatch.get(conv.session_id);
-      if (!loaded || (!loaded.truncated && loaded.messages.length === 0)) {
-        continue;
-      }
-
-      if (loaded.truncated) {
-        const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
-        const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
-        if (
-          maxMsgsPerSession >= 2 &&
-          loaded.headMessages.length > 0 &&
-          headCleaned.length >= 1 &&
-          tailCleaned.length >= maxMsgsPerSession
-        ) {
-          const firstRaw = loaded.headMessages[0].content;
-          if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
-            continue;
-          }
-          const head = truncateText(headCleaned[0], maxMsgChars);
-          const tail = tailCleaned
-            .slice(-(maxMsgsPerSession - 1))
-            .map((line) => truncateText(line, maxMsgChars))
-            .filter(Boolean);
-          const userTurns = [head, "[...]", ...tail].filter(Boolean);
-          const turnCount = (head ? 1 : 0) + tail.length;
-          prepared.push({ conv, mode: "windowed", userTurns, turnCount });
-        } else {
-          // Defer full-history query so all fallback sessions in this batch load in one call.
-          fallbackConvs.push(conv);
-          prepared.push({ conv, mode: "fallback" });
-        }
-      } else {
-        prepared.push({ conv, mode: "full", loaded });
-      }
-    }
+    const { prepared, fallbackConvs } = classifySessionBatch(batch, loadedBatch, {
+      maxMsgChars,
+      maxMsgsPerSession,
+      filterNoise,
+    });
 
     const fullBatch =
       fallbackConvs.length > 0 ? store.loadUserMessagesForSessions(fallbackConvs) : null;
@@ -171,39 +224,15 @@ export function buildRecentConversations(
         break;
       }
 
+      const resolved = resolveSessionTurns(item, fullBatch, {
+        maxMsgChars,
+        maxMsgsPerSession,
+        filterNoise,
+      });
+      if (!resolved || resolved.userTurns.length === 0) continue;
+
       const { conv } = item;
-      let userTurns = null;
-      let turnCount = 0;
-
-      if (item.mode === "windowed") {
-        userTurns = item.userTurns;
-        turnCount = item.turnCount;
-      } else {
-        const loaded = item.mode === "fallback" ? fullBatch.get(conv.session_id) : item.loaded;
-        if (!loaded || loaded.messages.length === 0) continue;
-
-        const firstRaw = loaded.messages[0]?.content || "";
-        if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
-          continue;
-        }
-        const selected = selectSessionUserMessages(loaded.messages, {
-          maxMsgChars,
-          maxMsgsPerSession,
-          filterNoise,
-        });
-        userTurns = selected.parts;
-        turnCount = selected.turnCount;
-      }
-
-      if (userTurns.length === 0) continue;
-
-      const ts = formatTimestampUtc(conv.last_user_at);
-      const title = sanitizeSingleLine(conv.title || "");
-      const headerParts = [ts, conv.source];
-      if (!isRedundantTitle(title, userTurns[0] || "")) {
-        headerParts.push(truncateText(title, 48));
-      }
-      const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
+      const { line, title } = formatRecentSessionLine(conv, resolved.userTurns);
 
       const addedLen = line.length + (lines.length > 0 ? 1 : 0);
       if (totalChars + addedLen > maxTotalChars && lines.length > 0) {
@@ -218,7 +247,7 @@ export function buildRecentConversations(
         source: conv.source,
         title,
         last_user_at: conv.last_user_at,
-        turn_count: turnCount,
+        turn_count: resolved.turnCount,
       });
     }
   }

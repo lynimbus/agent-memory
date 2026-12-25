@@ -47,11 +47,13 @@ const HEURISTIC_TERM_DENOM_CAP = 4;
 const HEURISTIC_TERM_COVERAGE_WEIGHT = 0.72;
 const HEURISTIC_TITLE_HIT_BONUS = 0.12;
 const HEURISTIC_PROJECT_MATCH_BONUS = 0.12;
+const HEURISTIC_EXPLICIT_MEMORY_BONUS = 0.08;
 const HEURISTIC_RANK_DECAY_BASE = 0.08;
 const HEURISTIC_RANK_DECAY_FLOOR = 0.02;
 const HEURISTIC_RANK_DECAY_SLOPE = 0.3;
 const HEURISTIC_RECENCY_WEIGHT = 0.06;
 const HEURISTIC_RECENCY_HALF_LIFE_DAYS = 30;
+const LLM_SELECTED_DEFAULT_SCORE = 0.9;
 const MS_PER_DAY = 86_400_000;
 
 function resolveScoringTerms(query) {
@@ -60,6 +62,62 @@ function resolveScoringTerms(query) {
   if (terms.length > 0) return terms;
   if (clean && !isStopwordOnlyQuery(clean)) return [clean.toLowerCase()];
   return [];
+}
+
+function matchHitTerms(hit, terms) {
+  const titleLower = String(hit.session_title || "").toLowerCase();
+  const categoryLower = hit.category ? String(hit.category).toLowerCase() : "";
+  const projectLower = hit.project ? String(hit.project).toLowerCase() : "";
+  let contentLower = null;
+  let matched = 0;
+  let titleHit = false;
+  for (const t of terms) {
+    if (titleLower.includes(t)) {
+      matched += 1;
+      titleHit = true;
+    } else if (
+      (categoryLower && categoryLower.includes(t)) ||
+      (projectLower && projectLower.includes(t))
+    ) {
+      matched += 1;
+    } else {
+      if (contentLower === null) {
+        contentLower = String(hit.content || "").toLowerCase();
+      }
+      if (contentLower.includes(t)) {
+        matched += 1;
+      }
+    }
+  }
+  return { matched, titleHit };
+}
+
+function computeHeuristicScore({ hit, matched, titleHit, projectMatch, rankIndex, denom, nowMs }) {
+  let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
+  if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
+  if (projectMatch) score += HEURISTIC_PROJECT_MATCH_BONUS;
+  if (hit.source === "explicit" || hit.explicit) score += HEURISTIC_EXPLICIT_MEMORY_BONUS;
+  score += Math.max(
+    HEURISTIC_RANK_DECAY_FLOOR,
+    HEURISTIC_RANK_DECAY_BASE / (1 + rankIndex * HEURISTIC_RANK_DECAY_SLOPE),
+  );
+  const ageDays = Math.max(0, (nowMs - Number(hit.created_at_ms || 0)) / MS_PER_DAY);
+  score += HEURISTIC_RECENCY_WEIGHT / (1 + ageDays / HEURISTIC_RECENCY_HALF_LIFE_DAYS);
+  return Math.round(Math.min(1, score) * 100) / 100;
+}
+
+function selectTopPerSession(scored, { maxSelected, terms, snippetChars }) {
+  const seenSession = new Set();
+  const selected = [];
+  for (const s of scored) {
+    if (selected.length >= maxSelected) break;
+    const sessKey = canonicalSessionKey(s.hit.session_id);
+    if (seenSession.has(sessKey)) continue;
+    seenSession.add(sessKey);
+    s.summary = extractFocusedSnippet(s.hit.content, terms, snippetChars);
+    selected.push(s);
+  }
+  return selected;
 }
 
 export function scoreHeuristic(
@@ -83,49 +141,22 @@ export function scoreHeuristic(
   const allowAncestor = !normalizeProjectPath(project);
   const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
   const scored = [];
-  const seenSession = new Set();
 
   for (let i = 0; i < hits.length; i += 1) {
     const h = hits[i];
-    const titleLower = String(h.session_title || "").toLowerCase();
-    const categoryLower = h.category ? String(h.category).toLowerCase() : "";
-    const projectLower = h.project ? String(h.project).toLowerCase() : "";
-    let contentLower = null;
-    let matched = 0;
-    let titleHit = false;
-    for (const t of terms) {
-      if (titleLower.includes(t)) {
-        matched += 1;
-        titleHit = true;
-      } else if (
-        (categoryLower && categoryLower.includes(t)) ||
-        (projectLower && projectLower.includes(t))
-      ) {
-        matched += 1;
-      } else {
-        if (contentLower === null) {
-          contentLower = String(h.content || "").toLowerCase();
-        }
-        if (contentLower.includes(t)) {
-          matched += 1;
-        }
-      }
-    }
+    const { matched, titleHit } = matchHitTerms(h, terms);
     if (matched === 0) continue;
 
     const projectMatch = Boolean(activeProject && matchesProjectFilter(h.project, activeProject, { allowAncestor }));
-    let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
-    if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
-    if (projectMatch) score += HEURISTIC_PROJECT_MATCH_BONUS;
-    if (h.source === "explicit" || h.explicit) score += 0.08;
-    score += Math.max(
-      HEURISTIC_RANK_DECAY_FLOOR,
-      HEURISTIC_RANK_DECAY_BASE / (1 + i * HEURISTIC_RANK_DECAY_SLOPE),
-    );
-    const ageDays = Math.max(0, (nowMs - Number(h.created_at_ms || 0)) / MS_PER_DAY);
-    score += HEURISTIC_RECENCY_WEIGHT / (1 + ageDays / HEURISTIC_RECENCY_HALF_LIFE_DAYS);
-
-    const rounded = Math.round(Math.min(1, score) * 100) / 100;
+    const rounded = computeHeuristicScore({
+      hit: h,
+      matched,
+      titleHit,
+      projectMatch,
+      rankIndex: i,
+      denom,
+      nowMs,
+    });
     if (rounded < minScore) continue;
 
     scored.push({
@@ -145,16 +176,7 @@ export function scoreHeuristic(
       b.hit.created_at_ms - a.hit.created_at_ms,
   );
 
-  const selected = [];
-  for (const s of scored) {
-    if (selected.length >= maxSelected) break;
-    const sessKey = canonicalSessionKey(s.hit.session_id);
-    if (seenSession.has(sessKey)) continue;
-    seenSession.add(sessKey);
-    s.summary = extractFocusedSnippet(s.hit.content, terms, snippetChars);
-    selected.push(s);
-  }
-  return selected;
+  return selectTopPerSession(scored, { maxSelected, terms, snippetChars });
 }
 
 export async function callRecommenderLlm(
@@ -223,48 +245,38 @@ export function renderRecalledBlock(memories, { language = DEFAULT_LANGUAGE } = 
   return lines.join("\n");
 }
 
-function countUniqueCandidates(rawHits) {
+function deduplicateCandidates(rawHits) {
   const seenIds = new Set();
   const seenSessions = new Set();
-  let count = 0;
+  const uniqueHits = [];
   for (const h of rawHits) {
     const id = candidateId(h);
     const sessKey = canonicalSessionKey(h.session_id);
     if (seenIds.has(id) || seenSessions.has(sessKey)) continue;
     seenIds.add(id);
     seenSessions.add(sessKey);
-    count += 1;
+    uniqueHits.push(h);
   }
-  return count;
+  return uniqueHits;
+}
+
+function countUniqueCandidates(rawHits) {
+  return deduplicateCandidates(rawHits).length;
 }
 
 function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = Infinity) {
-  const hitByIdx = [];
-  const seenIds = new Set();
-  const seenManifestSessions = new Set();
-  const manifest = [];
-  let candidateCount = 0;
-  for (const h of rawHits) {
-    const id = candidateId(h);
-    const sessKey = canonicalSessionKey(h.session_id);
-    if (seenIds.has(id) || seenManifestSessions.has(sessKey)) continue;
-    seenIds.add(id);
-    seenManifestSessions.add(sessKey);
-    candidateCount += 1;
-    if (manifest.length >= maxCandidates) continue;
-    const idx = hitByIdx.length;
-    hitByIdx.push(h);
-    manifest.push({
-      idx,
-      source: h.source,
-      date: String(h.created_at || "").slice(0, 10),
-      title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
-      ...(h.project ? { project: sanitizeSingleLine(h.project).slice(0, 120) } : {}),
-      role: h.role,
-      snippet: extractFocusedSnippet(h.content, terms, snippetChars),
-    });
-  }
-  return { hitByIdx, manifest, candidateCount };
+  const uniqueHits = deduplicateCandidates(rawHits);
+  const hitByIdx = uniqueHits.slice(0, maxCandidates);
+  const manifest = hitByIdx.map((h, idx) => ({
+    idx,
+    source: h.source,
+    date: String(h.created_at || "").slice(0, 10),
+    title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
+    ...(h.project ? { project: sanitizeSingleLine(h.project).slice(0, 120) } : {}),
+    role: h.role,
+    snippet: extractFocusedSnippet(h.content, terms, snippetChars),
+  }));
+  return { hitByIdx, manifest, candidateCount: uniqueHits.length };
 }
 
 async function retrieveCandidates(searchFn, { cleanPrompt, cleanProject, cleanCwd, safeLimit, candidateCap }) {
@@ -356,7 +368,7 @@ async function selectWithLlmOrFallback({
           return formatMemoryItem(hit, {
             summary: p.summary || extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
             reason: sanitizeSingleLine(p.reason || "side-model selected"),
-            score: 0.9,
+            score: LLM_SELECTED_DEFAULT_SCORE,
           });
         })
         .filter(Boolean);
@@ -384,6 +396,18 @@ async function selectWithLlmOrFallback({
   }
 
   return { selectedItems, usedMode, fallback, fallbackReason };
+}
+
+function buildNoCandidatesResult(mode, warnings) {
+  return {
+    memories: [],
+    rendered: "",
+    mode,
+    skipReason: "no_candidates",
+    fallback: false,
+    candidateCount: 0,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 export async function recommendContext(
@@ -448,15 +472,7 @@ export async function recommendContext(
     candidateCap,
   });
   if (rawHits.length === 0) {
-    return {
-      memories: [],
-      rendered: "",
-      mode,
-      skipReason: "no_candidates",
-      fallback: false,
-      candidateCount: 0,
-      ...(warnings.length > 0 ? { warnings } : {}),
-    };
+    return buildNoCandidatesResult(mode, warnings);
   }
 
   const terms = resolveScoringTerms(cleanPrompt);
@@ -465,15 +481,7 @@ export async function recommendContext(
     ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap)
     : { hitByIdx: [], manifest: [], candidateCount: countUniqueCandidates(rawHits) };
   if (candidateCount === 0) {
-    return {
-      memories: [],
-      rendered: "",
-      mode,
-      skipReason: "no_candidates",
-      fallback: false,
-      candidateCount: 0,
-      ...(warnings.length > 0 ? { warnings } : {}),
-    };
+    return buildNoCandidatesResult(mode, warnings);
   }
 
   const { selectedItems, usedMode, fallback, fallbackReason } = await selectWithLlmOrFallback({

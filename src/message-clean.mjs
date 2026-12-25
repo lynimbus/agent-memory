@@ -80,8 +80,53 @@ export function stripMemoryMarkers(raw) {
   return text;
 }
 
+const PRIVATE_OPEN_TAG_PREFIX = "<private";
+const PRIVATE_CLOSE_TAG_PREFIX = "</private";
+
+function isAsciiTagWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
 function isPrivateTagBoundary(ch) {
-  return ch === ">" || ch === "/" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+  return ch === ">" || ch === "/" || isAsciiTagWhitespace(ch);
+}
+
+function parsePrivateTagAt(lower, lt) {
+  let isClose = false;
+  let nameEnd = -1;
+  if (lower.startsWith(PRIVATE_OPEN_TAG_PREFIX, lt)) {
+    nameEnd = lt + PRIVATE_OPEN_TAG_PREFIX.length;
+  } else if (lower.startsWith(PRIVATE_CLOSE_TAG_PREFIX, lt)) {
+    isClose = true;
+    nameEnd = lt + PRIVATE_CLOSE_TAG_PREFIX.length;
+  } else {
+    return { kind: "none" };
+  }
+
+  if (nameEnd >= lower.length || !isPrivateTagBoundary(lower[nameEnd])) {
+    return { kind: "none" };
+  }
+
+  const gt = lower.indexOf(">", nameEnd);
+  if (gt === -1) {
+    return { kind: "unterminated" };
+  }
+
+  if (isClose) {
+    // Closing tag must only have whitespace before '>'.
+    if (lower.slice(nameEnd, gt).trim() !== "") {
+      return { kind: "none" };
+    }
+    return { kind: "close", gt };
+  }
+
+  // Check for self-closing <private/> or <private .../>
+  let k = gt - 1;
+  while (k >= nameEnd && isAsciiTagWhitespace(lower[k])) {
+    k -= 1;
+  }
+  const isSelfClosing = k >= nameEnd && lower[k] === "/";
+  return { kind: isSelfClosing ? "self-closing" : "open", gt };
 }
 
 /**
@@ -104,70 +149,40 @@ export function stripPrivateTags(raw) {
     const lt = lower.indexOf("<", pos);
     if (lt === -1) break;
 
-    let isClose = false;
-    let nameEnd = -1;
-    if (lower.startsWith("<private", lt)) {
-      nameEnd = lt + 8;
-    } else if (lower.startsWith("</private", lt)) {
-      isClose = true;
-      nameEnd = lt + 9;
-    } else {
+    const tag = parsePrivateTagAt(lower, lt);
+    if (tag.kind === "none") {
       pos = lt + 1;
       continue;
     }
-
-    if (nameEnd >= len || !isPrivateTagBoundary(lower[nameEnd])) {
-      pos = lt + 1;
-      continue;
-    }
-
-    const gt = lower.indexOf(">", nameEnd);
-    if (gt === -1) {
+    if (tag.kind === "unterminated") {
       // No closing '>' remains in the string; no further valid tags can exist.
       break;
     }
 
-    if (isClose) {
-      // Closing tag must only have whitespace before '>'.
-      if (lower.slice(nameEnd, gt).trim() !== "") {
-        pos = lt + 1;
-        continue;
-      }
+    if (tag.kind === "close") {
       if (depth > 0) {
         depth -= 1;
         if (depth === 0) {
-          lastEmit = gt + 1;
+          lastEmit = tag.gt + 1;
         }
       } else {
         // Strip stray unmatched </private> tag while keeping surrounding text.
         out.push(text.slice(lastEmit, lt));
-        lastEmit = gt + 1;
+        lastEmit = tag.gt + 1;
       }
-      pos = gt + 1;
-      continue;
-    }
-
-    // Check for self-closing <private/> or <private .../>
-    let k = gt - 1;
-    while (k >= nameEnd && (lower[k] === " " || lower[k] === "\t" || lower[k] === "\n" || lower[k] === "\r" || lower[k] === "\f")) {
-      k -= 1;
-    }
-    const isSelfClosing = k >= nameEnd && lower[k] === "/";
-
-    if (isSelfClosing) {
+    } else if (tag.kind === "self-closing") {
       if (depth === 0) {
         out.push(text.slice(lastEmit, lt));
-        lastEmit = gt + 1;
+        lastEmit = tag.gt + 1;
       }
-      pos = gt + 1;
-      continue;
+    } else {
+      if (depth === 0) {
+        out.push(text.slice(lastEmit, lt));
+      }
+      depth += 1;
     }
 
-    if (depth === 0) {
-      out.push(text.slice(lastEmit, lt));
-    }
-    depth += 1;
-    pos = gt + 1;
+    pos = tag.gt + 1;
   }
 
   if (depth === 0) {
