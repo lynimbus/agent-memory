@@ -25,7 +25,7 @@ import {
 import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "../src/explicit.mjs";
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
-import { createStoreApi } from "../src/store.mjs";
+import { SQL_LIMITS, createStoreApi } from "../src/store.mjs";
 import {
   KNOWN_TARGETS,
   injectTargets,
@@ -658,10 +658,14 @@ function handleTurns({ cfg, positional, flags }) {
   });
 }
 
-function handleSql({ cfg, positional, flags }) {
+async function handleSql({ cfg, positional, flags }) {
   const store = createStoreApi(cfg);
   const stmt = String(flags.sql ?? positional.join(" "));
-  return store.sql(stmt, [], { target: optStr(flags, "target", "local") });
+  const { rows } = await store.sqlAsync(stmt, [], {
+    target: optStr(flags, "target", "local"),
+    timeoutMs: SQL_LIMITS.timeoutMs,
+  });
+  return rows;
 }
 
 function warnTargetErrors(obj, prefix = "") {

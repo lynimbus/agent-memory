@@ -4226,10 +4226,14 @@ test("memory_sql enforces query restrictions, row/byte caps, and allows valid re
   try {
     collectAll(cfg);
 
-    // Valid SELECT, non-recursive WITH, EXPLAIN, PRAGMA table_info, and trailing semicolon
+    // Valid SELECT, non-recursive WITH (including chained CTEs and column-name overlap), EXPLAIN, PRAGMA table_info, and trailing semicolon
     for (const sql of [
       "SELECT COUNT(*) AS c FROM messages;",
       "WITH s AS (SELECT id FROM sessions) SELECT COUNT(*) AS c FROM s",
+      "WITH a AS (SELECT id FROM sessions), b AS (SELECT id FROM a) SELECT COUNT(*) AS c FROM b",
+      "WITH source AS (SELECT source FROM messages) SELECT COUNT(*) AS c FROM source",
+      "WITH c AS (SELECT id FROM messages AS c) SELECT COUNT(*) AS c FROM c",
+      "SELECT 'WITH RECURSIVE printf(1) format(1)' AS literal_text",
       "EXPLAIN SELECT * FROM messages LIMIT 1",
       "PRAGMA table_info(messages)",
     ]) {
@@ -4241,21 +4245,35 @@ test("memory_sql enforces query restrictions, row/byte caps, and allows valid re
       assert.ok(res.result.structuredContent.count >= 1);
     }
 
-    // Reject recursive CTEs (including proof query 1), multi-statement, oversized SQL, and blob generators
+    // Reject recursive CTEs (WITH RECURSIVE and keyword-less, unquoted and quoted), multi-statement, oversized SQL, and blob/string generators
     const rejectedQueries = [
       "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 50000) SELECT n FROM c",
       "WITH /* bypass */ RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 10) SELECT n FROM c",
+      "WITH c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 10) SELECT count(*) AS n FROM c",
+      'WITH "c"(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM "c" WHERE x < 10) SELECT count(*) AS n FROM "c"',
+      "WITH `c`(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM `c` WHERE x < 10) SELECT count(*) AS n FROM `c`",
+      "WITH [c](x) AS (VALUES(1) UNION ALL SELECT x+1 FROM [c] WHERE x < 10) SELECT count(*) AS n FROM [c]",
+      'WITH "C"(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 10) SELECT count(*) AS n FROM c',
+      "WITH c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM (c) WHERE x < 10) SELECT count(*) AS n FROM c",
+      "WITH c(x) AS NOT MATERIALIZED (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 10) SELECT count(*) AS n FROM c",
+      "EXPLAIN WITH c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 10) SELECT count(*) AS n FROM c",
       "SELECT 1; SELECT 2",
       `SELECT '${"a".repeat(SQL_LIMITS.maxSqlLength)}'`,
       "SELECT zeroblob(10000000)",
       "SELECT randomblob(10000000)",
+      "SELECT length(printf('%.*c', 1000000, 'a')) AS len",
+      "SELECT length(format('%.*c', 1000000, 'a')) AS len",
+      'SELECT "printf"(\'%s\', \'a\')',
+      "SELECT `format`('%s', 'a')",
+      "SELECT [zeroblob](10)",
+      'SELECT "randomblob"(10)',
     ];
     for (const sql of rejectedQueries) {
       const res = await handleMcpMessage(
         { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_sql", arguments: { sql } } },
         { cfg },
       );
-      assert.equal(res.result.isError, true, `Expected query to be rejected: ${sql.slice(0, 60)}`);
+      assert.equal(res.result.isError, true, `Expected query to be rejected: ${sql.slice(0, 80)}`);
     }
 
     // Seed extra rows to test row cap and byte cap truncation
@@ -4334,6 +4352,72 @@ test("memory_sql runs off the main event loop and enforces worker timeout withou
     const heavyRes = await heavyPromise;
     assert.equal(heavyRes.result.isError, true);
     assert.match(heavyRes.result.content[0].text, /timed out/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI sql handler routes through sqlAsync, enforces restrictions, and times out slow queries", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const rows = await COMMAND_HANDLERS.sql({
+      cfg,
+      positional: ["SELECT COUNT(*) AS c FROM messages"],
+      flags: {},
+    });
+    assert.ok(Array.isArray(rows) && rows.length === 1);
+    assert.ok(Number(rows[0].c) >= 1);
+
+    await assert.rejects(
+      () =>
+        COMMAND_HANDLERS.sql({
+          cfg,
+          positional: ["WITH c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 10) SELECT count(*) AS n FROM c"],
+          flags: {},
+        }),
+      /recursive cte/i,
+    );
+
+    await assert.rejects(
+      () =>
+        COMMAND_HANDLERS.sql({
+          cfg,
+          positional: ["SELECT length(printf('%.*c', 1000000, 'a')) AS len"],
+          flags: {},
+        }),
+      /not allowed/i,
+    );
+
+    await assert.rejects(
+      () =>
+        COMMAND_HANDLERS.sql({
+          cfg,
+          positional: ["SELECT length(format('%.*c', 1000000, 'a')) AS len"],
+          flags: {},
+        }),
+      /not allowed/i,
+    );
+
+    // Seed a table large enough that a 4-way cross-join exceeds SQL_LIMITS.timeoutMs (2000ms)
+    const db = new DatabaseSync(cfg.archiveDbPath);
+    db.exec("CREATE TABLE cli_spin (id INTEGER PRIMARY KEY)");
+    const ins = db.prepare("INSERT INTO cli_spin VALUES (?)");
+    for (let i = 1; i <= 200; i += 1) {
+      ins.run(i);
+    }
+    db.close();
+
+    await assert.rejects(
+      () =>
+        COMMAND_HANDLERS.sql({
+          cfg,
+          positional: ["SELECT COUNT(*) AS total FROM cli_spin a, cli_spin b, cli_spin c, cli_spin d"],
+          flags: {},
+        }),
+      /timed out/i,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
