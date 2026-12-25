@@ -18,15 +18,26 @@ import { discoverCursorDbPaths } from "./collectors.mjs";
 import { buildConfigOverrides, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
 import { rebuildArchiveFts, withReadonlyDb } from "./store.mjs";
-import { inspectCodexMcpToml, installTargetIntegrations, isTargetConfigDirDetected } from "./targets.mjs";
+import {
+  inspectCodexMcpToml,
+  inspectTargets,
+  installTargetIntegrations,
+  isTargetConfigDirDetected,
+} from "./targets.mjs";
 import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END, redactSecret, safeChmodSync } from "./utils.mjs";
+import { formatConfigView as formatConfigViewBase } from "./doctor-format.mjs";
 
 const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
 
 const execFileAsync = promisify(execFile);
 const FTS_PROBE_TERM = "agent_memory_fts_probe";
 
-export { formatConfigTty, formatConfigView, formatDoctorTty } from "./doctor-format.mjs";
+export { formatConfigTty, formatDoctorTty } from "./doctor-format.mjs";
+
+export function formatConfigView(cfg, options = {}) {
+  const targetInspection = options.targetInspection ?? inspectTargets(cfg);
+  return formatConfigViewBase(cfg, { ...options, targetInspection });
+}
 
 function makeCheck(id, category, status, message, extra = {}) {
   return {
