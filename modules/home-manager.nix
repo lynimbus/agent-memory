@@ -131,8 +131,7 @@ in
   ];
 
   options.programs.agent-memory = {
-    enable =
-      lib.mkEnableOption "unified cross-agent memory (L2 SQLite + Dreaming v3 + Recommender)";
+    enable = lib.mkEnableOption "unified cross-agent memory (L2 SQLite + Dreaming v3 + Recommender)";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -531,8 +530,7 @@ in
     };
 
     backup = {
-      enable =
-        lib.mkEnableOption "periodic hot backup of agent-memory SQLite archive and Markdown state";
+      enable = lib.mkEnableOption "periodic hot backup of agent-memory SQLite archive and Markdown state";
 
       package = lib.mkOption {
         type = lib.types.package;
@@ -730,9 +728,7 @@ in
             "AGENT_MEMORY_BACKUP_SUBDIR=${cfg.backup.subdir}"
             "AGENT_MEMORY_BACKUP_BRANCH=${cfg.backup.branch}"
           ]
-          ++ lib.optional (
-            cfg.backup.cacheDir != null
-          ) "AGENT_MEMORY_BACKUP_CACHE=${cfg.backup.cacheDir}";
+          ++ lib.optional (cfg.backup.cacheDir != null) "AGENT_MEMORY_BACKUP_CACHE=${cfg.backup.cacheDir}";
         };
       };
 

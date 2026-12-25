@@ -236,145 +236,146 @@
             '';
 
           agent-memory-backup-test =
-            pkgs.runCommandLocal "backup-test" { nativeBuildInputs = backupTestInputs; } ''
-              set -euo pipefail
+            pkgs.runCommandLocal "backup-test" { nativeBuildInputs = backupTestInputs; }
+              ''
+                set -euo pipefail
 
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME"
-              git config --global user.name "test-runner"
-              git config --global user.email "test-runner@local"
-              git config --global init.defaultBranch main
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                git config --global user.name "test-runner"
+                git config --global user.email "test-runner@local"
+                git config --global init.defaultBranch main
 
-              BARE_REPO="$TMPDIR/backup.git"
-              SEED_CLONE="$TMPDIR/seed-clone"
-              DATA_DIR="$TMPDIR/data"
-              CACHE_DIR="$TMPDIR/cache"
+                BARE_REPO="$TMPDIR/backup.git"
+                SEED_CLONE="$TMPDIR/seed-clone"
+                DATA_DIR="$TMPDIR/data"
+                CACHE_DIR="$TMPDIR/cache"
 
-              # 1. Seed a bare backup repo with an unrelated sibling directory (alma/) to test sparse isolation.
-              git init --bare "$BARE_REPO" >/dev/null
-              git clone "$BARE_REPO" "$SEED_CLONE" >/dev/null 2>&1
-              mkdir -p "$SEED_CLONE/alma"
-              printf 'keep-alma-intact\n' > "$SEED_CLONE/alma/keep.txt"
-              git -C "$SEED_CLONE" add -A
-              git -C "$SEED_CLONE" commit -m "seed alma sibling" >/dev/null
-              git -C "$SEED_CLONE" push origin main >/dev/null 2>&1
+                # 1. Seed a bare backup repo with an unrelated sibling directory (alma/) to test sparse isolation.
+                git init --bare "$BARE_REPO" >/dev/null
+                git clone "$BARE_REPO" "$SEED_CLONE" >/dev/null 2>&1
+                mkdir -p "$SEED_CLONE/alma"
+                printf 'keep-alma-intact\n' > "$SEED_CLONE/alma/keep.txt"
+                git -C "$SEED_CLONE" add -A
+                git -C "$SEED_CLONE" commit -m "seed alma sibling" >/dev/null
+                git -C "$SEED_CLONE" push origin main >/dev/null 2>&1
 
-              # 2. Seed DATA_DIR with Markdown, git history, excluded files, state files, and SQLite DB.
-              mkdir -p "$DATA_DIR/memory"
-              printf '# Memory v1\n' > "$DATA_DIR/memory/MEMORY.md"
-              printf 'lock-file\n' > "$DATA_DIR/memory/ephemeral.lock"
-              printf 'tmp-file\n' > "$DATA_DIR/memory/ephemeral.tmp"
-              git -C "$DATA_DIR/memory" init >/dev/null
-              git -C "$DATA_DIR/memory" add MEMORY.md
-              git -C "$DATA_DIR/memory" commit -m "memory v1" >/dev/null
-              printf '# Recent\n' > "$DATA_DIR/RECENT.md"
-              printf '{"ok":true}\n' > "$DATA_DIR/state.json"
-              sqlite3 "$DATA_DIR/archive.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello-backup');"
+                # 2. Seed DATA_DIR with Markdown, git history, excluded files, state files, and SQLite DB.
+                mkdir -p "$DATA_DIR/memory"
+                printf '# Memory v1\n' > "$DATA_DIR/memory/MEMORY.md"
+                printf 'lock-file\n' > "$DATA_DIR/memory/ephemeral.lock"
+                printf 'tmp-file\n' > "$DATA_DIR/memory/ephemeral.tmp"
+                git -C "$DATA_DIR/memory" init >/dev/null
+                git -C "$DATA_DIR/memory" add MEMORY.md
+                git -C "$DATA_DIR/memory" commit -m "memory v1" >/dev/null
+                printf '# Recent\n' > "$DATA_DIR/RECENT.md"
+                printf '{"ok":true}\n' > "$DATA_DIR/state.json"
+                sqlite3 "$DATA_DIR/archive.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello-backup');"
 
-              export AGENT_MEMORY_DATA_DIR="$DATA_DIR"
-              export AGENT_MEMORY_BACKUP_CACHE="$CACHE_DIR"
-              export AGENT_MEMORY_BACKUP_REPO="file://$BARE_REPO"
-              export AGENT_MEMORY_BACKUP_BRANCH="main"
-              export AGENT_MEMORY_BACKUP_SUBDIR="agent-memory"
-              export AGENT_MEMORY_BACKUP_RETRY_DELAY="0"
+                export AGENT_MEMORY_DATA_DIR="$DATA_DIR"
+                export AGENT_MEMORY_BACKUP_CACHE="$CACHE_DIR"
+                export AGENT_MEMORY_BACKUP_REPO="file://$BARE_REPO"
+                export AGENT_MEMORY_BACKUP_BRANCH="main"
+                export AGENT_MEMORY_BACKUP_SUBDIR="agent-memory"
+                export AGENT_MEMORY_BACKUP_RETRY_DELAY="0"
 
-              # 3. Clean backup commit + SQLite .backup/VACUUM/quick_check/zstd + rsync exclusions + sparse isolation.
-              agent-memory-backup
-              VERIFY_CLONE="$TMPDIR/verify-1"
-              git clone "$BARE_REPO" "$VERIFY_CLONE" >/dev/null 2>&1
-              test "$(cat "$VERIFY_CLONE/alma/keep.txt")" = "keep-alma-intact"
-              test "$(cat "$VERIFY_CLONE/agent-memory/memory/MEMORY.md")" = "# Memory v1"
-              test ! -e "$VERIFY_CLONE/agent-memory/memory/ephemeral.lock"
-              test ! -e "$VERIFY_CLONE/agent-memory/memory/ephemeral.tmp"
-              test ! -e "$VERIFY_CLONE/agent-memory/memory/.git"
-              test -f "$VERIFY_CLONE/agent-memory/memory.bundle"
-              test -f "$VERIFY_CLONE/agent-memory/RECENT.md"
-              test -f "$VERIFY_CLONE/agent-memory/state.json"
-              test -f "$VERIFY_CLONE/agent-memory/archive.sqlite.zst"
-              test ! -e "$VERIFY_CLONE/agent-memory/archive.sqlite"
-              zstd -q -d "$VERIFY_CLONE/agent-memory/archive.sqlite.zst" -o "$TMPDIR/restored.sqlite"
-              test "$(sqlite3 "$TMPDIR/restored.sqlite" "PRAGMA quick_check;")" = "ok"
-              test "$(sqlite3 "$TMPDIR/restored.sqlite" "SELECT body FROM t WHERE id = 1;")" = "hello-backup"
+                # 3. Clean backup commit + SQLite .backup/VACUUM/quick_check/zstd + rsync exclusions + sparse isolation.
+                agent-memory-backup
+                VERIFY_CLONE="$TMPDIR/verify-1"
+                git clone "$BARE_REPO" "$VERIFY_CLONE" >/dev/null 2>&1
+                test "$(cat "$VERIFY_CLONE/alma/keep.txt")" = "keep-alma-intact"
+                test "$(cat "$VERIFY_CLONE/agent-memory/memory/MEMORY.md")" = "# Memory v1"
+                test ! -e "$VERIFY_CLONE/agent-memory/memory/ephemeral.lock"
+                test ! -e "$VERIFY_CLONE/agent-memory/memory/ephemeral.tmp"
+                test ! -e "$VERIFY_CLONE/agent-memory/memory/.git"
+                test -f "$VERIFY_CLONE/agent-memory/memory.bundle"
+                test -f "$VERIFY_CLONE/agent-memory/RECENT.md"
+                test -f "$VERIFY_CLONE/agent-memory/state.json"
+                test -f "$VERIFY_CLONE/agent-memory/archive.sqlite.zst"
+                test ! -e "$VERIFY_CLONE/agent-memory/archive.sqlite"
+                zstd -q -d "$VERIFY_CLONE/agent-memory/archive.sqlite.zst" -o "$TMPDIR/restored.sqlite"
+                test "$(sqlite3 "$TMPDIR/restored.sqlite" "PRAGMA quick_check;")" = "ok"
+                test "$(sqlite3 "$TMPDIR/restored.sqlite" "SELECT body FROM t WHERE id = 1;")" = "hello-backup"
 
-              # 4. Idempotent no-change run.
-              HEAD_BEFORE="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
-              OUT_NOOP="$(agent-memory-backup)"
-              echo "$OUT_NOOP" | grep -q "no changes"
-              HEAD_AFTER="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
-              test "$HEAD_BEFORE" = "$HEAD_AFTER"
+                # 4. Idempotent no-change run.
+                HEAD_BEFORE="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
+                OUT_NOOP="$(agent-memory-backup)"
+                echo "$OUT_NOOP" | grep -q "no changes"
+                HEAD_AFTER="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
+                test "$HEAD_BEFORE" = "$HEAD_AFTER"
 
-              # 5. SUBDIR traversal rejection.
-              for bad_subdir in "../escape" "." ".." "a/../b" "/"; do
-                if AGENT_MEMORY_BACKUP_SUBDIR="$bad_subdir" agent-memory-backup 2>"$TMPDIR/subdir.err"; then
-                  echo "Expected invalid subdir '$bad_subdir' to fail" >&2
+                # 5. SUBDIR traversal rejection.
+                for bad_subdir in "../escape" "." ".." "a/../b" "/"; do
+                  if AGENT_MEMORY_BACKUP_SUBDIR="$bad_subdir" agent-memory-backup 2>"$TMPDIR/subdir.err"; then
+                    echo "Expected invalid subdir '$bad_subdir' to fail" >&2
+                    exit 1
+                  fi
+                  grep -q "invalid subdir" "$TMPDIR/subdir.err"
+                done
+
+                # 6. flock contention exits cleanly with 0 and logs message.
+                (
+                  exec 8>"$CACHE_DIR/lock"
+                  flock -x 8
+                  sleep 2
+                ) &
+                LOCK_PID=$!
+                sleep 0.2
+                agent-memory-backup 2>"$TMPDIR/lock.err"
+                grep -q "another instance is already running" "$TMPDIR/lock.err"
+                wait "$LOCK_PID"
+
+                # 7. Recovery from pre-existing wedged .git/rebase-merge state.
+                mkdir -p "$CACHE_DIR/repo/.git/rebase-merge"
+                printf '1\n' > "$CACHE_DIR/repo/.git/rebase-merge/msgnum"
+                printf '# Memory v2\n' > "$DATA_DIR/memory/MEMORY.md"
+                agent-memory-backup 2>"$TMPDIR/wedged.err"
+                grep -q "aborting stale rebase state" "$TMPDIR/wedged.err"
+                test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
+
+                # 8. Recovery from simulated non-fast-forward push conflict + rebase conflict via one-shot pre-push hook.
+                SENTINEL="$TMPDIR/trigger-conflict"
+                touch "$SENTINEL"
+                cat > "$CACHE_DIR/repo/.git/hooks/pre-push" <<EOF
+                #!${lib.getExe pkgs.bash}
+                set -euo pipefail
+                if [[ -f "$SENTINEL" ]]; then
+                  rm -f "$SENTINEL"
+                  comp="$TMPDIR/competing-clone"
+                  rm -rf "\$comp"
+                  git clone "$BARE_REPO" "\$comp" >/dev/null 2>&1
+                  printf 'concurrent-alma\n' > "\$comp/alma/concurrent.txt"
+                  printf '# Competing Memory\n' > "\$comp/agent-memory/memory/MEMORY.md"
+                  git -C "\$comp" add -A
+                  git -C "\$comp" commit -m "competing push" >/dev/null
+                  git -C "\$comp" push origin main >/dev/null 2>&1
+                fi
+                EOF
+                chmod +x "$CACHE_DIR/repo/.git/hooks/pre-push"
+
+                printf '# Memory v3\n' > "$DATA_DIR/memory/MEMORY.md"
+                agent-memory-backup 2>"$TMPDIR/conflict.err"
+                grep -q "non-fast-forward" "$TMPDIR/conflict.err"
+                test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
+                test ! -d "$CACHE_DIR/repo/.git/rebase-apply"
+
+                VERIFY_CONFLICT="$TMPDIR/verify-conflict"
+                git clone "$BARE_REPO" "$VERIFY_CONFLICT" >/dev/null 2>&1
+                test "$(cat "$VERIFY_CONFLICT/alma/concurrent.txt")" = "concurrent-alma"
+                test "$(cat "$VERIFY_CONFLICT/agent-memory/memory/MEMORY.md")" = "# Memory v3"
+
+                # 9. Auth/network/remote error classification fails without rebasing.
+                rm -f "$CACHE_DIR/repo/.git/hooks/pre-push"
+                git -C "$CACHE_DIR/repo" remote set-url --push origin "/nonexistent/remote.git"
+                printf '# Memory v4\n' > "$DATA_DIR/memory/MEMORY.md"
+                if agent-memory-backup 2>"$TMPDIR/auth.err"; then
+                  echo "Expected push to nonexistent remote to fail" >&2
                   exit 1
                 fi
-                grep -q "invalid subdir" "$TMPDIR/subdir.err"
-              done
+                grep -q "auth/network/remote error" "$TMPDIR/auth.err"
 
-              # 6. flock contention exits cleanly with 0 and logs message.
-              (
-                exec 8>"$CACHE_DIR/lock"
-                flock -x 8
-                sleep 2
-              ) &
-              LOCK_PID=$!
-              sleep 0.2
-              agent-memory-backup 2>"$TMPDIR/lock.err"
-              grep -q "another instance is already running" "$TMPDIR/lock.err"
-              wait "$LOCK_PID"
-
-              # 7. Recovery from pre-existing wedged .git/rebase-merge state.
-              mkdir -p "$CACHE_DIR/repo/.git/rebase-merge"
-              printf '1\n' > "$CACHE_DIR/repo/.git/rebase-merge/msgnum"
-              printf '# Memory v2\n' > "$DATA_DIR/memory/MEMORY.md"
-              agent-memory-backup 2>"$TMPDIR/wedged.err"
-              grep -q "aborting stale rebase state" "$TMPDIR/wedged.err"
-              test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
-
-              # 8. Recovery from simulated non-fast-forward push conflict + rebase conflict via one-shot pre-push hook.
-              SENTINEL="$TMPDIR/trigger-conflict"
-              touch "$SENTINEL"
-              cat > "$CACHE_DIR/repo/.git/hooks/pre-push" <<EOF
-              #!${lib.getExe pkgs.bash}
-              set -euo pipefail
-              if [[ -f "$SENTINEL" ]]; then
-                rm -f "$SENTINEL"
-                comp="$TMPDIR/competing-clone"
-                rm -rf "\$comp"
-                git clone "$BARE_REPO" "\$comp" >/dev/null 2>&1
-                printf 'concurrent-alma\n' > "\$comp/alma/concurrent.txt"
-                printf '# Competing Memory\n' > "\$comp/agent-memory/memory/MEMORY.md"
-                git -C "\$comp" add -A
-                git -C "\$comp" commit -m "competing push" >/dev/null
-                git -C "\$comp" push origin main >/dev/null 2>&1
-              fi
-              EOF
-              chmod +x "$CACHE_DIR/repo/.git/hooks/pre-push"
-
-              printf '# Memory v3\n' > "$DATA_DIR/memory/MEMORY.md"
-              agent-memory-backup 2>"$TMPDIR/conflict.err"
-              grep -q "non-fast-forward" "$TMPDIR/conflict.err"
-              test ! -d "$CACHE_DIR/repo/.git/rebase-merge"
-              test ! -d "$CACHE_DIR/repo/.git/rebase-apply"
-
-              VERIFY_CONFLICT="$TMPDIR/verify-conflict"
-              git clone "$BARE_REPO" "$VERIFY_CONFLICT" >/dev/null 2>&1
-              test "$(cat "$VERIFY_CONFLICT/alma/concurrent.txt")" = "concurrent-alma"
-              test "$(cat "$VERIFY_CONFLICT/agent-memory/memory/MEMORY.md")" = "# Memory v3"
-
-              # 9. Auth/network/remote error classification fails without rebasing.
-              rm -f "$CACHE_DIR/repo/.git/hooks/pre-push"
-              git -C "$CACHE_DIR/repo" remote set-url --push origin "/nonexistent/remote.git"
-              printf '# Memory v4\n' > "$DATA_DIR/memory/MEMORY.md"
-              if agent-memory-backup 2>"$TMPDIR/auth.err"; then
-                echo "Expected push to nonexistent remote to fail" >&2
-                exit 1
-              fi
-              grep -q "auth/network/remote error" "$TMPDIR/auth.err"
-
-              touch $out
-            '';
+                touch $out
+              '';
         }
       );
 

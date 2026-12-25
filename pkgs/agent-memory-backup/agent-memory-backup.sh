@@ -128,7 +128,7 @@ stage_snapshot() {
     tmp_zst="$(mktemp "$CACHE_DIR/archive.sqlite.zst.XXXXXX")"
     sqlite3 "$DATA_DIR/archive.sqlite" ".timeout 10000" ".backup '$tmp_db'"
     sqlite3 "$tmp_db" "VACUUM;"
-    sqlite3 "$tmp_db" "PRAGMA quick_check;" | grep -qx "ok"
+    grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;")
     zstd -q -f -T0 "$tmp_db" -o "$tmp_zst"
     rm -f "$tmp_db"
     tmp_db=""
