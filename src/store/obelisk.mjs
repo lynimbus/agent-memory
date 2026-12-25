@@ -1,6 +1,11 @@
 /**
  * Read-only Obelisk SQLite federation adapter (Pi / Claude / Codex).
  * Centralizes visible-message filtering, silent degradation, and row normalization.
+ *
+ * Parameter convention: `queryObeliskSessionsDb`, `queryObeliskTurnsDb`, and
+ * `searchObeliskWithDb` take an open SQLite `DatabaseSync` handle (`db`);
+ * `queryObeliskSessions`, `queryObeliskTurns`, and `searchObelisk` (plus the
+ * legacy compatibility alias `searchObeliskDb`) take `obeliskDbPath`.
  */
 
 import fs from "node:fs";
@@ -11,7 +16,6 @@ import {
   extractQueryTerms,
   formatFtsTerms,
   hasSymbolBearingTerms,
-  hasSymbolToken,
   isStopwordOnlyQuery,
   parseTimeBoundMs,
   sanitizeSingleLine,
@@ -19,12 +23,15 @@ import {
   toIsoAndMs,
 } from "../utils.mjs";
 import {
-  buildLiteralMatchClause,
-  ftsReachedCandidateCap,
   LITERAL_FALLBACK_SCAN_LIMIT,
+  buildLiteralMatchClause,
+  clampNonNegativeInt,
+  ftsReachedCandidateCap,
   mergeFtsPhaseRows,
-  withReadonlyDb,
-} from "./sqlite.mjs";
+  queryWithProjectFilter,
+  runTwoPhaseLiteralFallback,
+} from "./query-helpers.mjs";
+import { withReadonlyDb } from "./schema.mjs";
 
 export const OBELISK_VISIBLE_MESSAGE_FILTER =
   "m.visibility = 'visible' AND m.is_meta = 0 AND m.text IS NOT NULL AND m.text != ''";
@@ -144,22 +151,8 @@ export function queryObeliskSessionsDb(
     params.push(...projectSql.params);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  if (isExcluded) {
-    const stmt = db.prepare(
-      `SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC`,
-    );
-    const rows = [];
-    for (const r of stmt.iterate(...params)) {
-      if (isExcluded(r.project)) continue;
-      rows.push(normalizeObeliskSession(r));
-      if (rows.length >= limit) break;
-    }
-    return rows;
-  }
-  const rows = db
-    .prepare(`SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC LIMIT ?`)
-    .all(...params, limit);
-  return rows.map(normalizeObeliskSession);
+  const baseSql = `SELECT id, source, title, project_path AS project, started_at AS created_at, COALESCE(ended_at, started_at) AS updated_at, message_count FROM sessions ${clause} ORDER BY updated_at DESC`;
+  return queryWithProjectFilter(db, baseSql, params, limit, isExcluded).map(normalizeObeliskSession);
 }
 
 export function queryObeliskSessions(
@@ -242,20 +235,11 @@ function runObeliskLiteralPhase(
   });
 }
 
-function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
-  const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
-  const primaryRows = runObeliskLiteralPhase(db, effectiveTerms, opts);
-  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
-    return primaryRows;
-  }
-  const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
-  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
-    const fallbackRows = runObeliskLiteralPhase(db, symbolTerms, opts);
-    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
-  }
-  return primaryRows;
-}
-
+/**
+ * Search an open Obelisk SQLite handle (`db`).
+ * Named `*WithDb` (analogous to `queryObeliskSessionsDb` / `queryObeliskTurnsDb`)
+ * because `searchObeliskDb` is retained as the path-taking compatibility alias.
+ */
 export function searchObeliskWithDb(
   db,
   {
@@ -276,6 +260,9 @@ export function searchObeliskWithDb(
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const hasUserFilters = Boolean(since || until || subSource || isExcluded || normalizeProjectPath(project));
+  // Always oversample Obelisk FTS candidates (4x up to 400 unfiltered) because wrapper-only
+  // or hidden/meta rows can be dropped during post-fetch normalization; widen to 10x (up to
+  // 1000) when user/project/time filters are active to avoid premature full-index fallback.
   const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
 
   let andExpr = "";
@@ -305,9 +292,9 @@ export function searchObeliskWithDb(
 
   const { where, params } = buildObeliskSearchWhere({ since, until, subSource, project, allowAncestor });
   if (useLiteralFallback) {
-    return runObeliskLiteralFallback(db, cleanQuery, literalTerms, {
-      where, params, safeLimit, isExcluded, stripPrivateTags,
-    });
+    return runTwoPhaseLiteralFallback(cleanQuery, literalTerms, safeLimit, (phaseTerms) =>
+      runObeliskLiteralPhase(db, phaseTerms, { where, params, safeLimit, isExcluded, stripPrivateTags }),
+    );
   }
   if (andExpr) {
     const andRows = runObeliskFtsPhase(db, andExpr, {
@@ -337,10 +324,11 @@ export function searchObeliskWithDb(
   });
 }
 
-export function searchObeliskDb(
-  obeliskDbPath,
-  opts = {},
-) {
+/**
+ * Canonical path-taking Obelisk search entry point (aligned with
+ * `queryObeliskSessions` and `queryObeliskTurns`).
+ */
+export function searchObelisk(obeliskDbPath, opts = {}) {
   if (opts.source && !opts.source.startsWith("obelisk")) return [];
   const cleanQuery = sanitizeSingleLine(opts.query ?? "");
   if (!opts.rawFts && cleanQuery && isStopwordOnlyQuery(cleanQuery)) return [];
@@ -350,6 +338,12 @@ export function searchObeliskDb(
     { fallback: [], onWarning: opts.onWarning ?? null },
   );
 }
+
+/**
+ * Backwards-compatibility alias for `searchObelisk` (accepts `obeliskDbPath`,
+ * not a `db` handle; use `searchObeliskWithDb` when passing an open handle).
+ */
+export const searchObeliskDb = searchObelisk;
 
 export function queryObeliskRecentMessages(
   obeliskDbPath,
@@ -382,31 +376,13 @@ export function queryObeliskRecentMessages(
 
 export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { excludedProjects = [] } = {}) {
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const baseSql = `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
+     FROM messages m JOIN sessions s ON s.id = m.session_id
+     WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+     GROUP BY m.session_id ORDER BY last_user_at DESC`;
   return withObeliskDb(
     obeliskDbPath,
-    (db) => {
-      if (isExcluded) {
-        const stmt = db.prepare(
-          `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
-           FROM messages m JOIN sessions s ON s.id = m.session_id
-           WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-           GROUP BY m.session_id ORDER BY last_user_at DESC`,
-        );
-        const rows = [];
-        for (const r of stmt.iterate()) {
-          if (isExcluded(r.project)) continue;
-          rows.push(r);
-          if (rows.length >= fetchLimit) break;
-        }
-        return rows;
-      }
-      return db.prepare(
-        `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
-         FROM messages m JOIN sessions s ON s.id = m.session_id
-         WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-         GROUP BY m.session_id ORDER BY last_user_at DESC LIMIT ?`,
-      ).all(fetchLimit);
-    },
+    (db) => queryWithProjectFilter(db, baseSql, [], fetchLimit, isExcluded),
     { fallback: [] },
   );
 }
@@ -461,11 +437,6 @@ export function queryObeliskUserConversations(
     id: s.id, source: `obelisk:${s.source || "unknown"}`, title: s.title, project: s.project, last_user_at: s.last_user_at,
   }));
   return { sessions, messages: msgRows };
-}
-
-function clampNonNegativeInt(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
 function queryObeliskAnchorSlice(db, sessionId, messageId, safeBefore, safeAfter, { source, stripPrivateTags }) {
