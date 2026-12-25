@@ -2,6 +2,8 @@
  * CJK-aware FTS5 segmentation, query term extraction, and focused snippet helpers.
  */
 
+import { sanitizeSingleLine } from "./message-clean.mjs";
+
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
 const LATIN_TOKEN_RE = /(?:[@$][a-z0-9_][a-z0-9._/+#-]{0,62}|[a-z0-9][a-z0-9._/+#-]{1,63})/gi;
 const SYMBOL_TOKEN_RE = /[+#@$]/;
@@ -20,10 +22,6 @@ const STOPWORDS = new Set([
   "的", "了", "吗", "呢", "吧", "啊", "帮我", "请问", "一下", "什么", "怎么", "这个", "那个",
   "我们", "可以", "有没有", "现在", "今天", "刚才",
 ]);
-
-function normalizeSingleLine(text) {
-  return String(text ?? "").replace(/\s+/g, " ").trim();
-}
 
 function normalizeLatinToken(token) {
   return token.replace(TRAILING_TOKEN_PUNCT_RE, "").toLowerCase().trim();
@@ -63,7 +61,7 @@ export function segmentForFts(text) {
 }
 
 export function isLowInformationQuery(query) {
-  const clean = normalizeSingleLine(query).toLowerCase();
+  const clean = sanitizeSingleLine(query).toLowerCase();
   if (!clean) return true;
   if (LOW_INFO_EXACT.has(clean)) return true;
   return false;
@@ -73,7 +71,7 @@ export function isLowInformationQuery(query) {
  * Extract salient search terms (Latin identifiers, symbol-bearing tokens + CJK runs/bigrams) for FTS5 & scoring.
  */
 export function extractQueryTerms(query, { includeCjkBigrams = true } = {}) {
-  const clean = normalizeSingleLine(query);
+  const clean = sanitizeSingleLine(query);
   if (!clean) return [];
   const terms = [];
   const seen = new Set();
@@ -113,7 +111,7 @@ export function extractQueryTerms(query, { includeCjkBigrams = true } = {}) {
  * with no surviving search terms or technical symbols.
  */
 export function isStopwordOnlyQuery(query) {
-  const clean = normalizeSingleLine(query);
+  const clean = sanitizeSingleLine(query);
   if (!clean) return false;
   if (extractQueryTerms(clean).length > 0) return false;
 
@@ -151,7 +149,7 @@ export function buildSafeFtsQuery(query, { mode = "or", includeCjkBigrams = true
 }
 
 export function extractFocusedSnippet(rawText, terms = [], maxChars = 240) {
-  const clean = normalizeSingleLine(rawText);
+  const clean = sanitizeSingleLine(rawText);
   if (!clean) return "";
   if (clean.length <= maxChars) return clean;
 

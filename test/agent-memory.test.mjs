@@ -2151,6 +2151,7 @@ test("src/utils.mjs preserves full compatibility re-exports for message-clean an
   assert.equal(utils.canonicalSessionKey, messageClean.canonicalSessionKey);
   assert.equal(utils.isSyntheticUserMessage, messageClean.isSyntheticUserMessage);
   assert.equal(utils.isNoiseSession, messageClean.isNoiseSession);
+  assert.equal(utils.sanitizeSingleLine, messageClean.sanitizeSingleLine);
   assert.equal(utils.stripMemoryMarkers, messageClean.stripMemoryMarkers);
   assert.equal(utils.stripSystemWrappers, messageClean.stripSystemWrappers);
 
@@ -2159,6 +2160,15 @@ test("src/utils.mjs preserves full compatibility re-exports for message-clean an
   assert.equal(utils.extractQueryTerms, textSearch.extractQueryTerms);
   assert.equal(utils.buildSafeFtsQuery, textSearch.buildSafeFtsQuery);
   assert.equal(utils.extractFocusedSnippet, textSearch.extractFocusedSnippet);
+
+  // Verify sanitizeSingleLine semantics across nullish, non-string, multiline, and Unicode whitespace inputs
+  assert.equal(messageClean.sanitizeSingleLine(null), "");
+  assert.equal(messageClean.sanitizeSingleLine(undefined), "");
+  assert.equal(messageClean.sanitizeSingleLine(0), "0");
+  assert.equal(messageClean.sanitizeSingleLine(false), "false");
+  assert.equal(messageClean.sanitizeSingleLine(42), "42");
+  assert.equal(messageClean.sanitizeSingleLine("  line1\r\n\t line2 \n  line3  "), "line1 line2 line3");
+  assert.equal(messageClean.sanitizeSingleLine("\u00A0alpha\u3000\u2003beta\u2028gamma\u00A0"), "alpha beta gamma");
 });
 
 test("loadConfig loads apiKey from apiKeyFile with trimming, ~ expansion, precedence, and missing/empty handling", () => {
