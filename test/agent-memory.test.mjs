@@ -13314,3 +13314,180 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Codex TOML state machine handles [-prefixed array continuations, multiline strings, and escaped-quote headers identically in targets and doctor", async () => {
+  const root = makeTempDir("agent-memory-codex-edge-");
+  try {
+    const codexDir = path.join(root, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    const tomlPath = path.join(codexDir, "config.toml");
+
+    // 1. `[`-prefixed array continuation line and multiline string containing a fake header
+    //    before `command = ...` inside `[mcp_servers.agent-memory]`.
+    const nestedArrayToml = [
+      "[mcp_servers.agent-memory]",
+      "extra = [",
+      '  ["nested"]',
+      "]",
+      'note = """',
+      "[mcp_servers.fake]",
+      '"""',
+      'command = "/bin/mock-mcp"',
+      "args = []",
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, nestedArrayToml, "utf8");
+
+    const cfgNested = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "data"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        cursor: { enable: false },
+        codex: { enable: true, dir: codexDir, configPath: tomlPath, injectPrompt: false },
+      },
+    });
+    const nestedReport = await runDoctor({ cfg: cfgNested });
+    const nestedCheck = nestedReport.checks.find((c) => c.id === "target.codex.mcp");
+    assert.equal(nestedCheck?.status, "pass");
+    assert.match(nestedCheck.message, /\/bin\/mock-mcp/);
+
+    // Updating via upsertCodexMcpToml preserves the nested array and updates command in place.
+    const upNested = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "/bin/updated-mcp",
+      args: ["--flag"],
+    });
+    assert.equal(upNested.changed, true);
+    const updatedContent = fs.readFileSync(tomlPath, "utf8");
+    assert.match(updatedContent, /\["nested"\]/);
+    assert.equal((updatedContent.match(/^\s*command\s*=/gm) || []).length, 1);
+
+    const nestedUpdatedReport = await runDoctor({ cfg: cfgNested });
+    const nestedUpdatedCheck = nestedUpdatedReport.checks.find((c) => c.id === "target.codex.mcp");
+    assert.equal(nestedUpdatedCheck?.status, "pass");
+    assert.match(nestedUpdatedCheck.message, /\/bin\/updated-mcp/);
+
+    // 2. Escaped-quote table header (`[mcp_servers."my\"server"]`) works identically on read/write/remove.
+    const escapedServerName = 'my"server';
+    const escapedTomlPath = path.join(codexDir, "escaped.toml");
+    const upEscaped = upsertCodexMcpToml(escapedTomlPath, escapedServerName, {
+      command: "/bin/escaped-mcp",
+      args: [],
+    });
+    assert.equal(upEscaped.changed, true);
+    assert.match(fs.readFileSync(escapedTomlPath, "utf8"), /\[mcp_servers\."my\\"server"\]/);
+
+    const cfgEscaped = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "data"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        cursor: { enable: false },
+        codex: {
+          enable: true,
+          dir: codexDir,
+          configPath: escapedTomlPath,
+          mcpServerName: escapedServerName,
+          injectPrompt: false,
+        },
+      },
+    });
+    const escapedReport = await runDoctor({ cfg: cfgEscaped });
+    const escapedCheck = escapedReport.checks.find((c) => c.id === "target.codex.mcp");
+    assert.equal(escapedCheck?.status, "pass");
+    assert.match(escapedCheck.message, /\/bin\/escaped-mcp/);
+
+    const rmEscaped = removeCodexMcpToml(escapedTomlPath, escapedServerName);
+    assert.equal(rmEscaped.changed, true);
+    const afterRemoveReport = await runDoctor({ cfg: cfgEscaped });
+    assert.equal(afterRemoveReport.checks.find((c) => c.id === "target.codex.mcp")?.status, "warn");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Array-typed mcpServers is rejected consistently by doctor and handled safely by targets install/uninstall", async () => {
+  const root = makeTempDir("agent-memory-mcp-array-");
+  try {
+    const cursorDir = path.join(root, ".cursor");
+    fs.mkdirSync(cursorDir, { recursive: true });
+    const mcpPath = path.join(cursorDir, "mcp.json");
+    // Using serverName "0" specifically catches bugs where `doc.mcpServers[serverName]`
+    // indexes into an array instead of requiring a plain object.
+    fs.writeFileSync(mcpPath, JSON.stringify({ mcpServers: [{ command: "/bin/not-a-map" }] }, null, 2), "utf8");
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "data"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: true, dir: cursorDir, mcpConfigPath: mcpPath, mcpServerName: "0" },
+      },
+    });
+
+    // Doctor must NOT treat array element 0 as a valid registered server.
+    const beforeReport = await runDoctor({ cfg });
+    const beforeCheck = beforeReport.checks.find((c) => c.id === "target.cursor.mcp");
+    assert.equal(beforeCheck?.status, "warn");
+    assert.match(beforeCheck.message, /not registered/);
+
+    // Uninstall leaves non-object mcpServers untouched without crashing.
+    const uninstallRes = await uninstallTargetIntegrations(cfg);
+    assert.equal(uninstallRes.cursorMcp?.changed, false);
+
+    // Install replaces array mcpServers with a valid plain object and doctor then passes.
+    const installRes = await installTargetIntegrations(cfg, { mcpCommand: "/bin/real-mcp" });
+    assert.equal(installRes.cursorMcp?.changed, true);
+    const written = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+    assert.equal(Array.isArray(written.mcpServers), false);
+    assert.equal(written.mcpServers["0"]?.command, "/bin/real-mcp");
+
+    const afterReport = await runDoctor({ cfg });
+    const afterCheck = afterReport.checks.find((c) => c.id === "target.cursor.mcp");
+    assert.equal(afterCheck?.status, "pass");
+    assert.match(afterCheck.message, /\/bin\/real-mcp/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("src/targets.mjs and src/doctor.mjs thin facades preserve all expected public exports", async () => {
+  const targetsMod = await import("../src/targets.mjs");
+  const doctorMod = await import("../src/doctor.mjs");
+
+  assert.deepEqual(Object.keys(targetsMod).sort(), [
+    "KNOWN_TARGETS",
+    "buildSharedMemoryBlock",
+    "derivePiExtensionTimeoutMs",
+    "injectTargets",
+    "installTargetIntegrations",
+    "isTargetConfigDirDetected",
+    "normalizeTargetSelection",
+    "removeCodexMcpToml",
+    "uninstallTargetIntegrations",
+    "upsertCodexMcpToml",
+  ]);
+  assert.deepEqual(Object.keys(doctorMod).sort(), [
+    "formatConfigTty",
+    "formatConfigView",
+    "formatDoctorTty",
+    "runDoctor",
+  ]);
+});
+

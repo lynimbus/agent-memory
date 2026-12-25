@@ -13,8 +13,17 @@ import { stripMemoryMarkers } from "./message-clean.mjs";
 export const MARKER_BEGIN = "<!-- agent-memory:begin -->";
 export const MARKER_END = "<!-- agent-memory:end -->";
 
-const MEMORY_MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
-const MEMORY_MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/gi;
+export const MEMORY_MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
+export const MEMORY_MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/gi;
+
+export function existingFileMode(filePath) {
+  if (process.platform === "win32" || !fs.existsSync(filePath)) return undefined;
+  try {
+    return fs.statSync(filePath).mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
 export function safeChmodSync(targetPath, mode) {
   if (process.platform === "win32" || mode === null || mode === undefined) return;
   try {
@@ -259,6 +268,22 @@ export function parseTimeBoundMs(raw, { isEnd = false } = {}) {
   }
   const dt = new Date(s);
   return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+}
+
+/**
+ * Inspect whether a markdown file contains a well-formed agent-memory marker block.
+ * Returns one of: "none", "valid", "unmatched_begin", "stray_end", "end_before_begin".
+ */
+export function inspectMarkerBlock(content) {
+  const src = String(content ?? "");
+  const beginMatch = MEMORY_MARKER_BEGIN_RE.exec(src);
+  const endMatches = [...src.matchAll(MEMORY_MARKER_END_RE)];
+  if (!beginMatch && endMatches.length === 0) return { status: "none" };
+  if (beginMatch && endMatches.length === 0) return { status: "unmatched_begin" };
+  if (!beginMatch && endMatches.length > 0) return { status: "stray_end" };
+  const beginEnd = beginMatch.index + beginMatch[0].length;
+  const hasEndAfterBegin = endMatches.some((m) => m.index >= beginEnd);
+  return { status: hasEndAfterBegin ? "valid" : "end_before_begin" };
 }
 
 /**
