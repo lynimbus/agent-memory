@@ -710,7 +710,7 @@ test("stripSystemWrappers cleans paseo-message and system-reminder wrappers", ()
   );
 });
 
-test("buildRecentConversations matches full-scan behavior across batching, deduplication, early stop limits, noisy-session fallback, and legacy archive wrappers", () => {
+test("buildRecentConversations matches full-scan behavior across batching, deduplication, early stop limits, noisy-session fallback, and ingested archive wrappers", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lazy-recent-"));
   try {
     const archiveDbPath = path.join(root, "state", "archive.sqlite");
@@ -776,12 +776,46 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
       Array.from({ length: 20 }, () => "ok"),
     );
 
-    // 4. Legacy archive session with raw '<' wrapper still in DB -> must still be stripped on read.
-    addArchiveSession("agy:shared-uuid-1", "antigravity", "Legacy Wrapper Session", baseMs + 27 * 3_600_000, [
-      "<USER_REQUEST>\nlegacy archive prompt <paseo-message kind=\"a\" />\n</USER_REQUEST>",
-      "<system-reminder>should disappear completely</system-reminder>",
-      "follow up with |||| delimiter check",
-    ]);
+    // 4. Archive session ingested with raw wrappers -> cleaned on ingest and trusted on read.
+    const wrapperStartMs = baseMs + 27 * 3_600_000;
+    ingestBatch(db, {
+      sessions: [
+        {
+          id: "agy:shared-uuid-1",
+          source: "antigravity",
+          title: "Legacy Wrapper Session",
+          project: "/repo/test",
+          created_at_ms: wrapperStartMs,
+          updated_at_ms: wrapperStartMs + 3000,
+        },
+      ],
+      messages: [
+        {
+          id: "agy:shared-uuid-1-m0",
+          session_id: "agy:shared-uuid-1",
+          source: "antigravity",
+          role: "user",
+          content: "<USER_REQUEST>\nlegacy archive prompt <paseo-message kind=\"a\" />\n</USER_REQUEST>",
+          created_at_ms: wrapperStartMs,
+        },
+        {
+          id: "agy:shared-uuid-1-m1",
+          session_id: "agy:shared-uuid-1",
+          source: "antigravity",
+          role: "user",
+          content: "<system-reminder>should disappear completely</system-reminder>",
+          created_at_ms: wrapperStartMs + 1000,
+        },
+        {
+          id: "agy:shared-uuid-1-m2",
+          session_id: "agy:shared-uuid-1",
+          source: "antigravity",
+          role: "user",
+          content: "follow up with |||| delimiter check",
+          created_at_ms: wrapperStartMs + 2000,
+        },
+      ],
+    });
 
     // 5. Additional 20 archive sessions to span multiple 16-session batches.
     for (let i = 0; i < 20; i += 1) {
@@ -15363,6 +15397,368 @@ test("queryLocalUserMessagesForSessions and queryObeliskUserMessagesForSessions 
       loaded.get("ob-long").tailMessages.map((m) => m.content),
       ["ob-long-6", "ob-long-7"],
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fast-path message cleaning preserves exact equivalence across wrapper, private-tag, memory-marker, and coding edge cases", () => {
+  const referenceStripMemoryMarkers = (raw) => {
+    let text = String(raw ?? "");
+    if (!text) return "";
+    let prev;
+    do {
+      prev = text;
+      text = text.replace(/<!--\s*agent-memory\s*:\s*(?:begin|end)\s*-->/gi, "");
+    } while (text !== prev);
+    return text;
+  };
+
+  const referenceStripSystemWrappers = (raw, options) => {
+    const shouldStripPrivate = options?.stripPrivateTags !== false;
+    let text = String(raw ?? "");
+    if (!text) return "";
+    const shouldExtract =
+      !options || typeof options !== "object"
+        ? true
+        : typeof options.extractUserRequest === "boolean"
+          ? options.extractUserRequest
+          : "source" in options || "role" in options
+            ? options.source === "antigravity" && options.role === "user"
+            : true;
+    if (shouldExtract) {
+      const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
+      if (userReq) text = userReq[1];
+    }
+    if (shouldStripPrivate) {
+      text = stripPrivateTags(text);
+    }
+    text = text
+      .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")
+      .replace(/<recalled_memory>[\s\S]*?<\/recalled_memory>/gi, "")
+      .replace(/<memory_blocks>[\s\S]*?<\/memory_blocks>/gi, "")
+      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+      .replace(/<paseo-message\b[^>]*>[\s\S]*?<\/paseo-message>/gi, "")
+      .replace(/<paseo-message\b[^>]*\/?>/gi, "")
+      .replace(/<context_from_earlier_conversation>[\s\S]*?<\/context_from_earlier_conversation>/gi, "")
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
+    return referenceStripMemoryMarkers(text).trim();
+  };
+
+  const cases = [
+    ["", undefined],
+    [null, undefined],
+    ["  plain user prompt without tags  ", undefined],
+    ["  if (a < b && c > d) return Map<string, Array<number>>;  ", undefined],
+    ["  const el = <div className='x'><span>hi</span></div>; <!-- normal comment -->  ", undefined],
+    ["<!-- magpie:begin -->\n- keep me\n<!-- magpie:end -->", undefined],
+    ["hello <paseo-message kind=\"x\" /> world", undefined],
+    ["hello <PASEO-MESSAGE id=\"1\">body</PASEO-MESSAGE> world", undefined],
+    ["<system-reminder>noise</system-reminder>", undefined],
+    ["prefix <USER_REQUEST>\n  real prompt\n</USER_REQUEST> suffix", undefined],
+    ["prefix <user_request>\n  real prompt\n</user_request> suffix", { source: "antigravity", role: "user" }],
+    ["prefix <USER_REQUEST>\n  real prompt\n</USER_REQUEST> suffix", { source: "alma", role: "user" }],
+    ["keep <!-- agent-memory:begin -->injected<!-- agent-memory:end --> this", undefined],
+    ["<!-<!-- agent-memory:end -->- agent-memory:end -->safe", undefined],
+    ["a <recalled_memory>old</recalled_memory> b <MEMORY_BLOCKS>blk</MEMORY_BLOCKS> c", undefined],
+    ["a <context_from_earlier_conversation>ctx</context_from_earlier_conversation> b", undefined],
+    ["a <ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA> <USER_SETTINGS_CHANGE>cfg</USER_SETTINGS_CHANGE> <SYSTEM_MESSAGE>sys</SYSTEM_MESSAGE> b", undefined],
+    ["Before <private>sk-secret-123</private> after", undefined],
+    ["Keep top\n<PrIvAtE>\nline 1\nAPI_KEY=abc\n</PRIVATE>\nKeep bottom", undefined],
+    ["A <private>one</private> B <PRIVATE>two</PRIVATE> C", undefined],
+    ["start <private>outer <private>inner</private> still-secret</private> end", undefined],
+    ["visible prefix <private>unclosed secret token", undefined],
+    ["hello <private/> world", undefined],
+    ["hello </private> world", undefined],
+    ["hello </PRIVATE> world", undefined],
+    ["keep <private_key>val</private_key> intact", undefined],
+    ["Keep <private>raw</private> text", { stripPrivateTags: false }],
+  ];
+
+  for (const [input, opts] of cases) {
+    assert.equal(
+      stripSystemWrappers(input, opts),
+      referenceStripSystemWrappers(input, opts),
+      `stripSystemWrappers mismatch for input: ${JSON.stringify(input)}`,
+    );
+    assert.equal(
+      stripMemoryMarkers(input),
+      referenceStripMemoryMarkers(input),
+      `stripMemoryMarkers mismatch for input: ${JSON.stringify(input)}`,
+    );
+  }
+
+  // Direct stripPrivateTags fast-path preserves non-private angle brackets and strips stray/case-variant tags
+  assert.equal(stripPrivateTags("if (a < b && c > d) return <div/>;"), "if (a < b && c > d) return <div/>;");
+  assert.equal(stripPrivateTags("before </PRIVATE> after"), "before  after");
+  assert.equal(stripPrivateTags("before <private>secret</private> after"), "before  after");
+});
+
+test("ingestBatch strips wrappers by default and skips re-cleaning only when alreadyCleaned is true", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-already-cleaned-"));
+  try {
+    const dbPath = path.join(root, "archive.sqlite");
+    const db = openArchiveDb(dbPath);
+    const ts = Date.parse("2026-12-20T00:00:00.000Z");
+    const session = {
+      id: "alma:test-ac",
+      source: "alma",
+      title: "Already Cleaned Test",
+      created_at_ms: ts,
+      updated_at_ms: ts,
+    };
+
+    // Default (alreadyCleaned omitted): strips wrappers and private tags
+    ingestBatch(db, {
+      sessions: [session],
+      messages: [
+        {
+          id: "m-default",
+          session_id: session.id,
+          source: "alma",
+          role: "user",
+          content: "  keep <system-reminder>drop</system-reminder> <private>secret</private>  ",
+          created_at_ms: ts,
+        },
+      ],
+    });
+
+    // Explicit alreadyCleaned: false: still strips wrappers
+    ingestBatch(
+      db,
+      {
+        sessions: [session],
+        messages: [
+          {
+            id: "m-false",
+            session_id: session.id,
+            source: "alma",
+            role: "user",
+            content: "  keep <paseo-message kind=\"x\" /> end  ",
+            created_at_ms: ts + 1000,
+          },
+        ],
+      },
+      { alreadyCleaned: false },
+    );
+
+    // Explicit alreadyCleaned: true: skips stripSystemWrappers, trims, and drops whitespace-only content
+    const resTrue = ingestBatch(
+      db,
+      {
+        sessions: [session],
+        messages: [
+          {
+            id: "m-true",
+            session_id: session.id,
+            source: "alma",
+            role: "user",
+            content: "  literal <system-reminder>untouched</system-reminder>  ",
+            created_at_ms: ts + 2000,
+          },
+          {
+            id: "m-empty",
+            session_id: session.id,
+            source: "alma",
+            role: "user",
+            content: "   \n\t  ",
+            created_at_ms: ts + 3000,
+          },
+        ],
+      },
+      { alreadyCleaned: true },
+    );
+    assert.equal(resTrue.messagesInserted, 1);
+
+    const rows = db
+      .prepare("SELECT id, content FROM messages ORDER BY turn_index ASC")
+      .all()
+      .map((r) => ({ id: r.id, content: r.content }));
+    assert.deepEqual(rows, [
+      { id: "m-default", content: "keep" },
+      { id: "m-false", content: "keep  end" },
+      { id: "m-true", content: "literal <system-reminder>untouched</system-reminder>" },
+    ]);
+    db.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectAlma and collectAntigravity pass alreadyCleaned: true to ingestBatch and store cleaned content", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-collector-already-cleaned-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const almaDbPath = path.join(root, "alma.sqlite");
+    const brainDir = path.join(root, "brain");
+    const convDir = path.join(brainDir, "conv-1", ".system_generated", "logs");
+    fs.mkdirSync(convDir, { recursive: true });
+
+    // Seed Alma SQLite DB
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, project_path TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at INTEGER);
+    `);
+    const ts = Date.parse("2026-12-21T00:00:00.000Z");
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run("t1", "Alma Clean", ts, ts, "/repo/alma");
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "am1",
+      "t1",
+      JSON.stringify({
+        role: "user",
+        content: "Alma prompt <system-reminder>drop</system-reminder> <private>secret</private> if (a < b)",
+      }),
+      ts,
+    );
+    almaDb.close();
+
+    // Seed Antigravity transcript
+    fs.writeFileSync(
+      path.join(convDir, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: new Date(ts + 1000).toISOString(),
+        content: "<USER_REQUEST>\nAgy prompt <private>top-secret</private> <paseo-message kind=\"a\" /> x < y\n</USER_REQUEST>",
+      })}\n`,
+      "utf8",
+    );
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        antigravity: { enable: true, brainDir },
+        obelisk: { enable: false },
+      },
+    });
+
+    const almaOpts = [];
+    const almaRes = collectAlma(cfg, {
+      ingestBatchFn: (db, batch, opts) => {
+        almaOpts.push(opts);
+        return ingestBatch(db, batch, opts);
+      },
+    });
+    assert.equal(almaRes.ok, true);
+    assert.equal(almaRes.messagesInserted, 1);
+    assert.equal(almaOpts.length, 1);
+    assert.equal(almaOpts[0].alreadyCleaned, true);
+
+    const agyOpts = [];
+    const agyRes = collectAntigravity(cfg, {
+      ingestBatchFn: (db, batch, opts) => {
+        agyOpts.push(opts);
+        return ingestBatch(db, batch, opts);
+      },
+    });
+    assert.equal(agyRes.ok, true);
+    assert.equal(agyRes.messagesInserted, 1);
+    assert.equal(agyOpts.length, 1);
+    assert.equal(agyOpts[0].alreadyCleaned, true);
+
+    const archive = openArchiveDb(archiveDbPath);
+    const stored = archive
+      .prepare("SELECT id, content FROM messages ORDER BY created_at_ms ASC")
+      .all()
+      .map((r) => ({ id: r.id, content: r.content }));
+    assert.deepEqual(stored, [
+      { id: "alma:am1", content: "Alma prompt   if (a < b)" },
+      { id: "agy:conv-1:0", content: "Agy prompt   x < y" },
+    ]);
+    archive.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadUserMessagesForSessions skips redundant cleaning for local archive rows while stripping wrappers and private tags for Obelisk rows", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-load-user-skip-local-"));
+  try {
+    const archiveDbPath = path.join(root, "state", "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const ts = Date.parse("2026-12-22T00:00:00.000Z");
+    const iso = new Date(ts).toISOString();
+
+    const db = openArchiveDb(archiveDbPath);
+    db.prepare(
+      `INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run("alma:local-1", "alma", "Local Session", "/repo/local", iso, ts, iso, ts, 2, ts);
+    db.prepare(
+      `INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).run(
+      "local-m0",
+      "alma:local-1",
+      0,
+      "alma",
+      "user",
+      "  local stored <system-reminder>not-re-stripped</system-reminder>  ",
+      "local stored",
+      iso,
+      ts,
+    );
+    db.prepare(
+      `INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).run("local-m1", "alma:local-1", 1, "alma", "user", "   \n  ", "", iso, ts + 1000);
+    db.close();
+
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "pi:ob-1",
+      "pi",
+      "Obelisk Session",
+      "/repo/ob",
+      iso,
+      iso,
+      2,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-m0",
+      "pi:ob-1",
+      "user",
+      "obelisk visible <system-reminder>drop</system-reminder> <private>secret</private> end",
+      iso,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-m1",
+      "pi:ob-1",
+      "user",
+      "<private>only secret</private>",
+      new Date(ts + 1000).toISOString(),
+    );
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+    const store = createStoreApi(cfg);
+    const loaded = store.loadUserMessagesForSessions([
+      { session_id: "alma:local-1", source: "alma", origin: "archive", project: "/repo/local" },
+      { session_id: "pi:ob-1", source: "obelisk:pi", origin: "obelisk", project: "/repo/ob" },
+    ]);
+
+    const localMsgs = loaded.get("alma:local-1")?.messages || [];
+    assert.equal(localMsgs.length, 1);
+    assert.equal(localMsgs[0].content, "local stored <system-reminder>not-re-stripped</system-reminder>");
+
+    const obMsgs = loaded.get("pi:ob-1")?.messages || [];
+    assert.equal(obMsgs.length, 1);
+    assert.equal(obMsgs[0].content, "obelisk visible   end");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
