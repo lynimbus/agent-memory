@@ -19317,3 +19317,120 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runSyncCommand with dryRun skips archive ingestion, leaves archive.sqlite untouched while locks are held, and formats TTY preview output", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. Before archive.sqlite exists: both default and archiveOnly dry-runs must not create archive.sqlite
+    assert.equal(fs.existsSync(cfg.archiveDbPath), false);
+
+    await withLock(cfg.dreamLockPath, async () => {
+      await withLock(cfg.lockPath, async () => {
+        const dryDefault = await runSyncCommand(cfg, { dryRun: true });
+        assert.equal(dryDefault.dryRun, true);
+        assert.deepEqual(dryDefault.archive, { skipped: true, reason: "dry-run" });
+        assert.equal(dryDefault.recent, null);
+        assert.equal(dryDefault.inject, null);
+        assert.equal(dryDefault.dream.skipped, true);
+        assert.equal(fs.existsSync(cfg.archiveDbPath), false);
+
+        const dryArchiveOnly = await runSyncCommand(cfg, { dryRun: true, archiveOnly: true });
+        assert.deepEqual(dryArchiveOnly, {
+          dryRun: true,
+          archive: { skipped: true, reason: "dry-run" },
+          recent: null,
+          dream: null,
+          inject: null,
+        });
+        assert.equal(fs.existsSync(cfg.archiveDbPath), false);
+
+        const ttyArchiveOnly = formatOutput("sync", dryArchiveOnly, { isTTY: true, json: false });
+        assert.match(ttyArchiveOnly, /^Sync preview \(dry-run\)\n/);
+        assert.doesNotMatch(ttyArchiveOnly, /Sync complete/);
+        assert.match(ttyArchiveOnly, /\n  Archive: skipped \(dry-run\)\n/);
+      });
+    });
+
+    // 2. After archive.sqlite exists: dry-run sync must leave archive.sqlite untouched on disk
+    collectAll(cfg);
+    assert.equal(fs.existsSync(cfg.archiveDbPath), true);
+
+    // Insert an additional source message in Alma DB that collectAll would ingest if called
+    const almaDb = new DatabaseSync(cfg.sources.alma.dbPath);
+    try {
+      const probeIso = new Date(Date.now() + 1000).toISOString();
+      almaDb
+        .prepare("INSERT INTO chat_messages (id, thread_id, message, created_at) VALUES (?, ?, ?, ?)")
+        .run(
+          "m_dry_run_probe",
+          "t1",
+          JSON.stringify({
+            role: "user",
+            parts: [{ type: "text", text: "This message must not be ingested during sync --dry-run" }],
+          }),
+          probeIso,
+        );
+      almaDb.prepare("UPDATE chat_threads SET updated_at = ? WHERE id = ?").run(probeIso, "t1");
+    } finally {
+      almaDb.close();
+    }
+
+    const beforeHash = crypto.createHash("sha256").update(fs.readFileSync(cfg.archiveDbPath)).digest("hex");
+
+    await withLock(cfg.dreamLockPath, async () => {
+      await withLock(cfg.lockPath, async () => {
+        const dryFull = await runSyncCommand(cfg, {
+          dryRun: true,
+          callApi: async () => ({
+            memory_md: "## 画像与技术栈\n- dry-run preview",
+            index_md: "- [2026-12-23 | alma | alma:t1] dry-run preview",
+            summary: "dry-run preview",
+          }),
+        });
+        assert.equal(dryFull.dryRun, true);
+        assert.deepEqual(dryFull.archive, { skipped: true, reason: "dry-run" });
+        assert.equal(dryFull.recent, null);
+        assert.equal(dryFull.inject, null);
+        assert.equal(dryFull.dream.dryRun, true);
+
+        const ttyFull = formatOutput("sync", dryFull, { isTTY: true, json: false });
+        assert.match(ttyFull, /^Sync preview \(dry-run\)\n/);
+        assert.doesNotMatch(ttyFull, /Sync complete/);
+        assert.match(ttyFull, /\n  Archive: skipped \(dry-run\)\n/);
+        assert.match(ttyFull, /\n  Dreaming: preview — dry-run preview/);
+
+        const dryArchiveOnlyExisting = await runSyncCommand(cfg, { dryRun: true, archiveOnly: true });
+        assert.deepEqual(dryArchiveOnlyExisting, {
+          dryRun: true,
+          archive: { skipped: true, reason: "dry-run" },
+          recent: null,
+          dream: null,
+          inject: null,
+        });
+      });
+    });
+
+    const afterHash = crypto.createHash("sha256").update(fs.readFileSync(cfg.archiveDbPath)).digest("hex");
+    assert.equal(afterHash, beforeHash, "archive.sqlite must remain byte-identical after sync --dry-run");
+
+    // 3. formatOutput detects nested dryRun flags and keeps "Sync complete" for real runs
+    const ttyFromNestedDream = formatOutput(
+      "sync",
+      { archive: { skipped: true, reason: "dry-run" }, dream: { dryRun: true, summary: "nested" } },
+      { isTTY: true, json: false },
+    );
+    assert.match(ttyFromNestedDream, /^Sync preview \(dry-run\)\n/);
+    assert.match(ttyFromNestedDream, /\n  Archive: skipped \(dry-run\)\n/);
+
+    const ttyRealSync = formatOutput(
+      "sync",
+      { archive: { alma: { messagesAdded: 2 } }, recent: { skipped: false, sessionCount: 1, changed: true } },
+      { isTTY: true, json: false },
+    );
+    assert.match(ttyRealSync, /^Sync complete\n/);
+    assert.match(ttyRealSync, /\n  Archive: 2 new messages ingested \(alma=\+2\)\n/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
