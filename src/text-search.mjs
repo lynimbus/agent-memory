@@ -5,6 +5,7 @@
 import { sanitizeSingleLine } from "./message-clean.mjs";
 
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
+const FTS_SUBTOKEN_RE = /[\p{L}\p{N}]+/gu;
 const LATIN_TOKEN_RE = /(?:[@$][a-z0-9_][a-z0-9._/+#-]{0,62}|[a-z0-9][a-z0-9._/+#-]{1,63})/gi;
 const SYMBOL_TOKEN_RE = /[+#@$]/;
 const TRAILING_TOKEN_PUNCT_RE = /[._/-]+$/;
@@ -37,6 +38,29 @@ export function hasSymbolToken(term) {
 
 export function hasSymbolBearingTerms(terms) {
   return Array.isArray(terms) && terms.some((t) => hasSymbolToken(t));
+}
+
+/**
+ * Extract indexable alphanumeric and CJK sub-tokens mirroring SQLite FTS5 unicode61 tokenization.
+ * Accepts a single term string or an iterable of terms and returns deduplicated lowercase sub-tokens.
+ */
+export function extractFtsSubTokens(terms) {
+  const inputs = typeof terms === "string"
+    ? [terms]
+    : (terms && typeof terms[Symbol.iterator] === "function" ? terms : []);
+  const subTokens = [];
+  const seen = new Set();
+  for (const raw of inputs) {
+    const str = String(raw ?? "");
+    if (!str) continue;
+    for (const m of str.matchAll(FTS_SUBTOKEN_RE)) {
+      const tok = m[0].toLowerCase();
+      if (!tok || seen.has(tok)) continue;
+      seen.add(tok);
+      subTokens.push(tok);
+    }
+  }
+  return subTokens;
 }
 
 /**

@@ -114,14 +114,19 @@ import * as sqliteStoreMod from "../src/store/sqlite.mjs";
 import {
   OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL,
   OBELISK_VISIBLE_MESSAGE_FILTER,
+  buildObeliskLiteralFtsPrefilterSql,
   buildObeliskUserSessionMetadataBatchSql,
   queryObeliskOverview,
   queryObeliskSessions,
   queryObeliskUserMessagesForSessions,
   queryObeliskUserSessionMetadata,
   searchObeliskDb,
+  searchObeliskWithDb,
 } from "../src/store/obelisk.mjs";
 import {
+  LITERAL_FTS_CANDIDATE_LIMIT,
+  buildLiteralMatchClause,
+  buildLocalLiteralFtsPrefilterSql,
   queryLocalSessions,
   queryLocalUserMessagesForSessions,
   saveExplicitMemory,
@@ -15997,6 +16002,224 @@ test("queryObeliskOverview pre-aggregates in one pass with exact orphan counts a
     const corruptRes = queryObeliskOverview(corruptPath);
     assert.equal(corruptRes.dbPath, corruptPath);
     assert.equal(typeof corruptRes.error, "string");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("extractFtsSubTokens mirrors SQLite unicode61 tokenization across symbols, CJK, and pure punctuation", () => {
+  assert.deepEqual(textSearch.extractFtsSubTokens("@types/node"), ["types", "node"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("c++"), ["c"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("C#"), ["c"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("$PATH"), ["path"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("#123"), ["123"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("foo_bar+baz"), ["foo", "bar", "baz"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("@中文/标签"), ["中文", "标签"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("测试C++内存"), ["测试c", "内存"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("修复@types/node"), ["修复", "types", "node"]);
+  assert.deepEqual(textSearch.extractFtsSubTokens("++"), []);
+  assert.deepEqual(textSearch.extractFtsSubTokens("@$"), []);
+  assert.deepEqual(textSearch.extractFtsSubTokens("###"), []);
+  assert.deepEqual(textSearch.extractFtsSubTokens(["@types/node", "node#123", "$PATH"]), [
+    "types",
+    "node",
+    "123",
+    "path",
+  ]);
+  assert.deepEqual(utils.extractFtsSubTokens(["++", "@$"]), []);
+});
+
+test("Symbol FTS5 pre-filter query plans use messages_fts lookups instead of full message table scans", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-symbol-plan-"));
+  try {
+    const archiveDbPath = path.join(root, "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    withArchiveDb(archiveDbPath, (db) => {
+      const lit = buildLiteralMatchClause(["@types/node"], ["m.content", "s.title"]);
+      const tier = buildLiteralMatchClause(["@types/node", "fix"], ["m.content", "s.title"]);
+      const sql = buildLocalLiteralFtsPrefilterSql({
+        litClause: lit.clause,
+        tierClause: tier.clause,
+      });
+      const plan = db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all('"types" AND "node"', LITERAL_FTS_CANDIDATE_LIMIT, ...tier.params, ...lit.params, 15);
+      const details = plan.map((row) => String(row.detail));
+      assert.ok(
+        details.some((d) => /SCAN messages_fts VIRTUAL TABLE/i.test(d)),
+        `expected messages_fts lookup in local symbol plan: ${JSON.stringify(plan)}`,
+      );
+      assert.ok(
+        details.some((d) => /SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/i.test(d)),
+        `expected primary-key rowid lookup on local messages: ${JSON.stringify(plan)}`,
+      );
+      assert.equal(
+        details.some((d) => /^SCAN m\b/i.test(d)),
+        false,
+        `expected no full table scan of local messages: ${JSON.stringify(plan)}`,
+      );
+    });
+
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const lit = buildLiteralMatchClause(["@types/node"], ["m.text", "s.title"]);
+      const tier = buildLiteralMatchClause(["@types/node", "fix"], ["m.text", "s.title"]);
+      const sql = buildObeliskLiteralFtsPrefilterSql({
+        where: ["m.visibility = 'visible' AND m.is_meta = 0 AND m.text IS NOT NULL AND m.text != ''"],
+        litClause: lit.clause,
+        tierClause: tier.clause,
+      });
+      const plan = obDb
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all('"types" AND "node"', LITERAL_FTS_CANDIDATE_LIMIT, ...tier.params, ...lit.params);
+      const details = plan.map((row) => String(row.detail));
+      assert.ok(
+        details.some((d) => /SCAN messages_fts VIRTUAL TABLE/i.test(d)),
+        `expected messages_fts lookup in Obelisk symbol plan: ${JSON.stringify(plan)}`,
+      );
+      assert.ok(
+        details.some((d) => /SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/i.test(d)),
+        `expected primary-key rowid lookup on Obelisk messages: ${JSON.stringify(plan)}`,
+      );
+      assert.equal(
+        details.some((d) => /^SCAN m\b/i.test(d)),
+        false,
+        `expected no full table scan of Obelisk messages: ${JSON.stringify(plan)}`,
+      );
+    } finally {
+      obDb.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Symbol FTS5 pre-filtering preserves single-pass tiered ordering, Obelisk title hits, high-frequency fallback, and pure punctuation fallback", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-symbol-prefilter-"));
+  try {
+    const archiveDbPath = path.join(root, "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    // 1. Local archive: tiered ordering, pure punctuation, filters, and high-frequency c++ fallback
+    withArchiveDb(archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          { id: "s-proj", source: "alma", title: "Workspace", project: "/repo/app", created_at: "2026-12-20T00:00:00.000Z" },
+          { id: "s-excl", source: "alma", title: "Secret", project: "/repo/excluded", created_at: "2026-12-20T00:00:00.000Z" },
+        ],
+        messages: [
+          // Older message matches ALL terms (@types/node + fix); newer message matches ONLY @types/node
+          { id: "m-all-terms", session_id: "s-proj", source: "alma", role: "user", content: "Apply @types/node fix for ESM subpath", created_at: "2026-12-20T01:00:00.000Z" },
+          { id: "m-symbol-only", session_id: "s-proj", source: "alma", role: "user", content: "Upgrade @types/node to v22", created_at: "2026-12-20T02:00:00.000Z" },
+          { id: "m-excl", session_id: "s-excl", source: "alma", role: "user", content: "Excluded @types/node fix note", created_at: "2026-12-20T03:00:00.000Z" },
+          // Pure punctuation targets
+          { id: "m-inc", session_id: "s-proj", source: "alma", role: "user", content: "Use counter++ carefully inside macro", created_at: "2026-12-20T04:00:00.000Z" },
+          { id: "m-op", session_id: "s-proj", source: "alma", role: "user", content: "Custom operator @$ token parser", created_at: "2026-12-20T05:00:00.000Z" },
+          // Older C++ message that will sit behind > LITERAL_FTS_CANDIDATE_LIMIT plain-C messages
+          { id: "m-cpp-old", session_id: "s-proj", source: "alma", role: "user", content: "Resolve C++ template instantiation error", created_at: "2026-12-20T06:00:00.000Z" },
+        ],
+      });
+
+      // Single-pass tiered ordering: all-term hit before newer symbol-only hit, excluded project filtered
+      const tiered = searchLocalDb(db, {
+        query: "@types/node fix",
+        excludedProjects: ["/repo/excluded"],
+        limit: 10,
+      });
+      assert.deepEqual(tiered.map((r) => r.id), ["m-all-terms", "m-symbol-only"]);
+      assert.equal("match_tier" in tiered[0], false);
+
+      // Pure punctuation fallback ("++" matches both m-cpp-old and m-inc, newest first)
+      assert.deepEqual(searchLocalDb(db, { query: "++" }).map((r) => r.id), ["m-cpp-old", "m-inc"]);
+      assert.deepEqual(searchLocalDb(db, { query: "@$" }).map((r) => r.id), ["m-op"]);
+      assert.deepEqual(searchLocalDb(db, { query: "@@$" }), []);
+
+      // Seed > LITERAL_FTS_CANDIDATE_LIMIT newer plain-C messages to saturate FTS5 candidate cap on "c"
+      const baseMs = Date.parse("2026-12-20T07:00:00.000Z");
+      const decoyCount = LITERAL_FTS_CANDIDATE_LIMIT + 50;
+      const decoys = [];
+      for (let i = 0; i < decoyCount; i += 1) {
+        decoys.push({
+          id: `m-plain-c-${i}`,
+          session_id: "s-proj",
+          source: "alma",
+          role: "user",
+          content: `Compile plain C file ${i} with gcc -c`,
+          created_at: new Date(baseMs + i * 1000).toISOString(),
+        });
+      }
+      ingestBatch(db, { sessions: [], messages: decoys });
+
+      // High-frequency sub-token fallback must still recover m-cpp-old without recall loss
+      assert.deepEqual(searchLocalDb(db, { query: "C++", limit: 5 }).map((r) => r.id), ["m-cpp-old"]);
+    });
+
+    // 2. Obelisk: tiered ordering, session-title symbol hits, pure punctuation, visibility/private filters, and high-frequency fallback
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    try {
+      const t0 = "2026-12-20T00:00:00.000Z";
+      const insSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const insMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const insFts = obDb.prepare("INSERT INTO messages_fts(rowid, text) VALUES (?, ?)");
+      const add = (uuid, sid, text, ts, visibility = "visible") => {
+        const res = insMsg.run(uuid, sid, "user", text, ts, visibility, 0);
+        insFts.run(res.lastInsertRowid, text);
+      };
+
+      insSess.run("ob-s-main", "pi", "General Workspace", "/repo/app", t0, t0, 10);
+      insSess.run("ob-s-title", "pi", "C++ Build Pipeline", "/repo/app", t0, t0, 3);
+      insSess.run("ob-s-excl", "pi", "C++ Secret", "/repo/excluded", t0, t0, 1);
+
+      // Tiered ordering: older all-terms hit ahead of newer symbol-only hit
+      add("ob-all-terms", "ob-s-main", "Apply @types/node fix in tsconfig", "2026-12-20T01:00:00.000Z");
+      add("ob-symbol-only", "ob-s-main", "Pin @types/node version", "2026-12-20T02:00:00.000Z");
+      // Session-title symbol hits (body does NOT contain C++, only sessions.title does)
+      add("ob-title-all", "ob-s-title", "Inspect linker flags for shared libs", "2026-12-20T03:00:00.000Z");
+      add("ob-title-sym", "ob-s-title", "Inspect warning levels", "2026-12-20T04:00:00.000Z");
+      add("ob-title-hidden", "ob-s-title", "Hidden linker note", "2026-12-20T04:30:00.000Z", "hidden");
+      add("ob-title-private", "ob-s-title", "<private>Only private linker text</private>", "2026-12-20T04:45:00.000Z");
+      add("ob-excl-title", "ob-s-excl", "Excluded linker note", "2026-12-20T04:50:00.000Z");
+      // Pure punctuation targets
+      add("ob-inc", "ob-s-main", "Loop uses index++", "2026-12-20T05:00:00.000Z");
+      add("ob-op", "ob-s-main", "Operator @$ precedence", "2026-12-20T05:30:00.000Z");
+
+      const obTiered = searchObeliskWithDb(obDb, { query: "@types/node fix", limit: 10 });
+      assert.deepEqual(obTiered.map((r) => r.id), ["ob-all-terms", "ob-symbol-only"]);
+      assert.equal("match_tier" in obTiered[0], false);
+
+      // Obelisk session-title symbol hits: all-terms (title C++ + body linker) ranked ahead of title-only (newer),
+      // while hidden, private-only, and excluded-project rows are filtered out.
+      const obTitleHits = searchObeliskWithDb(obDb, {
+        query: "C++ linker",
+        excludedProjects: ["/repo/excluded"],
+        stripPrivateTags: true,
+        limit: 10,
+      });
+      assert.deepEqual(obTitleHits.map((r) => r.id), ["ob-title-all", "ob-title-sym"]);
+
+      // Pure punctuation fallback on Obelisk ("++" matches ob-inc and C++ title rows, newest first)
+      assert.deepEqual(
+        searchObeliskWithDb(obDb, { query: "++", excludedProjects: ["/repo/excluded"] }).map((r) => r.id),
+        ["ob-inc", "ob-title-sym", "ob-title-all"],
+      );
+      assert.deepEqual(searchObeliskWithDb(obDb, { query: "@$" }).map((r) => r.id), ["ob-op"]);
+      assert.deepEqual(searchObeliskWithDb(obDb, { query: "@@$" }), []);
+
+      // High-frequency sub-token candidate-cap fallback on Obelisk (no matching title for $PATH)
+      add("ob-path-old", "ob-s-main", "Export $PATH for toolchain", "2026-12-20T06:00:00.000Z");
+      const baseMs = Date.parse("2026-12-20T07:00:00.000Z");
+      const decoyCount = LITERAL_FTS_CANDIDATE_LIMIT + 50;
+      obDb.exec("BEGIN IMMEDIATE;");
+      for (let i = 0; i < decoyCount; i += 1) {
+        add(`ob-path-decoy-${i}`, "ob-s-main", `Relative path segment ${i} without dollar`, new Date(baseMs + i * 1000).toISOString());
+      }
+      obDb.exec("COMMIT;");
+
+      assert.deepEqual(searchObeliskWithDb(obDb, { query: "$PATH", limit: 5 }).map((r) => r.id), ["ob-path-old"]);
+    } finally {
+      obDb.close();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
