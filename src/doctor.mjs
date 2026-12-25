@@ -13,27 +13,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { isEnabled, loadConfig } from "./config.mjs";
+import { buildConfigOverrides, isEnabled, loadConfig } from "./config.mjs";
+import { isLoopbackUrl } from "./llm.mjs";
 import { withReadonlyDb } from "./store.mjs";
-import { inspectLockFile, MARKER_BEGIN, MARKER_END } from "./utils.mjs";
-
-const MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
-const MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/i;
-
-function isLoopbackUrl(apiUrl) {
-  try {
-    const { hostname } = new URL(String(apiUrl || ""));
-    const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    return (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      /^127(?:\.\d{1,3}){3}$/.test(host)
-    );
-  } catch {
-    return false;
-  }
-}
+import { inspectCodexMcpToml } from "./targets.mjs";
+import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END } from "./utils.mjs";
 
 function redactSecret(text, secret) {
   const s = String(text ?? "");
@@ -926,10 +910,9 @@ function checkMarkerFile(id, targetLabel, filePath) {
       },
     );
   }
-  const beginMatch = MARKER_BEGIN_RE.exec(content);
-  const endMatch = MARKER_END_RE.exec(content);
+  const marker = inspectMarkerBlock(content);
 
-  if (beginMatch && !endMatch) {
+  if (marker.status === "unmatched_begin") {
     return makeCheck(
       id,
       "targets",
@@ -941,7 +924,7 @@ function checkMarkerFile(id, targetLabel, filePath) {
       },
     );
   }
-  if (!beginMatch && endMatch) {
+  if (marker.status === "stray_end") {
     return makeCheck(
       id,
       "targets",
@@ -953,20 +936,19 @@ function checkMarkerFile(id, targetLabel, filePath) {
       },
     );
   }
-  if (beginMatch && endMatch) {
-    const restAfterBegin = content.slice(beginMatch.index + beginMatch[0].length);
-    if (!MARKER_END_RE.test(restAfterBegin)) {
-      return makeCheck(
-        id,
-        "targets",
-        "fail",
-        `${targetLabel} memory file has ${MARKER_END} before ${MARKER_BEGIN}`,
-        {
-          path: filePath,
-          remediation: `Repair the agent-memory marker block in "${filePath}" and run \`agent-memory inject\`.`,
-        },
-      );
-    }
+  if (marker.status === "reversed") {
+    return makeCheck(
+      id,
+      "targets",
+      "fail",
+      `${targetLabel} memory file has ${MARKER_END} before ${MARKER_BEGIN}`,
+      {
+        path: filePath,
+        remediation: `Repair the agent-memory marker block in "${filePath}" and run \`agent-memory inject\`.`,
+      },
+    );
+  }
+  if (marker.status === "valid") {
     return makeCheck(
       id,
       "targets",
@@ -1015,26 +997,8 @@ function checkCodexMcpToml(id, targetLabel, tomlPath, serverName) {
       },
     );
   }
-  const escaped = String(serverName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const headerRe = new RegExp(`^\\s*\\[\\s*mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\s*\\]\\s*(?:#.*)?$`);
-  const lines = raw.split(/\r?\n/);
-  let inSection = false;
-  let commandValue = null;
-  for (const line of lines) {
-    if (headerRe.test(line)) {
-      inSection = true;
-      continue;
-    }
-    if (inSection) {
-      if (/^\s*\[/.test(line)) break;
-      const m = /^\s*command\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
-      if (m) {
-        commandValue = m[1] || m[2] || null;
-        break;
-      }
-    }
-  }
-  if (!inSection || !commandValue) {
+  const { found, command: commandValue } = inspectCodexMcpToml(raw, serverName);
+  if (!found || !commandValue) {
     return makeCheck(
       id,
       "targets",
@@ -1186,15 +1150,7 @@ export async function runDoctor({
   let resolvedCfg = cfg;
   if (!resolvedCfg) {
     try {
-      const overrides = {};
-      if (configPath) {
-        overrides.configPath = configPath;
-        overrides.strictConfig = true;
-      }
-      if (language) {
-        overrides.language = language;
-      }
-      resolvedCfg = loadConfig(overrides);
+      resolvedCfg = loadConfig(buildConfigOverrides({ configPath, language }));
     } catch (err) {
       checks.push(
         makeCheck(
