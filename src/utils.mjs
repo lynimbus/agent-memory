@@ -262,6 +262,68 @@ export function parseTimeBoundMs(raw, { isEnd = false } = {}) {
 }
 
 /**
+ * Inspect a text document for `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->`
+ * markers using the canonical marker regexes.
+ *
+ * Returns `{ status, beginIndex, beginEnd, endIndex, endEnd }` where `status` is one of:
+ *   - "missing": neither begin nor end marker is present
+ *   - "stray_end": end marker exists without a begin marker
+ *   - "unmatched_begin": begin marker exists without any end marker
+ *   - "reversed": both markers exist, but no end marker follows the begin marker
+ *   - "valid": begin marker is followed by at least one end marker (endIndex/endEnd point
+ *     to the last end marker following beginEnd)
+ */
+export function inspectMarkerBlock(text) {
+  const src = String(text ?? "");
+  const beginMatch = MEMORY_MARKER_BEGIN_RE.exec(src);
+  const endMatches = Array.from(src.matchAll(MEMORY_MARKER_END_RE));
+
+  if (!beginMatch && endMatches.length === 0) {
+    return { status: "missing", beginIndex: -1, beginEnd: -1, endIndex: -1, endEnd: -1 };
+  }
+  if (!beginMatch && endMatches.length > 0) {
+    const firstEnd = endMatches[0];
+    return {
+      status: "stray_end",
+      beginIndex: -1,
+      beginEnd: -1,
+      endIndex: firstEnd.index,
+      endEnd: firstEnd.index + firstEnd[0].length,
+    };
+  }
+
+  const beginIndex = beginMatch.index;
+  const beginEnd = beginIndex + beginMatch[0].length;
+  if (endMatches.length === 0) {
+    return { status: "unmatched_begin", beginIndex, beginEnd, endIndex: -1, endEnd: -1 };
+  }
+
+  let lastEndMatch = null;
+  for (const m of endMatches) {
+    if (m.index >= beginEnd) {
+      lastEndMatch = m;
+    }
+  }
+  if (!lastEndMatch) {
+    const firstEnd = endMatches[0];
+    return {
+      status: "reversed",
+      beginIndex,
+      beginEnd,
+      endIndex: firstEnd.index,
+      endEnd: firstEnd.index + firstEnd[0].length,
+    };
+  }
+  return {
+    status: "valid",
+    beginIndex,
+    beginEnd,
+    endIndex: lastEndMatch.index,
+    endEnd: lastEndMatch.index + lastEndMatch[0].length,
+  };
+}
+
+/**
  * Idempotently upsert a `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->`
  * block into a markdown file without disturbing Magpie or user-authored sections.
  */
@@ -272,23 +334,15 @@ export function upsertMarkerBlock(existingText, innerBody) {
     : "";
 
   const src = String(existingText ?? "");
-  const beginMatch = MEMORY_MARKER_BEGIN_RE.exec(src);
-  if (beginMatch) {
-    const startIdx = beginMatch.index;
-    const beginEnd = startIdx + beginMatch[0].length;
-    let lastEndMatch = null;
-    for (const m of src.matchAll(MEMORY_MARKER_END_RE)) {
-      if (m.index >= beginEnd) {
-        lastEndMatch = m;
-      }
-    }
-    if (!lastEndMatch) {
-      throw new Error(
-        `Unmatched marker block: found ${MARKER_BEGIN} without a following ${MARKER_END}`,
-      );
-    }
-    const before = src.slice(0, startIdx).trimEnd();
-    const after = src.slice(lastEndMatch.index + lastEndMatch[0].length).trimStart();
+  const inspection = inspectMarkerBlock(src);
+  if (inspection.status === "unmatched_begin" || inspection.status === "reversed") {
+    throw new Error(
+      `Unmatched marker block: found ${MARKER_BEGIN} without a following ${MARKER_END}`,
+    );
+  }
+  if (inspection.status === "valid") {
+    const before = src.slice(0, inspection.beginIndex).trimEnd();
+    const after = src.slice(inspection.endEnd).trimStart();
     const parts = [before, block, after].filter(Boolean);
     return parts.length > 0 ? `${parts.join("\n\n")}\n` : "";
   }

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
-import { isEnabled, loadConfig } from "../src/config.mjs";
+import { buildConfigOverrides, isEnabled, loadConfig } from "../src/config.mjs";
 import {
   formatConfigTty,
   formatConfigView,
@@ -907,15 +907,7 @@ async function main() {
     return;
   }
 
-  const overrides = {};
-  if (configPath) {
-    overrides.configPath = configPath;
-    overrides.strictConfig = true;
-  }
-  if (language) {
-    overrides.language = language;
-  }
-  const cfg = loadConfig(overrides);
+  const cfg = loadConfig(buildConfigOverrides({ configPath, language }));
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);

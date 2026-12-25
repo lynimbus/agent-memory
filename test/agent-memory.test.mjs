@@ -36,6 +36,7 @@ import {
 import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
+  buildConfigOverrides,
   getTargetMode,
   isEnabled,
   isProjectExcluded,
@@ -72,7 +73,7 @@ import {
   normalizeLanguage,
   resolveLocale,
 } from "../src/i18n.mjs";
-import { callOpenAiJsonChat, stripJsonCodeFence } from "../src/llm.mjs";
+import { callOpenAiJsonChat, isLoopbackUrl, stripJsonCodeFence } from "../src/llm.mjs";
 import {
   MCP_PROTOCOL_VERSION,
   MCP_RESOURCES,
@@ -113,6 +114,7 @@ import {
   buildSharedMemoryBlock,
   derivePiExtensionTimeoutMs,
   injectTargets,
+  inspectCodexMcpToml,
   installTargetIntegrations,
   removeCodexMcpToml,
   uninstallTargetIntegrations,
@@ -125,6 +127,7 @@ import {
   MARKER_END,
   atomicWriteText,
   canonicalSessionKey,
+  inspectMarkerBlock,
   makeTempDir,
   stripMemoryMarkers,
   stripPrivateTags,
@@ -13310,6 +13313,161 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     assert.match(ttyDoctor, /\[FAIL\] api\.credentials:/);
     assert.match(ttyDoctor, /Fix:/);
     assert.match(ttyDoctor, /Summary:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Shared canonical helpers (isLoopbackUrl, buildConfigOverrides, inspectMarkerBlock, inspectCodexMcpToml) and doctor edge cases", async () => {
+  // 1. isLoopbackUrl
+  assert.equal(isLoopbackUrl("http://localhost:11434/v1/chat/completions"), true);
+  assert.equal(isLoopbackUrl("http://127.0.0.1:8080/v1/chat/completions"), true);
+  assert.equal(isLoopbackUrl("http://127.0.1.1:8080/v1/chat/completions"), true);
+  assert.equal(isLoopbackUrl("http://[::1]:11434/v1/chat/completions"), true);
+  assert.equal(isLoopbackUrl("https://api.openai.com/v1/chat/completions"), false);
+  assert.equal(isLoopbackUrl("http://192.168.1.10:11434/v1"), false);
+  assert.equal(isLoopbackUrl("not-a-url"), false);
+  assert.equal(isLoopbackUrl(""), false);
+
+  // 2. buildConfigOverrides
+  assert.deepEqual(buildConfigOverrides(), {});
+  assert.deepEqual(buildConfigOverrides({ configPath: "/tmp/cfg.json" }), {
+    configPath: "/tmp/cfg.json",
+    strictConfig: true,
+  });
+  assert.deepEqual(buildConfigOverrides({ language: "en" }), { language: "en" });
+  assert.deepEqual(buildConfigOverrides({ configPath: "/tmp/cfg.json", language: "ja" }), {
+    configPath: "/tmp/cfg.json",
+    strictConfig: true,
+    language: "ja",
+  });
+
+  // 3. inspectMarkerBlock covers all five canonical states
+  assert.equal(inspectMarkerBlock("# Plain markdown\n").status, "missing");
+  assert.equal(inspectMarkerBlock(`${MARKER_BEGIN}\nbody without end\n`).status, "unmatched_begin");
+  assert.equal(inspectMarkerBlock(`stray tail\n${MARKER_END}\n`).status, "stray_end");
+  assert.equal(inspectMarkerBlock(`${MARKER_END}\nmiddle\n${MARKER_BEGIN}\n`).status, "reversed");
+
+  const validText = `top\n<!--  AGENT-MEMORY : BEGIN  -->\nbody\n${MARKER_END}\nmore\n${MARKER_END}\nbottom`;
+  const validInspection = inspectMarkerBlock(validText);
+  assert.equal(validInspection.status, "valid");
+  assert.equal(validText.slice(0, validInspection.beginIndex), "top\n");
+  assert.equal(validText.slice(validInspection.endEnd), "\nbottom");
+
+  // 4. inspectCodexMcpToml handles quoted server names, multiline values with '[', and fake headers
+  const complexToml = [
+    'system_prompt = """',
+    '[mcp_servers."my.server"]',
+    'command = "fake-inside-multiline"',
+    '"""',
+    "",
+    '[mcp_servers."my.server"] # quoted dotted server name',
+    'description = """',
+    "[not_a_table_header]",
+    'command = "fake-inside-section-multiline"',
+    '"""',
+    "args = [",
+    '  "--flag",',
+    '  ["nested-bracket-line"]',
+    "]",
+    'command = "/opt/bin/agent-memory-mcp" # inline comment',
+    "",
+    "[mcp_servers.'literal.server']",
+    "command = '/usr/local/bin/literal-mcp'",
+    "",
+    '[mcp_servers."escaped\\"name"]',
+    'command = """',
+    '/opt/multiline/mcp"""',
+    "",
+    "[mcp_servers.no-command]",
+    'args = ["--stdio"]',
+    "",
+    "[mcp_servers.empty-command]",
+    'command = ""',
+    "",
+  ].join("\n");
+
+  assert.deepEqual(inspectCodexMcpToml(complexToml, "my.server"), {
+    found: true,
+    command: "/opt/bin/agent-memory-mcp",
+  });
+  assert.deepEqual(inspectCodexMcpToml(complexToml, "literal.server"), {
+    found: true,
+    command: "/usr/local/bin/literal-mcp",
+  });
+  assert.deepEqual(inspectCodexMcpToml(complexToml, 'escaped"name'), {
+    found: true,
+    command: "/opt/multiline/mcp",
+  });
+  assert.deepEqual(inspectCodexMcpToml(complexToml, "no-command"), {
+    found: true,
+    command: null,
+  });
+  assert.deepEqual(inspectCodexMcpToml(complexToml, "empty-command"), {
+    found: true,
+    command: "",
+  });
+  assert.deepEqual(inspectCodexMcpToml(complexToml, "missing-server"), {
+    found: false,
+    command: null,
+  });
+
+  // 5. runDoctor exercises shared marker & Codex TOML helpers end-to-end (strictly read-only)
+  const root = makeTempDir("agent-memory-doctor-helpers-");
+  try {
+    const codexDir = path.join(root, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(codexToml, complexToml);
+    const agentsFile = path.join(codexDir, "AGENTS.md");
+
+    const makeDoctorCfg = (serverName) =>
+      loadConfig({
+        configPath: path.join(root, "nonexistent.json"),
+        dataDir: path.join(root, "state"),
+        apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        targets: {
+          alma: { enable: false },
+          pi: { enable: false },
+          antigravity: { enable: false },
+          codex: {
+            enable: true,
+            dir: codexDir,
+            agentsFile,
+            configPath: codexToml,
+            mcpServerName: serverName,
+          },
+        },
+      });
+
+    // Quoted server name + multiline values with '[' pass in doctor without modifying config.toml
+    fs.writeFileSync(agentsFile, `${MARKER_BEGIN}\nhello\n${MARKER_END}\n`);
+    const codexPassReport = await runDoctor({ cfg: makeDoctorCfg("my.server") });
+    const codexMcpCheck = codexPassReport.checks.find((c) => c.id === "target.codex.mcp");
+    assert.equal(codexMcpCheck?.status, "pass");
+    assert.match(codexMcpCheck?.message, /\/opt\/bin\/agent-memory-mcp/);
+    assert.equal(fs.readFileSync(codexToml, "utf8"), complexToml);
+
+    // Missing/empty command in Codex TOML produces warn
+    const codexEmptyCmdReport = await runDoctor({ cfg: makeDoctorCfg("empty-command") });
+    assert.equal(codexEmptyCmdReport.checks.find((c) => c.id === "target.codex.mcp")?.status, "warn");
+
+    // All five marker outcomes in checkMarkerFile
+    const markerCases = [
+      { content: "# No markers yet\n", status: "warn", pattern: /without an agent-memory marker block/ },
+      { content: `${MARKER_BEGIN}\nunclosed\n`, status: "fail", pattern: /unmatched/ },
+      { content: `stray\n${MARKER_END}\n`, status: "fail", pattern: /stray/ },
+      { content: `${MARKER_END}\n${MARKER_BEGIN}\n`, status: "fail", pattern: /before/ },
+      { content: `${MARKER_BEGIN}\nok\n${MARKER_END}\n`, status: "pass", pattern: /marker block is valid/ },
+    ];
+    for (const tc of markerCases) {
+      fs.writeFileSync(agentsFile, tc.content);
+      const report = await runDoctor({ cfg: makeDoctorCfg("my.server") });
+      const check = report.checks.find((c) => c.id === "target.codex.markers");
+      assert.equal(check?.status, tc.status, `Expected ${tc.status} for marker case: ${tc.pattern}`);
+      assert.match(check?.message, tc.pattern);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

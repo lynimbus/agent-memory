@@ -545,12 +545,13 @@ function countBracketDelta(line) {
 
 function findTomlSectionBounds(lines, serverName) {
   let inMulti = null;
+  let bracketDepth = 0;
   let headerIdx = -1;
   let sectionEnd = lines.length;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (!inMulti) {
+    if (!inMulti && bracketDepth === 0) {
       const header = parseTomlTableHeader(line);
       if (header) {
         if (headerIdx !== -1) {
@@ -567,7 +568,11 @@ function findTomlSectionBounds(lines, serverName) {
         }
       }
     }
-    inMulti = updateMultilineState(line, inMulti);
+    const nextMulti = updateMultilineState(line, inMulti);
+    if (!inMulti && nextMulti === null) {
+      bracketDepth = Math.max(0, bracketDepth + countBracketDelta(line));
+    }
+    inMulti = nextMulti;
   }
 
   return { headerIdx, sectionEnd };
@@ -598,6 +603,154 @@ function findTomlKeySpan(lines, startIdx, endIdx, keyName) {
     inMulti = updateMultilineState(line, inMulti);
   }
   return null;
+}
+
+function isValidTomlTrailing(rest) {
+  const trimmed = rest.trim();
+  return !trimmed || trimmed.startsWith("#");
+}
+
+function decodeTomlBasicEscapes(raw, { multiline = false } = {}) {
+  let out = "";
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    if (raw[i] !== "\\") {
+      out += raw[i];
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= n) return null;
+    const esc = raw[i + 1];
+    if (multiline && (esc === "\n" || esc === "\r" || esc === " " || esc === "\t")) {
+      let j = i + 1;
+      let sawNewline = false;
+      while (j < n && (raw[j] === " " || raw[j] === "\t" || raw[j] === "\r" || raw[j] === "\n")) {
+        if (raw[j] === "\n") sawNewline = true;
+        j += 1;
+      }
+      if (sawNewline) {
+        i = j;
+        continue;
+      }
+    }
+    if (esc === '"' || esc === "\\") {
+      out += esc;
+      i += 2;
+    } else if (esc === "n") {
+      out += "\n";
+      i += 2;
+    } else if (esc === "r") {
+      out += "\r";
+      i += 2;
+    } else if (esc === "t") {
+      out += "\t";
+      i += 2;
+    } else if (esc === "b") {
+      out += "\b";
+      i += 2;
+    } else if (esc === "f") {
+      out += "\f";
+      i += 2;
+    } else if (esc === "u" && /^[0-9A-Fa-f]{4}$/.test(raw.slice(i + 2, i + 6))) {
+      out += String.fromCodePoint(parseInt(raw.slice(i + 2, i + 6), 16));
+      i += 6;
+    } else if (esc === "U" && /^[0-9A-Fa-f]{8}$/.test(raw.slice(i + 2, i + 10))) {
+      out += String.fromCodePoint(parseInt(raw.slice(i + 2, i + 10), 16));
+      i += 10;
+    } else {
+      out += esc;
+      i += 2;
+    }
+  }
+  return out;
+}
+
+function parseTomlStringValue(rawRhs) {
+  const s = String(rawRhs ?? "").trimStart();
+  if (!s) return null;
+
+  if (s.startsWith('"""')) {
+    let i = 3;
+    if (s[i] === "\r" && s[i + 1] === "\n") i += 2;
+    else if (s[i] === "\n") i += 1;
+    const start = i;
+    while (i < s.length) {
+      if (s[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (s.startsWith('"""', i)) {
+        const inner = s.slice(start, i);
+        if (!isValidTomlTrailing(s.slice(i + 3))) return null;
+        return decodeTomlBasicEscapes(inner, { multiline: true });
+      }
+      i += 1;
+    }
+    return null;
+  }
+
+  if (s.startsWith("'''")) {
+    let i = 3;
+    if (s[i] === "\r" && s[i + 1] === "\n") i += 2;
+    else if (s[i] === "\n") i += 1;
+    const end = s.indexOf("'''", i);
+    if (end === -1) return null;
+    if (!isValidTomlTrailing(s.slice(end + 3))) return null;
+    return s.slice(i, end);
+  }
+
+  if (s.startsWith('"')) {
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (s[i] === '"') {
+        const inner = s.slice(1, i);
+        if (!isValidTomlTrailing(s.slice(i + 1))) return null;
+        return decodeTomlBasicEscapes(inner);
+      }
+      i += 1;
+    }
+    return null;
+  }
+
+  if (s.startsWith("'")) {
+    const end = s.indexOf("'", 1);
+    if (end === -1) return null;
+    if (!isValidTomlTrailing(s.slice(end + 1))) return null;
+    return s.slice(1, end);
+  }
+
+  return null;
+}
+
+/**
+ * Strictly read-only inspection of a Codex `config.toml` string for a given
+ * `[mcp_servers.<serverName>]` table and its `command` string value.
+ */
+export function inspectCodexMcpToml(rawText, serverName) {
+  const rawLines = String(rawText ?? "").split(/\r?\n/);
+  const { headerIdx, sectionEnd } = findTomlSectionBounds(rawLines, String(serverName));
+  if (headerIdx === -1) {
+    return { found: false, command: null };
+  }
+  const bodyLines = rawLines.slice(headerIdx + 1, sectionEnd);
+  const cmdSpan = findTomlKeySpan(bodyLines, 0, bodyLines.length, "command");
+  if (!cmdSpan) {
+    return { found: true, command: null };
+  }
+  const firstLine = bodyLines[cmdSpan.start];
+  const eqIdx = firstLine.indexOf("=");
+  const firstRhs = firstLine.slice(eqIdx + 1);
+  const rhs =
+    cmdSpan.start === cmdSpan.end
+      ? firstRhs
+      : [firstRhs, ...bodyLines.slice(cmdSpan.start + 1, cmdSpan.end + 1)].join("\n");
+  const command = parseTomlStringValue(rhs);
+  return { found: true, command };
 }
 
 export function upsertCodexMcpToml(tomlPath, serverName, entry, { dryRun = false } = {}) {

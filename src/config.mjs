@@ -434,6 +434,18 @@ function readApiKeyFileDetailed(filePath) {
   }
 }
 
+export function buildConfigOverrides({ configPath = null, language = null } = {}) {
+  const overrides = {};
+  if (configPath) {
+    overrides.configPath = configPath;
+    overrides.strictConfig = true;
+  }
+  if (language) {
+    overrides.language = language;
+  }
+  return overrides;
+}
+
 export function loadConfig(overrides = {}) {
   const { strictConfig = false, ...restOverrides } = overrides || {};
 

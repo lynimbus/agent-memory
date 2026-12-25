@@ -86,7 +86,7 @@ export function stripJsonCodeFence(rawText) {
   return text;
 }
 
-function isLoopbackUrl(apiUrl) {
+export function isLoopbackUrl(apiUrl) {
   try {
     const { hostname } = new URL(String(apiUrl || ""));
     const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
