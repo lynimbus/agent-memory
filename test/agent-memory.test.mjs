@@ -10591,8 +10591,9 @@ test("recommendContext preserves candidateCount parity across modes, caps LLM ma
     });
 
     // Seed Obelisk DB with a duplicate canonicalSessionKey (antigravity-cli:shared-conv) + 4 distinct sessions.
-    // With maxCandidates=5, local returns 5 messages (2 in agy:shared-conv + 3 others = 4 unique sessions)
-    // and Obelisk returns 5 messages (1 canonical dup + 4 distinct sessions), yielding 10 raw hits -> 8 unique candidates (> 5).
+    // Total across local (5 unique sessions) + Obelisk (4 non-duplicate sessions) = 9 unique sessions.
+    // With strict limit capping in store.search, a default store call with maxCandidates=5 returns at most 5 hits;
+    // we also inject a wider-fetch store wrapper (limit: 10) below to exercise manifest capping when rawHits > maxCandidates.
     const obDb = new DatabaseSync(obeliskDbPath);
     obDb.exec(`
       CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
@@ -10633,26 +10634,44 @@ test("recommendContext preserves candidateCount parity across modes, caps LLM ma
     }
     obDb.close();
 
-    // 1. Heuristic mode skips manifest building yet returns exact deduplicated candidateCount (8)
+    const realStore = createStoreApi(cfg);
+    // Default store strictly caps to candidateCap=5
+    const defaultHeurRes = await recommendContext(cfg, {
+      prompt: "quantumcache eviction tuning",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+      store: realStore,
+    });
+    assert.ok(defaultHeurRes.candidateCount <= 5);
+    assert.equal(defaultHeurRes.memories[0].session_id, "ob-s-4");
+
+    // Wider-fetch store returns 10 hits (9 unique sessions > maxCandidates=5) to test manifest capping and parity
+    const wideStore = {
+      search: (opts) => realStore.search({ ...opts, limit: 10 }),
+    };
+
+    // 1. Heuristic mode skips manifest building yet returns exact deduplicated candidateCount (9)
     const heurRes = await recommendContext(cfg, {
       prompt: "quantumcache eviction tuning",
       limit: 2,
       mode: "heuristic",
       explicit: true,
+      store: wideStore,
     });
     assert.equal(heurRes.mode, "heuristic");
     assert.equal(heurRes.fallback, false);
-    assert.equal(heurRes.candidateCount, 8);
+    assert.equal(heurRes.candidateCount, 9);
     assert.equal(heurRes.memories.length, 2);
-    // ob-s-4 sits beyond maxCandidates=5 in rawHits but has title + all terms match so heuristic selects it #1
     assert.equal(heurRes.memories[0].session_id, "ob-s-4");
 
-    // 2. Auto fallback to heuristic produces identical memories, rendered block, and candidateCount (8)
+    // 2. Auto fallback to heuristic produces identical memories, rendered block, and candidateCount (9)
     const autoFbRes = await recommendContext(cfg, {
       prompt: "quantumcache eviction tuning",
       limit: 2,
       mode: "auto",
       explicit: true,
+      store: wideStore,
       fetchImpl: async () => {
         throw new Error("simulated timeout");
       },
@@ -10664,13 +10683,14 @@ test("recommendContext preserves candidateCount parity across modes, caps LLM ma
     assert.deepEqual(autoFbRes.memories, heurRes.memories);
     assert.equal(autoFbRes.rendered, heurRes.rendered);
 
-    // 3. LLM mode caps manifest at maxCandidates=5 with contiguous idx 0..4 while preserving full candidateCount=8
+    // 3. LLM mode caps manifest at maxCandidates=5 with contiguous idx 0..4 while preserving full candidateCount=9
     let capturedManifest = null;
     const llmRes = await recommendContext(cfg, {
       prompt: "quantumcache eviction tuning",
       limit: 2,
       mode: "llm",
       explicit: true,
+      store: wideStore,
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
         const userContent = body.messages[1].content;
@@ -10709,7 +10729,7 @@ test("recommendContext preserves candidateCount parity across modes, caps LLM ma
       "All capped manifest entries must preserve project labels",
     );
     assert.equal(llmRes.mode, "llm");
-    assert.equal(llmRes.candidateCount, 8);
+    assert.equal(llmRes.candidateCount, 9);
     assert.equal(llmRes.memories.length, 1);
     assert.equal(llmRes.memories[0].reason, "top local hit");
   } finally {
@@ -19313,6 +19333,389 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
         );
       }
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("federated search fuses explicit/local/obelisk with RRF, caps to limit, deduplicates overlapping sessions, and orders empty queries by recency", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-rrf-fuse-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const configPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        dataDir,
+        sources: {
+          alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+          antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+          obelisk: { enable: true, dbPath: obeliskDbPath },
+        },
+      }),
+      "utf8",
+    );
+    const cfg = loadConfig({ configPath });
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      for (let i = 0; i < 6; i += 1) {
+        saveExplicitMemory(db, {
+          id: `exp-q-${i}`,
+          content: `Pinned quasar rule number ${i}`,
+          category: "architecture",
+          now: new Date(baseMs + (i + 1) * 60_000),
+        });
+      }
+      const sessions = [];
+      const messages = [];
+      for (let i = 0; i < 6; i += 1) {
+        const ts = baseMs + (10 + i) * 60_000;
+        sessions.push({
+          id: `local-q-${i}`,
+          source: "alma",
+          title: `Local Quasar ${i}`,
+          project: "/repo/quasar",
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        });
+        messages.push({
+          id: `lm-q-${i}`,
+          session_id: `local-q-${i}`,
+          source: "alma",
+          role: "user",
+          content: `Local quasar discussion ${i}`,
+          created_at_ms: ts,
+        });
+      }
+      // Shared session present in both local SQLite and Obelisk
+      const dupTs = baseMs + 50 * 60_000;
+      sessions.push({
+        id: "agy:dup-nebula-42",
+        source: "antigravity",
+        title: "Shared Nebula Local",
+        project: "/repo/nebula",
+        created_at_ms: dupTs,
+        updated_at_ms: dupTs,
+      });
+      messages.push({
+        id: "lm-nebula-dup",
+        session_id: "agy:dup-nebula-42",
+        source: "antigravity",
+        role: "user",
+        content: "Nebula shared session local record",
+        created_at_ms: dupTs,
+      });
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const obSessions = [];
+    const obMessages = [];
+    for (let i = 0; i < 6; i += 1) {
+      const tsIso = new Date(baseMs + (20 + i) * 60_000).toISOString();
+      obSessions.push({
+        id: `ob-q-${i}`,
+        source: i % 2 === 0 ? "pi" : "codex",
+        title: `Obelisk Quasar ${i}`,
+        project_path: "/repo/quasar",
+        started_at: tsIso,
+        ended_at: tsIso,
+        message_count: 1,
+      });
+      obMessages.push({
+        uuid: `om-q-${i}`,
+        session_id: `ob-q-${i}`,
+        role: "user",
+        text: `Obelisk quasar discussion ${i}`,
+        timestamp: tsIso,
+      });
+    }
+    const obDupIso = new Date(baseMs + 55 * 60_000).toISOString();
+    obSessions.push({
+      id: "antigravity-cli:dup-nebula-42",
+      source: "antigravity-cli",
+      title: "Shared Nebula Obelisk Copy",
+      project_path: "/repo/nebula",
+      started_at: obDupIso,
+      ended_at: obDupIso,
+      message_count: 1,
+    });
+    obMessages.push({
+      uuid: "om-nebula-dup",
+      session_id: "antigravity-cli:dup-nebula-42",
+      role: "user",
+      text: "Nebula shared session obelisk copy should be deduplicated",
+      timestamp: obDupIso,
+    });
+    const obUniqueIso = new Date(baseMs + 60 * 60_000).toISOString();
+    obSessions.push({
+      id: "ob-nebula-unique",
+      source: "pi",
+      title: "Unique Obelisk Nebula",
+      project_path: "/repo/nebula",
+      started_at: obUniqueIso,
+      ended_at: obUniqueIso,
+      message_count: 1,
+    });
+    obMessages.push({
+      uuid: "om-nebula-unique",
+      session_id: "ob-nebula-unique",
+      role: "user",
+      text: "Nebula unique obelisk insight",
+      timestamp: obUniqueIso,
+    });
+    createObeliskDb(obeliskDbPath, { sessions: obSessions, messages: obMessages });
+
+    const store = createStoreApi(cfg);
+
+    // 1. Strict limit capping + RRF interleaving across explicit, local, and Obelisk
+    const syncHits = store.search({ query: "quasar", limit: 5 });
+    assert.equal(syncHits.length, 5, "store.search must strictly cap to requested limit");
+    assert.ok(syncHits.some((h) => h.source === "explicit"), "explicit pinned memories should surface near the top");
+    assert.ok(syncHits.some((h) => h.source === "alma"), "local archive hits must not be crowded out");
+    assert.ok(syncHits.some((h) => h.source.startsWith("obelisk:")), "Obelisk hits must not be starved");
+    assert.equal(syncHits[0].source, "explicit", "top explicit pinned memory should lead");
+    assert.ok(syncHits.every((h) => Number.isInteger(h.provider_rank) && h.provider_rank >= 0));
+
+    // 2. Worker-thread searchAsync preserves capping, fusion order, and provider_rank
+    const asyncHits = await store.searchAsync({ query: "quasar", limit: 5 });
+    assert.deepEqual(asyncHits, syncHits);
+
+    // 3. CLI `agent-memory search --limit=5` enforces limit
+    const cliRes = spawnSync(
+      process.execPath,
+      [path.resolve("bin/agent-memory.mjs"), "search", "quasar", "--limit=5", `--config=${configPath}`],
+      { encoding: "utf8" },
+    );
+    assert.equal(cliRes.status, 0, `CLI search failed: ${cliRes.stderr}`);
+    assert.ok(!cliRes.stderr.includes("agent-memory:"), `Unexpected CLI stderr: ${cliRes.stderr}`);
+    const cliHits = JSON.parse(cliRes.stdout);
+    assert.equal(cliHits.length, 5);
+    assert.deepEqual(
+      cliHits.map((h) => h.id),
+      syncHits.map((h) => h.id),
+    );
+
+    // 4. Single-source filters preserved
+    const explicitOnly = store.search({ query: "quasar", source: "explicit", limit: 4 });
+    assert.equal(explicitOnly.length, 4);
+    assert.ok(explicitOnly.every((h) => h.source === "explicit"));
+    const obPiOnly = store.search({ query: "quasar", source: "obelisk:pi", limit: 4 });
+    assert.ok(obPiOnly.length > 0 && obPiOnly.length <= 4);
+    assert.ok(obPiOnly.every((h) => h.source === "obelisk:pi"));
+    const noObelisk = store.search({ query: "quasar", includeObelisk: false, limit: 4 });
+    assert.equal(noObelisk.length, 4);
+    assert.ok(noObelisk.every((h) => !h.source.startsWith("obelisk:")));
+
+    // 5. Cross-source deduplication prefers local over Obelisk by canonicalSessionKey
+    const nebulaHits = store.search({ query: "nebula", limit: 10 });
+    assert.deepEqual(
+      nebulaHits.map((h) => h.session_id),
+      ["ob-nebula-unique", "agy:dup-nebula-42"],
+    );
+    assert.equal(nebulaHits[0].provider_rank, 0);
+    assert.equal(nebulaHits[1].provider_rank, 0);
+
+    // 6. Empty-query recency ordering: deduplicated + created_at_ms DESC + capped to limit
+    const recentHits = store.search({ query: "", limit: 4 });
+    assert.equal(recentHits.length, 4);
+    assert.ok(
+      recentHits.every((h) => h.session_id !== "antigravity-cli:dup-nebula-42"),
+      "empty-query merge must deduplicate overlapping Obelisk session",
+    );
+    for (let i = 1; i < recentHits.length; i += 1) {
+      assert.ok(
+        recentHits[i - 1].created_at_ms >= recentHits[i].created_at_ms,
+        `empty-query hits must be sorted by created_at_ms DESC (${recentHits[i - 1].created_at_ms} >= ${recentHits[i].created_at_ms})`,
+      );
+    }
+    assert.equal(recentHits[0].session_id, "ob-nebula-unique");
+    assert.equal(recentHits[1].session_id, "agy:dup-nebula-42");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommender manifest includes Obelisk hit under dense explicit+local history and scoreHeuristic applies symmetric rank decay", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-rrf-rec-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:18080/v1/chat/completions",
+      apiKey: "test-key",
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const symTs = baseMs + 200 * 60_000;
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      for (let i = 0; i < 15; i += 1) {
+        saveExplicitMemory(db, {
+          id: `exp-hd-${i}`,
+          content: `Pinned hyperdrive note ${i}`,
+          category: "ops",
+          now: new Date(baseMs + i * 60_000),
+        });
+      }
+      const sessions = [];
+      const messages = [];
+      for (let i = 0; i < 15; i += 1) {
+        const ts = baseMs + (20 + i) * 60_000;
+        sessions.push({
+          id: `local-hd-${i}`,
+          source: "alma",
+          title: `Local Hyperdrive ${i}`,
+          project: "/repo/drive",
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        });
+        messages.push({
+          id: `lm-hd-${i}`,
+          session_id: `local-hd-${i}`,
+          source: "alma",
+          role: "user",
+          content: `Local hyperdrive calibration step ${i}`,
+          created_at_ms: ts,
+        });
+      }
+      // Identical local hit for heuristic rank-decay symmetry test
+      sessions.push({
+        id: "local-sym-1",
+        source: "alma",
+        title: "Symmetra Parity",
+        project: "/repo/sym",
+        created_at_ms: symTs,
+        updated_at_ms: symTs,
+      });
+      messages.push({
+        id: "lm-sym-1",
+        session_id: "local-sym-1",
+        source: "alma",
+        role: "user",
+        content: "Symmetra parity benchmark payload",
+        created_at_ms: symTs,
+      });
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const obHdIso = new Date(baseMs + 100 * 60_000).toISOString();
+    const symIso = new Date(symTs).toISOString();
+    createObeliskDb(obeliskDbPath, {
+      sessions: [
+        {
+          id: "ob-hd-top",
+          source: "codex",
+          title: "Obelisk Hyperdrive Fix",
+          project_path: "/repo/drive",
+          started_at: obHdIso,
+          ended_at: obHdIso,
+          message_count: 1,
+        },
+        {
+          id: "ob-sym-1",
+          source: "codex",
+          title: "Symmetra Parity",
+          project_path: "/repo/sym",
+          started_at: symIso,
+          ended_at: symIso,
+          message_count: 1,
+        },
+      ],
+      messages: [
+        {
+          uuid: "om-hd-top",
+          session_id: "ob-hd-top",
+          role: "user",
+          text: "Critical hyperdrive fix discovered in Obelisk codex session",
+          timestamp: obHdIso,
+        },
+        {
+          uuid: "om-sym-1",
+          session_id: "ob-sym-1",
+          role: "user",
+          text: "Symmetra parity benchmark payload",
+          timestamp: symIso,
+        },
+      ],
+    });
+
+    // 1. Dense history (15 explicit + 15 local sessions): Obelisk hit enters manifest within maxCandidates (14)
+    let capturedUserPrompt = "";
+    const recLlm = await recommendContext(cfg, {
+      prompt: "hyperdrive calibration fix",
+      limit: 3,
+      mode: "llm",
+      explicit: true,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        capturedUserPrompt = body.messages[1].content;
+        const manifestMatch = capturedUserPrompt.match(/obelisk:codex/);
+        assert.ok(manifestMatch, "LLM candidate manifest must include the Obelisk hit within maxCandidates");
+        // Parse manifest idx for the obelisk:codex item
+        const obIdxMatch = capturedUserPrompt.match(/"idx":\s*(\d+),\s*"source":\s*"obelisk:codex"/);
+        assert.ok(obIdxMatch, "Manifest must serialize idx for obelisk:codex candidate");
+        const obIdx = Number(obIdxMatch[1]);
+        assert.ok(obIdx < cfg.recommender.maxCandidates, `Obelisk idx (${obIdx}) must be < maxCandidates (${cfg.recommender.maxCandidates})`);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    selected: [{ idx: obIdx, reason: "critical obelisk fix", summary: "Hyperdrive fix" }],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+    assert.equal(recLlm.mode, "llm");
+    assert.equal(recLlm.memories.length, 1);
+    assert.equal(recLlm.memories[0].source, "obelisk:codex");
+    assert.equal(recLlm.memories[0].session_id, "ob-hd-top");
+
+    // 2. Symmetric rank decay in scoreHeuristic for identical local and Obelisk rank-0 hits
+    const store = createStoreApi(cfg);
+    const symHits = store.search({ query: "symmetra", limit: 5 });
+    assert.equal(symHits.length, 2);
+    // Tie on RRF score and created_at_ms: deterministic stable source order puts local before Obelisk
+    assert.equal(symHits[0].source, "alma");
+    assert.equal(symHits[1].source, "obelisk:codex");
+    assert.equal(symHits[0].provider_rank, 0);
+    assert.equal(symHits[1].provider_rank, 0);
+
+    const heurRanked = scoreHeuristic(symHits, "symmetra parity benchmark", {
+      maxSelected: 2,
+      nowMs: symTs + 3600_000,
+    });
+    assert.equal(heurRanked.length, 2);
+    assert.equal(
+      heurRanked[0].score,
+      heurRanked[1].score,
+      `Identical rank-0 local (${heurRanked[0].score}) and Obelisk (${heurRanked[1].score}) hits must receive identical scores`,
+    );
+
+    const recHeur = await recommendContext(cfg, {
+      prompt: "symmetra parity benchmark",
+      limit: 2,
+      mode: "heuristic",
+      explicit: true,
+    });
+    assert.equal(recHeur.memories.length, 2);
+    assert.equal(recHeur.memories[0].score, recHeur.memories[1].score);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
