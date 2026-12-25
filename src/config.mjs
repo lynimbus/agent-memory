@@ -19,6 +19,25 @@ export function expandHome(p) {
   return p;
 }
 
+export function getDefaultCursorStorageDir(platform = process.platform, env = process.env) {
+  if (platform === "darwin") {
+    return "~/Library/Application Support/Cursor/User";
+  }
+  if (platform === "win32") {
+    if (typeof env?.APPDATA === "string" && env.APPDATA.trim()) {
+      return path.join(env.APPDATA.trim(), "Cursor", "User");
+    }
+    return "~/AppData/Roaming/Cursor/User";
+  }
+  if (typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) {
+    const expanded = expandHome(env.XDG_CONFIG_HOME.trim());
+    if (path.isAbsolute(expanded)) {
+      return path.join(expanded, "Cursor", "User");
+    }
+  }
+  return "~/.config/Cursor/User";
+}
+
 export function normalizeProjectPath(raw) {
   if (typeof raw !== "string") return "";
   let s = expandHome(raw.trim()).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
@@ -286,6 +305,18 @@ export const DEFAULT_CONFIG = {
       enable: true,
       brainDir: "~/.gemini/antigravity-cli/brain",
     },
+    claude: {
+      enable: true,
+      projectsDir: "~/.claude/projects",
+    },
+    codex: {
+      enable: true,
+      sessionsDir: "~/.codex/sessions",
+    },
+    cursor: {
+      enable: true,
+      storageDir: getDefaultCursorStorageDir(),
+    },
   },
   targets: {
     alma: {
@@ -327,8 +358,10 @@ export const DEFAULT_CONFIG = {
     cursor: {
       enable: false,
       dir: "~/.cursor",
+      rulesFile: "~/.cursor/rules/agent-memory.mdc",
       mcpConfigPath: "~/.cursor/mcp.json",
       mcpServerName: "agent-memory",
+      injectPrompt: true,
     },
   },
 };
@@ -484,6 +517,13 @@ export function loadConfig(overrides = {}) {
     ...DEFAULT_CONFIG,
     configDir: defaultConfigDir,
     dataDir: defaultDataDir,
+    sources: {
+      ...DEFAULT_CONFIG.sources,
+      cursor: {
+        ...DEFAULT_CONFIG.sources.cursor,
+        storageDir: getDefaultCursorStorageDir(),
+      },
+    },
   };
   let cfg = deepMerge(baseDefaults, fileCfg);
 
@@ -604,6 +644,16 @@ export function loadConfig(overrides = {}) {
             : DEFAULT_CONFIG.recommender.language;
   const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, "en");
 
+  const cursorDirExpanded = expandHome(cfg.targets.cursor.dir);
+  const hasExplicitCursorRulesFile =
+    fileCfg?.targets?.cursor?.rulesFile !== undefined ||
+    restOverrides?.targets?.cursor?.rulesFile !== undefined;
+  const cursorRulesFileExpanded = hasExplicitCursorRulesFile
+    ? expandHome(cfg.targets.cursor.rulesFile)
+    : cfg.targets.cursor.dir !== DEFAULT_CONFIG.targets.cursor.dir
+      ? path.join(cursorDirExpanded, "rules", "agent-memory.mdc")
+      : expandHome(cfg.targets.cursor.rulesFile);
+
   return {
     ...cfg,
     language: resolvedLanguage,
@@ -643,6 +693,18 @@ export function loadConfig(overrides = {}) {
         ...cfg.sources.antigravity,
         brainDir: expandHome(cfg.sources.antigravity.brainDir),
       },
+      claude: {
+        ...cfg.sources.claude,
+        projectsDir: expandHome(cfg.sources.claude.projectsDir),
+      },
+      codex: {
+        ...cfg.sources.codex,
+        sessionsDir: expandHome(cfg.sources.codex.sessionsDir),
+      },
+      cursor: {
+        ...cfg.sources.cursor,
+        storageDir: expandHome(cfg.sources.cursor.storageDir),
+      },
     },
     targets: {
       alma: {
@@ -674,7 +736,8 @@ export function loadConfig(overrides = {}) {
       },
       cursor: {
         ...cfg.targets.cursor,
-        dir: expandHome(cfg.targets.cursor.dir),
+        dir: cursorDirExpanded,
+        rulesFile: cursorRulesFileExpanded,
         mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
       },
     },

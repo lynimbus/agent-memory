@@ -4,7 +4,7 @@ Shared long-term memory and searchable conversation history for **Alma**, **Pi**
 
 `agent-memory` keeps your AI coding agents in sync by:
 
-- **Archiving conversations locally** into a searchable SQLite + FTS5 database (`archive.sqlite`) with zero LLM calls.
+- **Archiving conversations locally** into a searchable SQLite + FTS5 database (`archive.sqlite`) with zero LLM calls via built-in incremental collectors for **Alma**, **Antigravity**, **Claude Code** (`~/.claude/projects`), **Codex CLI** (`~/.codex/sessions`), and **Cursor** (`state.vscdb` storage) — no external Obelisk database required (read-only **Obelisk** federation remains optional).
 - **Keeping a rolling recent-context window** (`RECENT.md`) of your latest user prompts across agents, refreshed on every `archive` run.
 - **Synthesizing evolving long-term memory** into Git-versioned `MEMORY.md` and `INDEX.md` files (with full commit history and `rollback`).
 - **Injecting relevant context automatically** via MCP (`agent-memory-mcp`), agent instruction files, and a fast side-model recommender with heuristic fallback.
@@ -149,19 +149,30 @@ agent-memory install-targets --target claude --target cursor
 agent-memory install-targets --detect
 ```
 
-To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) into `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` inside `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->` markers, opt in via `~/.config/agent-memory/config.json`:
+To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) into `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or `~/.cursor/rules/agent-memory.mdc` inside `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->` markers (preserving `.mdc` frontmatter and user-authored text), opt in via `~/.config/agent-memory/config.json`:
 
 ```json
 {
   "targets": {
     "claude": { "enable": true, "injectPrompt": true },
     "codex": { "enable": true, "injectPrompt": true },
-    "cursor": { "enable": true }
+    "cursor": { "enable": true, "injectPrompt": true }
   }
 }
 ```
 
 Then run `agent-memory inject`.
+
+### Native Local Archive Sources (No Obelisk Required)
+
+`agent-memory archive` natively collects conversations from installed agents without requiring Obelisk:
+
+- **Alma**: `~/.config/alma/chat_threads.db` (`sources.alma.dbPath`)
+- **Antigravity**: `~/.gemini/antigravity-cli/brain` (`sources.antigravity.brainDir`)
+- **Claude Code**: `~/.claude/projects` (`sources.claude.projectsDir`, incremental JSONL)
+- **Codex CLI**: `~/.codex/sessions` (`sources.codex.sessionsDir`, incremental JSONL)
+- **Cursor**: OS-default `Cursor/User` storage (`sources.cursor.storageDir`, read-only SQLite with WAL fingerprinting)
+- **Obelisk** *(optional)*: `~/.obelisk/obelisk.sqlite` (`sources.obelisk.dbPath`, read-only federation; when local `claude:` or `codex:` sessions exist for the same conversation ID, local archive rows take precedence automatically)
 
 ## Manual MCP Configuration
 

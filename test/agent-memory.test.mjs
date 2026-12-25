@@ -33,9 +33,17 @@ import {
   formatTopLevelHelp,
   parseCliArgs,
 } from "../src/cli.mjs";
-import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
+import {
+  collectAll,
+  collectAlma,
+  collectAntigravity,
+  collectClaude,
+  collectCodex,
+  collectCursor,
+} from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
+  getDefaultCursorStorageDir,
   getTargetMode,
   isEnabled,
   isProjectExcluded,
@@ -11270,34 +11278,43 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
     assert.equal(status.warnings.length, 1);
     assert.equal(status.warnings[0].code, "unknown_config_key");
     assert.equal(status.warnings[0].path, "dream");
-    assert.deepEqual(status.sources, {
-      alma: { enabled: true, path: almaDbPath, exists: true },
-      obelisk: { enabled: true, path: missingObeliskDb, exists: false },
-      antigravity: { enabled: false, path: brainDir, exists: true },
+    assert.deepEqual(status.sources.alma, { enabled: true, path: almaDbPath, exists: true });
+    assert.deepEqual(status.sources.obelisk, { enabled: true, path: missingObeliskDb, exists: false });
+    assert.deepEqual(status.sources.antigravity, { enabled: false, path: brainDir, exists: true });
+    assert.equal(status.sources.claude.enabled, true);
+    assert.equal(typeof status.sources.claude.path, "string");
+    assert.equal(typeof status.sources.claude.exists, "boolean");
+    assert.equal(status.sources.codex.enabled, true);
+    assert.equal(typeof status.sources.codex.path, "string");
+    assert.equal(typeof status.sources.codex.exists, "boolean");
+    assert.equal(status.sources.cursor.enabled, true);
+    assert.equal(typeof status.sources.cursor.path, "string");
+    assert.equal(typeof status.sources.cursor.exists, "boolean");
+    assert.deepEqual(status.targets.alma, {
+      enabled: true,
+      dir: almaTargetDir,
+      dirExists: true,
+      memoryFile: almaMemoryFile,
+      memoryFileExists: true,
     });
-    assert.deepEqual(status.targets, {
-      alma: {
-        enabled: true,
-        dir: almaTargetDir,
-        dirExists: true,
-        memoryFile: almaMemoryFile,
-        memoryFileExists: true,
-      },
-      pi: {
-        enabled: true,
-        dir: piDir,
-        dirExists: false,
-        agentsFile: piAgentsFile,
-        agentsFileExists: false,
-      },
-      antigravity: {
-        enabled: false,
-        geminiFile,
-        geminiFileExists: false,
-        mcpConfigPath,
-        mcpConfigExists: true,
-      },
+    assert.deepEqual(status.targets.pi, {
+      enabled: true,
+      dir: piDir,
+      dirExists: false,
+      agentsFile: piAgentsFile,
+      agentsFileExists: false,
     });
+    assert.deepEqual(status.targets.antigravity, {
+      enabled: false,
+      geminiFile,
+      geminiFileExists: false,
+      mcpConfigPath,
+      mcpConfigExists: true,
+    });
+    assert.equal(status.targets.claude.enabled, false);
+    assert.equal(status.targets.codex.enabled, false);
+    assert.equal(status.targets.cursor.enabled, false);
+    assert.equal(typeof status.targets.cursor.rulesFile, "string");
 
     // 2. Other CLI commands emit concise warnings on stderr while keeping stdout valid JSON
     const listRes = spawnSync(process.execPath, [cliPath, "list", "--config", cfgPath], {
@@ -13310,6 +13327,704 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     assert.match(ttyDoctor, /\[FAIL\] api\.credentials:/);
     assert.match(ttyDoctor, /Fix:/);
     assert.match(ttyDoctor, /Summary:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Native Claude Code, Codex CLI, and Cursor collectors ingest fixtures, skip unchanged on re-run, and ingest deltas incrementally", () => {
+  const root = makeTempDir("agent-memory-native-collectors-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, "claude-projects");
+    const codexDir = path.join(root, "codex-sessions");
+    const cursorDir = path.join(root, "cursor-user");
+
+    // 1. Claude Code fixture (~/.claude/projects/<project>/<session>.jsonl)
+    const claudeProjDir = path.join(claudeDir, "-home-dev-webapp");
+    fs.mkdirSync(claudeProjDir, { recursive: true });
+    const claudeFile = path.join(claudeProjDir, "claude-sess-1.jsonl");
+    fs.writeFileSync(
+      claudeFile,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "cu1",
+          sessionId: "claude-sess-1",
+          cwd: "/home/dev/webapp",
+          timestamp: "2026-12-23T10:00:00.000Z",
+          message: { role: "user", content: "Investigate Redis cluster failover timeout" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "ca1",
+          sessionId: "claude-sess-1",
+          cwd: "/home/dev/webapp",
+          timestamp: "2026-12-23T10:01:00.000Z",
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4",
+            content: [
+              { type: "thinking", thinking: "hidden thought" },
+              { type: "text", text: "Check cluster-node-timeout and replica failover settings." },
+              { type: "tool_use", name: "Bash", input: { command: "redis-cli cluster info" } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "cu-meta",
+          isMeta: true,
+          sessionId: "claude-sess-1",
+          timestamp: "2026-12-23T10:01:30.000Z",
+          message: { role: "user", content: "internal meta message" },
+        }),
+        "{ malformed json line",
+      ].join("\n") + "\n",
+    );
+
+    // 2. Codex CLI fixture (~/.codex/sessions/2026/12/23/rollout-*.jsonl)
+    const codexDayDir = path.join(codexDir, "2026", "12", "23");
+    fs.mkdirSync(codexDayDir, { recursive: true });
+    const codexFile = path.join(codexDayDir, "rollout-2026-12-23-codex-sess-1.jsonl");
+    fs.writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          timestamp: "2026-12-23T11:00:00.000Z",
+          payload: { id: "codex-sess-1", cwd: "/home/dev/cli-tool" },
+        }),
+        JSON.stringify({
+          type: "turn_context",
+          timestamp: "2026-12-23T11:00:05.000Z",
+          payload: { cwd: "/home/dev/cli-tool", model: "gpt-5-codex" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-23T11:01:00.000Z",
+          payload: {
+            id: "x1",
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Add Prometheus metrics endpoint to Go service" }],
+          },
+        }),
+        // Adjacent duplicate event_msg should be deduplicated cleanly
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-23T11:01:00.000Z",
+          payload: { type: "user_message", message: "Add Prometheus metrics endpoint to Go service" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-23T11:02:00.000Z",
+          payload: {
+            id: "x2",
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Expose /metrics with promhttp.Handler()." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // 3. Cursor fixtures: globalStorage (cursorDiskKV with headers + bubbleId) and workspaceStorage (ItemTable + workspace.json)
+    const globalStorageDir = path.join(cursorDir, "globalStorage");
+    fs.mkdirSync(globalStorageDir, { recursive: true });
+    const globalDbPath = path.join(globalStorageDir, "state.vscdb");
+    const globalDb = new DatabaseSync(globalDbPath);
+    globalDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    globalDb
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "composerData:comp-1",
+        JSON.stringify({
+          composerId: "comp-1",
+          name: "SQLite WAL debugging",
+          workspaceUri: "file:///home/dev/cursor-app",
+          createdAt: "2026-12-23T12:00:00.000Z",
+          lastUpdatedAt: "2026-12-23T12:02:00.000Z",
+          fullConversationHeadersOnly: [
+            { bubbleId: "b1", type: 1 },
+            { bubbleId: "b2", type: 2 },
+          ],
+        }),
+      );
+    globalDb
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "bubbleId:comp-1:b1",
+        JSON.stringify({
+          type: 1,
+          text: "Why is SQLite throwing SQLITE_BUSY during WAL checkpoint?",
+          createdAt: "2026-12-23T12:00:00.000Z",
+        }),
+      );
+    globalDb
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "bubbleId:comp-1:b2",
+        JSON.stringify({
+          type: 2,
+          text: "Use busy_timeout or read-only snapshot fallback for concurrent readers.",
+          modelInfo: { modelName: "claude-3.7-sonnet" },
+          createdAt: "2026-12-23T12:02:00.000Z",
+        }),
+      );
+    globalDb
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run("composerData:corrupt-row", "{not valid json");
+    globalDb.close();
+
+    const wsDir = path.join(cursorDir, "workspaceStorage", "ws-hash-1");
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(wsDir, "workspace.json"),
+      JSON.stringify({ folder: "file:///home/dev/legacy-workspace" }),
+    );
+    const wsDbPath = path.join(wsDir, "state.vscdb");
+    const wsDb = new DatabaseSync(wsDbPath);
+    wsDb.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);");
+    wsDb
+      .prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)")
+      .run(
+        "workbench.panel.aichat.view.aichat.chatdata",
+        JSON.stringify({
+          tabs: [
+            {
+              tabId: "tab-1",
+              chatTitle: "Nix flake devShell",
+              lastSendTime: 1766494800000,
+              bubbles: [
+                { id: "tb1", type: "user", text: "Pin Node 24 in flake.nix devShell" },
+                { id: "tb2", type: "ai", text: "Add pkgs.nodejs_24 to mkShell packages." },
+              ],
+            },
+          ],
+        }),
+      );
+    wsDb.close();
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+        cursor: { enable: true, storageDir: cursorDir },
+      },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+    });
+
+    // Initial archive run
+    const first = collectAll(cfg);
+    assert.equal(first.claude.ok, true);
+    assert.equal(first.claude.filesScanned, 1);
+    assert.equal(first.claude.sessionsUpserted, 1);
+    assert.equal(first.claude.messagesInserted, 2);
+    assert.equal(first.claude.parseErrors, 1);
+    assert.equal(first.claude.errorSamples.length, 1);
+
+    assert.equal(first.codex.ok, true);
+    assert.equal(first.codex.filesScanned, 1);
+    assert.equal(first.codex.sessionsUpserted, 1);
+    assert.equal(first.codex.messagesInserted, 2);
+
+    assert.equal(first.cursor.ok, true);
+    assert.equal(first.cursor.filesScanned, 2);
+    assert.equal(first.cursor.sessionsUpserted, 2);
+    assert.equal(first.cursor.messagesInserted, 4);
+    assert.equal(first.cursor.parseErrors, 1);
+    assert.equal(first.cursor.errorSamples.length, 1);
+
+    // Verify normalized sessions, messages, project paths, and FTS5 search
+    const store = createStoreApi(cfg);
+    const sessions = store.sessions({ limit: 20 });
+    assert.equal(sessions.length, 4);
+    assert.equal(sessions.find((s) => s.id === "claude:claude-sess-1")?.project, "/home/dev/webapp");
+    assert.equal(sessions.find((s) => s.id === "codex:codex-sess-1")?.project, "/home/dev/cli-tool");
+    assert.equal(sessions.find((s) => s.id === "cursor:comp-1")?.project, "/home/dev/cursor-app");
+    assert.equal(sessions.find((s) => s.id === "cursor:tab-1")?.project, "/home/dev/legacy-workspace");
+
+    assert.ok(store.search({ query: "cluster-node-timeout", source: "claude" }).length >= 1);
+    assert.ok(store.search({ query: "promhttp", source: "codex" }).length >= 1);
+    assert.ok(store.search({ query: "SQLITE_BUSY", source: "cursor" }).length >= 1);
+
+    // Idempotent second run: zero files scanned, zero messages inserted
+    const second = collectAll(cfg);
+    assert.equal(second.claude.filesScanned, 0);
+    assert.equal(second.claude.messagesInserted, 0);
+    assert.equal(second.codex.filesScanned, 0);
+    assert.equal(second.codex.messagesInserted, 0);
+    assert.equal(second.cursor.filesScanned, 0);
+    assert.equal(second.cursor.messagesInserted, 0);
+
+    // Incremental delta run: append 1 turn to Claude, 1 turn to Codex, and add 1 bubble to Cursor globalStorage
+    fs.appendFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: "user",
+        uuid: "cu2",
+        sessionId: "claude-sess-1",
+        cwd: "/home/dev/webapp",
+        timestamp: "2026-12-23T10:05:00.000Z",
+        message: { role: "user", content: "Follow-up: increase timeout to 15000ms" },
+      }) + "\n",
+    );
+    fs.appendFileSync(
+      codexFile,
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-12-23T11:05:00.000Z",
+        payload: {
+          id: "x3",
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Also add histogram buckets for latency" }],
+        },
+      }) + "\n",
+    );
+    const globalDb2 = new DatabaseSync(globalDbPath);
+    globalDb2
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "bubbleId:comp-1:b3",
+        JSON.stringify({
+          type: 1,
+          text: "Thanks, switching to snapshot fallback resolved SQLITE_BUSY.",
+          createdAt: "2026-12-23T12:05:00.000Z",
+        }),
+      );
+    globalDb2
+      .prepare("UPDATE cursorDiskKV SET value = ? WHERE key = ?")
+      .run(
+        JSON.stringify({
+          composerId: "comp-1",
+          name: "SQLite WAL debugging",
+          workspaceUri: "file:///home/dev/cursor-app",
+          createdAt: "2026-12-23T12:00:00.000Z",
+          lastUpdatedAt: "2026-12-23T12:05:00.000Z",
+          fullConversationHeadersOnly: [
+            { bubbleId: "b1", type: 1 },
+            { bubbleId: "b2", type: 2 },
+            { bubbleId: "b3", type: 1 },
+          ],
+        }),
+        "composerData:comp-1",
+      );
+    globalDb2.close();
+
+    const third = collectAll(cfg);
+    assert.equal(third.claude.filesScanned, 1);
+    assert.equal(third.claude.messagesInserted, 1);
+    assert.equal(third.codex.filesScanned, 1);
+    assert.equal(third.codex.messagesInserted, 1);
+    // Only globalStorage/state.vscdb changed; workspaceStorage DB stayed unchanged!
+    assert.equal(third.cursor.filesScanned, 1);
+    assert.equal(third.cursor.messagesInserted, 1);
+
+    // Verify no duplicate messages exist
+    const overview = store.overview();
+    assert.equal(overview.local.sessionCount, 4);
+    assert.equal(overview.local.messageCount, 11);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude Code, Codex CLI, and Cursor collectors enforce stripPrivateTags and privacy.excludedProjects", () => {
+  const root = makeTempDir("agent-memory-native-privacy-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    const cursorDir = path.join(root, "cursor");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(path.join(cursorDir, "globalStorage"), { recursive: true });
+
+    // Allowed + private tag fixtures and excluded-project fixtures for all three sources
+    fs.writeFileSync(
+      path.join(claudeDir, "s-keep.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "u1",
+        sessionId: "s-keep",
+        cwd: "/work/public-app",
+        timestamp: "2026-12-23T10:00:00.000Z",
+        message: { role: "user", content: "Public note <private>CLAUDE_SECRET_123</private> end" },
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(claudeDir, "s-drop.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "u2",
+        sessionId: "s-drop",
+        cwd: "/work/secret-corp/repo",
+        timestamp: "2026-12-23T10:01:00.000Z",
+        message: { role: "user", content: "Should be excluded by project" },
+      }) + "\n",
+    );
+
+    fs.writeFileSync(
+      path.join(codexDir, "c-keep.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "c-keep", cwd: "/work/public-app" } }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-23T11:00:00.000Z",
+          payload: {
+            id: "m1",
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Codex public <private>CODEX_SECRET_456</private> ok" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      path.join(codexDir, "c-drop.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "c-drop", cwd: "/work/secret-corp/cli" } }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-23T11:01:00.000Z",
+          payload: { id: "m2", type: "message", role: "user", content: "Excluded codex project" },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const curDb = new DatabaseSync(path.join(cursorDir, "globalStorage", "state.vscdb"));
+    curDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    curDb
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "composerData:cur-keep",
+        JSON.stringify({
+          composerId: "cur-keep",
+          name: "Title <private>TITLE_SECRET</private>",
+          workspaceUri: "file:///work/public-app",
+          conversation: [
+            {
+              bubbleId: "b1",
+              type: 1,
+              text: "Cursor public <private>CURSOR_SECRET_789</private> done",
+              createdAt: "2026-12-23T12:00:00.000Z",
+            },
+          ],
+        }),
+      );
+    curDb
+      .prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "composerData:cur-drop",
+        JSON.stringify({
+          composerId: "cur-drop",
+          name: "Secret workspace",
+          workspaceUri: "file:///work/secret-corp/ui",
+          conversation: [
+            { bubbleId: "b2", type: 1, text: "Excluded cursor project", createdAt: "2026-12-23T12:01:00.000Z" },
+          ],
+        }),
+      );
+    curDb.close();
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      privacy: {
+        stripPrivateTags: true,
+        excludedProjects: ["/work/secret-corp/**"],
+      },
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+        cursor: { enable: true, storageDir: cursorDir },
+      },
+    });
+
+    collectAll(cfg);
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const sessions = db.prepare("SELECT id, title, project FROM sessions ORDER BY id").all();
+      assert.deepEqual(
+        sessions.map((s) => s.id),
+        ["claude:s-keep", "codex:c-keep", "cursor:cur-keep"],
+      );
+      const messages = db.prepare("SELECT id, content FROM messages ORDER BY id").all();
+      assert.equal(messages.length, 3);
+      for (const m of messages) {
+        assert.ok(!m.content.includes("SECRET"), `Private block leaked in ${m.id}: ${m.content}`);
+      }
+      const curSession = sessions.find((s) => s.id === "cursor:cur-keep");
+      assert.ok(!curSession.title.includes("TITLE_SECRET"));
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("canonicalSessionKey recognizes cursor prefix and dedupeSessionsPreferLocal prefers local claude/codex over Obelisk", () => {
+  assert.equal(canonicalSessionKey("cursor:comp-123"), "comp-123");
+  assert.equal(canonicalSessionKey("claude:shared-uuid-1"), "shared-uuid-1");
+  assert.equal(canonicalSessionKey("codex:shared-uuid-2"), "shared-uuid-2");
+
+  const root = makeTempDir("agent-memory-obelisk-dedupe-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(claudeDir, "shared-uuid-1.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "lu1",
+        sessionId: "shared-uuid-1",
+        cwd: "/repo/app",
+        timestamp: "2026-12-23T10:00:00.000Z",
+        message: { role: "user", content: "Local Claude session message" },
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(codexDir, "shared-uuid-2.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "shared-uuid-2", cwd: "/repo/cli" } }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-23T11:00:00.000Z",
+          payload: { id: "lm1", type: "message", role: "user", content: "Local Codex session message" },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT,
+        started_at TEXT, ended_at TEXT, message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT,
+        timestamp TEXT, visibility TEXT, is_meta INTEGER
+      );
+    `);
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "claude:shared-uuid-1",
+        "claude",
+        "Obelisk Claude copy",
+        "/repo/app",
+        "2026-12-23T10:00:00.000Z",
+        "2026-12-23T10:05:00.000Z",
+        1,
+      );
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "codex:shared-uuid-2",
+        "codex",
+        "Obelisk Codex copy",
+        "/repo/cli",
+        "2026-12-23T11:00:00.000Z",
+        "2026-12-23T11:05:00.000Z",
+        1,
+      );
+    obDb
+      .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "pi:obelisk-only-3",
+        "pi",
+        "Obelisk Pi only",
+        "/repo/pi",
+        "2026-12-23T09:00:00.000Z",
+        "2026-12-23T09:05:00.000Z",
+        1,
+      );
+    obDb.close();
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        cursor: { enable: false },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    collectAll(cfg);
+
+    const store = createStoreApi(cfg);
+    const sessions = store.sessions({ limit: 20 });
+    const byKey = new Map(sessions.map((s) => [canonicalSessionKey(s.id), s]));
+    assert.equal(sessions.length, 3);
+    assert.equal(byKey.get("shared-uuid-1")?.source, "claude");
+    assert.equal(byKey.get("shared-uuid-2")?.source, "codex");
+    assert.equal(byKey.get("obelisk-only-3")?.source, "obelisk:pi");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Cursor .mdc rules injection preserves frontmatter & user content, and uninstall-targets cleans markers and mcp.json", async () => {
+  const root = makeTempDir("agent-memory-cursor-rules-");
+  try {
+    const dataDir = path.join(root, "state");
+    const cursorDir = path.join(root, ".cursor");
+    const rulesFile = path.join(cursorDir, "rules", "agent-memory.mdc");
+    const mcpPath = path.join(cursorDir, "mcp.json");
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: {
+          enable: true,
+          dir: cursorDir,
+          rulesFile,
+          mcpConfigPath: mcpPath,
+          injectPrompt: true,
+        },
+      },
+    });
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Preferences\n- Always write unit tests\n");
+
+    // 1. Fresh .mdc file gets default YAML frontmatter outside markers
+    await installTargetIntegrations(cfg, { mcpCommand: "/bin/mock-mcp" });
+    const inj1 = injectTargets(cfg);
+    assert.equal(inj1.results.cursor.changed, true);
+    const content1 = fs.readFileSync(rulesFile, "utf8");
+    assert.match(content1, /^---\ndescription: .+\nalwaysApply: true\n---\n\n<!-- agent-memory:begin -->/);
+    assert.ok(content1.includes("Always write unit tests"));
+    assert.ok(content1.includes("<!-- agent-memory:end -->"));
+
+    // 2. Existing custom .mdc frontmatter + user text outside markers are preserved on re-inject
+    const customMdc = [
+      "---",
+      "description: Custom project rules",
+      "globs: **/*.ts",
+      "alwaysApply: false",
+      "---",
+      "",
+      "# User Cursor Rules",
+      "- Keep functions small.",
+      "",
+    ].join("\n");
+    fs.writeFileSync(rulesFile, customMdc);
+    const inj2 = injectTargets(cfg);
+    assert.equal(inj2.results.cursor.changed, true);
+    const content2 = fs.readFileSync(rulesFile, "utf8");
+    assert.ok(content2.startsWith("---\ndescription: Custom project rules\nglobs: **/*.ts\nalwaysApply: false\n---"));
+    assert.ok(content2.includes("# User Cursor Rules\n- Keep functions small."));
+    assert.ok(content2.includes("<!-- agent-memory:begin -->"));
+    assert.ok(content2.includes("Always write unit tests"));
+
+    // 3. uninstall-targets clears markers (keeping frontmatter & user text) and removes MCP entry
+    const uninst = await uninstallTargetIntegrations(cfg);
+    assert.equal(uninst.markers.cursor.changed, true);
+    assert.equal(uninst.cursorMcp.changed, true);
+    const afterRules = fs.readFileSync(rulesFile, "utf8");
+    assert.ok(!afterRules.includes("agent-memory:begin"));
+    assert.ok(!afterRules.includes("Always write unit tests"));
+    assert.ok(afterRules.startsWith("---\ndescription: Custom project rules\nglobs: **/*.ts\nalwaysApply: false\n---"));
+    assert.ok(afterRules.includes("# User Cursor Rules\n- Keep functions small."));
+    const afterMcp = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+    assert.equal(afterMcp.mcpServers?.["agent-memory"], undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor reports claude, codex, and cursor sources read-only without creating missing directories", async () => {
+  assert.equal(getDefaultCursorStorageDir("darwin", {}), "~/Library/Application Support/Cursor/User");
+  assert.equal(
+    getDefaultCursorStorageDir("linux", { XDG_CONFIG_HOME: "/tmp/xdg-cfg" }),
+    path.join("/tmp/xdg-cfg", "Cursor", "User"),
+  );
+  assert.equal(
+    getDefaultCursorStorageDir("win32", { APPDATA: "C:\\Users\\dev\\AppData\\Roaming" }),
+    path.join("C:\\Users\\dev\\AppData\\Roaming", "Cursor", "User"),
+  );
+
+  const root = makeTempDir("agent-memory-doctor-native-");
+  try {
+    const missingClaude = path.join(root, "missing-claude");
+    const missingCodex = path.join(root, "missing-codex");
+    const missingCursor = path.join(root, "missing-cursor");
+
+    const missingCfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "state"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: true, projectsDir: missingClaude },
+        codex: { enable: true, sessionsDir: missingCodex },
+        cursor: { enable: true, storageDir: missingCursor },
+      },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+    });
+
+    const warnReport = await runDoctor({ cfg: missingCfg });
+    assert.equal(warnReport.ok, true);
+    assert.equal(warnReport.checks.find((c) => c.id === "source.claude")?.status, "warn");
+    assert.equal(warnReport.checks.find((c) => c.id === "source.codex")?.status, "warn");
+    assert.equal(warnReport.checks.find((c) => c.id === "source.cursor")?.status, "warn");
+    assert.equal(fs.existsSync(missingClaude), false, "doctor must not create missing Claude directory");
+    assert.equal(fs.existsSync(missingCodex), false, "doctor must not create missing Codex directory");
+    assert.equal(fs.existsSync(missingCursor), false, "doctor must not create missing Cursor directory");
+
+    // Now create valid readable source fixtures and verify doctor reports pass
+    fs.mkdirSync(missingClaude, { recursive: true });
+    fs.mkdirSync(missingCodex, { recursive: true });
+    fs.mkdirSync(path.join(missingCursor, "globalStorage"), { recursive: true });
+    const cursorDb = new DatabaseSync(path.join(missingCursor, "globalStorage", "state.vscdb"));
+    cursorDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    cursorDb.close();
+
+    const passReport = await runDoctor({ cfg: missingCfg });
+    assert.equal(passReport.ok, true);
+    assert.equal(passReport.checks.find((c) => c.id === "source.claude")?.status, "pass");
+    assert.equal(passReport.checks.find((c) => c.id === "source.codex")?.status, "pass");
+    assert.equal(passReport.checks.find((c) => c.id === "source.cursor")?.status, "pass");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

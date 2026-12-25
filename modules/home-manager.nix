@@ -59,6 +59,18 @@ let
         enable = cfg.sources.antigravity.enable;
         brainDir = cfg.sources.antigravity.brainDir;
       };
+      claude = {
+        enable = cfg.sources.claude.enable;
+        projectsDir = cfg.sources.claude.projectsDir;
+      };
+      codex = {
+        enable = cfg.sources.codex.enable;
+        sessionsDir = cfg.sources.codex.sessionsDir;
+      };
+      cursor = {
+        enable = cfg.sources.cursor.enable;
+        storageDir = cfg.sources.cursor.storageDir;
+      };
     };
     targets = {
       alma = {
@@ -100,8 +112,10 @@ let
       cursor = {
         enable = cfg.targets.cursor.enable;
         dir = cfg.targets.cursor.dir;
+        rulesFile = cfg.targets.cursor.rulesFile;
         mcpConfigPath = cfg.targets.cursor.mcpConfigPath;
         mcpServerName = cfg.targets.cursor.mcpServerName;
+        injectPrompt = cfg.targets.cursor.injectPrompt;
       };
     };
   };
@@ -330,6 +344,40 @@ in
           default = "~/.gemini/antigravity-cli/brain";
         };
       };
+      claude = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        projectsDir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude/projects";
+        };
+      };
+      codex = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        sessionsDir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex/sessions";
+        };
+      };
+      cursor = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        storageDir = lib.mkOption {
+          type = lib.types.str;
+          default =
+            if pkgs.stdenv.isDarwin then
+              "~/Library/Application Support/Cursor/User"
+            else
+              "~/.config/Cursor/User";
+        };
+      };
     };
 
     targets = {
@@ -462,6 +510,10 @@ in
           type = lib.types.str;
           default = "~/.cursor";
         };
+        rulesFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.cursor/rules/agent-memory.mdc";
+        };
         mcpConfigPath = lib.mkOption {
           type = lib.types.str;
           default = "~/.cursor/mcp.json";
@@ -469,6 +521,10 @@ in
         mcpServerName = lib.mkOption {
           type = lib.types.str;
           default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
         };
       };
     };

@@ -2,7 +2,10 @@
  * Lossless L2 collectors for:
  *   1. Alma (~/.config/alma/chat_threads.db)
  *   2. Antigravity (~/.gemini/antigravity-cli/brain/<conv-id>/.system_generated/logs/transcript.jsonl)
- * (Obelisk's SQLite DB for Pi/Claude/Codex is federated directly read-only in store.mjs.)
+ *   3. Claude Code (~/.claude/projects/<project>/<session>.jsonl)
+ *   4. Codex CLI (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl)
+ *   5. Cursor (globalStorage/state.vscdb & workspaceStorage/<hash>/state.vscdb)
+ * (Obelisk's SQLite DB for Pi/Claude/Codex is optionally federated read-only in store.mjs.)
  */
 
 import fs from "node:fs";
@@ -94,11 +97,11 @@ function statFingerprint(filePath, { optional = false } = {}) {
   }
 }
 
-function readAlmaFingerprints(dbPath) {
+function readDbFingerprints(dbPath) {
   const resolved = fs.realpathSync(dbPath);
   const dbStat = statFingerprint(resolved);
   const walStat = statFingerprint(`${resolved}-wal`, { optional: true });
-  return { dbStat, walStat };
+  return { resolved, dbStat, walStat };
 }
 
 function isValidStatFingerprint(fp) {
@@ -141,7 +144,7 @@ export function collectAlma(cfg, { full = false } = {}) {
 
   // Capture DB and -wal fingerprints before opening the database so concurrent
   // writes during a scan produce a mismatch on the next incremental run.
-  const { dbStat, walStat } = readAlmaFingerprints(dbPath);
+  const { dbStat, walStat } = readDbFingerprints(dbPath);
 
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
     const cursor = full ? null : getMeta(archiveDb, "cursor:alma");
@@ -589,6 +592,1208 @@ export function collectAntigravity(cfg, { full = false } = {}) {
   });
 }
 
+function listJsonlFilesRecursive(rootDir, { errorSamples = [], ioErrorsRef = { count: 0 } } = {}) {
+  const files = [];
+  const visitedDirs = new Set();
+
+  const walk = (dir) => {
+    let realDir;
+    try {
+      realDir = fs.realpathSync(dir);
+    } catch (err) {
+      ioErrorsRef.count += 1;
+      pushErrorSample(errorSamples, {
+        type: "io_error",
+        op: "realpath",
+        path: dir,
+        error: formatErrorMessage(err, "realpathSync failed"),
+      });
+      return;
+    }
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      ioErrorsRef.count += 1;
+      pushErrorSample(errorSamples, {
+        type: "io_error",
+        op: "readdir",
+        path: dir,
+        error: formatErrorMessage(err, "readdirSync failed"),
+      });
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(fullPath);
+      } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+        files.push(fullPath);
+      } else if (ent.isSymbolicLink()) {
+        try {
+          const st = fs.statSync(fullPath);
+          if (st.isDirectory()) walk(fullPath);
+          else if (st.isFile() && ent.name.endsWith(".jsonl")) files.push(fullPath);
+        } catch (err) {
+          ioErrorsRef.count += 1;
+          pushErrorSample(errorSamples, {
+            type: "io_error",
+            op: "stat",
+            path: fullPath,
+            error: formatErrorMessage(err, "statSync failed"),
+          });
+        }
+      }
+    }
+  };
+
+  walk(rootDir);
+  return files;
+}
+
+function scanIncrementalJsonlChunk(chunk, startOffset, onObject, onParseError) {
+  if (!chunk || chunk.length === 0) return startOffset;
+  const lastNewlineIdx = chunk.lastIndexOf(0x0a);
+  if (lastNewlineIdx !== -1) {
+    const completeText = chunk.subarray(0, lastNewlineIdx + 1).toString("utf8");
+    const lines = completeText.split(/\r?\n/);
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+      const line = lines[lineIdx];
+      if (!line.trim()) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch (err) {
+        onParseError(err, lineIdx);
+        continue;
+      }
+      onObject(obj);
+    }
+    return startOffset + lastNewlineIdx + 1;
+  }
+
+  const trimmed = chunk.toString("utf8").trim();
+  if (trimmed) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === "object") {
+        onObject(obj);
+        return startOffset + chunk.length;
+      }
+    } catch {
+      // Incomplete trailing JSON line; leave offset unadvanced until more bytes arrive.
+    }
+  }
+  return startOffset;
+}
+
+const GENERIC_PROJECT_KEYS = [
+  "cwd",
+  "project_path",
+  "projectPath",
+  "project",
+  "workspace_root",
+  "workspace_path",
+  "workspacePath",
+  "workspace",
+  "working_directory",
+  "workingDirectory",
+];
+
+function extractProjectFromContainers(containers) {
+  for (const container of containers) {
+    if (!container || typeof container !== "object") continue;
+    for (const key of GENERIC_PROJECT_KEYS) {
+      const raw = container[key];
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const normalized = normalizeProjectPath(raw);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
+}
+
+function extractTextBlocks(content, { includeToolUse = true } = {}) {
+  const parts = [];
+  if (typeof content === "string") {
+    if (content.trim()) parts.push(content);
+    return parts;
+  }
+  if (!Array.isArray(content)) return parts;
+  for (const item of content) {
+    if (typeof item === "string") {
+      if (item.trim()) parts.push(item);
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const itemType = item.type;
+    if (itemType === "thinking" || itemType === "tool_result") continue;
+    if (
+      (itemType === "text" || itemType === "input_text" || itemType === "output_text" || !itemType) &&
+      typeof item.text === "string" &&
+      item.text.trim()
+    ) {
+      parts.push(item.text);
+    } else if (includeToolUse && itemType === "tool_use" && item.name) {
+      const argStr = item.input ? JSON.stringify(item.input).slice(0, 300) : "";
+      parts.push(`[tool:${item.name}] ${argStr}`.trim());
+    }
+  }
+  return parts;
+}
+
+function parseClaudeRecord(obj, { sessionId, lineSeq, stripPrivateTags: shouldStripPrivate = true } = {}) {
+  if (!obj || typeof obj !== "object") return null;
+  if (obj.isMeta === true) return null;
+
+  let role = null;
+  if (obj.type === "user" || obj.type === "assistant") {
+    role = obj.message?.role === "user" || obj.message?.role === "assistant" ? obj.message.role : obj.type;
+  } else if (obj.role === "user" || obj.role === "assistant") {
+    role = obj.role;
+  } else {
+    return null;
+  }
+
+  const rawContent = obj.message?.content ?? obj.content;
+  const parts = extractTextBlocks(rawContent, { includeToolUse: role === "assistant" });
+  const text = stripSystemWrappers(parts.join("\n"), {
+    source: "claude",
+    role,
+    stripPrivateTags: shouldStripPrivate,
+  });
+  if (!text) return null;
+
+  const ts = toIsoAndMs(obj.timestamp ?? obj.created_at ?? obj.createdAt);
+  const msgKey = typeof obj.uuid === "string" && obj.uuid.trim()
+    ? obj.uuid.trim()
+    : typeof obj.id === "string" && obj.id.trim()
+      ? obj.id.trim()
+      : `line:${lineSeq}`;
+
+  return {
+    id: `claude:${sessionId}:${msgKey}`,
+    session_id: `claude:${sessionId}`,
+    source: "claude",
+    role,
+    content: text,
+    model: role === "assistant" ? (obj.message?.model || obj.model || null) : null,
+    created_at: ts.iso,
+    created_at_ms: ts.ms,
+  };
+}
+
+export function collectClaude(cfg, { full = false } = {}) {
+  const emptyTelemetry = {
+    filesScanned: 0,
+    sessionsUpserted: 0,
+    messagesInserted: 0,
+    ioErrors: 0,
+    parseErrors: 0,
+    errorSamples: [],
+  };
+  if (!isEnabled(cfg.sources?.claude, false)) {
+    return { ok: true, skipped: true, reason: "disabled", error: null, ...emptyTelemetry };
+  }
+  const projectsDir = cfg.sources.claude.projectsDir;
+  if (!projectsDir || !fs.existsSync(projectsDir)) {
+    return { ok: true, skipped: true, reason: `not found: ${projectsDir}`, error: null, ...emptyTelemetry };
+  }
+
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
+
+  return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
+    const fileStates = full ? {} : (getMeta(archiveDb, "cursor:claude") || {});
+    const nextFileStates = { ...fileStates };
+    const errorSamples = [];
+    const ioErrorsRef = { count: 0 };
+    const jsonlFiles = listJsonlFilesRecursive(projectsDir, { errorSamples, ioErrorsRef });
+    const pendingSessions = [];
+    const pendingMessages = [];
+    let filesScanned = 0;
+    let parseErrors = 0;
+
+    for (const filePath of jsonlFiles) {
+      const relKey = path.relative(projectsDir, filePath).replace(/\\/g, "/");
+      let stat;
+      try {
+        stat = fs.statSync(filePath);
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "stat",
+          path: filePath,
+          error: formatErrorMessage(err, "statSync failed"),
+        });
+        continue;
+      }
+
+      const prev = fileStates[relKey];
+      const hasValidPrevOffset =
+        !full &&
+        prev &&
+        typeof prev.offset === "number" &&
+        Number.isFinite(prev.offset) &&
+        prev.offset >= 0;
+
+      if (
+        hasValidPrevOffset &&
+        prev.ino === stat.ino &&
+        prev.size === stat.size &&
+        prev.mtimeMs === stat.mtimeMs
+      ) {
+        continue;
+      }
+
+      const canResume = hasValidPrevOffset && prev.ino === stat.ino && stat.size >= prev.offset;
+      const startOffset = canResume ? prev.offset : 0;
+      const bytesToRead = stat.size - startOffset;
+
+      let chunk;
+      try {
+        chunk = readRangeSync(filePath, startOffset, bytesToRead);
+      } catch (err) {
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "read",
+          path: filePath,
+          offset: startOffset,
+          error: formatErrorMessage(err, "readRangeSync failed"),
+        });
+        continue;
+      }
+
+      filesScanned += 1;
+
+      const messages = [];
+      let lineSeq = canResume && startOffset > 0 && Number.isInteger(prev.lineSeq) ? prev.lineSeq : 0;
+      let sessionId =
+        canResume && startOffset > 0 && typeof prev.sessionId === "string" && prev.sessionId
+          ? prev.sessionId
+          : path.basename(filePath, ".jsonl");
+      let firstTitle =
+        canResume && startOffset > 0 && typeof prev.firstTitle === "string" ? prev.firstTitle : "";
+      let firstTs =
+        canResume &&
+        startOffset > 0 &&
+        prev.firstTs &&
+        typeof prev.firstTs.iso === "string" &&
+        typeof prev.firstTs.ms === "number"
+          ? prev.firstTs
+          : null;
+      let project =
+        canResume && startOffset > 0 ? (normalizeProjectPath(prev.project) || null) : null;
+      let lastTs = null;
+
+      const nextOffset = scanIncrementalJsonlChunk(
+        chunk,
+        startOffset,
+        (obj) => {
+          lineSeq += 1;
+          if (!obj || typeof obj !== "object") return;
+          const explicitSid =
+            typeof obj.sessionId === "string" && obj.sessionId.trim()
+              ? obj.sessionId.trim()
+              : typeof obj.session_id === "string" && obj.session_id.trim()
+                ? obj.session_id.trim()
+                : null;
+          if (explicitSid && messages.length === 0) {
+            sessionId = explicitSid;
+          }
+          if (!project) {
+            project = extractProjectFromContainers([obj, obj.metadata]);
+          }
+          const msg = parseClaudeRecord(obj, {
+            sessionId,
+            lineSeq,
+            stripPrivateTags: shouldStripPrivate,
+          });
+          if (!msg) return;
+          if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
+          lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
+          if (!firstTitle && msg.role === "user") {
+            const cleanTitle = shouldStripPrivate ? stripPrivateTags(msg.content) : msg.content;
+            firstTitle = sanitizeSingleLine(cleanTitle).slice(0, 90);
+          }
+          messages.push(msg);
+        },
+        (err, lineIdx) => {
+          lineSeq += 1;
+          parseErrors += 1;
+          pushErrorSample(errorSamples, {
+            type: "parse_error",
+            path: filePath,
+            lineIndex: lineIdx,
+            error: formatErrorMessage(err, "Invalid JSONL line"),
+          });
+        },
+      );
+
+      if (messages.length > 0 && !(project && isExcluded(project))) {
+        pendingSessions.push({
+          id: `claude:${sessionId}`,
+          source: "claude",
+          title: firstTitle || sessionId,
+          project,
+          created_at: firstTs.iso,
+          created_at_ms: firstTs.ms,
+          updated_at: lastTs.iso,
+          updated_at_ms: lastTs.ms,
+        });
+        for (const msg of messages) {
+          pendingMessages.push(msg);
+        }
+      }
+
+      nextFileStates[relKey] = {
+        offset: nextOffset,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ino: stat.ino,
+        lineSeq,
+        sessionId,
+        firstTitle,
+        firstTs,
+        ...(project ? { project } : {}),
+      };
+    }
+
+    const stats =
+      pendingSessions.length > 0 || pendingMessages.length > 0
+        ? ingestBatch(
+            archiveDb,
+            { sessions: pendingSessions, messages: pendingMessages },
+            { stripPrivateTags: shouldStripPrivate },
+          )
+        : { sessionsUpserted: 0, messagesInserted: 0 };
+
+    if (full || filesScanned > 0) {
+      setMeta(archiveDb, "cursor:claude", nextFileStates);
+    }
+
+    return {
+      ok: true,
+      skipped: false,
+      error: null,
+      filesScanned,
+      sessionsUpserted: stats.sessionsUpserted,
+      messagesInserted: stats.messagesInserted,
+      ioErrors: ioErrorsRef.count,
+      parseErrors,
+      errorSamples,
+    };
+  });
+}
+
+function parseCodexRecord(
+  obj,
+  { sessionId, lineSeq, fallbackModel = null, stripPrivateTags: shouldStripPrivate = true } = {},
+) {
+  if (!obj || typeof obj !== "object") return null;
+
+  let role = null;
+  let parts = [];
+  let isEventMsg = false;
+  let model = null;
+
+  if (obj.type === "response_item" && obj.payload && typeof obj.payload === "object") {
+    const p = obj.payload;
+    if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
+      role = p.role;
+      parts = extractTextBlocks(p.content, { includeToolUse: role === "assistant" });
+      model = p.model || null;
+    } else if (p.type === "function_call" && p.name) {
+      role = "assistant";
+      const args = p.arguments
+        ? (typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.arguments)).slice(0, 300)
+        : "";
+      parts = [`[tool:${p.name}] ${args}`.trim()];
+      model = p.model || null;
+    } else {
+      return null;
+    }
+  } else if (obj.type === "event_msg" && obj.payload && typeof obj.payload === "object") {
+    const p = obj.payload;
+    if (p.type === "user_message" || p.type === "agent_message") {
+      role = p.type === "user_message" ? "user" : "assistant";
+      const raw = p.message ?? p.text ?? p.content;
+      parts = extractTextBlocks(raw, { includeToolUse: false });
+      isEventMsg = true;
+    } else {
+      return null;
+    }
+  } else if (
+    (obj.type === "message" || !obj.type) &&
+    (obj.role === "user" || obj.role === "assistant")
+  ) {
+    role = obj.role;
+    parts = extractTextBlocks(obj.content, { includeToolUse: role === "assistant" });
+    model = obj.model || null;
+  } else {
+    return null;
+  }
+
+  const text = stripSystemWrappers(parts.join("\n"), {
+    source: "codex",
+    role,
+    stripPrivateTags: shouldStripPrivate,
+  });
+  if (!text) return null;
+
+  const ts = toIsoAndMs(obj.timestamp ?? obj.payload?.timestamp ?? obj.created_at ?? obj.createdAt);
+  const rawId = obj.payload?.id ?? obj.id;
+  const msgKey = typeof rawId === "string" && rawId.trim() ? rawId.trim() : `line:${lineSeq}`;
+
+  return {
+    id: `codex:${sessionId}:${msgKey}`,
+    session_id: `codex:${sessionId}`,
+    source: "codex",
+    role,
+    content: text,
+    model: role === "assistant" ? (model || obj.model || fallbackModel || null) : null,
+    created_at: ts.iso,
+    created_at_ms: ts.ms,
+    _isEventMsg: isEventMsg,
+  };
+}
+
+export function collectCodex(cfg, { full = false } = {}) {
+  const emptyTelemetry = {
+    filesScanned: 0,
+    sessionsUpserted: 0,
+    messagesInserted: 0,
+    ioErrors: 0,
+    parseErrors: 0,
+    errorSamples: [],
+  };
+  if (!isEnabled(cfg.sources?.codex, false)) {
+    return { ok: true, skipped: true, reason: "disabled", error: null, ...emptyTelemetry };
+  }
+  const sessionsDir = cfg.sources.codex.sessionsDir;
+  if (!sessionsDir || !fs.existsSync(sessionsDir)) {
+    return { ok: true, skipped: true, reason: `not found: ${sessionsDir}`, error: null, ...emptyTelemetry };
+  }
+
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
+
+  return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
+    const fileStates = full ? {} : (getMeta(archiveDb, "cursor:codex") || {});
+    const nextFileStates = { ...fileStates };
+    const errorSamples = [];
+    const ioErrorsRef = { count: 0 };
+    const jsonlFiles = listJsonlFilesRecursive(sessionsDir, { errorSamples, ioErrorsRef });
+    const pendingSessions = [];
+    const pendingMessages = [];
+    let filesScanned = 0;
+    let parseErrors = 0;
+
+    for (const filePath of jsonlFiles) {
+      const relKey = path.relative(sessionsDir, filePath).replace(/\\/g, "/");
+      let stat;
+      try {
+        stat = fs.statSync(filePath);
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") continue;
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "stat",
+          path: filePath,
+          error: formatErrorMessage(err, "statSync failed"),
+        });
+        continue;
+      }
+
+      const prev = fileStates[relKey];
+      const hasValidPrevOffset =
+        !full &&
+        prev &&
+        typeof prev.offset === "number" &&
+        Number.isFinite(prev.offset) &&
+        prev.offset >= 0;
+
+      if (
+        hasValidPrevOffset &&
+        prev.ino === stat.ino &&
+        prev.size === stat.size &&
+        prev.mtimeMs === stat.mtimeMs
+      ) {
+        continue;
+      }
+
+      const canResume = hasValidPrevOffset && prev.ino === stat.ino && stat.size >= prev.offset;
+      const startOffset = canResume ? prev.offset : 0;
+      const bytesToRead = stat.size - startOffset;
+
+      let chunk;
+      try {
+        chunk = readRangeSync(filePath, startOffset, bytesToRead);
+      } catch (err) {
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "read",
+          path: filePath,
+          offset: startOffset,
+          error: formatErrorMessage(err, "readRangeSync failed"),
+        });
+        continue;
+      }
+
+      filesScanned += 1;
+
+      const messages = [];
+      let lineSeq = canResume && startOffset > 0 && Number.isInteger(prev.lineSeq) ? prev.lineSeq : 0;
+      let sessionId =
+        canResume && startOffset > 0 && typeof prev.sessionId === "string" && prev.sessionId
+          ? prev.sessionId
+          : path.basename(filePath, ".jsonl");
+      let firstTitle =
+        canResume && startOffset > 0 && typeof prev.firstTitle === "string" ? prev.firstTitle : "";
+      let firstTs =
+        canResume &&
+        startOffset > 0 &&
+        prev.firstTs &&
+        typeof prev.firstTs.iso === "string" &&
+        typeof prev.firstTs.ms === "number"
+          ? prev.firstTs
+          : null;
+      let project =
+        canResume && startOffset > 0 ? (normalizeProjectPath(prev.project) || null) : null;
+      let model =
+        canResume && startOffset > 0 && typeof prev.model === "string" ? prev.model : null;
+      let lastTs = null;
+
+      const nextOffset = scanIncrementalJsonlChunk(
+        chunk,
+        startOffset,
+        (obj) => {
+          lineSeq += 1;
+          if (!obj || typeof obj !== "object") return;
+          if (obj.type === "session_meta") {
+            const metaId = obj.payload?.id || obj.id;
+            if (typeof metaId === "string" && metaId.trim() && messages.length === 0) {
+              sessionId = metaId.trim();
+            }
+          } else if (messages.length === 0) {
+            const explicitSid =
+              (typeof obj.session_id === "string" && obj.session_id.trim()) ||
+              (typeof obj.sessionId === "string" && obj.sessionId.trim()) ||
+              (typeof obj.payload?.session_id === "string" && obj.payload.session_id.trim()) ||
+              null;
+            if (explicitSid) sessionId = explicitSid;
+          }
+
+          if (!project) {
+            project = extractProjectFromContainers([obj, obj.payload, obj.metadata]);
+          }
+          const foundModel = obj.payload?.model || obj.payload?.info?.model || (obj.type === "turn_context" ? obj.model : null);
+          if (typeof foundModel === "string" && foundModel.trim()) {
+            model = foundModel.trim();
+          }
+
+          const parsed = parseCodexRecord(obj, {
+            sessionId,
+            lineSeq,
+            fallbackModel: model,
+            stripPrivateTags: shouldStripPrivate,
+          });
+          if (!parsed) return;
+
+          const { _isEventMsg, ...msg } = parsed;
+          // Deduplicate adjacent identical turn when Codex writes both response_item and event_msg.
+          const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+          if (lastMsg && lastMsg.role === msg.role && lastMsg.content === msg.content) {
+            if (_isEventMsg || !lastMsg.model) {
+              return;
+            }
+          }
+
+          if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
+          lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
+          if (!firstTitle && msg.role === "user") {
+            const cleanTitle = shouldStripPrivate ? stripPrivateTags(msg.content) : msg.content;
+            firstTitle = sanitizeSingleLine(cleanTitle).slice(0, 90);
+          }
+          messages.push(msg);
+        },
+        (err, lineIdx) => {
+          lineSeq += 1;
+          parseErrors += 1;
+          pushErrorSample(errorSamples, {
+            type: "parse_error",
+            path: filePath,
+            lineIndex: lineIdx,
+            error: formatErrorMessage(err, "Invalid JSONL line"),
+          });
+        },
+      );
+
+      if (messages.length > 0 && !(project && isExcluded(project))) {
+        pendingSessions.push({
+          id: `codex:${sessionId}`,
+          source: "codex",
+          title: firstTitle || sessionId,
+          project,
+          created_at: firstTs.iso,
+          created_at_ms: firstTs.ms,
+          updated_at: lastTs.iso,
+          updated_at_ms: lastTs.ms,
+        });
+        for (const msg of messages) {
+          pendingMessages.push(msg);
+        }
+      }
+
+      nextFileStates[relKey] = {
+        offset: nextOffset,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ino: stat.ino,
+        lineSeq,
+        sessionId,
+        firstTitle,
+        firstTs,
+        ...(project ? { project } : {}),
+        ...(model ? { model } : {}),
+      };
+    }
+
+    const stats =
+      pendingSessions.length > 0 || pendingMessages.length > 0
+        ? ingestBatch(
+            archiveDb,
+            { sessions: pendingSessions, messages: pendingMessages },
+            { stripPrivateTags: shouldStripPrivate },
+          )
+        : { sessionsUpserted: 0, messagesInserted: 0 };
+
+    if (full || filesScanned > 0) {
+      setMeta(archiveDb, "cursor:codex", nextFileStates);
+    }
+
+    return {
+      ok: true,
+      skipped: false,
+      error: null,
+      filesScanned,
+      sessionsUpserted: stats.sessionsUpserted,
+      messagesInserted: stats.messagesInserted,
+      ioErrors: ioErrorsRef.count,
+      parseErrors,
+      errorSamples,
+    };
+  });
+}
+
+function fileUriToProjectPath(rawUri) {
+  if (typeof rawUri !== "string" || !rawUri.trim()) return null;
+  const trimmed = rawUri.trim();
+  if (trimmed.startsWith("file://")) {
+    try {
+      let pathname = decodeURIComponent(new URL(trimmed).pathname);
+      if (/^\/[A-Za-z]:\//.test(pathname)) {
+        pathname = pathname.slice(1);
+      }
+      return normalizeProjectPath(pathname) || null;
+    } catch {
+      return null;
+    }
+  }
+  return normalizeProjectPath(trimmed) || null;
+}
+
+function readCursorWorkspaceProject(workspaceJsonPath) {
+  if (!workspaceJsonPath || !fs.existsSync(workspaceJsonPath)) return null;
+  try {
+    const doc = JSON.parse(fs.readFileSync(workspaceJsonPath, "utf8"));
+    if (!doc || typeof doc !== "object") return null;
+    const raw = doc.folder || doc.workspace || doc.configuration || null;
+    return fileUriToProjectPath(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function discoverCursorDbPaths(storageDir) {
+  if (!storageDir || !fs.existsSync(storageDir)) return [];
+  let st;
+  try {
+    st = fs.statSync(storageDir);
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  const seenReal = new Set();
+  const addCandidate = (dbPath, workspaceJsonPath = null) => {
+    if (!dbPath || !fs.existsSync(dbPath)) return;
+    try {
+      const dbStat = fs.statSync(dbPath);
+      if (!dbStat.isFile()) return;
+      const real = fs.realpathSync(dbPath);
+      if (seenReal.has(real)) return;
+      seenReal.add(real);
+      out.push({ dbPath, realPath: real, workspaceJsonPath });
+    } catch {
+      // Ignore unreadable candidate during discovery; collector/doctor handle errors.
+    }
+  };
+
+  if (st.isFile()) {
+    addCandidate(storageDir, path.join(path.dirname(storageDir), "workspace.json"));
+    return out;
+  }
+
+  if (!st.isDirectory()) return out;
+
+  // Direct state.vscdb inside storageDir (e.g. if user configured globalStorage or a workspace dir)
+  addCandidate(path.join(storageDir, "state.vscdb"), path.join(storageDir, "workspace.json"));
+
+  // Standard Cursor User directory layout
+  addCandidate(path.join(storageDir, "globalStorage", "state.vscdb"), null);
+
+  const wsRoot = path.join(storageDir, "workspaceStorage");
+  if (fs.existsSync(wsRoot)) {
+    try {
+      const entries = fs.readdirSync(wsRoot, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const wsDir = path.join(wsRoot, ent.name);
+        addCandidate(path.join(wsDir, "state.vscdb"), path.join(wsDir, "workspace.json"));
+      }
+    } catch {
+      // Ignore unreadable workspaceStorage dir here.
+    }
+  }
+
+  return out;
+}
+
+function normalizeCursorRole(bubble) {
+  if (!bubble || typeof bubble !== "object") return null;
+  if (bubble.type === 1 || bubble.type === "user" || bubble.role === "user") return "user";
+  if (
+    bubble.type === 2 ||
+    bubble.type === "ai" ||
+    bubble.type === "assistant" ||
+    bubble.role === "assistant" ||
+    bubble.role === "ai"
+  ) {
+    return "assistant";
+  }
+  return null;
+}
+
+function extractCursorBubbleText(bubble) {
+  if (!bubble || typeof bubble !== "object") return "";
+  for (const field of ["text", "rawText", "content", "message"]) {
+    const val = bubble[field];
+    if (typeof val === "string" && val.trim()) return val;
+    if (Array.isArray(val)) {
+      const joined = extractTextBlocks(val, { includeToolUse: true }).join("\n");
+      if (joined.trim()) return joined;
+    }
+  }
+  return "";
+}
+
+function extractCursorProjectFromObj(obj, fallbackProject = null) {
+  if (obj && typeof obj === "object") {
+    for (const key of ["workspaceUri", "folderUri", "workspace", "folder"]) {
+      const parsed = fileUriToProjectPath(obj[key]);
+      if (parsed) return parsed;
+    }
+    const direct = extractProjectFromContainers([obj, obj.metadata, obj.context]);
+    if (direct) return direct;
+  }
+  return fallbackProject;
+}
+
+function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivate, isExcluded }) {
+  const tables = new Set(
+    roDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all()
+      .map((r) => r.name),
+  );
+
+  const sessionMap = new Map();
+  const messageMap = new Map();
+  const errorSamples = [];
+  let parseErrors = 0;
+  let skippedRows = 0;
+
+  const recordConversation = (rawSessionId, { title = "", project = null, createdAt = null, updatedAt = null, bubbles = [] }) => {
+    const sid = String(rawSessionId ?? "").trim();
+    if (!sid || !Array.isArray(bubbles) || bubbles.length === 0) {
+      skippedRows += 1;
+      return;
+    }
+    const resolvedProject = project || workspaceProject || null;
+    if (resolvedProject && isExcluded(resolvedProject)) {
+      skippedRows += bubbles.length;
+      return;
+    }
+
+    const normalizedMsgs = [];
+    let firstTs = null;
+    let lastTs = null;
+    let firstUserTitle = "";
+
+    for (let i = 0; i < bubbles.length; i += 1) {
+      const b = bubbles[i];
+      const role = normalizeCursorRole(b);
+      if (!role) {
+        skippedRows += 1;
+        continue;
+      }
+      const rawText = extractCursorBubbleText(b);
+      const text = stripSystemWrappers(rawText, {
+        source: "cursor",
+        role,
+        stripPrivateTags: shouldStripPrivate,
+      });
+      if (!text) {
+        skippedRows += 1;
+        continue;
+      }
+      const ts = toIsoAndMs(b.createdAt ?? b.timestamp ?? b.timingInfo?.clientStartTime ?? updatedAt ?? createdAt);
+      if (!firstTs) firstTs = ts;
+      lastTs = ts;
+      if (!firstUserTitle && role === "user") {
+        const cleanFirst = shouldStripPrivate ? stripPrivateTags(text) : text;
+        firstUserTitle = sanitizeSingleLine(cleanFirst).slice(0, 90);
+      }
+      const bubbleKey =
+        (typeof b.bubbleId === "string" && b.bubbleId.trim()) ||
+        (typeof b.id === "string" && b.id.trim()) ||
+        `b:${i}`;
+      const msgId = `cursor:${sid}:${bubbleKey}`;
+      normalizedMsgs.push({
+        id: msgId,
+        session_id: `cursor:${sid}`,
+        source: "cursor",
+        role,
+        content: text,
+        model: role === "assistant" ? (b.modelInfo?.modelName || b.modelType || b.model || null) : null,
+        created_at: ts.iso,
+        created_at_ms: ts.ms,
+      });
+    }
+
+    if (normalizedMsgs.length === 0) return;
+
+    const tc = createdAt ? toIsoAndMs(createdAt) : firstTs;
+    const tu = updatedAt ? toIsoAndMs(updatedAt) : lastTs;
+    const rawTitle = title || firstUserTitle || sid;
+    const cleanTitle = shouldStripPrivate ? stripPrivateTags(rawTitle) : rawTitle;
+
+    const fullSessionId = `cursor:${sid}`;
+    if (!sessionMap.has(fullSessionId)) {
+      sessionMap.set(fullSessionId, {
+        id: fullSessionId,
+        source: "cursor",
+        title: sanitizeSingleLine(cleanTitle) || sid,
+        project: resolvedProject,
+        created_at: tc.iso,
+        created_at_ms: tc.ms,
+        updated_at: tu.iso,
+        updated_at_ms: tu.ms,
+      });
+    }
+    for (const m of normalizedMsgs) {
+      if (!messageMap.has(m.id)) {
+        messageMap.set(m.id, m);
+      }
+    }
+  };
+
+  if (tables.has("cursorDiskKV")) {
+    const composerRows = roDb
+      .prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
+      .all();
+
+    let bubblesByComposer = null;
+    const loadBubblesByComposer = () => {
+      if (bubblesByComposer !== null) return bubblesByComposer;
+      bubblesByComposer = new Map();
+      const bRows = roDb
+        .prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'")
+        .all();
+      for (const row of bRows) {
+        const parts = String(row.key || "").split(":");
+        if (parts.length < 3) continue;
+        const cId = parts[1];
+        const bId = parts.slice(2).join(":");
+        let parsed;
+        try {
+          parsed = JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value).toString("utf8"));
+        } catch (err) {
+          parseErrors += 1;
+          pushErrorSample(errorSamples, {
+            type: "parse_error",
+            table: "cursorDiskKV",
+            key: row.key,
+            error: formatErrorMessage(err, "Invalid JSON"),
+          });
+          continue;
+        }
+        if (!parsed || typeof parsed !== "object") continue;
+        if (!bubblesByComposer.has(cId)) bubblesByComposer.set(cId, new Map());
+        bubblesByComposer.get(cId).set(bId, { bubbleId: bId, ...parsed });
+      }
+      return bubblesByComposer;
+    };
+
+    for (const row of composerRows) {
+      const keySid = String(row.key || "").slice("composerData:".length);
+      let doc;
+      try {
+        doc = JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value).toString("utf8"));
+      } catch (err) {
+        parseErrors += 1;
+        pushErrorSample(errorSamples, {
+          type: "parse_error",
+          table: "cursorDiskKV",
+          key: row.key,
+          error: formatErrorMessage(err, "Invalid JSON"),
+        });
+        continue;
+      }
+      if (!doc || typeof doc !== "object") {
+        skippedRows += 1;
+        continue;
+      }
+      const sid = doc.composerId || keySid;
+      const project = extractCursorProjectFromObj(doc, workspaceProject);
+      let bubbles = [];
+      if (Array.isArray(doc.conversation) && doc.conversation.length > 0) {
+        bubbles = doc.conversation;
+      } else if (Array.isArray(doc.fullConversationHeadersOnly) && doc.fullConversationHeadersOnly.length > 0) {
+        const byComposer = loadBubblesByComposer().get(sid);
+        if (byComposer) {
+          for (const hdr of doc.fullConversationHeadersOnly) {
+            const b = byComposer.get(hdr?.bubbleId);
+            if (b) bubbles.push(b);
+          }
+        }
+      }
+      recordConversation(sid, {
+        title: doc.name || doc.title || "",
+        project,
+        createdAt: doc.createdAt ?? null,
+        updatedAt: doc.lastUpdatedAt ?? doc.updatedAt ?? null,
+        bubbles,
+      });
+    }
+  }
+
+  if (tables.has("ItemTable")) {
+    const itemRows = roDb
+      .prepare(
+        "SELECT key, value FROM ItemTable WHERE key IN ('workbench.panel.aichat.view.aichat.chatdata', 'composer.composerData')",
+      )
+      .all();
+
+    for (const row of itemRows) {
+      let doc;
+      try {
+        doc = JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value).toString("utf8"));
+      } catch (err) {
+        parseErrors += 1;
+        pushErrorSample(errorSamples, {
+          type: "parse_error",
+          table: "ItemTable",
+          key: row.key,
+          error: formatErrorMessage(err, "Invalid JSON"),
+        });
+        continue;
+      }
+      if (!doc || typeof doc !== "object") {
+        skippedRows += 1;
+        continue;
+      }
+
+      if (row.key === "workbench.panel.aichat.view.aichat.chatdata" && Array.isArray(doc.tabs)) {
+        for (const tab of doc.tabs) {
+          if (!tab || typeof tab !== "object") continue;
+          const sid = tab.tabId || tab.id;
+          const project = extractCursorProjectFromObj(tab, workspaceProject);
+          recordConversation(sid, {
+            title: tab.chatTitle || tab.title || "",
+            project,
+            createdAt: tab.createdAt ?? tab.lastSendTime ?? null,
+            updatedAt: tab.lastSendTime ?? tab.updatedAt ?? null,
+            bubbles: Array.isArray(tab.bubbles) ? tab.bubbles : [],
+          });
+        }
+      } else if (row.key === "composer.composerData" && Array.isArray(doc.allComposers)) {
+        for (const comp of doc.allComposers) {
+          if (!comp || typeof comp !== "object") continue;
+          const sid = comp.composerId || comp.id;
+          const project = extractCursorProjectFromObj(comp, workspaceProject);
+          recordConversation(sid, {
+            title: comp.name || comp.title || "",
+            project,
+            createdAt: comp.createdAt ?? null,
+            updatedAt: comp.lastUpdatedAt ?? comp.updatedAt ?? null,
+            bubbles: Array.isArray(comp.conversation) ? comp.conversation : [],
+          });
+        }
+      } else {
+        skippedRows += 1;
+      }
+    }
+  }
+
+  return {
+    sessions: [...sessionMap.values()],
+    messages: [...messageMap.values()],
+    parseErrors,
+    skippedRows,
+    errorSamples,
+  };
+}
+
+export function collectCursor(cfg, { full = false } = {}) {
+  const emptyTelemetry = {
+    filesScanned: 0,
+    sessionsUpserted: 0,
+    messagesInserted: 0,
+    ioErrors: 0,
+    parseErrors: 0,
+    skippedRows: 0,
+    errorSamples: [],
+  };
+  if (!isEnabled(cfg.sources?.cursor, false)) {
+    return { ok: true, skipped: true, reason: "disabled", error: null, ...emptyTelemetry };
+  }
+  const storageDir = cfg.sources.cursor.storageDir;
+  if (!storageDir || !fs.existsSync(storageDir)) {
+    return { ok: true, skipped: true, reason: `not found: ${storageDir}`, error: null, ...emptyTelemetry };
+  }
+
+  const candidates = discoverCursorDbPaths(storageDir);
+  if (candidates.length === 0) {
+    return { ok: true, skipped: true, reason: `no state.vscdb found in: ${storageDir}`, error: null, ...emptyTelemetry };
+  }
+
+  const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
+
+  return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
+    const dbStates = full ? {} : (getMeta(archiveDb, "cursor:cursor") || {});
+    const nextDbStates = { ...dbStates };
+    const pendingSessions = [];
+    const pendingMessages = [];
+    const errorSamples = [];
+    let filesScanned = 0;
+    let ioErrors = 0;
+    let parseErrors = 0;
+    let skippedRows = 0;
+
+    for (const candidate of candidates) {
+      let fp;
+      try {
+        fp = readDbFingerprints(candidate.dbPath);
+      } catch (err) {
+        ioErrors += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "stat",
+          path: candidate.dbPath,
+          error: formatErrorMessage(err, "statSync failed"),
+        });
+        continue;
+      }
+
+      const dbKey = fp.resolved;
+      const prev = dbStates[dbKey];
+      const fingerprintsMatch =
+        !full &&
+        Boolean(prev && typeof prev === "object") &&
+        sameStatFingerprint(prev.dbStat, fp.dbStat) &&
+        sameStatFingerprint(prev.walStat, fp.walStat);
+
+      if (fingerprintsMatch) {
+        continue;
+      }
+
+      const workspaceProject = readCursorWorkspaceProject(candidate.workspaceJsonPath);
+      let extracted;
+      try {
+        extracted = withReadonlyDb(candidate.dbPath, (roDb) =>
+          extractCursorSessionsFromDb(roDb, {
+            workspaceProject,
+            shouldStripPrivate,
+            isExcluded,
+          }),
+        );
+      } catch (err) {
+        ioErrors += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "sqlite",
+          path: candidate.dbPath,
+          error: formatErrorMessage(err, "SQLite read failed"),
+        });
+        continue;
+      }
+
+      filesScanned += 1;
+      parseErrors += extracted.parseErrors;
+      skippedRows += extracted.skippedRows;
+      for (const s of extracted.errorSamples) {
+        pushErrorSample(errorSamples, { path: candidate.dbPath, ...s });
+      }
+      for (const s of extracted.sessions) pendingSessions.push(s);
+      for (const m of extracted.messages) pendingMessages.push(m);
+
+      nextDbStates[dbKey] = {
+        dbStat: fp.dbStat,
+        walStat: fp.walStat,
+      };
+    }
+
+    const stats =
+      pendingSessions.length > 0 || pendingMessages.length > 0
+        ? ingestBatch(
+            archiveDb,
+            { sessions: pendingSessions, messages: pendingMessages },
+            { stripPrivateTags: shouldStripPrivate },
+          )
+        : { sessionsUpserted: 0, messagesInserted: 0 };
+
+    if (full || filesScanned > 0) {
+      setMeta(archiveDb, "cursor:cursor", nextDbStates);
+    }
+
+    return {
+      ok: true,
+      skipped: false,
+      error: null,
+      filesScanned,
+      sessionsUpserted: stats.sessionsUpserted,
+      messagesInserted: stats.messagesInserted,
+      ioErrors,
+      parseErrors,
+      skippedRows,
+      errorSamples,
+    };
+  });
+}
+
 function runCollectorSafely(fn, fallbackTelemetry) {
   try {
     const res = fn();
@@ -618,6 +1823,18 @@ export function collectAll(cfg, { full = false } = {}) {
     antigravity: runCollectorSafely(
       () => collectAntigravity(cfg, { full }),
       { filesScanned: 0, sessionsUpserted: 0, messagesInserted: 0, ioErrors: 0, parseErrors: 0, errorSamples: [] },
+    ),
+    claude: runCollectorSafely(
+      () => collectClaude(cfg, { full }),
+      { filesScanned: 0, sessionsUpserted: 0, messagesInserted: 0, ioErrors: 0, parseErrors: 0, errorSamples: [] },
+    ),
+    codex: runCollectorSafely(
+      () => collectCodex(cfg, { full }),
+      { filesScanned: 0, sessionsUpserted: 0, messagesInserted: 0, ioErrors: 0, parseErrors: 0, errorSamples: [] },
+    ),
+    cursor: runCollectorSafely(
+      () => collectCursor(cfg, { full }),
+      { filesScanned: 0, sessionsUpserted: 0, messagesInserted: 0, ioErrors: 0, parseErrors: 0, skippedRows: 0, errorSamples: [] },
     ),
   };
 }

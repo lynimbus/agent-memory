@@ -34,7 +34,7 @@ export function canonicalSessionKey(sessionId) {
   const colonIdx = s.indexOf(":");
   if (colonIdx > 0) {
     const prefix = s.slice(0, colonIdx);
-    if (["agy", "antigravity", "antigravity-cli", "alma", "pi", "claude", "codex"].includes(prefix)) {
+    if (["agy", "antigravity", "antigravity-cli", "alma", "pi", "claude", "codex", "cursor"].includes(prefix)) {
       return s.slice(colonIdx + 1);
     }
   }
