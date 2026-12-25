@@ -63,6 +63,10 @@ export function isNoiseSession({ title = "", firstUserMessage = "" } = {}) {
 }
 
 const MEMORY_MARKER_RE = /<!--\s*agent-memory\s*:\s*(?:begin|end)\s*-->/gi;
+const MEMORY_MARKER_PRECHECK_RE = /<!--\s*agent-memory\s*:/i;
+const PRIVATE_TAG_PRECHECK_RE = /<\/?private/i;
+const SYSTEM_WRAPPER_PRECHECK_RE =
+  /<(?:user_request>|\/?private|recalled_memory>|memory_blocks>|system-reminder>|paseo-message\b|context_from_earlier_conversation>|additional_metadata>|user_settings_change>|system_message>|!--\s*agent-memory\s*:)/i;
 
 /**
  * Strip all case-insensitive variants of `<!-- agent-memory:begin -->` and
@@ -72,6 +76,7 @@ const MEMORY_MARKER_RE = /<!--\s*agent-memory\s*:\s*(?:begin|end)\s*-->/gi;
 export function stripMemoryMarkers(raw) {
   let text = String(raw ?? "");
   if (!text) return "";
+  if (!text.includes("<!--") || !MEMORY_MARKER_PRECHECK_RE.test(text)) return text;
   let prev;
   do {
     prev = text;
@@ -91,7 +96,7 @@ function isPrivateTagBoundary(ch) {
  */
 export function stripPrivateTags(raw) {
   const text = String(raw ?? "");
-  if (!text || !text.includes("<")) return text;
+  if (!text || !text.includes("<") || !PRIVATE_TAG_PRECHECK_RE.test(text)) return text;
 
   const lower = text.toLowerCase();
   const len = text.length;
@@ -197,7 +202,7 @@ export function stripSystemWrappers(raw, options) {
   const shouldStripPrivate = options?.stripPrivateTags !== false;
   let text = String(raw ?? "");
   if (!text) return "";
-  if (!text.includes("<")) return text.trim();
+  if (!text.includes("<") || !SYSTEM_WRAPPER_PRECHECK_RE.test(text)) return text.trim();
   // Extract inner <USER_REQUEST> when enabled (Antigravity user input format).
   if (shouldExtractUserRequest(options)) {
     const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);

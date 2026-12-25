@@ -120,7 +120,7 @@ function sameStatFingerprint(a, b) {
   return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
-export function collectAlma(cfg, { full = false } = {}) {
+export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } = {}) {
   const emptyTelemetry = {
     sessionsUpserted: 0,
     messagesInserted: 0,
@@ -251,7 +251,11 @@ export function collectAlma(cfg, { full = false } = {}) {
       };
     });
 
-    const stats = ingestBatch(archiveDb, { sessions, messages }, { stripPrivateTags: shouldStripPrivate });
+    const stats = ingestBatchFn(
+      archiveDb,
+      { sessions, messages },
+      { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
+    );
     const cursorAdvanced = Boolean(
       newRowCursor &&
         (newRowCursor.created_at !== cursor?.created_at || newRowCursor.id !== cursor?.id),
@@ -372,7 +376,7 @@ function readRangeSync(filePath, startOffset, length) {
   }
 }
 
-export function collectAntigravity(cfg, { full = false } = {}) {
+export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBatch } = {}) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,
@@ -564,10 +568,10 @@ export function collectAntigravity(cfg, { full = false } = {}) {
 
     const stats =
       pendingSessions.length > 0 || pendingMessages.length > 0
-        ? ingestBatch(
+        ? ingestBatchFn(
             archiveDb,
             { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
+            { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
           )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 

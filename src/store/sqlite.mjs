@@ -272,9 +272,12 @@ function ensureMessageSession(m, stmts, state) {
   state.sessionsUpserted += 1;
 }
 
-function ingestMessage(m, stmts, state, { stripPrivateTags = true } = {}) {
+function ingestMessage(m, stmts, state, { stripPrivateTags = true, alreadyCleaned = false } = {}) {
   if (stmts.msgExists.get(m.id)) return;
-  const cleanContent = stripSystemWrappers(m.content, { source: m.source, role: m.role, stripPrivateTags });
+  const cleanContent =
+    alreadyCleaned === true
+      ? String(m.content ?? "").trim()
+      : stripSystemWrappers(m.content, { source: m.source, role: m.role, stripPrivateTags });
   if (!cleanContent) return;
 
   ensureMessageSession(m, stmts, state);
@@ -299,7 +302,11 @@ function ingestMessage(m, stmts, state, { stripPrivateTags = true } = {}) {
 }
 
 /** Losslessly ingest sessions and messages into local archive.sqlite (idempotent on message.id). */
-export function ingestBatch(db, { sessions = [], messages = [] }, { stripPrivateTags = true } = {}) {
+export function ingestBatch(
+  db,
+  { sessions = [], messages = [] },
+  { stripPrivateTags = true, alreadyCleaned = false } = {},
+) {
   if (sessions.length === 0 && messages.length === 0) return { sessionsUpserted: 0, messagesInserted: 0 };
   const stmts = prepareIngestStatements(db);
   const state = {
@@ -316,7 +323,7 @@ export function ingestBatch(db, { sessions = [], messages = [] }, { stripPrivate
       state.titleMap.set(s.id, title);
       state.sessionsUpserted += 1;
     }
-    for (const m of messages) ingestMessage(m, stmts, state, { stripPrivateTags });
+    for (const m of messages) ingestMessage(m, stmts, state, { stripPrivateTags, alreadyCleaned });
     for (const sid of state.touched) stmts.refreshCount.run(sid);
     for (const [sid, ms] of state.lastUserMsBySession) stmts.updateLastUserAt.run(ms, ms, sid);
   });

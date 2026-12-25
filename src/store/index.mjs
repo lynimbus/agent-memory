@@ -84,8 +84,13 @@ function appendLoadedUserMessages(
     if (useWindow && Number(m.rn_asc) + Number(m.rn_desc) - 1 > edgeTurnLimit * 2) {
       entry.truncated = true;
     }
-    const source = m.source ?? sourceBySession?.get(m.session_id) ?? (fromObelisk ? "obelisk:unknown" : null);
-    const clean = stripSystemWrappers(m.content, { source, role: "user", stripPrivateTags });
+    const clean = fromObelisk
+      ? stripSystemWrappers(m.content, {
+          source: m.source ?? sourceBySession?.get(m.session_id) ?? "obelisk:unknown",
+          role: "user",
+          stripPrivateTags,
+        })
+      : String(m.content ?? "").trim();
     if (!clean) continue;
     const msg = fromObelisk
       ? (() => {
