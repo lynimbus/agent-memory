@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import readline from "node:readline";
 
+import { isEnabled } from "./config.mjs";
 import {
   editExplicitMemoryAndRefresh,
   forgetExplicitMemoryAndRefresh,
@@ -55,8 +56,9 @@ export const MCP_TOOLS = [
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
+      required: ["query"],
       properties: {
-        query: { type: "string", description: "Keywords or natural-language question." },
+        query: { type: "string", minLength: 1, description: "Keywords or natural-language question." },
         cwd: { type: "string", description: "Optional current working directory." },
         project: {
           type: "string",
@@ -377,6 +379,9 @@ async function readOptionalMarkdownFile(filePath) {
 
 const MCP_RESOURCE_READERS = Object.freeze({
   "memory://EXPLICIT.md": async (cfg) => {
+    if (!isEnabled(cfg.explicitMemories, true)) {
+      return "EXPLICIT.md is disabled in config.json (`explicitMemories.enabled: false`). Enable `explicitMemories` in config.json to render explicit pinned memories.";
+    }
     const text = await readExplicitMemoriesMarkdownAsync(cfg);
     return text || "No explicit pinned memories have been saved yet. Use memory_save or `agent-memory remember` to add one.";
   },
@@ -388,6 +393,9 @@ const MCP_RESOURCE_READERS = Object.freeze({
     return text;
   },
   "memory://RECENT.md": async (cfg) => {
+    if (!isEnabled(cfg.recentConversations)) {
+      return "RECENT.md is disabled in config.json (`recentConversations.enabled: false`). Enable `recentConversations` in config.json to generate recent conversation summaries.";
+    }
     const { exists, text } = await readOptionalMarkdownFile(cfg.recentMdPath);
     if (!exists) {
       return "RECENT.md has not been initialized yet. Run `agent-memory sync` or `agent-memory recent` to generate it.";
@@ -445,8 +453,12 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
     enumValues: ["auto", "llm", "heuristic", "off", "raw"],
   });
   const { since, until } = parseDateRangeArgs(args);
+  const prompt =
+    mode === "raw"
+      ? parseStringArg(args.query, "query", { defaultValue: "" })
+      : parseStringArg(args.query, "query", { required: true });
   return recommendContext(cfg, {
-    prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
+    prompt,
     cwd: parseStringArg(args.cwd, "cwd", { defaultValue: null }),
     project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
     source: parseStringArg(args.source, "source", { defaultValue: null }),
@@ -525,16 +537,26 @@ async function handleMemorySql({ store, args, sqlOptions }) {
 
 async function handleMemoryRead({ cfg, store, args }) {
   rejectUnknownKeys(args, new Set());
+  const recentEnabled = isEnabled(cfg.recentConversations);
+  const explicitEnabled = isEnabled(cfg.explicitMemories, true);
   const [memoryFile, indexFile, recentFile, explicitMemories] = await Promise.all([
     readOptionalMarkdownFile(cfg.memoryMdPath),
     readOptionalMarkdownFile(cfg.indexMdPath),
-    readOptionalMarkdownFile(cfg.recentMdPath),
+    recentEnabled ? readOptionalMarkdownFile(cfg.recentMdPath) : Promise.resolve({ exists: false, text: "" }),
     store.listExplicitAsync({ status: "active", limit: 200 }),
   ]);
   const missingFiles = [];
+  const disabledFiles = [];
   if (!memoryFile.exists) missingFiles.push("MEMORY.md");
   if (!indexFile.exists) missingFiles.push("INDEX.md");
-  if (!recentFile.exists) missingFiles.push("RECENT.md");
+  if (!recentEnabled) {
+    disabledFiles.push("RECENT.md");
+  } else if (!recentFile.exists) {
+    missingFiles.push("RECENT.md");
+  }
+  if (!explicitEnabled) {
+    disabledFiles.push("EXPLICIT.md");
+  }
   return {
     memoryMd: memoryFile.text,
     indexMd: indexFile.text,
@@ -543,6 +565,7 @@ async function handleMemoryRead({ cfg, store, args }) {
     explicitMemories,
     initialized: missingFiles.length === 0,
     missingFiles,
+    disabledFiles,
   };
 }
 

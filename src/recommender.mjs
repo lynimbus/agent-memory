@@ -454,13 +454,14 @@ export async function recommendContext(
   const cleanUntil = typeof until === "string" ? until.trim() || null : until ?? null;
   const isRawMode = mode === "raw";
   const hasRawFilter = Boolean(cleanSince || cleanUntil || cleanSource || cleanProject);
+  const recommenderEnabled = isEnabled(cfg.recommender);
   let skipReason = null;
   if (
     (cleanCwd && isProjectExcluded(cleanCwd, excludedProjects)) ||
     (cleanProject && isProjectExcluded(cleanProject, excludedProjects))
   ) {
     skipReason = "excluded_project";
-  } else if (!isRawMode && !isEnabled(cfg.recommender)) {
+  } else if (!isRawMode && !explicit && !recommenderEnabled) {
     skipReason = "disabled";
   } else if (mode === "off") {
     skipReason = "mode_off";
@@ -472,6 +473,8 @@ export async function recommendContext(
   if (skipReason) {
     return { memories: [], rendered: "", mode: "skipped", skipReason, fallback: false, candidateCount: 0 };
   }
+
+  const effectiveMode = !isRawMode && !recommenderEnabled ? "heuristic" : mode;
 
   const maxLimit = isRawMode ? 100 : 20;
   const safeLimit = Math.max(1, Math.min(maxLimit, Math.trunc(Number(limit) || cfg.recommender.maxSelected || 3)));
@@ -505,7 +508,7 @@ export async function recommendContext(
     return {
       memories: [],
       rendered: "",
-      mode,
+      mode: effectiveMode,
       skipReason: "no_candidates",
       fallback: false,
       candidateCount: 0,
@@ -544,7 +547,7 @@ export async function recommendContext(
   }
 
   const terms = resolveScoringTerms(cleanPrompt);
-  const needsManifest = mode === "auto" || mode === "llm";
+  const needsManifest = effectiveMode === "auto" || effectiveMode === "llm";
   const { hitByIdx, manifest, candidateCount } = needsManifest
     ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap)
     : { hitByIdx: [], manifest: [], candidateCount: countUniqueCandidates(rawHits) };
@@ -552,7 +555,7 @@ export async function recommendContext(
     return {
       memories: [],
       rendered: "",
-      mode,
+      mode: effectiveMode,
       skipReason: "no_candidates",
       fallback: false,
       candidateCount: 0,
@@ -570,7 +573,7 @@ export async function recommendContext(
     cwd: cleanCwd,
     project: cleanProject,
     limit: safeLimit,
-    mode,
+    mode: effectiveMode,
     language,
     timeoutMs,
     fetchImpl,
