@@ -112,9 +112,13 @@ import {
 import * as obeliskStoreMod from "../src/store/obelisk.mjs";
 import * as sqliteStoreMod from "../src/store/sqlite.mjs";
 import {
+  OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL,
   OBELISK_VISIBLE_MESSAGE_FILTER,
+  buildObeliskUserSessionMetadataBatchSql,
+  queryObeliskOverview,
   queryObeliskSessions,
   queryObeliskUserMessagesForSessions,
+  queryObeliskUserSessionMetadata,
   searchObeliskDb,
 } from "../src/store/obelisk.mjs";
 import {
@@ -15759,6 +15763,240 @@ test("loadUserMessagesForSessions skips redundant cleaning for local archive row
     const obMsgs = loaded.get("pi:ob-1")?.messages || [];
     assert.equal(obMsgs.length, 1);
     assert.equal(obMsgs[0].content, "obelisk visible   end");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queryObeliskUserSessionMetadata bounds candidate lookup, expands batches, handles skew and excludedProjects, and uses idx_ob_messages_session", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-meta-opt-"));
+  try {
+    const dbPath = path.join(root, "obelisk.sqlite");
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const iso = (minOffset) => new Date(baseMs + minOffset * 60_000).toISOString();
+
+    const sessions = [];
+    const messages = [];
+
+    // 45 newest sessions with NO visible non-meta user messages (forces expansion beyond initial window 5+32=37)
+    for (let i = 0; i < 45; i++) {
+      const sid = `no-user-${i}`;
+      const ts = iso(5000 - i);
+      sessions.push({ id: sid, source: "pi", title: `No User ${i}`, project_path: "/repo/app", started_at: ts, ended_at: ts, message_count: 2 });
+      if (i % 4 === 0) {
+        messages.push({ uuid: `m-asst-${i}`, session_id: sid, role: "assistant", text: "assistant only", timestamp: ts, visibility: "visible", is_meta: 0 });
+      } else if (i % 4 === 1) {
+        messages.push({ uuid: `m-hidden-${i}`, session_id: sid, role: "user", text: "hidden user", timestamp: ts, visibility: "hidden", is_meta: 0 });
+      } else if (i % 4 === 2) {
+        messages.push({ uuid: `m-meta-${i}`, session_id: sid, role: "user", text: "meta user", timestamp: ts, visibility: "visible", is_meta: 1 });
+      } else {
+        messages.push({ uuid: `m-empty-${i}`, session_id: sid, role: "user", text: "", timestamp: ts, visibility: "visible", is_meta: 0 });
+      }
+    }
+
+    // 10 excluded-project sessions with recent visible user messages
+    for (let i = 0; i < 10; i++) {
+      const sid = `priv-${i}`;
+      const ts = iso(4900 - i);
+      sessions.push({ id: sid, source: "claude", title: `Private ${i}`, project_path: `/repo/secret/sub-${i}`, started_at: ts, ended_at: ts, message_count: 1 });
+      messages.push({ uuid: `m-priv-${i}`, session_id: sid, role: "user", text: `secret prompt ${i}`, timestamp: ts, visibility: "visible", is_meta: 0 });
+    }
+
+    // 20 normal qualifying sessions
+    for (let i = 0; i < 20; i++) {
+      const sid = `ok-${i}`;
+      const ts = iso(4000 - i * 10);
+      sessions.push({ id: sid, source: i % 2 === 0 ? "pi" : "codex", title: `Normal ${i}`, project_path: "/repo/public", started_at: iso(3900 - i * 10), ended_at: ts, message_count: 2 });
+      messages.push({ uuid: `m-ok-early-${i}`, session_id: sid, role: "user", text: `early ${i}`, timestamp: iso(3950 - i * 10), visibility: "visible", is_meta: 0 });
+      messages.push({ uuid: `m-ok-late-${i}`, session_id: sid, role: "user", text: `late ${i}`, timestamp: ts, visibility: "visible", is_meta: 0 });
+    }
+
+    // Session whose ended_at lags behind its actual last_user_at (sits inside the over-fetch skew window)
+    sessions.push({
+      id: "skew-session",
+      source: "codex",
+      title: "Skewed Ended At",
+      project_path: "/repo/public",
+      started_at: iso(3850),
+      ended_at: iso(3850), // older than ok-0..ok-14 by ended_at
+      message_count: 1,
+    });
+    messages.push({
+      uuid: "m-skew",
+      session_id: "skew-session",
+      role: "user",
+      text: "late user message after ended_at",
+      timestamp: iso(4050), // newer than ok-0 (4000)
+      visibility: "visible",
+      is_meta: 0,
+    });
+
+    // Session with null ended_at (must fall back to started_at for ordering)
+    sessions.push({
+      id: "null-ended-session",
+      source: "pi",
+      title: "Null Ended At",
+      project_path: "/repo/public",
+      started_at: iso(4020),
+      ended_at: null,
+      message_count: 1,
+    });
+    messages.push({
+      uuid: "m-null-ended",
+      session_id: "null-ended-session",
+      role: "user",
+      text: "null ended_at prompt",
+      timestamp: iso(4020),
+      visibility: "visible",
+      is_meta: 0,
+    });
+
+    createObeliskDb(dbPath, { sessions, messages });
+    // Explicitly set null ended_at and create realistic Obelisk session_id index
+    const rw = new DatabaseSync(dbPath);
+    rw.prepare("UPDATE sessions SET ended_at = NULL WHERE id = 'null-ended-session'").run();
+    rw.exec("CREATE INDEX idx_ob_messages_session ON messages(session_id)");
+
+    // Baseline query equivalence helper
+    const baseline = (limit, excludedPrefixes = []) => {
+      const rows = rw.prepare(
+        `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
+         FROM messages m JOIN sessions s ON s.id = m.session_id
+         WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+         GROUP BY m.session_id ORDER BY last_user_at DESC`,
+      ).all();
+      return rows
+        .filter((r) => !excludedPrefixes.some((p) => r.project && r.project.startsWith(p)))
+        .slice(0, limit)
+        .map((r) => ({ ...r }));
+    };
+
+    // 1. Equivalence without excludedProjects (requires batch expansion past 45 no-user sessions)
+    const gotAll = queryObeliskUserSessionMetadata(dbPath, 5);
+    const expAll = baseline(5);
+    assert.deepEqual(gotAll, expAll);
+    assert.deepEqual(Object.keys(gotAll[0]).sort(), ["id", "last_user_at", "project", "source", "title"]);
+
+    // 2. Equivalence with excludedProjects (skips /repo/secret, surfaces skew-session & null-ended-session first)
+    const gotFiltered = queryObeliskUserSessionMetadata(dbPath, 5, { excludedProjects: ["/repo/secret"] });
+    const expFiltered = baseline(5, ["/repo/secret"]);
+    assert.deepEqual(gotFiltered, expFiltered);
+    assert.equal(gotFiltered[0].id, "skew-session");
+    assert.equal(gotFiltered[1].id, "null-ended-session");
+
+    // 3. Edge cases: zero/negative limit and missing DB
+    assert.deepEqual(queryObeliskUserSessionMetadata(dbPath, 0), []);
+    assert.deepEqual(queryObeliskUserSessionMetadata(dbPath, -5), []);
+    assert.deepEqual(queryObeliskUserSessionMetadata(path.join(root, "missing.sqlite"), 10), []);
+
+    // 4. EXPLAIN QUERY PLAN for candidate messages lookup uses idx_ob_messages_session with no full scan
+    const batchSql = buildObeliskUserSessionMetadataBatchSql(3);
+    const plan = rw.prepare(`EXPLAIN QUERY PLAN ${batchSql}`).all("ok-0", "ok-1", "ok-2");
+    const planText = plan.map((r) => r.detail).join("\n");
+    assert.match(planText, /SEARCH m USING INDEX idx_ob_messages_session \(session_id=\?\)/);
+    assert.doesNotMatch(planText, /\bSCAN\b.*messages|\bSCAN m\b/i);
+
+    rw.close();
+
+    // 5. Large fetchLimit (> 200 chunk size) exercises multi-chunk IN (...) batching
+    const bigDbPath = path.join(root, "obelisk-big.sqlite");
+    createObeliskDb(bigDbPath, { sessions: [], messages: [] });
+    const bigDb = new DatabaseSync(bigDbPath);
+    bigDb.exec("CREATE INDEX idx_ob_messages_session ON messages(session_id); BEGIN;");
+    const insBigSess = bigDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insBigMsg = bigDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    for (let i = 0; i < 240; i++) {
+      const sid = `big-${i}`;
+      const ts = iso(1000 + i);
+      insBigSess.run(sid, "pi", `Big ${i}`, "/repo/big", ts, ts, 1);
+      insBigMsg.run(`bm-${i}`, sid, "user", `msg ${i}`, ts, "visible", 0);
+    }
+    bigDb.exec("COMMIT;");
+    bigDb.close();
+    const bigGot = queryObeliskUserSessionMetadata(bigDbPath, 220);
+    assert.equal(bigGot.length, 220);
+    assert.equal(bigGot[0].id, "big-239");
+    assert.equal(bigGot[219].id, "big-20");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queryObeliskOverview pre-aggregates in one pass with exact orphan counts and CO-ROUTINE query plan", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-overview-opt-"));
+  try {
+    const dbPath = path.join(root, "obelisk.sqlite");
+    createObeliskDb(dbPath, {
+      sessions: [
+        { id: "s-pi-1", source: "pi", title: "Pi 1", started_at: "2026-12-10T00:00:00.000Z", ended_at: "2026-12-10T01:00:00.000Z", message_count: 3 },
+        { id: "s-codex-1", source: "codex", title: "Codex 1", started_at: "2026-12-11T00:00:00.000Z", ended_at: "2026-12-12T02:00:00.000Z", message_count: 2 },
+        { id: "s-claude-empty", source: "claude", title: "Claude Empty", started_at: "2026-12-12T00:00:00.000Z", ended_at: "2026-12-12T00:30:00.000Z", message_count: 0 },
+      ],
+      messages: [
+        { uuid: "m1", session_id: "s-pi-1", role: "user", text: "hi", timestamp: "2026-12-10T00:10:00.000Z", visibility: "visible", is_meta: 0 },
+        { uuid: "m2", session_id: "s-pi-1", role: "assistant", text: "hello", timestamp: "2026-12-10T00:11:00.000Z", visibility: "visible", is_meta: 1 },
+        { uuid: "m3", session_id: "s-pi-1", role: "user", text: "hidden", timestamp: "2026-12-10T00:12:00.000Z", visibility: "hidden", is_meta: 0 },
+        { uuid: "m4", session_id: "s-codex-1", role: "user", text: "codex msg", timestamp: "2026-12-11T00:10:00.000Z", visibility: "visible", is_meta: 0 },
+        // Orphaned visible messages (session_id has no row in sessions) + orphaned hidden message
+        { uuid: "m-orphan-1", session_id: "deleted-session-1", role: "user", text: "orphan 1", timestamp: "2026-12-11T05:00:00.000Z", visibility: "visible", is_meta: 0 },
+        { uuid: "m-orphan-2", session_id: "deleted-session-2", role: "assistant", text: "orphan 2", timestamp: "2026-12-11T05:01:00.000Z", visibility: "visible", is_meta: 0 },
+        { uuid: "m-orphan-hidden", session_id: "deleted-session-2", role: "user", text: "orphan hidden", timestamp: "2026-12-11T05:02:00.000Z", visibility: "hidden", is_meta: 0 },
+      ],
+    });
+
+    const rw = new DatabaseSync(dbPath);
+    rw.exec("CREATE INDEX idx_ob_messages_session ON messages(session_id)");
+
+    // Baseline two-query overview equivalence check
+    const baseSess = rw.prepare("SELECT COUNT(*) AS c, MIN(started_at) AS min_at, MAX(ended_at) AS max_at FROM sessions").get();
+    const baseMsg = rw.prepare("SELECT COUNT(*) AS c FROM messages WHERE visibility = 'visible'").get();
+    const baseBySource = rw
+      .prepare("SELECT s.source, COUNT(*) AS c FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.visibility = 'visible' GROUP BY s.source ORDER BY s.source")
+      .all();
+    const expected = {
+      dbPath,
+      sessionCount: Number(baseSess.c),
+      messageCount: Number(baseMsg.c),
+      earliestAt: baseSess.min_at,
+      latestAt: baseSess.max_at,
+      bySource: baseBySource.map((r) => ({ source: `obelisk:${r.source}`, count: Number(r.c) })),
+    };
+
+    const actual = queryObeliskOverview(dbPath);
+    assert.deepEqual(actual, expected);
+    assert.equal(actual.messageCount, 5); // 2 pi + 1 codex + 2 orphaned visible
+    assert.deepEqual(actual.bySource, [
+      { source: "obelisk:codex", count: 1 },
+      { source: "obelisk:pi", count: 2 },
+    ]);
+
+    // Verify EXPLAIN QUERY PLAN scans messages once via CO-ROUTINE mc and LEFT JOIN sessions
+    const plan = rw.prepare(`EXPLAIN QUERY PLAN ${OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL}`).all();
+    const planText = plan.map((r) => r.detail).join("\n");
+    assert.match(planText, /CO-ROUTINE mc/);
+    assert.match(planText, /LEFT-JOIN|LEFT JOIN/i);
+    const messageScanCount = plan.filter((r) => /\bSCAN messages\b/i.test(r.detail)).length;
+    assert.equal(messageScanCount, 1);
+
+    rw.close();
+
+    // Empty DB and degradation envelopes
+    const emptyDbPath = path.join(root, "empty.sqlite");
+    createObeliskDb(emptyDbPath, { sessions: [], messages: [] });
+    assert.deepEqual(queryObeliskOverview(emptyDbPath), {
+      dbPath: emptyDbPath,
+      sessionCount: 0,
+      messageCount: 0,
+      earliestAt: null,
+      latestAt: null,
+      bySource: [],
+    });
+    assert.equal(queryObeliskOverview(path.join(root, "missing.sqlite")), null);
+    const corruptPath = path.join(root, "corrupt.sqlite");
+    fs.writeFileSync(corruptPath, "NOT_SQLITE");
+    const corruptRes = queryObeliskOverview(corruptPath);
+    assert.equal(corruptRes.dbPath, corruptPath);
+    assert.equal(typeof corruptRes.error, "string");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
