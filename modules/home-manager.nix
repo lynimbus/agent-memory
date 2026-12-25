@@ -762,6 +762,7 @@ in
           };
           StartCalendarInterval = cfg.backup.launchdStartCalendarInterval;
           ProcessType = "Background";
+          Umask = 63;
         };
       };
     })
