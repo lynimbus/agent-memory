@@ -366,12 +366,6 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "agent-memory-mcp",
         description: "Command path for the MCP server binary",
       }),
-      "cli-cmd": Object.freeze({
-        type: "string",
-        valueLabel: "<cmd>",
-        defaultLabel: "agent-memory",
-        description: "Command path for the CLI binary",
-      }),
       "pi-ext": Object.freeze({
         type: "string",
         valueLabel: "<path>",

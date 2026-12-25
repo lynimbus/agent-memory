@@ -707,7 +707,6 @@ async function handleInstallTargets({ cfg, flags }) {
   const targets = parseInstallTargetFlags(flags);
   const res = await installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
-    cliCommand: optStr(flags, "cli-cmd", "agent-memory"),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),

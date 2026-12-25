@@ -253,7 +253,7 @@ All commands accept these flags before or after the subcommand:
 | `turns` | `agent-memory turns <session_id> [--session <id>] [--message <id>] [--before <n>] [--after <n>] [--limit <n>] [--offset <n>]` | Read conversation turns for a session (defaults: `--before 3`, `--after 3`, `--limit 30`, `--offset 0`) |
 | `sql` | `agent-memory sql [statement...] [--sql <query>] [--target <local\|obelisk>]` | Run a read-only SQL query against the archive database (default `--target local`) |
 | `inject` | `agent-memory inject [--dry-run] [--force]` | Inject `MEMORY.md`, `RECENT.md`, and explicit memories into configured targets |
-| `install-targets` | `agent-memory install-targets [--mcp-cmd <cmd>] [--cli-cmd <cmd>] [--pi-ext <path>] [--target <name>] [--detect] [--force] [--dry-run] [--remove-legacy-alma-memory]` | Install MCP, Pi extension, and memory markers into configured agent targets |
+| `install-targets` | `agent-memory install-targets [--mcp-cmd <cmd>] [--pi-ext <path>] [--target <name>] [--detect] [--force] [--dry-run] [--remove-legacy-alma-memory]` | Install MCP, Pi extension, and memory markers into configured agent targets |
 | `uninstall-targets` | `agent-memory uninstall-targets [--dry-run]` | Remove `agent-memory` markers and integrations from configured agent targets |
 | `history` | `agent-memory history [--limit <n>]` | Show Git commit history for `MEMORY.md` and `INDEX.md` (default `--limit 15`) |
 | `rollback` | `agent-memory rollback <commit> [--commit <ref>] [--dry-run]` | Roll back `MEMORY.md` and `INDEX.md` to a previous commit and re-inject targets |

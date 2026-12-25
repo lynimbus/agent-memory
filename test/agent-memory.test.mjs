@@ -322,7 +322,6 @@ test("Recommender uses side-model when available, falls back to heuristic on fai
     // Target integration installation
     const installed = await installTargetIntegrations(cfg, {
       mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
-      cliCommand: "/nix/store/fake/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
     });
     assert.equal(installed.almaMcp.changed, true);
@@ -3254,7 +3253,6 @@ test("Pi extension pre-filters low-info prompts, reuses persistent MCP worker, a
 
     const installed = await installTargetIntegrations(cfg, {
       mcpCommand: wrapperBin,
-      cliCommand: "/nix/store/fake/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
     });
     assert.equal(installed.piExtension.changed, true);
@@ -6337,7 +6335,6 @@ test("installTargetIntegrations isolates malformed Alma mcp.json with file path 
 
     const installedBroken = await installTargetIntegrations(cfg, {
       mcpCommand: "/bin/agent-memory-mcp",
-      cliCommand: "/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
     });
 
@@ -6371,7 +6368,6 @@ test("installTargetIntegrations isolates malformed Alma mcp.json with file path 
 
     const installedDefault = await installTargetIntegrations(cfg, {
       mcpCommand: "/bin/agent-memory-mcp",
-      cliCommand: "/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
     });
     assert.equal(installedDefault.almaMcp.changed, true);
@@ -6383,7 +6379,6 @@ test("installTargetIntegrations isolates malformed Alma mcp.json with file path 
     // Explicit opt-in removes legacy "alma-memory" while keeping third-party "custom-tool"
     const installedOptIn = await installTargetIntegrations(cfg, {
       mcpCommand: "/bin/agent-memory-mcp",
-      cliCommand: "/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
       removeLegacyAlmaMemory: true,
     });
@@ -6500,7 +6495,7 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
 
     const { stdout: installDryOut } = await execFileAsync(
       process.execPath,
-      [cliPath, "install-targets", "--dry-run", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      [cliPath, "install-targets", "--dry-run", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
       { encoding: "utf8" },
     );
     const installDry = JSON.parse(installDryOut);
@@ -6522,7 +6517,7 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
     await execFileAsync(process.execPath, [cliPath, "inject", "--config", cfgPath], { encoding: "utf8" });
     const { stdout: installedOut } = await execFileAsync(
       process.execPath,
-      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
       { encoding: "utf8" },
     );
     const installed = JSON.parse(installedOut);
@@ -6601,7 +6596,7 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
     fs.writeFileSync(almaMcpPath, "{ broken json");
     const warnRun = await execFileAsync(
       process.execPath,
-      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--cli-cmd", "/bin/mock-cli", "--config", cfgPath],
+      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
       { encoding: "utf8" },
     );
     assert.match(warnRun.stderr, /agent-memory: warning:/);
@@ -8502,7 +8497,6 @@ test("installTargetIntegrations propagates recommender.timeoutMs with >= 2500ms 
     };
     const installed = await installTargetIntegrations(cfgCustom, {
       mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
-      cliCommand: "/nix/store/fake/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
     });
     assert.equal(installed.piExtension.changed, true);
@@ -8531,7 +8525,6 @@ test("installTargetIntegrations propagates recommender.timeoutMs with >= 2500ms 
     };
     const reinstalled = await installTargetIntegrations(cfgUpdated, {
       mcpCommand: "/nix/store/fake/bin/agent-memory-mcp",
-      cliCommand: "/nix/store/fake/bin/agent-memory",
       piExtensionSrc: path.resolve("extensions/pi-agent-memory.ts"),
     });
     assert.equal(reinstalled.piExtension.changed, true);
@@ -11998,8 +11991,6 @@ test("CLI install-targets on clean HOME skips all uninstalled agents, installs s
           "--force",
           "--mcp-cmd",
           "/bin/mock-mcp",
-          "--cli-cmd",
-          "/bin/mock-cli",
         ],
         { encoding: "utf8", env: forceEnv },
       );
@@ -12078,7 +12069,6 @@ test("installTargetIntegrations and injectTargets honor enable: true vs auto vs 
 
     const installed = await installTargetIntegrations(cfg, {
       mcpCommand: "/bin/mock-mcp",
-      cliCommand: "/bin/mock-cli",
       piExtensionSrc: piExtSrc,
       fetchImpl: async () => {
         throw new Error("offline");
