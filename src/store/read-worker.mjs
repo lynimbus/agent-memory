@@ -5,10 +5,10 @@
  * and auto-restarts on subsequent calls.
  */
 
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { Worker } from "node:worker_threads";
 
-const READ_WORKER_PATH = fileURLToPath(new URL("../read-worker.mjs", import.meta.url));
+const READ_WORKER_PATH = path.resolve(import.meta.dirname, "../read-worker.mjs");
 const SHUTDOWN_GRACE_MS = 1000;
 
 let activeWorker = null;

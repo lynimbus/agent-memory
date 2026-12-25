@@ -4,7 +4,7 @@
 
 import { fork } from "node:child_process";
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 
 import { withReadonlyDb } from "./sqlite.mjs";
 
@@ -16,7 +16,7 @@ export const SQL_LIMITS = Object.freeze({
   timeoutMs: 2000,
 });
 
-const SQL_WORKER_PATH = fileURLToPath(new URL("../sql-worker.mjs", import.meta.url));
+const SQL_WORKER_PATH = path.resolve(import.meta.dirname, "../sql-worker.mjs");
 
 function skipQuotedSegment(sql, start, quote) {
   let i = start + 1;
