@@ -13734,3 +13734,137 @@ test("read-only SQL blocks unfiltered fallback when privacy filtering cannot be 
   }
 });
 
+test("read-only SQL blocks schema/shadow/FTS bypasses and preserves index pushdown without DB rebuild", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const excludedProject = path.join(root, "secret-proj");
+    const allowedProject = path.join(root, "public-proj");
+    const nowIso = "2026-12-20T12:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+
+    const db = openArchiveDb(cfg.archiveDbPath);
+    db.exec("BEGIN;");
+    const insSess = db.prepare(
+      `INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insMsg = db.prepare(
+      `INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const pad = "standard archive text payload for index and latency check ".repeat(8);
+    for (let s = 0; s < 50; s += 1) {
+      const isExcl = s < 5;
+      insSess.run(
+        `s-${s}`,
+        "alma",
+        isExcl ? `Excluded ${s}` : `Allowed ${s}`,
+        isExcl ? excludedProject : allowedProject,
+        nowIso,
+        nowMs + s,
+        nowIso,
+        nowMs + s,
+        60,
+        nowMs + s,
+      );
+      for (let t = 0; t < 60; t += 1) {
+        let content = `msg-${s}-${t} ${pad}`;
+        if (s === 25 && t === 10) {
+          content = `NEEDLE_ALLOWED_TOKEN <private>NEEDLE_PRIVATE_CANARY</private> ${pad}`;
+        } else if (s === 1 && t === 1) {
+          content = `NEEDLE_EXCLUDED_CANARY ${pad}`;
+        }
+        insMsg.run(`m-${s}-${t}`, `s-${s}`, t, "alma", "user", content, content, null, nowIso, nowMs + s * 100 + t);
+      }
+    }
+    db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+    // Pre-existing view in main must also resolve through privacy-filtered TEMP VIEWs.
+    db.exec("CREATE VIEW all_messages_view AS SELECT id, session_id, content FROM messages;");
+    db.exec("COMMIT;");
+    db.close();
+
+    const privCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+      privacy: { excludedProjects: [excludedProject], stripPrivateTags: true },
+    });
+    const store = createStoreApi(privCfg);
+
+    // 1. Schema-qualified, shadow-table, internal-helper, and unsafe FTS5 bypasses are blocked
+    const blockedBypassQueries = [
+      "SELECT * FROM main.sessions",
+      'SELECT * FROM "main"."messages"',
+      "SELECT * FROM [main].[messages_fts]",
+      "SELECT * FROM messages_fts_data",
+      "SELECT * FROM messages_fts_idx",
+      "SELECT __am_excl_probe('/secret')",
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'NEEDLE_ALLOWED_TOKEN NOT NEEDLE_PRIVATE_CANARY'",
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH '^NEEDLE_ALLOWED_TOKEN'",
+      "SELECT * FROM messages_fts WHERE messages_fts MATCH search_text",
+    ];
+    for (const badSql of blockedBypassQueries) {
+      assert.throws(
+        () => store.sql(badSql),
+        /Failed to apply SQL privacy filtering/i,
+        `Expected bypass query to be rejected: ${badSql}`,
+      );
+    }
+
+    // 2. Pre-existing main view is shadowed into temp and enforces privacy exclusions & redaction
+    const viewExcluded = store.sql("SELECT COUNT(*) AS c FROM all_messages_view WHERE session_id = 's-1'");
+    assert.equal(Number(viewExcluded[0].c), 0);
+    const viewAllowed = store.sql("SELECT content FROM all_messages_view WHERE id = 'm-25-10'");
+    assert.equal(viewAllowed.length, 1);
+    assert.match(viewAllowed[0].content, /NEEDLE_ALLOWED_TOKEN/);
+    assert.equal(viewAllowed[0].content.includes("NEEDLE_PRIVATE_CANARY"), false);
+
+    // 3. Parameterized FTS5 MATCH + bm25 works on allowed rows and hides private/excluded canaries
+    const paramAllowed = store.sql(
+      "SELECT rowid, bm25(messages_fts) AS rank FROM messages_fts WHERE messages_fts MATCH ?",
+      ["NEEDLE_ALLOWED_TOKEN"],
+    );
+    assert.equal(paramAllowed.length, 1);
+    assert.equal(typeof paramAllowed[0].rank, "number");
+
+    const paramPrivate = store.sql(
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH ?",
+      ["NEEDLE_PRIVATE_CANARY"],
+    );
+    assert.equal(Number(paramPrivate[0].c), 0);
+
+    const paramExcluded = store.sql(
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH ?",
+      ["NEEDLE_EXCLUDED_CANARY"],
+    );
+    assert.equal(Number(paramExcluded[0].c), 0);
+
+    // 4. EXPLAIN QUERY PLAN verifies B-tree index pushdown on TEMP VIEW (no full-table rebuild)
+    const planRows = store.sql("EXPLAIN QUERY PLAN SELECT id, turn_index FROM messages WHERE session_id = ?", ["s-25"]);
+    const planText = planRows.map((r) => String(r.detail || "")).join("\n");
+    assert.match(planText, /USING INDEX idx_messages_session_turn/i);
+
+    // 5. Indexed query and candidate-only FTS5 query both stay fast (< 500ms) across 3,000 rows
+    const t0 = performance.now();
+    const indexedRows = store.sql(
+      "SELECT id, turn_index, content FROM messages WHERE session_id = ? ORDER BY turn_index LIMIT 20",
+      ["s-25"],
+    );
+    const indexedMs = performance.now() - t0;
+    assert.equal(indexedRows.length, 20);
+    assert.ok(indexedMs < 500, `Expected indexed view query to complete rapidly, took ${indexedMs.toFixed(1)}ms`);
+
+    const t1 = performance.now();
+    const ftsRows = store.sql(
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH ?",
+      ["NEEDLE_ALLOWED_TOKEN"],
+    );
+    const ftsMs = performance.now() - t1;
+    assert.equal(Number(ftsRows[0].c), 1);
+    assert.ok(ftsMs < 500, `Expected candidate-only FTS5 query to complete rapidly, took ${ftsMs.toFixed(1)}ms`);
+  } finally {
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
