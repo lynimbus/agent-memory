@@ -157,12 +157,14 @@ import {
   searchLocalDb,
 } from "../src/store/sqlite.mjs";
 import {
+  KNOWN_TARGETS,
   buildSharedMemoryBlock,
   derivePiExtensionTimeoutMs,
   injectTargets,
   inspectCodexMcpToml,
   installTargetIntegrations,
   removeCodexMcpToml,
+  shouldSkipMissingTarget,
   uninstallTargetIntegrations,
   upsertCodexMcpToml,
 } from "../src/targets.mjs";
@@ -11479,6 +11481,7 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
     assert.equal(typeof status.sources.cursor.path, "string");
     assert.equal(typeof status.sources.cursor.exists, "boolean");
     assert.deepEqual(status.targets.alma, {
+      mode: true,
       enabled: true,
       dir: almaTargetDir,
       dirExists: true,
@@ -11486,6 +11489,7 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
       memoryFileExists: true,
     });
     assert.deepEqual(status.targets.pi, {
+      mode: true,
       enabled: true,
       dir: piDir,
       dirExists: false,
@@ -11493,7 +11497,10 @@ test("CLI status reports readiness diagnostics without leaking secrets, other co
       agentsFileExists: false,
     });
     assert.deepEqual(status.targets.antigravity, {
+      mode: false,
       enabled: false,
+      dir: path.dirname(geminiFile),
+      dirExists: true,
       geminiFile,
       geminiFileExists: false,
       mcpConfigPath,
@@ -19313,6 +19320,255 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
         );
       }
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor skips uninstalled auto targets, warns on missing enable:true targets, and checks installed auto targets", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-doctor-auto-targets-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const almaDir = path.join(root, ".config", "alma");
+    const piDir = path.join(root, ".pi", "agent");
+    const geminiDir = path.join(root, ".gemini");
+    const claudeDir = path.join(root, ".claude");
+    const codexDir = path.join(root, ".codex");
+    const cursorDir = path.join(root, ".cursor");
+
+    const baseTargets = {
+      alma: { enable: "auto", dir: almaDir, memoryFile: path.join(almaDir, "MEMORY.md") },
+      pi: { enable: "auto", dir: piDir, agentsFile: path.join(piDir, "AGENTS.md") },
+      antigravity: {
+        enable: "auto",
+        geminiFile: path.join(geminiDir, "GEMINI.md"),
+        mcpConfigPath: path.join(geminiDir, "config", "mcp_config.json"),
+      },
+      claude: {
+        enable: "auto",
+        dir: claudeDir,
+        claudeFile: path.join(claudeDir, "CLAUDE.md"),
+        mcpConfigPath: path.join(root, ".claude.json"),
+      },
+      codex: {
+        enable: "auto",
+        dir: codexDir,
+        agentsFile: path.join(codexDir, "AGENTS.md"),
+        configPath: path.join(codexDir, "config.toml"),
+      },
+      cursor: {
+        enable: "auto",
+        dir: cursorDir,
+        rulesFile: path.join(cursorDir, "rules", "agent-memory.mdc"),
+        mcpConfigPath: path.join(cursorDir, "mcp.json"),
+      },
+    };
+
+    // 1. shouldSkipMissingTarget is exported and skips missing auto targets
+    assert.equal(shouldSkipMissingTarget("alma", baseTargets.alma).skip, true);
+    assert.equal(shouldSkipMissingTarget("alma", baseTargets.alma).disabled, false);
+    assert.equal(shouldSkipMissingTarget("alma", { ...baseTargets.alma, enable: true }).skip, false);
+    assert.equal(shouldSkipMissingTarget("alma", { ...baseTargets.alma, enable: false }).disabled, true);
+
+    // 2. Clean home directory: uninstalled "auto" targets emit zero target warnings/checks
+    const cleanCfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+      targets: baseTargets,
+    });
+    const cleanReport = await runDoctor({ cfg: cleanCfg });
+    assert.equal(cleanReport.ok, true);
+    const cleanTargetChecks = cleanReport.checks.filter((c) => c.category === "targets");
+    assert.deepEqual(cleanTargetChecks, [], "uninstalled auto targets must not emit doctor checks or warnings");
+
+    // 3. Explicit enable: true with missing directory still warns
+    const forcedCfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+      targets: {
+        ...baseTargets,
+        alma: { ...baseTargets.alma, enable: true },
+        claude: { ...baseTargets.claude, enable: true },
+      },
+    });
+    const forcedReport = await runDoctor({ cfg: forcedCfg });
+    assert.equal(forcedReport.checks.find((c) => c.id === "target.alma.mcp")?.status, "warn");
+    assert.equal(forcedReport.checks.find((c) => c.id === "target.alma.markers")?.status, "warn");
+    assert.equal(forcedReport.checks.find((c) => c.id === "target.claude.mcp")?.status, "warn");
+    assert.equal(forcedReport.checks.find((c) => c.id === "target.claude.markers")?.status, "warn");
+    assert.equal(forcedReport.checks.find((c) => c.id === "target.pi.extension"), undefined);
+    assert.equal(forcedReport.checks.find((c) => c.id === "target.antigravity.mcp"), undefined);
+
+    // 4. Installed "auto" target (base dir exists) is checked and warns until configured
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.mkdirSync(geminiDir, { recursive: true });
+    const installedAutoReport = await runDoctor({ cfg: cleanCfg });
+    assert.equal(installedAutoReport.checks.find((c) => c.id === "target.pi.extension")?.status, "warn");
+    assert.equal(installedAutoReport.checks.find((c) => c.id === "target.pi.markers")?.status, "warn");
+    assert.equal(installedAutoReport.checks.find((c) => c.id === "target.antigravity.mcp")?.status, "warn");
+    assert.equal(installedAutoReport.checks.find((c) => c.id === "target.antigravity.markers")?.status, "warn");
+    assert.equal(installedAutoReport.checks.find((c) => c.id === "target.alma.mcp"), undefined);
+    assert.equal(installedAutoReport.checks.find((c) => c.id === "target.claude.mcp"), undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("config preserves target mode in JSON and TTY while status reports all six targets, API key readiness, warnings, and sources", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-config-status-align-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const almaDir = path.join(root, ".config", "alma");
+    const piDir = path.join(root, ".pi", "agent");
+    const geminiDir = path.join(root, ".gemini");
+    const claudeDir = path.join(root, ".claude");
+    const codexDir = path.join(root, ".codex");
+    const cursorDir = path.join(root, ".cursor");
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.writeFileSync(path.join(almaDir, "MEMORY.md"), "# Alma\n");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(path.join(claudeDir, "CLAUDE.md"), "# Claude\n");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        unknownStatusTestKey: true,
+        sources: {
+          alma: { enable: true, dbPath: path.join(root, "missing-alma.db") },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: true, projectsDir: claudeDir },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: "auto", dir: almaDir, memoryFile: path.join(almaDir, "MEMORY.md") },
+          pi: { enable: "auto", dir: piDir, agentsFile: path.join(piDir, "AGENTS.md") },
+          antigravity: {
+            enable: "auto",
+            geminiFile: path.join(geminiDir, "GEMINI.md"),
+            mcpConfigPath: path.join(geminiDir, "config", "mcp_config.json"),
+          },
+          claude: {
+            enable: true,
+            dir: claudeDir,
+            claudeFile: path.join(claudeDir, "CLAUDE.md"),
+            mcpConfigPath: path.join(root, ".claude.json"),
+          },
+          codex: {
+            enable: false,
+            dir: codexDir,
+            agentsFile: path.join(codexDir, "AGENTS.md"),
+            configPath: path.join(codexDir, "config.toml"),
+          },
+          cursor: {
+            enable: false,
+            dir: cursorDir,
+            rulesFile: path.join(cursorDir, "rules", "agent-memory.mdc"),
+            mcpConfigPath: path.join(cursorDir, "mcp.json"),
+          },
+        },
+      }),
+    );
+
+    // 1. formatConfigView preserves mode alongside backward-compatible enabled, and formatConfigTty prints auto/enabled/disabled
+    const cfgObj = loadConfig({ configPath: cfgPath, apiKey: "sk-test-config-status-key" });
+    const view = formatConfigView(cfgObj);
+    assert.equal(view.targets.alma.mode, "auto");
+    assert.equal(view.targets.alma.enabled, true);
+    assert.equal(view.targets.pi.mode, "auto");
+    assert.equal(view.targets.pi.enabled, true);
+    assert.equal(view.targets.antigravity.mode, "auto");
+    assert.equal(view.targets.antigravity.enabled, true);
+    assert.equal(view.targets.claude.mode, true);
+    assert.equal(view.targets.claude.enabled, true);
+    assert.equal(view.targets.codex.mode, false);
+    assert.equal(view.targets.codex.enabled, false);
+    assert.equal(view.targets.cursor.mode, false);
+    assert.equal(view.targets.cursor.enabled, false);
+
+    const configTty = formatConfigTty(view);
+    assert.match(configTty, /alma:\s+auto \(/);
+    assert.match(configTty, /pi:\s+auto \(/);
+    assert.match(configTty, /antigravity:\s+auto \(/);
+    assert.match(configTty, /claude:\s+enabled \(/);
+    assert.match(configTty, /codex:\s+disabled \(/);
+    assert.match(configTty, /cursor:\s+disabled \(/);
+
+    // 2. CLI status JSON includes all six targets with mode, enabled, dir/file existence, API key readiness, warnings, and sources
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const statusRes = spawnSync(process.execPath, [cliPath, "status", "--json", "--config", cfgPath], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        AGENT_MEMORY_API_KEY: "sk-status-env-secret",
+        OPENAI_API_KEY: "",
+      },
+    });
+    assert.equal(statusRes.status, 0, `status failed: ${statusRes.stderr}`);
+    const statusData = JSON.parse(statusRes.stdout);
+
+    assert.equal(statusData.apiKeyConfigured, true);
+    assert.equal(statusData.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.ok(Array.isArray(statusData.warnings) && statusData.warnings.length >= 1);
+    assert.ok(statusData.warnings.some((w) => w.path === "unknownStatusTestKey"));
+
+    for (const targetName of KNOWN_TARGETS) {
+      assert.ok(statusData.targets[targetName], `status.targets must include ${targetName}`);
+      assert.equal(typeof statusData.targets[targetName].enabled, "boolean");
+      assert.equal(typeof statusData.targets[targetName].dirExists, "boolean");
+    }
+    assert.equal(statusData.targets.alma.mode, "auto");
+    assert.equal(statusData.targets.alma.dirExists, true);
+    assert.equal(statusData.targets.alma.memoryFileExists, true);
+    assert.equal(statusData.targets.pi.mode, "auto");
+    assert.equal(statusData.targets.pi.dirExists, false);
+    assert.equal(statusData.targets.antigravity.mode, "auto");
+    assert.equal(statusData.targets.antigravity.dirExists, false);
+    assert.equal(statusData.targets.claude.mode, true);
+    assert.equal(statusData.targets.claude.dirExists, true);
+    assert.equal(statusData.targets.claude.claudeFileExists, true);
+    assert.equal(statusData.targets.claude.mcpConfigExists, false);
+    assert.equal(statusData.targets.codex.mode, false);
+    assert.equal(statusData.targets.codex.configExists, false);
+    assert.equal(statusData.targets.cursor.mode, false);
+    assert.equal(statusData.targets.cursor.rulesFileExists, false);
+    assert.equal(statusData.targets.cursor.mcpConfigExists, false);
+
+    // 3. Status TTY renders API key readiness, warnings, sources, and all six targets without leaking secrets
+    const statusTty = formatOutput("status", statusData, { isTTY: true, json: false });
+    assert.match(statusTty, /API key:\s+configured \(env:AGENT_MEMORY_API_KEY\)/);
+    assert.match(statusTty, /Sources:.*alma=missing.*claude=found/);
+    assert.match(statusTty, /Targets:/);
+    assert.match(statusTty, /- alma: auto \(dir=found, memory=found\)/);
+    assert.match(statusTty, /- pi: auto \(dir=missing, agents=missing\)/);
+    assert.match(statusTty, /- antigravity: auto \(dir=missing, gemini=missing, mcp=missing\)/);
+    assert.match(statusTty, /- claude: enabled \(dir=found, claude=found, mcp=missing\)/);
+    assert.match(statusTty, /- codex: disabled \(dir=missing, agents=missing, config=missing\)/);
+    assert.match(statusTty, /- cursor: disabled \(dir=missing, rules=missing, mcp=missing\)/);
+    assert.match(statusTty, /Warnings:/);
+    assert.match(statusTty, /unknownStatusTestKey/);
+    assert.ok(!statusTty.includes("sk-status-env-secret"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -35,10 +35,14 @@ function formatTargetResultsTty(results) {
 }
 
 function formatStatusTty(data) {
+  const apiKeyStatus = data.apiKeyConfigured
+    ? `configured (${data.apiKeySource || "unknown"})`
+    : `not configured (${data.apiKeySource || "none"})`;
   const lines = [
     "Agent Memory Status",
     `  Data directory: ${data.dataDir}`,
     `  API endpoint: ${data.apiUrl}`,
+    `  API key: ${apiKeyStatus}`,
     `  Dreaming model: ${data.dreamingModel}`,
     `  Recommender model: ${data.recommenderModel}`,
     `  Core memory (MEMORY.md): ${data.l0MemoryChars ?? 0} chars`,
@@ -94,11 +98,64 @@ function formatStatusTty(data) {
   }
 
   if (data.sources && typeof data.sources === "object") {
-    const detected = Object.entries(data.sources)
-      .filter(([, s]) => s && s.enabled)
-      .map(([name, s]) => `${name}=${s.exists ? "found" : "missing"}`);
-    if (detected.length > 0) {
-      lines.push(`  Sources: ${detected.join(", ")}`);
+    const sourceEntries = Object.entries(data.sources)
+      .filter(([, s]) => s && typeof s === "object")
+      .map(([name, s]) => `${name}=${!s.enabled ? "disabled" : s.exists ? "found" : "missing"}`);
+    if (sourceEntries.length > 0) {
+      lines.push(`  Sources: ${sourceEntries.join(", ")}`);
+    }
+  }
+
+  if (data.targets && typeof data.targets === "object") {
+    const targetEntries = Object.entries(data.targets).filter(
+      ([, t]) => t && typeof t === "object",
+    );
+    if (targetEntries.length > 0) {
+      lines.push("  Targets:");
+      for (const [name, t] of targetEntries) {
+        const modeLabel =
+          t.mode === "auto"
+            ? "auto"
+            : (t.mode ?? t.enabled)
+              ? "enabled"
+              : "disabled";
+        const details = [];
+        if (typeof t.dirExists === "boolean") {
+          details.push(`dir=${t.dirExists ? "found" : "missing"}`);
+        }
+        if (typeof t.memoryFileExists === "boolean") {
+          details.push(`memory=${t.memoryFileExists ? "found" : "missing"}`);
+        }
+        if (typeof t.agentsFileExists === "boolean") {
+          details.push(`agents=${t.agentsFileExists ? "found" : "missing"}`);
+        }
+        if (typeof t.geminiFileExists === "boolean") {
+          details.push(`gemini=${t.geminiFileExists ? "found" : "missing"}`);
+        }
+        if (typeof t.claudeFileExists === "boolean") {
+          details.push(`claude=${t.claudeFileExists ? "found" : "missing"}`);
+        }
+        if (typeof t.rulesFileExists === "boolean") {
+          details.push(`rules=${t.rulesFileExists ? "found" : "missing"}`);
+        }
+        if (typeof t.mcpConfigExists === "boolean") {
+          details.push(`mcp=${t.mcpConfigExists ? "found" : "missing"}`);
+        }
+        if (typeof t.configExists === "boolean") {
+          details.push(`config=${t.configExists ? "found" : "missing"}`);
+        }
+        lines.push(
+          `    - ${name}: ${modeLabel}${details.length > 0 ? ` (${details.join(", ")})` : ""}`,
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+    lines.push("  Warnings:");
+    for (const w of data.warnings) {
+      const msg = typeof w === "string" ? w : w?.message || String(w);
+      lines.push(`    - ${msg}`);
     }
   }
 
@@ -878,7 +935,7 @@ function emitConfigWarnings(cfg) {
 
 async function handleStatus({ cfg }) {
   const [
-    { isEnabled },
+    { getTargetMode, isEnabled },
     { getHeadCommit, getHistory, readCurrentMemory },
     { readRecentConversations },
     { createStoreApi },
@@ -891,6 +948,16 @@ async function handleStatus({ cfg }) {
   const store = createStoreApi(cfg);
   const cur = readCurrentMemory(cfg);
   const recentMd = readRecentConversations(cfg);
+  const antigravityDir =
+    cfg.targets?.antigravity?.dir ??
+    (cfg.targets?.antigravity?.geminiFile
+      ? path.dirname(cfg.targets.antigravity.geminiFile)
+      : cfg.targets?.antigravity?.mcpConfigPath
+        ? (() => {
+            const parent = path.dirname(cfg.targets.antigravity.mcpConfigPath);
+            return path.basename(parent) === "config" ? path.dirname(parent) : parent;
+          })()
+        : null);
   return {
     configPath: cfg.configPath,
     configLoaded: Boolean(cfg.configLoaded),
@@ -934,6 +1001,7 @@ async function handleStatus({ cfg }) {
     },
     targets: {
       alma: {
+        mode: getTargetMode(cfg.targets?.alma, false),
         enabled: isEnabled(cfg.targets?.alma, false),
         dir: cfg.targets?.alma?.dir ?? null,
         dirExists: pathExists(cfg.targets?.alma?.dir),
@@ -941,6 +1009,7 @@ async function handleStatus({ cfg }) {
         memoryFileExists: pathExists(cfg.targets?.alma?.memoryFile),
       },
       pi: {
+        mode: getTargetMode(cfg.targets?.pi, false),
         enabled: isEnabled(cfg.targets?.pi, false),
         dir: cfg.targets?.pi?.dir ?? null,
         dirExists: pathExists(cfg.targets?.pi?.dir),
@@ -948,13 +1017,17 @@ async function handleStatus({ cfg }) {
         agentsFileExists: pathExists(cfg.targets?.pi?.agentsFile),
       },
       antigravity: {
+        mode: getTargetMode(cfg.targets?.antigravity, false),
         enabled: isEnabled(cfg.targets?.antigravity, false),
+        dir: antigravityDir,
+        dirExists: pathExists(antigravityDir),
         geminiFile: cfg.targets?.antigravity?.geminiFile ?? null,
         geminiFileExists: pathExists(cfg.targets?.antigravity?.geminiFile),
         mcpConfigPath: cfg.targets?.antigravity?.mcpConfigPath ?? null,
         mcpConfigExists: pathExists(cfg.targets?.antigravity?.mcpConfigPath),
       },
       claude: {
+        mode: getTargetMode(cfg.targets?.claude, false),
         enabled: isEnabled(cfg.targets?.claude, false),
         dir: cfg.targets?.claude?.dir ?? null,
         dirExists: pathExists(cfg.targets?.claude?.dir),
@@ -964,6 +1037,7 @@ async function handleStatus({ cfg }) {
         mcpConfigExists: pathExists(cfg.targets?.claude?.mcpConfigPath),
       },
       codex: {
+        mode: getTargetMode(cfg.targets?.codex, false),
         enabled: isEnabled(cfg.targets?.codex, false),
         dir: cfg.targets?.codex?.dir ?? null,
         dirExists: pathExists(cfg.targets?.codex?.dir),
@@ -973,6 +1047,7 @@ async function handleStatus({ cfg }) {
         configExists: pathExists(cfg.targets?.codex?.configPath),
       },
       cursor: {
+        mode: getTargetMode(cfg.targets?.cursor, false),
         enabled: isEnabled(cfg.targets?.cursor, false),
         dir: cfg.targets?.cursor?.dir ?? null,
         dirExists: pathExists(cfg.targets?.cursor?.dir),

@@ -18,7 +18,12 @@ import { discoverCursorDbPaths } from "./collectors.mjs";
 import { buildConfigOverrides, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
 import { rebuildArchiveFts, withReadonlyDb } from "./store.mjs";
-import { inspectCodexMcpToml, installTargetIntegrations, isTargetConfigDirDetected } from "./targets.mjs";
+import {
+  inspectCodexMcpToml,
+  installTargetIntegrations,
+  isTargetConfigDirDetected,
+  shouldSkipMissingTarget,
+} from "./targets.mjs";
 import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END, redactSecret, safeChmodSync } from "./utils.mjs";
 
 const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
@@ -1518,12 +1523,13 @@ function checkTargets(cfg) {
     const mcpPath = cfg.targets.alma.dir ? path.join(cfg.targets.alma.dir, "mcp.json") : null;
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
     const markerPath = cfg.targets.alma.memoryFile;
-    if (isEnabled(cfg.targets.alma, false)) {
+    const skip = shouldSkipMissingTarget("alma", cfg.targets.alma);
+    if (!skip.skip) {
       checks.push(checkMcpConfig("target.alma.mcp", "Alma", mcpPath, serverName));
       if (markerPath) {
         checks.push(checkMarkerFile("target.alma.markers", "Alma", markerPath));
       }
-    } else {
+    } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
         checks.push(
           toUnmanagedTargetCheck(
@@ -1550,12 +1556,13 @@ function checkTargets(cfg) {
     const mcpPath = cfg.targets.antigravity.mcpConfigPath;
     const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
     const markerPath = cfg.targets.antigravity.geminiFile;
-    if (isEnabled(cfg.targets.antigravity, false)) {
+    const skip = shouldSkipMissingTarget("antigravity", cfg.targets.antigravity);
+    if (!skip.skip) {
       checks.push(checkMcpConfig("target.antigravity.mcp", "Antigravity", mcpPath, serverName));
       if (markerPath) {
         checks.push(checkMarkerFile("target.antigravity.markers", "Antigravity", markerPath));
       }
-    } else {
+    } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
         checks.push(
           toUnmanagedTargetCheck(
@@ -1583,12 +1590,13 @@ function checkTargets(cfg) {
       ? path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts")
       : null;
     const markerPath = cfg.targets.pi.agentsFile;
-    if (isEnabled(cfg.targets.pi, false)) {
+    const skip = shouldSkipMissingTarget("pi", cfg.targets.pi);
+    if (!skip.skip) {
       checks.push(checkPiExtension(extPath));
       if (markerPath) {
         checks.push(checkMarkerFile("target.pi.markers", "Pi", markerPath));
       }
-    } else {
+    } else if (skip.disabled) {
       if (extPath && fs.existsSync(extPath)) {
         checks.push(toUnmanagedTargetCheck(checkPiExtension(extPath), "pi", cfg.configPath));
       }
@@ -1609,12 +1617,13 @@ function checkTargets(cfg) {
     const mcpPath = cfg.targets.claude.mcpConfigPath;
     const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
     const markerPath = cfg.targets.claude.claudeFile;
-    if (isEnabled(cfg.targets.claude, false)) {
+    const skip = shouldSkipMissingTarget("claude", cfg.targets.claude);
+    if (!skip.skip) {
       checks.push(checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName));
       if (cfg.targets.claude.injectPrompt !== false && markerPath) {
         checks.push(checkMarkerFile("target.claude.markers", "Claude", markerPath));
       }
-    } else {
+    } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
         checks.push(
           toUnmanagedTargetCheck(
@@ -1641,12 +1650,13 @@ function checkTargets(cfg) {
     const tomlPath = cfg.targets.codex.configPath;
     const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
     const markerPath = cfg.targets.codex.agentsFile;
-    if (isEnabled(cfg.targets.codex, false)) {
+    const skip = shouldSkipMissingTarget("codex", cfg.targets.codex);
+    if (!skip.skip) {
       checks.push(checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName));
       if (cfg.targets.codex.injectPrompt !== false && markerPath) {
         checks.push(checkMarkerFile("target.codex.markers", "Codex", markerPath));
       }
-    } else {
+    } else if (skip.disabled) {
       if (hasCodexTomlServerEntry(tomlPath, serverName)) {
         checks.push(
           toUnmanagedTargetCheck(
@@ -1672,20 +1682,21 @@ function checkTargets(cfg) {
   if (cfg.targets?.cursor) {
     const mcpPath = cfg.targets.cursor.mcpConfigPath;
     const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
-    if (isEnabled(cfg.targets.cursor, false)) {
+    const skip = shouldSkipMissingTarget("cursor", cfg.targets.cursor);
+    if (!skip.skip) {
       checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
       if (cfg.targets.cursor.injectPrompt !== false && cfg.targets.cursor.rulesFile) {
         checks.push(checkMarkerFile("target.cursor.markers", "Cursor", cfg.targets.cursor.rulesFile));
       }
-    } else {
+    } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
-      checks.push(
-        toUnmanagedTargetCheck(
-          checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName),
-          "cursor",
-          cfg.configPath,
-        ),
-      );
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName),
+            "cursor",
+            cfg.configPath,
+          ),
+        );
       }
       if (hasMarkerTag(cfg.targets.cursor.rulesFile)) {
         checks.push(

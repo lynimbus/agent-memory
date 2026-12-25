@@ -192,7 +192,7 @@ function resolveTargetBaseDir(name, targetCfg) {
   return null;
 }
 
-function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
+export function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
   const mode = getTargetMode(targetCfg, false);
   if (mode === false) return { disabled: true, skip: true, reason: "disabled", baseDir: null };
   const baseDir = resolveTargetBaseDir(name, targetCfg);
