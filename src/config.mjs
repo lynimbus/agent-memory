@@ -175,17 +175,6 @@ export function buildProjectFilterSql(columnSql, filterProject, { allowAncestor 
   };
 }
 
-/**
- * Compatible boolean switch reader for config sections.
- * Accepts both `enabled` (recentConversations, recommender) and `enable` (sources.*, targets.*)
- * without mutating or migrating existing config.json / Home Manager schemas.
- * If both boolean keys are present (e.g. after merging user config with DEFAULT_CONFIG),
- * an explicit `false` on either key disables the section.
- */
-export function normalizeRecommenderLanguage(raw) {
-  return normalizeLanguage(raw, "en") === "zh" ? "zh" : "en";
-}
-
 function hasExplicitLanguage(raw) {
   return typeof raw === "string" && raw.trim().length > 0;
 }
@@ -196,6 +185,13 @@ function parseSwitchValue(val) {
   return undefined;
 }
 
+/**
+ * Compatible boolean switch reader for config sections.
+ * Accepts both `enabled` (recentConversations, recommender) and `enable` (sources.*, targets.*)
+ * without mutating or migrating existing config.json / Home Manager schemas.
+ * If both boolean keys are present (e.g. after merging user config with DEFAULT_CONFIG),
+ * an explicit `false` on either key disables the section.
+ */
 export function isEnabled(section, defaultValue = true) {
   if (!section || typeof section !== "object") return Boolean(defaultValue);
   const enabledVal = parseSwitchValue(section.enabled);
