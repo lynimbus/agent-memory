@@ -8,6 +8,8 @@ import fs from "node:fs";
 import { buildProjectFilterSql, compileProjectMatcher, normalizeProjectPath } from "../config.mjs";
 import {
   canonicalSessionKey,
+  escapeSqlLike,
+  extractFtsSubTokens,
   extractQueryTerms,
   formatFtsTerms,
   hasSymbolBearingTerms,
@@ -22,6 +24,7 @@ import {
   buildLiteralMatchClause,
   ftsReachedCandidateCap,
   LITERAL_FALLBACK_SCAN_LIMIT,
+  LITERAL_FTS_CANDIDATE_LIMIT,
   mergeFtsPhaseRows,
   withReadonlyDb,
 } from "./sqlite.mjs";
@@ -218,12 +221,155 @@ function runObeliskFtsPhase(db, ftsExpr, { where, params, safeLimit, candidateLi
   return rows;
 }
 
+const OBELISK_TITLE_SESSION_LIMIT = 500;
+
+export function buildObeliskLiteralFtsPrefilterSql({ where = [], litClause, tierClause = null }) {
+  const allWhere = [...where, litClause].filter(Boolean);
+  const whereSql = allWhere.length ? `WHERE ${allWhere.join(" AND ")}` : "";
+  const tierSelectSql = tierClause ? `, CASE WHEN (${tierClause}) THEN 0 ELSE 1 END AS match_tier` : "";
+  const orderBySql = tierClause ? "match_tier ASC, m.timestamp DESC" : "m.timestamp DESC";
+  return `WITH hits AS (
+            SELECT rowid FROM messages_fts
+            WHERE messages_fts MATCH ?
+            ORDER BY rowid DESC
+            LIMIT ?
+          )
+          SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank${tierSelectSql}
+          FROM hits
+          JOIN messages m ON m.rowid = hits.rowid
+          LEFT JOIN sessions s ON s.id = m.session_id
+          ${whereSql}
+          ORDER BY ${orderBySql}`;
+}
+
+function queryObeliskTitleMatchedSessionIds(db, filterTerms, { subSource = null, project = null, allowAncestor = false } = {}) {
+  if (!filterTerms || filterTerms.length === 0) return [];
+  const titleParts = [];
+  const params = [];
+  for (const term of filterTerms) {
+    titleParts.push("LOWER(COALESCE(s.title, '')) LIKE ? ESCAPE '\\'");
+    params.push(`%${escapeSqlLike(String(term).toLowerCase())}%`);
+  }
+  const where = [`(${titleParts.join(" OR ")})`];
+  if (subSource) {
+    where.push("s.source = ?");
+    params.push(subSource);
+  }
+  const projectSql = buildProjectFilterSql("s.project_path", project, { allowAncestor });
+  if (projectSql) {
+    where.push(projectSql.clause);
+    params.push(...projectSql.params);
+  }
+  const rows = db.prepare(
+    `SELECT s.id FROM sessions s
+     WHERE ${where.join(" AND ")}
+     ORDER BY COALESCE(s.ended_at, s.started_at) DESC
+     LIMIT ?`,
+  ).all(...params, OBELISK_TITLE_SESSION_LIMIT);
+  return rows.map((r) => r.id);
+}
+
+function normalizeObeliskRowsForMerge(rows, { isExcluded, stripPrivateTags, safeLimit }) {
+  const out = [];
+  for (const r of rows) {
+    if (isExcluded && isExcluded(r.project)) continue;
+    const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
+    if (!normalized.content) continue;
+    out.push({
+      row: { ...normalized, turn_index: 0, rank: Number(r.rank ?? 0) },
+      tier: Number(r.match_tier ?? 0),
+    });
+    if (out.length >= safeLimit) break;
+  }
+  return out;
+}
+
+function runObeliskLiteralFtsPrefilter(
+  db,
+  ftsExpr,
+  filterTerms,
+  tierTerms,
+  {
+    where,
+    params,
+    safeLimit,
+    candidateLimit = LITERAL_FTS_CANDIDATE_LIMIT,
+    isExcluded = null,
+    stripPrivateTags = true,
+    subSource = null,
+    project = null,
+    allowAncestor = false,
+  },
+) {
+  const { clause: litClause, params: litParams } = buildLiteralMatchClause(filterTerms, ["m.text", "s.title"]);
+  const tier = tierTerms ? buildLiteralMatchClause(tierTerms, ["m.text", "s.title"]) : null;
+  const sql = buildObeliskLiteralFtsPrefilterSql({
+    where,
+    litClause,
+    tierClause: tier ? tier.clause : null,
+  });
+  const ftsStmt = db.prepare(sql);
+  const ftsParams = [ftsExpr, candidateLimit, ...(tier ? tier.params : []), ...params, ...litParams];
+
+  const titleSessionIds = queryObeliskTitleMatchedSessionIds(db, filterTerms, {
+    subSource,
+    project,
+    allowAncestor,
+  });
+
+  if (titleSessionIds.length === 0) {
+    return normalizeAndFilterObeliskSearchRows(ftsStmt.iterate(...ftsParams), {
+      isExcluded,
+      stripPrivateTags,
+      safeLimit,
+    });
+  }
+
+  const ftsEntries = normalizeObeliskRowsForMerge(ftsStmt.iterate(...ftsParams), {
+    isExcluded,
+    stripPrivateTags,
+    safeLimit,
+  });
+
+  const placeholders = titleSessionIds.map(() => "?").join(", ");
+  const tierSelectSql = tier ? `, CASE WHEN (${tier.clause}) THEN 0 ELSE 1 END AS match_tier` : "";
+  const orderBySql = tier ? "match_tier ASC, m.timestamp DESC" : "m.timestamp DESC";
+  const titleStmt = db.prepare(
+    `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank${tierSelectSql}
+     FROM messages m
+     JOIN sessions s ON s.id = m.session_id
+     WHERE m.session_id IN (${placeholders}) AND ${where.join(" AND ")} AND ${litClause}
+     ORDER BY ${orderBySql}`,
+  );
+  const titleParams = [...(tier ? tier.params : []), ...titleSessionIds, ...params, ...litParams];
+  const titleEntries = normalizeObeliskRowsForMerge(titleStmt.iterate(...titleParams), {
+    isExcluded,
+    stripPrivateTags,
+    safeLimit,
+  });
+
+  const byId = new Map();
+  for (const entry of [...ftsEntries, ...titleEntries]) {
+    const existing = byId.get(entry.row.id);
+    if (!existing || entry.tier < existing.tier) {
+      byId.set(entry.row.id, entry);
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => a.tier - b.tier || b.row.created_at_ms - a.row.created_at_ms)
+    .slice(0, safeLimit)
+    .map((entry) => entry.row);
+}
+
 function runObeliskLiteralPhase(
   db,
   literalTerms,
-  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null, stripPrivateTags = true },
+  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null, stripPrivateTags = true, tierTerms = null },
 ) {
   const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  const tier = tierTerms ? buildLiteralMatchClause(tierTerms, ["content", "session_title"]) : null;
+  const tierSelectSql = tier ? `, CASE WHEN (${tier.clause}) THEN 0 ELSE 1 END AS match_tier` : "";
+  const orderBySql = tier ? "match_tier ASC, created_at DESC" : "created_at DESC";
   const stmt = db.prepare(
     `WITH recent_window AS (
        SELECT ${OBELISK_SEARCH_COLS}
@@ -231,29 +377,36 @@ function runObeliskLiteralPhase(
        WHERE ${where.join(" AND ")}
        ORDER BY m.timestamp DESC LIMIT ?
      )
-     SELECT *, 0 AS rank FROM recent_window
+     SELECT *, 0 AS rank${tierSelectSql} FROM recent_window
      WHERE ${litClause}
-     ORDER BY created_at DESC`,
+     ORDER BY ${orderBySql}`,
   );
-  return normalizeAndFilterObeliskSearchRows(stmt.iterate(...params, scanLimit, ...litParams), {
-    isExcluded,
-    stripPrivateTags,
-    safeLimit,
-  });
+  return normalizeAndFilterObeliskSearchRows(
+    stmt.iterate(...params, scanLimit, ...(tier ? tier.params : []), ...litParams),
+    {
+      isExcluded,
+      stripPrivateTags,
+      safeLimit,
+    },
+  );
 }
 
 function runObeliskLiteralFallback(db, cleanQuery, literalTerms, opts) {
   const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
-  const primaryRows = runObeliskLiteralPhase(db, effectiveTerms, opts);
-  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
-    return primaryRows;
-  }
   const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
-  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
-    const fallbackRows = runObeliskLiteralPhase(db, symbolTerms, opts);
-    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
+  const filterTerms = symbolTerms.length > 0 ? symbolTerms : effectiveTerms;
+  const tierTerms = filterTerms.length < effectiveTerms.length ? effectiveTerms : null;
+  const subTokens = extractFtsSubTokens(filterTerms);
+
+  if (subTokens.length > 0) {
+    const ftsExpr = formatFtsTerms(subTokens, "and");
+    const candidateLimit = opts.candidateLimit ?? LITERAL_FTS_CANDIDATE_LIMIT;
+    const rows = runObeliskLiteralFtsPrefilter(db, ftsExpr, filterTerms, tierTerms, { ...opts, candidateLimit });
+    if (rows.length >= opts.safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+      return rows;
+    }
   }
-  return primaryRows;
+  return runObeliskLiteralPhase(db, filterTerms, { ...opts, tierTerms });
 }
 
 export function searchObeliskWithDb(
@@ -306,7 +459,7 @@ export function searchObeliskWithDb(
   const { where, params } = buildObeliskSearchWhere({ since, until, subSource, project, allowAncestor });
   if (useLiteralFallback) {
     return runObeliskLiteralFallback(db, cleanQuery, literalTerms, {
-      where, params, safeLimit, isExcluded, stripPrivateTags,
+      where, params, safeLimit, isExcluded, stripPrivateTags, subSource, project, allowAncestor,
     });
   }
   if (andExpr) {

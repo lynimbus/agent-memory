@@ -9,9 +9,9 @@ import { DatabaseSync } from "node:sqlite";
 
 import { buildProjectFilterSql, compileProjectMatcher } from "../config.mjs";
 import {
-  buildSafeFtsQuery, escapeSqlLike, extractQueryTerms, formatFtsTerms, hasSymbolBearingTerms,
-  hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
-  sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
+  buildSafeFtsQuery, escapeSqlLike, extractFtsSubTokens, extractQueryTerms, formatFtsTerms,
+  hasSymbolBearingTerms, hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs,
+  safeChmodSync, sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
 
 const SCHEMA_SQL = `
@@ -410,6 +410,7 @@ function runLocalFtsPhase(db, ftsExpr, { where, params, safeLimit, isExcluded = 
 }
 
 export const LITERAL_FALLBACK_SCAN_LIMIT = 5000;
+export const LITERAL_FTS_CANDIDATE_LIMIT = 2000;
 
 export function buildLiteralMatchClause(terms, columns) {
   const parts = [];
@@ -423,13 +424,59 @@ export function buildLiteralMatchClause(terms, columns) {
   return { clause: parts.join(" AND "), params };
 }
 
+export function buildLocalLiteralFtsPrefilterSql({ where = [], litClause, tierClause = null, isExcluded = false }) {
+  const allWhere = [...where, litClause].filter(Boolean);
+  const whereSql = allWhere.length ? `WHERE ${allWhere.join(" AND ")}` : "";
+  const tierSelectSql = tierClause ? `, CASE WHEN (${tierClause}) THEN 0 ELSE 1 END AS match_tier` : "";
+  const orderBySql = tierClause ? "match_tier ASC, m.created_at_ms DESC" : "m.created_at_ms DESC";
+  const limitSql = isExcluded ? "" : " LIMIT ?";
+  return `WITH hits AS (
+            SELECT rowid FROM messages_fts
+            WHERE messages_fts MATCH ?
+            ORDER BY rowid DESC
+            LIMIT ?
+          )
+          SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank${tierSelectSql}
+          FROM hits
+          JOIN messages m ON m.rowid = hits.rowid
+          LEFT JOIN sessions s ON s.id = m.session_id
+          ${whereSql}
+          ORDER BY ${orderBySql}${limitSql}`;
+}
+
+function runLocalLiteralFtsPrefilter(
+  db,
+  ftsExpr,
+  filterTerms,
+  tierTerms,
+  { where, params, safeLimit, candidateLimit = LITERAL_FTS_CANDIDATE_LIMIT, isExcluded = null },
+) {
+  const { clause: litClause, params: litParams } = buildLiteralMatchClause(filterTerms, ["m.content", "s.title"]);
+  const tier = tierTerms ? buildLiteralMatchClause(tierTerms, ["m.content", "s.title"]) : null;
+  const sql = buildLocalLiteralFtsPrefilterSql({
+    where,
+    litClause,
+    tierClause: tier ? tier.clause : null,
+    isExcluded: Boolean(isExcluded),
+  });
+  const baseParams = [ftsExpr, candidateLimit, ...(tier ? tier.params : []), ...params, ...litParams];
+  if (isExcluded) {
+    return collectFiltered(db.prepare(sql), baseParams, safeLimit, isExcluded);
+  }
+  return db.prepare(sql).all(...baseParams, safeLimit);
+}
+
 function runLocalLiteralPhase(
   db,
   literalTerms,
-  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null },
+  { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null, tierTerms = null },
 ) {
   const filterWhereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  const tier = tierTerms ? buildLiteralMatchClause(tierTerms, ["content", "session_title"]) : null;
+  const tierSelectSql = tier ? `, CASE WHEN (${tier.clause}) THEN 0 ELSE 1 END AS match_tier` : "";
+  const orderBySql = tier ? "match_tier ASC, created_at_ms DESC" : "created_at_ms DESC";
+  const baseParams = [...params, scanLimit, ...(tier ? tier.params : []), ...litParams];
   if (isExcluded) {
     const stmt = db.prepare(
       `WITH recent_window AS (
@@ -438,11 +485,11 @@ function runLocalLiteralPhase(
          ${filterWhereSql}
          ORDER BY m.created_at_ms DESC LIMIT ?
        )
-       SELECT *, 0 AS rank FROM recent_window
+       SELECT *, 0 AS rank${tierSelectSql} FROM recent_window
        WHERE ${litClause}
-       ORDER BY created_at_ms DESC`,
+       ORDER BY ${orderBySql}`,
     );
-    return collectFiltered(stmt, [...params, scanLimit, ...litParams], safeLimit, isExcluded);
+    return collectFiltered(stmt, baseParams, safeLimit, isExcluded);
   }
   return db.prepare(
     `WITH recent_window AS (
@@ -451,24 +498,28 @@ function runLocalLiteralPhase(
        ${filterWhereSql}
        ORDER BY m.created_at_ms DESC LIMIT ?
      )
-     SELECT *, 0 AS rank FROM recent_window
+     SELECT *, 0 AS rank${tierSelectSql} FROM recent_window
      WHERE ${litClause}
-     ORDER BY created_at_ms DESC LIMIT ?`,
-  ).all(...params, scanLimit, ...litParams, safeLimit);
+     ORDER BY ${orderBySql} LIMIT ?`,
+  ).all(...baseParams, safeLimit);
 }
 
 function runLocalLiteralFallback(db, cleanQuery, literalTerms, opts) {
   const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
-  const primaryRows = runLocalLiteralPhase(db, effectiveTerms, opts);
-  if (primaryRows.length >= opts.safeLimit || effectiveTerms.length <= 1) {
-    return primaryRows;
-  }
   const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
-  if (symbolTerms.length > 0 && symbolTerms.length < effectiveTerms.length) {
-    const fallbackRows = runLocalLiteralPhase(db, symbolTerms, opts);
-    return mergeFtsPhaseRows(primaryRows, fallbackRows, opts.safeLimit);
+  const filterTerms = symbolTerms.length > 0 ? symbolTerms : effectiveTerms;
+  const tierTerms = filterTerms.length < effectiveTerms.length ? effectiveTerms : null;
+  const subTokens = extractFtsSubTokens(filterTerms);
+
+  if (subTokens.length > 0) {
+    const ftsExpr = formatFtsTerms(subTokens, "and");
+    const candidateLimit = opts.candidateLimit ?? LITERAL_FTS_CANDIDATE_LIMIT;
+    const rows = runLocalLiteralFtsPrefilter(db, ftsExpr, filterTerms, tierTerms, { ...opts, candidateLimit });
+    if (rows.length >= opts.safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+      return rows;
+    }
   }
-  return primaryRows;
+  return runLocalLiteralPhase(db, filterTerms, { ...opts, tierTerms });
 }
 
 function runLocalRecentFallback(db, { where, params, safeLimit, isExcluded = null }) {

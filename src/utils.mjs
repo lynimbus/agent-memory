@@ -317,6 +317,7 @@ export {
   buildSafeFtsQuery,
   escapeSqlLike,
   extractFocusedSnippet,
+  extractFtsSubTokens,
   extractQueryTerms,
   formatFtsTerms,
   hasSymbolBearingTerms,
