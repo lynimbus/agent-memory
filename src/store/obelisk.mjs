@@ -21,6 +21,7 @@ import {
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
+import { resolveSourceFilter } from "./source-filter.mjs";
 import {
   buildLiteralMatchClause,
   buildSessionIdFilterSql,
@@ -167,13 +168,14 @@ export function queryObeliskSessionsDb(
   db,
   { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [], stripPrivateTags = true } = {},
 ) {
-  if (source && !source.startsWith("obelisk")) return [];
+  const filter = resolveSourceFilter(source);
+  if (!filter.queryObelisk) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const where = [];
   const params = [];
-  if (source && source.startsWith("obelisk:")) {
+  if (filter.obeliskSubSource) {
     where.push("source = ?");
-    params.push(source.slice("obelisk:".length));
+    params.push(filter.obeliskSubSource);
   }
   const sinceIso = normalizeObeliskTimeBound(since, { isEnd: false });
   if (sinceIso) {
@@ -204,7 +206,8 @@ export function queryObeliskSessions(
   obeliskDbPath,
   { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [], stripPrivateTags = true, onWarning = null } = {},
 ) {
-  if (source && !source.startsWith("obelisk")) return [];
+  const filter = resolveSourceFilter(source);
+  if (!filter.queryObelisk) return [];
   return withObeliskDb(
     obeliskDbPath,
     (db) => queryObeliskSessionsDb(db, { source, since, until, project, limit, excludedProjects, stripPrivateTags }),
@@ -521,8 +524,9 @@ export function searchObeliskWithDb(
     stripPrivateTags = true,
   } = {},
 ) {
-  if (source && !source.startsWith("obelisk")) return [];
-  const subSource = source && source.startsWith("obelisk:") ? source.slice("obelisk:".length) : null;
+  const filter = resolveSourceFilter(source);
+  if (!filter.queryObelisk) return [];
+  const subSource = filter.obeliskSubSource;
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const hasUserFilters = Boolean(since || until || subSource || isExcluded || normalizeProjectPath(project));
@@ -605,7 +609,8 @@ export function searchObeliskDb(
   obeliskDbPath,
   opts = {},
 ) {
-  if (opts.source && !opts.source.startsWith("obelisk")) return [];
+  const filter = resolveSourceFilter(opts.source);
+  if (!filter.queryObelisk) return [];
   const cleanQuery = sanitizeSingleLine(opts.query ?? "");
   if (!opts.rawFts && cleanQuery && isStopwordOnlyQuery(cleanQuery)) return [];
   return withObeliskDb(

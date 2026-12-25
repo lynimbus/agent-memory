@@ -65,7 +65,7 @@ export const MCP_TOOLS = [
         },
         source: {
           type: "string",
-          description: "Optional source filter (explicit, alma, antigravity, obelisk:pi, etc.).",
+          description: "Optional source filter (explicit, alma, pi, claude, codex, antigravity, cursor, obelisk).",
         },
         since: {
           type: "string",
@@ -93,7 +93,10 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        source: { type: "string", description: "Optional source filter (alma, antigravity, obelisk:pi, etc.)." },
+        source: {
+          type: "string",
+          description: "Optional source filter (alma, pi, claude, codex, antigravity, cursor, obelisk).",
+        },
         since: { type: "string", description: "Optional start date (YYYY-MM-DD) or ISO-8601 timestamp." },
         until: { type: "string", description: "Optional end date (YYYY-MM-DD) or ISO-8601 timestamp." },
         project: { type: "string", maxLength: 500, description: "Optional project path or basename filter." },

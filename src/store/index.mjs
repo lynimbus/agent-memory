@@ -24,6 +24,7 @@ import {
   withObeliskDb,
 } from "./obelisk.mjs";
 import { runReadInWorker } from "./read-worker.mjs";
+import { resolveSourceFilter } from "./source-filter.mjs";
 import {
   SQL_LIMITS,
   executeReadonlySql,
@@ -234,25 +235,36 @@ const syncReadProviders = {
     withObeliskDb(obeliskPath, fn, { fallback, onWarning }),
 };
 
+export { resolveSourceFilter };
+
 export function listSessionsWithProviders(
   { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags = true, onWarning: ctxOnWarning = null },
   { source = null, since = null, until = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
   providers = syncReadProviders,
 ) {
-  const localRows =
-    source && source.startsWith("obelisk")
-      ? []
-      : providers.withArchiveRead(
-          archiveDbPath,
-          (db) => queryLocalSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
-          { fallback: [] },
-        );
+  const filter = resolveSourceFilter(source);
+  const localRows = filter.queryLocal
+    ? providers.withArchiveRead(
+        archiveDbPath,
+        (db) => queryLocalSessionsDb(db, { source: filter.localSource, since, until, project, limit, excludedProjects }),
+        { fallback: [] },
+      )
+    : [];
   const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const obeliskRows =
-    includeObelisk && (!source || source.startsWith("obelisk"))
+    includeObelisk && filter.queryObelisk
       ? providers.withObeliskRead(
           obeliskPath,
-          (db) => queryObeliskSessionsDb(db, { source, since, until, project, limit, excludedProjects, stripPrivateTags }),
+          (db) =>
+            queryObeliskSessionsDb(db, {
+              source: filter.raw,
+              since,
+              until,
+              project,
+              limit,
+              excludedProjects,
+              stripPrivateTags,
+            }),
           { fallback: [], onWarning: warningHandler },
         )
       : [];
@@ -280,43 +292,45 @@ export function searchArchiveWithProviders(
   } = {},
   providers = syncReadProviders,
 ) {
-  const queryLocal = !source || !source.startsWith("obelisk");
-  const { explicitHits, localHits } = queryLocal
+  const filter = resolveSourceFilter(source);
+  const queryArchive = filter.queryExplicit || filter.queryLocal;
+  const { explicitHits, localHits } = queryArchive
     ? providers.withArchiveRead(
         archiveDbPath,
         (db) => ({
-          explicitHits: searchExplicitMemoriesDb(db, {
-            query,
-            since,
-            until,
-            source,
-            project,
-            allowAncestor,
-            limit,
-            rawFts,
-            excludedProjects,
-          }),
-          localHits:
-            source === "explicit"
-              ? []
-              : searchLocalDb(db, {
-                  query,
-                  since,
-                  until,
-                  source,
-                  project,
-                  allowAncestor,
-                  limit,
-                  rawFts,
-                  excludedProjects,
-                }),
+          explicitHits: filter.queryExplicit
+            ? searchExplicitMemoriesDb(db, {
+                query,
+                since,
+                until,
+                source: filter.raw,
+                project,
+                allowAncestor,
+                limit,
+                rawFts,
+                excludedProjects,
+              })
+            : [],
+          localHits: filter.queryLocal
+            ? searchLocalDb(db, {
+                query,
+                since,
+                until,
+                source: filter.localSource,
+                project,
+                allowAncestor,
+                limit,
+                rawFts,
+                excludedProjects,
+              })
+            : [],
         }),
         { fallback: { explicitHits: [], localHits: [] } },
       )
     : { explicitHits: [], localHits: [] };
   const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const obHits =
-    includeObelisk && source !== "explicit" && (!source || source.startsWith("obelisk"))
+    includeObelisk && filter.queryObelisk
       ? providers.withObeliskRead(
           obeliskPath,
           (db) =>
@@ -324,7 +338,7 @@ export function searchArchiveWithProviders(
               query,
               since,
               until,
-              source,
+              source: filter.raw,
               project,
               allowAncestor,
               limit,
