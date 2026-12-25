@@ -14794,3 +14794,167 @@ test("Obelisk and recent session titles strip <private> tags across sessions, se
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runDoctor handles memoryRepo states (clean, dirty, unborn, corrupt, bare), ordering, and concurrent API overlap", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-doctor-concurrent-"));
+  try {
+    const makeBaseCfg = (dataDir) =>
+      loadConfig({
+        configPath: path.join(root, "nonexistent.json"),
+        dataDir,
+        apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
+      });
+
+    // 1. Clean repository -> pass with 7-char short HEAD
+    const cleanDataDir = path.join(root, "clean-data");
+    const cleanCfg = makeBaseCfg(cleanDataDir);
+    fs.mkdirSync(cleanCfg.repoDir, { recursive: true });
+    execFileSync("git", ["-C", cleanCfg.repoDir, "init", "-q"]);
+    execFileSync("git", ["-C", cleanCfg.repoDir, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", cleanCfg.repoDir, "config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(cleanCfg.repoDir, "MEMORY.md"), "# Memory\n");
+    execFileSync("git", ["-C", cleanCfg.repoDir, "add", "MEMORY.md"]);
+    execFileSync("git", ["-C", cleanCfg.repoDir, "commit", "-q", "-m", "initial"]);
+    const expectedHead = execFileSync("git", ["-C", cleanCfg.repoDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    })
+      .trim()
+      .slice(0, 7);
+
+    const cleanReport = await runDoctor({ cfg: cleanCfg });
+    const cleanRepoCheck = cleanReport.checks.find((c) => c.id === "storage.memoryRepo");
+    assert.equal(cleanRepoCheck?.status, "pass");
+    assert.equal(cleanRepoCheck?.message, `memory Git repository is clean (HEAD ${expectedHead})`);
+
+    // Verify exact check ordering (offline)
+    assert.deepEqual(
+      cleanReport.checks.map((c) => c.id),
+      [
+        "runtime.sqlite",
+        "runtime.git",
+        "config.file",
+        "config.warnings",
+        "api.credentials",
+        "storage.dataDir",
+        "storage.archiveDb",
+        "storage.memoryRepo",
+        "storage.lock.main",
+        "storage.lock.dream",
+      ],
+    );
+
+    // 2. Dirty repository (1 path and 2 paths) -> warn with exact path count and 7-char HEAD
+    fs.writeFileSync(path.join(cleanCfg.repoDir, "untracked1.md"), "draft\n");
+    const dirty1Report = await runDoctor({ cfg: cleanCfg });
+    const dirty1Check = dirty1Report.checks.find((c) => c.id === "storage.memoryRepo");
+    assert.equal(dirty1Check?.status, "warn");
+    assert.equal(
+      dirty1Check?.message,
+      `memory Git repository has uncommitted changes (1 path, HEAD ${expectedHead})`,
+    );
+
+    fs.writeFileSync(path.join(cleanCfg.repoDir, "MEMORY.md"), "# Memory updated\n");
+    const dirty2Report = await runDoctor({ cfg: cleanCfg });
+    const dirty2Check = dirty2Report.checks.find((c) => c.id === "storage.memoryRepo");
+    assert.equal(dirty2Check?.status, "warn");
+    assert.equal(
+      dirty2Check?.message,
+      `memory Git repository has uncommitted changes (2 paths, HEAD ${expectedHead})`,
+    );
+
+    // 3. Unborn repository (git init, no commits -> # branch.oid (initial)) -> warn
+    const unbornDataDir = path.join(root, "unborn-data");
+    const unbornCfg = makeBaseCfg(unbornDataDir);
+    fs.mkdirSync(unbornCfg.repoDir, { recursive: true });
+    execFileSync("git", ["-C", unbornCfg.repoDir, "init", "-q"]);
+    const unbornReport = await runDoctor({ cfg: unbornCfg });
+    const unbornCheck = unbornReport.checks.find((c) => c.id === "storage.memoryRepo");
+    assert.equal(unbornCheck?.status, "warn");
+    assert.match(unbornCheck?.message, /exists but has no commits yet/);
+    assert.equal(unbornCheck?.remediation, "agent-memory dream");
+
+    // 4. Corrupt repository (broken .git file) -> fail
+    const corruptDataDir = path.join(root, "corrupt-data");
+    const corruptCfg = makeBaseCfg(corruptDataDir);
+    fs.mkdirSync(corruptCfg.repoDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptCfg.repoDir, ".git"), "gitdir: /nonexistent/corrupt/path\n");
+    const corruptReport = await runDoctor({ cfg: corruptCfg });
+    const corruptCheck = corruptReport.checks.find((c) => c.id === "storage.memoryRepo");
+    assert.equal(corruptReport.ok, false);
+    assert.equal(corruptCheck?.status, "fail");
+    assert.match(corruptCheck?.message, /invalid or corrupt/);
+
+    // 5. Bare repository (core.bare = true inside .git/config) -> fail
+    const bareDataDir = path.join(root, "bare-data");
+    const bareCfg = makeBaseCfg(bareDataDir);
+    fs.mkdirSync(bareCfg.repoDir, { recursive: true });
+    execFileSync("git", ["-C", bareCfg.repoDir, "init", "-q"]);
+    execFileSync("git", ["-C", bareCfg.repoDir, "config", "core.bare", "true"]);
+    const bareReport = await runDoctor({ cfg: bareCfg });
+    const bareCheck = bareReport.checks.find((c) => c.id === "storage.memoryRepo");
+    assert.equal(bareReport.ok, false);
+    assert.equal(bareCheck?.status, "fail");
+    assert.match(bareCheck?.message, /invalid or corrupt/);
+
+    // 6. Early return on invalid config still awaits runtime.git and preserves check ordering
+    const invalidCfgPath = path.join(root, "invalid-config.json");
+    fs.writeFileSync(invalidCfgPath, "{ not valid json");
+    const invalidCfgReport = await runDoctor({ configPath: invalidCfgPath });
+    assert.equal(invalidCfgReport.ok, false);
+    assert.deepEqual(
+      invalidCfgReport.checks.map((c) => c.id),
+      ["runtime.sqlite", "runtime.git", "config.file"],
+    );
+    assert.equal(invalidCfgReport.checks[1].status, "pass");
+    assert.equal(invalidCfgReport.checks[2].status, "fail");
+
+    // 7. Concurrent overlap with delayed fetchImpl and exact check ordering with checkApi: true
+    fs.writeFileSync(
+      cleanCfg.lockPath,
+      JSON.stringify({ pid: process.pid, at: new Date().toISOString() }),
+    );
+    const events = [];
+    const overlapReport = await runDoctor({
+      cfg: cleanCfg,
+      checkApi: true,
+      fetchImpl: async () => {
+        events.push("fetch:start");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        events.push("fetch:end");
+        return { ok: true, status: 200 };
+      },
+      killFn: () => {
+        events.push("lock:check");
+        return true;
+      },
+    });
+    fs.unlinkSync(cleanCfg.lockPath);
+
+    assert.deepEqual(
+      events,
+      ["fetch:start", "lock:check", "fetch:end"],
+      "local checks must run concurrently while checkApiEndpoint is awaiting fetchImpl",
+    );
+    assert.deepEqual(
+      overlapReport.checks.map((c) => c.id),
+      [
+        "runtime.sqlite",
+        "runtime.git",
+        "config.file",
+        "config.warnings",
+        "api.credentials",
+        "api.endpoint",
+        "storage.dataDir",
+        "storage.archiveDb",
+        "storage.memoryRepo",
+        "storage.lock.main",
+        "storage.lock.dream",
+      ],
+    );
+    assert.equal(overlapReport.checks.find((c) => c.id === "api.endpoint")?.status, "pass");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
