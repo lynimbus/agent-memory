@@ -3,6 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  formatBackupTty,
+  formatRestoreTty,
+  getBackupStatus,
+  listBackups,
+  restoreBackup,
+  runBackup,
+} from "../src/backup.mjs";
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { isEnabled, loadConfig } from "../src/config.mjs";
@@ -292,6 +300,10 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatConfigTty(data);
     case "doctor":
       return formatDoctorTty(data);
+    case "backup":
+      return formatBackupTty(data);
+    case "restore":
+      return formatRestoreTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -862,6 +874,32 @@ function handleDoctor({ configPath, language = null, flags }) {
   });
 }
 
+function handleBackup({ cfg, positional, flags }) {
+  const action = (positional[0] || "status").trim();
+  const outDir = optStr(flags, "out");
+  const keep = flags.keep !== undefined ? optNum(flags, "keep", null) : null;
+
+  if (action === "run") {
+    return runBackup(cfg, { outDir, keep });
+  }
+  if (action === "list") {
+    return listBackups(cfg, { outDir });
+  }
+  if (action === "status") {
+    return getBackupStatus(cfg, { outDir });
+  }
+  throw new Error(`Unknown backup action: ${action}. Use: run | list | status`);
+}
+
+function handleRestore({ cfg, positional, flags }) {
+  const snapshotRef = positional[0];
+  return restoreBackup(cfg, snapshotRef, {
+    dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
+    noInject: optBool(flags, "no-inject"),
+  });
+}
+
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
@@ -883,6 +921,8 @@ export const COMMAND_HANDLERS = Object.freeze({
   status: handleStatus,
   config: handleConfig,
   doctor: handleDoctor,
+  backup: handleBackup,
+  restore: handleRestore,
 });
 
 async function main() {

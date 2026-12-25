@@ -1,0 +1,920 @@
+/**
+ * Native crash-safe local backup and restore for agent-memory.
+ * Uses built-in node:sqlite (DatabaseSync) and the git CLI with zero external npm dependencies.
+ *
+ * Snapshot layout (<backupsDir>/<snapshotId>/):
+ *   - archive.sqlite       (created via VACUUM INTO and verified with PRAGMA quick_check)
+ *   - memory/MEMORY.md     (when present)
+ *   - memory/INDEX.md      (when present)
+ *   - memory.bundle        (Git bundle of memory/.git when commits exist)
+ *   - RECENT.md            (when present)
+ *   - state.json           (when present)
+ *   - manifest.json        (metadata, timestamps, SHA-256 checksums, byte sizes)
+ */
+
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { expandHome } from "./config.mjs";
+import { getHeadCommit } from "./dreaming.mjs";
+import { injectTargets } from "./targets.mjs";
+import { atomicWriteText, safeChmodSync, withLock } from "./utils.mjs";
+
+const MANIFEST_VERSION = 1;
+const MANIFEST_FILENAME = "manifest.json";
+const BUNDLE_FILENAME = "memory.bundle";
+const PRE_RESTORE_SUFFIX = "-pre-restore";
+
+function formatTimestampId(date = new Date()) {
+  return date.toISOString().replace(/[:.]/g, "-");
+}
+
+function uniqueSnapshotId(baseDir, baseId) {
+  let candidate = baseId;
+  let counter = 1;
+  while (fs.existsSync(path.join(baseDir, candidate))) {
+    candidate = `${baseId}-${counter}`;
+    counter += 1;
+  }
+  return candidate;
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  const buf = fs.readFileSync(filePath);
+  hash.update(buf);
+  return {
+    sha256: hash.digest("hex"),
+    size: buf.length,
+  };
+}
+
+function ensurePrivateDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  safeChmodSync(dirPath, 0o700);
+}
+
+function copyPrivateFile(srcPath, destPath) {
+  ensurePrivateDir(path.dirname(destPath));
+  fs.copyFileSync(srcPath, destPath);
+  safeChmodSync(destPath, 0o600);
+}
+
+function atomicCopyPrivateFile(srcPath, destPath) {
+  ensurePrivateDir(path.dirname(destPath));
+  const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    fs.copyFileSync(srcPath, tmpPath);
+    safeChmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, destPath);
+    safeChmodSync(destPath, 0o600);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function escapeSqliteString(str) {
+  return String(str).replace(/'/g, "''");
+}
+
+/**
+ * Snapshot a SQLite database using VACUUM INTO and verify with PRAGMA quick_check.
+ */
+export function snapshotSqliteDatabase(srcDbPath, destDbPath) {
+  ensurePrivateDir(path.dirname(destDbPath));
+  if (fs.existsSync(destDbPath)) {
+    fs.rmSync(destDbPath, { force: true });
+  }
+  const srcDb = new DatabaseSync(srcDbPath, { timeout: 10_000 });
+  try {
+    srcDb.exec("PRAGMA busy_timeout = 10000;");
+    srcDb.exec(`VACUUM INTO '${escapeSqliteString(destDbPath)}';`);
+  } finally {
+    try { srcDb.close(); } catch {}
+  }
+  safeChmodSync(destDbPath, 0o600);
+  const check = verifySqliteIntegrity(destDbPath);
+  if (!check.ok) {
+    try { fs.rmSync(destDbPath, { force: true }); } catch {}
+    throw new Error(`SQLite snapshot failed PRAGMA quick_check: ${check.details.join("; ")}`);
+  }
+  return check;
+}
+
+/**
+ * Run PRAGMA quick_check on a SQLite database in read-only mode.
+ */
+export function verifySqliteIntegrity(dbPath) {
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+    const rows = db.prepare("PRAGMA quick_check;").all();
+    const details = rows.map((row) => String(Object.values(row)[0] ?? ""));
+    const ok = details.length === 1 && details[0].toLowerCase() === "ok";
+    return { ok, status: ok ? "ok" : "failed", details };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: "failed", details: [msg] };
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+  }
+}
+
+function runGit(args, { cwd } = {}) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function hasGitCommits(repoDir) {
+  if (!repoDir || !fs.existsSync(path.join(repoDir, ".git"))) return false;
+  try {
+    runGit(["-C", repoDir, "rev-parse", "--verify", "HEAD"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createGitBundle(repoDir, bundlePath) {
+  ensurePrivateDir(path.dirname(bundlePath));
+  if (fs.existsSync(bundlePath)) {
+    fs.rmSync(bundlePath, { force: true });
+  }
+  runGit(["-C", repoDir, "bundle", "create", bundlePath, "HEAD", "--all"]);
+  safeChmodSync(bundlePath, 0o600);
+  return getHeadCommit(repoDir);
+}
+
+function verifyGitBundle(bundlePath) {
+  try {
+    const out = runGit(["bundle", "list-heads", bundlePath]);
+    const heads = out
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (heads.length === 0) {
+      return { ok: false, error: "Git bundle contains no refs", heads: [] };
+    }
+    return { ok: true, error: null, heads };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      heads: [],
+    };
+  }
+}
+
+export function resolveBackupDir(cfg, outDir = null) {
+  if (outDir && String(outDir).trim()) {
+    return path.resolve(expandHome(String(outDir).trim()));
+  }
+  if (cfg?.backupsDir) {
+    return path.resolve(expandHome(cfg.backupsDir));
+  }
+  if (cfg?.backup?.dir) {
+    return path.resolve(expandHome(cfg.backup.dir));
+  }
+  return path.join(cfg.dataDir, "backups");
+}
+
+function validateKeepValue(keep) {
+  if (keep === null || keep === undefined) return null;
+  const n = Number(keep);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`Invalid --keep value "${keep}": must be an integer >= 1.`);
+  }
+  return n;
+}
+
+function readManifestSafe(snapshotDir) {
+  const manifestPath = path.join(snapshotDir, MANIFEST_FILENAME);
+  if (!fs.existsSync(manifestPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isPreRestoreSnapshot(snapshotId, manifest) {
+  return Boolean(manifest?.preRestore) || String(snapshotId).endsWith(PRE_RESTORE_SUFFIX);
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function scanSnapshots(backupDir) {
+  if (!fs.existsSync(backupDir)) return [];
+  const entries = fs.readdirSync(backupDir, { withFileTypes: true });
+  const snapshots = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith(".tmp-")) continue;
+    const fullPath = path.join(backupDir, entry.name);
+    const manifest = readManifestSafe(fullPath);
+    if (!manifest) continue;
+    const createdAt = typeof manifest.createdAt === "string" ? manifest.createdAt : null;
+    const createdAtMs = createdAt ? Date.parse(createdAt) : Number.NaN;
+    const preRestore = isPreRestoreSnapshot(entry.name, manifest);
+    snapshots.push({
+      id: manifest.snapshotId || entry.name,
+      name: entry.name,
+      path: fullPath,
+      createdAt,
+      createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : fs.statSync(fullPath).mtimeMs,
+      preRestore,
+      totalBytes: typeof manifest.totalBytes === "number" ? manifest.totalBytes : 0,
+      fileCount: manifest.files && typeof manifest.files === "object" ? Object.keys(manifest.files).length : 0,
+      sqliteCheck: manifest.sqlite?.quickCheck ?? (manifest.sqlite?.present ? "unknown" : "skipped"),
+      hasSqlite: Boolean(manifest.sqlite?.present),
+      hasGitBundle: Boolean(manifest.git?.present),
+      gitHead: manifest.git?.head ?? null,
+    });
+  }
+  snapshots.sort((a, b) => {
+    if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs;
+    return b.name.localeCompare(a.name);
+  });
+  return snapshots;
+}
+
+function pruneOldSnapshots(backupDir, keep) {
+  const retention = validateKeepValue(keep);
+  if (retention === null) return [];
+  const normalSnapshots = scanSnapshots(backupDir).filter((s) => !s.preRestore);
+  if (normalSnapshots.length <= retention) return [];
+  const toRemove = normalSnapshots.slice(retention);
+  const pruned = [];
+  for (const snap of toRemove) {
+    fs.rmSync(snap.path, { recursive: true, force: true });
+    pruned.push({ id: snap.id, path: snap.path, createdAt: snap.createdAt });
+  }
+  return pruned;
+}
+
+/**
+ * Capture a snapshot of cfg.dataDir into backupDir.
+ * When `preRestore` is true, tolerates a corrupted live SQLite database by falling back to raw copy.
+ */
+function captureSnapshot(cfg, { backupDir, preRestore = false, now = new Date() } = {}) {
+  ensurePrivateDir(backupDir);
+  const baseId = preRestore
+    ? `${formatTimestampId(now)}${PRE_RESTORE_SUFFIX}`
+    : formatTimestampId(now);
+  const snapshotId = uniqueSnapshotId(backupDir, baseId);
+  const finalDir = path.join(backupDir, snapshotId);
+  const stageDir = path.join(
+    backupDir,
+    `.tmp-${snapshotId}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+
+  ensurePrivateDir(stageDir);
+  const files = {};
+  let totalBytes = 0;
+
+  const recordFile = (relPath) => {
+    const absPath = path.join(stageDir, relPath);
+    safeChmodSync(absPath, 0o600);
+    const meta = sha256File(absPath);
+    files[relPath] = meta;
+    totalBytes += meta.size;
+    return meta;
+  };
+
+  try {
+    // 1. SQLite archive
+    let sqliteMeta = { present: false, quickCheck: "skipped", size: 0 };
+    if (cfg.archiveDbPath && fs.existsSync(cfg.archiveDbPath)) {
+      const destDb = path.join(stageDir, "archive.sqlite");
+      if (preRestore) {
+        // Preserve exact byte-for-byte pre-restore state (including WAL/SHM sidecars)
+        // without opening a potentially corrupted live DB or altering its sidecars.
+        copyPrivateFile(cfg.archiveDbPath, destDb);
+        const stat = recordFile("archive.sqlite");
+        for (const suffix of ["-wal", "-shm"]) {
+          const sidecar = `${cfg.archiveDbPath}${suffix}`;
+          if (fs.existsSync(sidecar)) {
+            const rel = `archive.sqlite${suffix}`;
+            copyPrivateFile(sidecar, path.join(stageDir, rel));
+            recordFile(rel);
+          }
+        }
+        sqliteMeta = {
+          present: true,
+          quickCheck: "pre-restore-raw-copy",
+          size: stat.size,
+        };
+      } else {
+        snapshotSqliteDatabase(cfg.archiveDbPath, destDb);
+        const stat = recordFile("archive.sqlite");
+        sqliteMeta = { present: true, quickCheck: "ok", size: stat.size };
+      }
+    }
+
+    // 2. L0/L1 Markdown files (MEMORY.md, INDEX.md)
+    if (cfg.memoryMdPath && fs.existsSync(cfg.memoryMdPath)) {
+      copyPrivateFile(cfg.memoryMdPath, path.join(stageDir, "memory", "MEMORY.md"));
+      recordFile("memory/MEMORY.md");
+    }
+    if (cfg.indexMdPath && fs.existsSync(cfg.indexMdPath)) {
+      copyPrivateFile(cfg.indexMdPath, path.join(stageDir, "memory", "INDEX.md"));
+      recordFile("memory/INDEX.md");
+    }
+
+    // 3. Git bundle of memory/.git (when commits exist)
+    let gitMeta = { present: false, bundle: null, head: null };
+    if (cfg.repoDir && hasGitCommits(cfg.repoDir)) {
+      const bundlePath = path.join(stageDir, BUNDLE_FILENAME);
+      try {
+        const head = createGitBundle(cfg.repoDir, bundlePath);
+        const verify = verifyGitBundle(bundlePath);
+        if (!verify.ok) {
+          throw new Error(`Created memory.bundle failed verification: ${verify.error}`);
+        }
+        recordFile(BUNDLE_FILENAME);
+        gitMeta = { present: true, bundle: BUNDLE_FILENAME, head };
+      } catch (err) {
+        if (!preRestore) throw err;
+        // During pre-restore safety copy, do not abort if live .git is damaged
+        try { fs.rmSync(bundlePath, { force: true }); } catch {}
+        gitMeta = {
+          present: false,
+          bundle: null,
+          head: null,
+          warning: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    // 4. RECENT.md and state.json
+    if (cfg.recentMdPath && fs.existsSync(cfg.recentMdPath)) {
+      copyPrivateFile(cfg.recentMdPath, path.join(stageDir, "RECENT.md"));
+      recordFile("RECENT.md");
+    }
+    if (cfg.statePath && fs.existsSync(cfg.statePath)) {
+      copyPrivateFile(cfg.statePath, path.join(stageDir, "state.json"));
+      recordFile("state.json");
+    }
+
+    // 5. Manifest with checksums & timestamps
+    const createdAt = now.toISOString();
+    const manifest = {
+      version: MANIFEST_VERSION,
+      snapshotId,
+      createdAt,
+      ...(preRestore ? { preRestore: true } : {}),
+      sourceDataDir: cfg.dataDir,
+      sqlite: sqliteMeta,
+      git: gitMeta,
+      files,
+      totalBytes,
+    };
+    const manifestPath = path.join(stageDir, MANIFEST_FILENAME);
+    atomicWriteText(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+      mode: 0o600,
+      dirMode: 0o700,
+    });
+
+    // Atomically publish staged snapshot
+    fs.renameSync(stageDir, finalDir);
+    safeChmodSync(finalDir, 0o700);
+    if (fs.existsSync(path.join(finalDir, "memory"))) {
+      safeChmodSync(path.join(finalDir, "memory"), 0o700);
+    }
+
+    return {
+      snapshotId,
+      path: finalDir,
+      createdAt,
+      preRestore,
+      sqlite: sqliteMeta,
+      git: gitMeta,
+      files,
+      fileCount: Object.keys(files).length,
+      totalBytes,
+    };
+  } catch (err) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
+}
+
+export function runBackup(cfg, { outDir = null, keep = null, now = new Date() } = {}) {
+  const backupDir = resolveBackupDir(cfg, outDir);
+  const effectiveKeep = keep !== null && keep !== undefined ? keep : (cfg?.backup?.keep ?? null);
+  const retention = validateKeepValue(effectiveKeep);
+
+  const snapshot = captureSnapshot(cfg, { backupDir, preRestore: false, now });
+  const pruned = retention !== null ? pruneOldSnapshots(backupDir, retention) : [];
+
+  return {
+    action: "run",
+    backupDir,
+    snapshot,
+    keep: retention,
+    pruned,
+  };
+}
+
+export function listBackups(cfg, { outDir = null } = {}) {
+  const backupDir = resolveBackupDir(cfg, outDir);
+  const all = scanSnapshots(backupDir);
+  const snapshots = all.filter((s) => !s.preRestore);
+  const preRestoreCopies = all.filter((s) => s.preRestore);
+  return {
+    action: "list",
+    backupDir,
+    exists: fs.existsSync(backupDir),
+    count: snapshots.length,
+    preRestoreCount: preRestoreCopies.length,
+    snapshots,
+    preRestoreCopies,
+  };
+}
+
+export function getBackupStatus(cfg, { outDir = null } = {}) {
+  const backupDir = resolveBackupDir(cfg, outDir);
+  const all = scanSnapshots(backupDir);
+  const snapshots = all.filter((s) => !s.preRestore);
+  const preRestoreCopies = all.filter((s) => s.preRestore);
+  const totalBytes = snapshots.reduce((sum, s) => sum + (s.totalBytes || 0), 0);
+  const latest = snapshots[0] ?? null;
+  const latestPreRestore = preRestoreCopies[0] ?? null;
+
+  return {
+    action: "status",
+    backupDir,
+    exists: fs.existsSync(backupDir),
+    configuredKeep: cfg?.backup?.keep ?? null,
+    snapshotCount: snapshots.length,
+    preRestoreCount: preRestoreCopies.length,
+    totalBytes,
+    latest,
+    latestPreRestore,
+  };
+}
+
+function resolveSnapshotPath(cfg, snapshotRef) {
+  const raw = String(snapshotRef ?? "").trim();
+  if (!raw) {
+    throw new Error("Missing <snapshot> argument. Run `agent-memory backup list` to see available snapshots.");
+  }
+
+  const expanded = expandHome(raw);
+  const direct = path.resolve(expanded);
+  if (fs.existsSync(direct) && fs.statSync(direct).isDirectory()) {
+    return direct;
+  }
+
+  const defaultDir = resolveBackupDir(cfg, null);
+  const byName = path.join(defaultDir, raw);
+  if (fs.existsSync(byName) && fs.statSync(byName).isDirectory()) {
+    return byName;
+  }
+
+  if (raw === "latest") {
+    const snapshots = scanSnapshots(defaultDir).filter((s) => !s.preRestore);
+    if (snapshots.length > 0) {
+      return snapshots[0].path;
+    }
+    throw new Error(`No snapshots found in ${defaultDir}. Run \`agent-memory backup run\` first.`);
+  }
+
+  throw new Error(`Backup snapshot not found: ${raw} (checked ${direct} and ${byName})`);
+}
+
+function isSafeRelativePath(snapshotDir, relPath) {
+  if (!relPath || path.isAbsolute(relPath)) return false;
+  const resolved = path.resolve(snapshotDir, relPath);
+  const root = path.resolve(snapshotDir);
+  return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+}
+
+export function validateBackupSnapshot(cfg, snapshotRef, { force = false } = {}) {
+  const snapshotDir = resolveSnapshotPath(cfg, snapshotRef);
+  const manifestPath = path.join(snapshotDir, MANIFEST_FILENAME);
+  const warnings = [];
+  let manifest = null;
+
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    } catch (err) {
+      throw new Error(`Invalid manifest.json in snapshot ${snapshotDir}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || !manifest.files || typeof manifest.files !== "object") {
+      throw new Error(`Malformed manifest.json in snapshot ${snapshotDir}: missing "files" map.`);
+    }
+
+    // Verify every file listed in manifest.files
+    for (const [relPath, expected] of Object.entries(manifest.files)) {
+      if (!isSafeRelativePath(snapshotDir, relPath)) {
+        throw new Error(`Unsafe path in manifest.json: "${relPath}"`);
+      }
+      const absPath = path.join(snapshotDir, relPath);
+      if (!fs.existsSync(absPath)) {
+        throw new Error(`Snapshot file missing: ${relPath}`);
+      }
+      const actual = sha256File(absPath);
+      if (typeof expected?.size === "number" && actual.size !== expected.size) {
+        throw new Error(`Size mismatch for ${relPath}: expected ${expected.size} bytes, got ${actual.size} bytes`);
+      }
+      if (typeof expected?.sha256 === "string" && actual.sha256 !== expected.sha256) {
+        throw new Error(`Checksum mismatch for ${relPath}: expected ${expected.sha256}, got ${actual.sha256}`);
+      }
+    }
+  } else if (!force) {
+    throw new Error(
+      `Snapshot is missing ${MANIFEST_FILENAME}: ${snapshotDir}. Pass --force to restore a manifest-less backup directory.`,
+    );
+  } else {
+    warnings.push(`Snapshot is missing ${MANIFEST_FILENAME}; proceeding due to --force.`);
+  }
+
+  // Locate snapshot payloads
+  const archivePath = path.join(snapshotDir, "archive.sqlite");
+  const hasArchive = fs.existsSync(archivePath);
+  let sqliteCheck = { ok: true, status: "skipped", details: [] };
+  if (hasArchive) {
+    sqliteCheck = verifySqliteIntegrity(archivePath);
+    if (!sqliteCheck.ok) {
+      throw new Error(`Snapshot archive.sqlite failed PRAGMA quick_check: ${sqliteCheck.details.join("; ")}`);
+    }
+  }
+
+  const bundlePath = path.join(snapshotDir, BUNDLE_FILENAME);
+  const hasBundle = fs.existsSync(bundlePath);
+  let bundleCheck = { ok: true, error: null, heads: [] };
+  if (hasBundle) {
+    bundleCheck = verifyGitBundle(bundlePath);
+    if (!bundleCheck.ok) {
+      throw new Error(`Snapshot memory.bundle failed verification: ${bundleCheck.error}`);
+    }
+  }
+
+  const memoryMdSrc = fs.existsSync(path.join(snapshotDir, "memory", "MEMORY.md"))
+    ? path.join(snapshotDir, "memory", "MEMORY.md")
+    : fs.existsSync(path.join(snapshotDir, "MEMORY.md"))
+      ? path.join(snapshotDir, "MEMORY.md")
+      : null;
+  const indexMdSrc = fs.existsSync(path.join(snapshotDir, "memory", "INDEX.md"))
+    ? path.join(snapshotDir, "memory", "INDEX.md")
+    : fs.existsSync(path.join(snapshotDir, "INDEX.md"))
+      ? path.join(snapshotDir, "INDEX.md")
+      : null;
+  const recentMdSrc = fs.existsSync(path.join(snapshotDir, "RECENT.md"))
+    ? path.join(snapshotDir, "RECENT.md")
+    : null;
+  const stateJsonSrc = fs.existsSync(path.join(snapshotDir, "state.json"))
+    ? path.join(snapshotDir, "state.json")
+    : null;
+
+  if (!hasArchive && !hasBundle && !memoryMdSrc && !indexMdSrc && !recentMdSrc && !stateJsonSrc) {
+    throw new Error(`Snapshot directory contains no restorable agent-memory files: ${snapshotDir}`);
+  }
+
+  const plan = {
+    archiveSqlite: hasArchive
+      ? { action: fs.existsSync(cfg.archiveDbPath) ? "replace" : "create", size: fs.statSync(archivePath).size }
+      : { action: "none" },
+    memoryGit: hasBundle
+      ? { action: fs.existsSync(path.join(cfg.repoDir, ".git")) ? "replace" : "create", heads: bundleCheck.heads.length }
+      : { action: "none" },
+    memoryMd: memoryMdSrc
+      ? { action: fs.existsSync(cfg.memoryMdPath) ? "replace" : "create" }
+      : { action: "none" },
+    indexMd: indexMdSrc
+      ? { action: fs.existsSync(cfg.indexMdPath) ? "replace" : "create" }
+      : { action: "none" },
+    recentMd: recentMdSrc
+      ? { action: fs.existsSync(cfg.recentMdPath) ? "replace" : "create" }
+      : fs.existsSync(cfg.recentMdPath)
+        ? { action: "remove" }
+        : { action: "none" },
+    stateJson: stateJsonSrc
+      ? { action: fs.existsSync(cfg.statePath) ? "replace" : "create" }
+      : fs.existsSync(cfg.statePath)
+        ? { action: "remove" }
+        : { action: "none" },
+    walSidecarsToClean: ["-wal", "-shm"]
+      .map((s) => `${cfg.archiveDbPath}${s}`)
+      .filter((p) => fs.existsSync(p)),
+  };
+
+  return {
+    snapshotId: manifest?.snapshotId || path.basename(snapshotDir),
+    snapshotDir,
+    createdAt: manifest?.createdAt ?? null,
+    manifestVerified: Boolean(manifest),
+    sqliteCheck,
+    bundleCheck,
+    warnings,
+    sources: {
+      archivePath: hasArchive ? archivePath : null,
+      bundlePath: hasBundle ? bundlePath : null,
+      memoryMdSrc,
+      indexMdSrc,
+      recentMdSrc,
+      stateJsonSrc,
+    },
+    plan,
+  };
+}
+
+function removeWalSidecars(archiveDbPath) {
+  const removed = [];
+  for (const suffix of ["-wal", "-shm"]) {
+    const sidecar = `${archiveDbPath}${suffix}`;
+    if (fs.existsSync(sidecar)) {
+      fs.rmSync(sidecar, { force: true });
+      removed.push(sidecar);
+    }
+  }
+  return removed;
+}
+
+function restoreMemoryDirectory(cfg, sources) {
+  const { bundlePath, memoryMdSrc, indexMdSrc } = sources;
+  if (!bundlePath && !memoryMdSrc && !indexMdSrc) {
+    return { restored: false, gitRestored: false, head: getHeadCommit(cfg.repoDir) };
+  }
+
+  ensurePrivateDir(cfg.dataDir);
+  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  const stageDir = path.join(cfg.dataDir, `.memory-restore-${suffix}`);
+  const backupOldDir = path.join(cfg.dataDir, `.memory-old-${suffix}`);
+
+  try {
+    if (bundlePath) {
+      runGit(["clone", "--quiet", bundlePath, stageDir]);
+      safeChmodSync(stageDir, 0o700);
+      safeChmodSync(path.join(stageDir, ".git"), 0o700);
+      try {
+        runGit(["-C", stageDir, "remote", "remove", "origin"]);
+      } catch {
+        // Ignore if origin was not created
+      }
+      runGit(["-C", stageDir, "config", "user.name", "agent-memory"]);
+      runGit(["-C", stageDir, "config", "user.email", "agent-memory@local"]);
+    } else {
+      ensurePrivateDir(stageDir);
+    }
+
+    if (memoryMdSrc) {
+      copyPrivateFile(memoryMdSrc, path.join(stageDir, "MEMORY.md"));
+    } else if (fs.existsSync(path.join(stageDir, "MEMORY.md"))) {
+      safeChmodSync(path.join(stageDir, "MEMORY.md"), 0o600);
+    }
+
+    if (indexMdSrc) {
+      copyPrivateFile(indexMdSrc, path.join(stageDir, "INDEX.md"));
+    } else if (fs.existsSync(path.join(stageDir, "INDEX.md"))) {
+      safeChmodSync(path.join(stageDir, "INDEX.md"), 0o600);
+    }
+
+    safeChmodSync(stageDir, 0o700);
+    if (fs.existsSync(path.join(stageDir, ".git"))) {
+      safeChmodSync(path.join(stageDir, ".git"), 0o700);
+    }
+
+    // Swap staged memory directory into cfg.repoDir
+    const hadOld = fs.existsSync(cfg.repoDir);
+    if (hadOld) {
+      fs.renameSync(cfg.repoDir, backupOldDir);
+    }
+    try {
+      fs.renameSync(stageDir, cfg.repoDir);
+    } catch (swapErr) {
+      if (hadOld && fs.existsSync(backupOldDir) && !fs.existsSync(cfg.repoDir)) {
+        try { fs.renameSync(backupOldDir, cfg.repoDir); } catch {}
+      }
+      throw swapErr;
+    }
+    if (hadOld) {
+      try { fs.rmSync(backupOldDir, { recursive: true, force: true }); } catch {}
+    }
+
+    return {
+      restored: true,
+      gitRestored: Boolean(bundlePath),
+      head: getHeadCommit(cfg.repoDir),
+    };
+  } catch (err) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
+}
+
+export async function restoreBackup(
+  cfg,
+  snapshotRef,
+  { dryRun = false, force = false, noInject = false, now = new Date() } = {},
+) {
+  // Phase 1: Validate snapshot before acquiring locks or touching live files.
+  const validated = validateBackupSnapshot(cfg, snapshotRef, { force });
+
+  if (dryRun) {
+    const injectPreview = noInject ? null : injectTargets(cfg, { dryRun: true, force });
+    return {
+      dryRun: true,
+      snapshotId: validated.snapshotId,
+      snapshotDir: validated.snapshotDir,
+      createdAt: validated.createdAt,
+      manifestVerified: validated.manifestVerified,
+      sqliteCheck: validated.sqliteCheck.status,
+      warnings: validated.warnings,
+      plan: validated.plan,
+      inject: injectPreview,
+    };
+  }
+
+  // Phase 2: Acquire both dream.lock and agent-memory.lock (matching runDreamCommand lock order).
+  return await withLock(cfg.dreamLockPath, async () => {
+    return await withLock(cfg.lockPath, () => {
+      ensurePrivateDir(cfg.dataDir);
+
+      // Save pre-restore safety copy before modifying any live file.
+      const preRestoreDir = resolveBackupDir(cfg, null);
+      const preRestore = captureSnapshot(cfg, {
+        backupDir: preRestoreDir,
+        preRestore: true,
+        now,
+      });
+
+      const { archivePath, recentMdSrc, stateJsonSrc } = validated.sources;
+
+      // Replace archive.sqlite atomically and remove stale WAL/SHM sidecars.
+      let removedSidecars = [];
+      let archiveRestored = false;
+      if (archivePath) {
+        atomicCopyPrivateFile(archivePath, cfg.archiveDbPath);
+        removedSidecars = removeWalSidecars(cfg.archiveDbPath);
+        safeChmodSync(cfg.archiveDbPath, 0o600);
+        const postCheck = verifySqliteIntegrity(cfg.archiveDbPath);
+        if (!postCheck.ok) {
+          throw new Error(`Restored archive.sqlite failed post-swap PRAGMA quick_check: ${postCheck.details.join("; ")}`);
+        }
+        archiveRestored = true;
+      }
+
+      // Restore memory/ directory and memory/.git history from memory.bundle.
+      const memoryResult = restoreMemoryDirectory(cfg, validated.sources);
+
+      // Restore RECENT.md and state.json.
+      let recentRestored = false;
+      if (recentMdSrc) {
+        atomicCopyPrivateFile(recentMdSrc, cfg.recentMdPath);
+        recentRestored = true;
+      } else if (fs.existsSync(cfg.recentMdPath)) {
+        fs.rmSync(cfg.recentMdPath, { force: true });
+      }
+
+      let stateRestored = false;
+      if (stateJsonSrc) {
+        atomicCopyPrivateFile(stateJsonSrc, cfg.statePath);
+        stateRestored = true;
+      } else if (fs.existsSync(cfg.statePath)) {
+        fs.rmSync(cfg.statePath, { force: true });
+      }
+
+      // Refresh configured agent targets unless --no-inject is set.
+      const inject = noInject ? null : injectTargets(cfg, { force });
+
+      return {
+        dryRun: false,
+        snapshotId: validated.snapshotId,
+        snapshotDir: validated.snapshotDir,
+        createdAt: validated.createdAt,
+        manifestVerified: validated.manifestVerified,
+        sqliteCheck: validated.sqliteCheck.status,
+        warnings: validated.warnings,
+        preRestore: {
+          snapshotId: preRestore.snapshotId,
+          path: preRestore.path,
+          totalBytes: preRestore.totalBytes,
+        },
+        restored: {
+          archiveSqlite: archiveRestored,
+          memory: memoryResult.restored,
+          gitHistory: memoryResult.gitRestored,
+          gitHead: memoryResult.head,
+          recentMd: recentRestored,
+          stateJson: stateRestored,
+        },
+        removedSidecars,
+        inject,
+      };
+    });
+  });
+}
+
+export function formatBackupTty(data) {
+  if (data?.action === "run") {
+    const s = data.snapshot || {};
+    const lines = [
+      "Backup complete",
+      `  Snapshot: ${s.path || s.snapshotId || ""}`,
+      `  Size: ${formatBytes(s.totalBytes)} (${s.fileCount ?? 0} file${s.fileCount === 1 ? "" : "s"})`,
+      `  SQLite check: ${s.sqlite?.quickCheck || "skipped"}`,
+      `  Git history: ${s.git?.present ? `bundled (${String(s.git.head || "").slice(0, 12)})` : "none"}`,
+    ];
+    if (Array.isArray(data.pruned) && data.pruned.length > 0) {
+      lines.push(`  Pruned: ${data.pruned.length} old snapshot${data.pruned.length === 1 ? "" : "s"} (keep=${data.keep})`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  if (data?.action === "list") {
+    const snaps = Array.isArray(data.snapshots) ? data.snapshots : [];
+    const lines = [`Backups in ${data.backupDir} (${snaps.length})`];
+    if (snaps.length === 0) {
+      lines.push("  (no snapshots found)");
+    } else {
+      for (const s of snaps) {
+        const gitTag = s.hasGitBundle ? `git:${String(s.gitHead || "").slice(0, 7)}` : "no-git";
+        lines.push(
+          `  - ${s.id}  ${formatBytes(s.totalBytes)}  sqlite:${s.sqliteCheck}  ${gitTag}`,
+        );
+      }
+    }
+    if (data.preRestoreCount > 0) {
+      lines.push(`  Pre-restore safety copies: ${data.preRestoreCount}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  // status
+  const lines = [
+    "Backup Status",
+    `  Backup directory: ${data?.backupDir || ""}`,
+    `  Snapshots: ${data?.snapshotCount ?? 0} (${formatBytes(data?.totalBytes)})`,
+    `  Pre-restore copies: ${data?.preRestoreCount ?? 0}`,
+    `  Retention (keep): ${data?.configuredKeep ?? "unlimited"}`,
+  ];
+  if (data?.latest) {
+    lines.push(
+      `  Latest snapshot: ${data.latest.id} (${formatBytes(data.latest.totalBytes)}, sqlite:${data.latest.sqliteCheck})`,
+    );
+  } else {
+    lines.push("  Latest snapshot: none");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatRestoreTty(data) {
+  if (data?.dryRun) {
+    const lines = [
+      "Restore preview (dry-run — no files modified)",
+      `  Snapshot: ${data.snapshotDir || data.snapshotId}`,
+      `  Manifest verified: ${data.manifestVerified ? "yes" : "no (--force)"}`,
+      `  SQLite check: ${data.sqliteCheck || "skipped"}`,
+      "  Planned changes:",
+    ];
+    const p = data.plan || {};
+    lines.push(`    - archive.sqlite: ${p.archiveSqlite?.action || "none"}`);
+    lines.push(`    - memory/.git: ${p.memoryGit?.action || "none"}`);
+    lines.push(`    - memory/MEMORY.md: ${p.memoryMd?.action || "none"}`);
+    lines.push(`    - memory/INDEX.md: ${p.indexMd?.action || "none"}`);
+    lines.push(`    - RECENT.md: ${p.recentMd?.action || "none"}`);
+    lines.push(`    - state.json: ${p.stateJson?.action || "none"}`);
+    if (Array.isArray(p.walSidecarsToClean) && p.walSidecarsToClean.length > 0) {
+      lines.push(`    - remove stale sidecars: ${p.walSidecarsToClean.map((f) => path.basename(f)).join(", ")}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  const r = data?.restored || {};
+  const lines = [
+    "Restore complete",
+    `  Snapshot: ${data?.snapshotDir || data?.snapshotId || ""}`,
+    `  Pre-restore safety copy: ${data?.preRestore?.path || "none"}`,
+    `  Archive database: ${r.archiveSqlite ? `restored (sqlite:${data?.sqliteCheck || "ok"})` : "unchanged"}`,
+    `  Memory Git history: ${r.gitHistory ? `restored (${String(r.gitHead || "").slice(0, 12)})` : "none"}`,
+  ];
+  if (Array.isArray(data?.removedSidecars) && data.removedSidecars.length > 0) {
+    lines.push(`  Removed WAL/SHM sidecars: ${data.removedSidecars.map((f) => path.basename(f)).join(", ")}`);
+  }
+  if (data?.inject) {
+    lines.push("  Targets refreshed.");
+  } else {
+    lines.push("  Targets: skipped (--no-inject)");
+  }
+  return `${lines.join("\n")}\n`;
+}

@@ -29,6 +29,8 @@ export const COMMAND_ORDER = Object.freeze([
   "list",
   "config",
   "doctor",
+  "backup",
+  "restore",
 ]);
 
 /**
@@ -551,6 +553,53 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory doctor",
       "agent-memory doctor --json",
       "agent-memory doctor --check-api",
+    ]),
+  }),
+  backup: Object.freeze({
+    summary: "Create, list, or inspect verified local snapshots (SQLite, Markdown, and Git history)",
+    usage: "[run|list|status]",
+    flags: Object.freeze({
+      out: Object.freeze({
+        type: "string",
+        valueLabel: "<dir>",
+        defaultLabel: "<dataDir>/backups",
+        description: "Directory where local backup snapshots are stored",
+      }),
+      keep: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config backup.keep",
+        description: "Maximum number of local snapshots to retain when running backup",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory backup run",
+      "agent-memory backup run --out /path/to/backups --keep 5",
+      "agent-memory backup list --json",
+      "agent-memory backup status",
+    ]),
+  }),
+  restore: Object.freeze({
+    summary: "Validate and atomically restore a verified backup snapshot with pre-restore safety copy",
+    usage: "<snapshot>",
+    flags: Object.freeze({
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Validate snapshot and preview planned changes without modifying disk state",
+      }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Force target refresh and allow restoring a manifest-less backup directory",
+      }),
+      "no-inject": Object.freeze({
+        type: "boolean",
+        description: "Skip refreshing configured agent targets after restore",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory restore latest --dry-run",
+      "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
+      "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
     ]),
   }),
 });
