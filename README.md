@@ -161,7 +161,20 @@ To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) int
 }
 ```
 
-Then run `agent-memory inject`.
+Then run `agent-memory inject`. Or inject on demand without editing `config.json`:
+
+```bash
+agent-memory inject --target claude,codex
+agent-memory inject --detect
+```
+
+To cleanly remove MCP entries and memory markers later (without editing `config.json`), use symmetric flags on `uninstall-targets`:
+
+```bash
+agent-memory uninstall-targets --target claude,codex
+agent-memory uninstall-targets --detect
+agent-memory uninstall-targets --all
+```
 
 ### Native Local Archive Sources (No Obelisk Required)
 
@@ -220,8 +233,9 @@ Run `agent-memory --help` (or `-h` / `help`) for the full command list, `agent-m
 agent-memory status                                              # Config, API key readiness, and detected sources/targets
 agent-memory config [--json]                                     # Inspect effective resolved config (API keys strictly redacted)
 agent-memory doctor [--json] [--check-api] [--fix]               # Health diagnostics (read-only by default; --fix for safe repairs)
-agent-memory install-targets [--force] [--target ...] [--detect] # Connect detected or explicitly selected agents
-agent-memory uninstall-targets [--target ...] [--dry-run]        # Remove managed markers, MCP entries, and Pi extension
+agent-memory install-targets [--force] [--target ...] [--detect] # Register MCP servers and install Pi extension for detected or selected agents
+agent-memory inject [--target ...] [--detect] [--dry-run]        # Inject memory markers into configured or selected agents
+agent-memory uninstall-targets [--target ...] [--detect] [--all] # Remove managed markers, MCP entries, and Pi extension
 agent-memory archive                       # Zero-LLM SQLite archive + Recent Conversations + inject
 agent-memory recent                        # Refresh Recent Conversations (user-only window) + inject
 agent-memory sync                          # Archive + Recent Conversations + Dreaming synthesis + inject
@@ -263,9 +277,9 @@ All commands accept these flags before or after the subcommand:
 | `sessions` | `agent-memory sessions [--source <name>] [--project <name>] [--since <time>] [--limit <n>]` | List archived conversation sessions (default `--limit 25`) |
 | `turns` | `agent-memory turns <session_id> [--session <id>] [--message <id>] [--before <n>] [--after <n>] [--limit <n>] [--offset <n>]` | Read conversation turns for a session (defaults: `--before 3`, `--after 3`, `--limit 30`, `--offset 0`) |
 | `sql` | `agent-memory sql [statement...] [--sql <query>] [--target <local\|obelisk>]` | Run a read-only SQL query against the archive database (default `--target local`) |
-| `inject` | `agent-memory inject [--dry-run] [--force]` | Inject `MEMORY.md`, `RECENT.md`, and explicit memories into configured targets |
-| `install-targets` | `agent-memory install-targets [--mcp-cmd <cmd>] [--pi-ext <path>] [--target <name>] [--detect] [--force] [--dry-run] [--remove-legacy-alma-memory]` | Install MCP, Pi extension, and memory markers into configured agent targets |
-| `uninstall-targets` | `agent-memory uninstall-targets [--target <name>] [--dry-run]` | Remove `agent-memory` markers and integrations from configured or explicitly selected agent targets |
+| `inject` | `agent-memory inject [--target <name>] [--detect] [--dry-run] [--force]` | Inject `MEMORY.md`, `RECENT.md`, and explicit memories into configured or selected targets |
+| `install-targets` | `agent-memory install-targets [--mcp-cmd <cmd>] [--pi-ext <path>] [--target <name>] [--detect] [--force] [--dry-run] [--remove-legacy-alma-memory]` | Register MCP servers and install the Pi extension for configured or selected targets (run `agent-memory inject` for memory markers) |
+| `uninstall-targets` | `agent-memory uninstall-targets [--target <name>] [--detect] [--all] [--dry-run]` | Remove `agent-memory` markers and integrations from configured, selected, detected, or all agent targets |
 | `history` | `agent-memory history [--limit <n>]` | Show Git commit history for `MEMORY.md` and `INDEX.md` (default `--limit 15`) |
 | `rollback` | `agent-memory rollback <commit> [--commit <ref>] [--dry-run]` | Roll back `MEMORY.md` and `INDEX.md` to a previous commit and re-inject targets |
 | `remember` | `agent-memory remember <content...> [--content <text>] [--category <name>] [--project <name>]` | Save an explicit memory and refresh targets |
@@ -292,9 +306,10 @@ Both `agent-memory config` and `agent-memory doctor` are strictly read-only by d
   agent-memory doctor --fix                 # Opt-in safe repairs (create dataDir, clear stale locks, rebuild drifted FTS5, install missing enabled targets)
   ```
   `doctor` warns (instead of failing) when no API key is configured in offline local mode, and exits with code `0` when all critical checks pass and `1` when any critical check fails, with copy-pasteable remediation commands for warnings and failures.
-- Clean up targets previously installed via `install-targets --target` even when disabled (`enable: false`) in `config.json`:
+- Clean up targets previously installed via `install-targets --target` or `--detect` even when disabled (`enable: false`) in `config.json`:
   ```bash
   agent-memory uninstall-targets --target claude,codex
+  agent-memory uninstall-targets --all
   ```
 
 ## Environment Variables

@@ -263,11 +263,17 @@ function formatTargetsCommandTty(cmd, data) {
     lines.push(...formatTargetResultsTty(data.markers));
   }
   const rest = Object.fromEntries(
-    Object.entries(data || {}).filter(([k]) => k !== "dryRun" && k !== "markers"),
+    Object.entries(data || {}).filter(([k]) => k !== "dryRun" && k !== "markers" && k !== "warnings"),
   );
   if (Object.keys(rest).length > 0) {
     lines.push("  Integrations:");
     lines.push(...formatTargetResultsTty(rest));
+  }
+  if (Array.isArray(data?.warnings) && data.warnings.length > 0) {
+    lines.push("  Warnings:");
+    for (const warning of data.warnings) {
+      lines.push(`  - ${warning}`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -729,17 +735,7 @@ function warnTargetErrors(obj, prefix = "") {
   }
 }
 
-async function handleInject({ cfg, flags }) {
-  const { injectTargets } = await import("../src/targets.mjs");
-  const res = injectTargets(cfg, {
-    dryRun: optBool(flags, "dry-run"),
-    force: optBool(flags, "force"),
-  });
-  warnTargetErrors(res.results);
-  return res;
-}
-
-function parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection }) {
+function parseTargetSelectionFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection }) {
   if (flags.target === undefined) return null;
   const rawList = Array.isArray(flags.target) ? flags.target : [flags.target];
   for (const item of rawList) {
@@ -754,10 +750,23 @@ function parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelectio
   return normalized;
 }
 
+async function handleInject({ cfg, flags }) {
+  const targetsMod = await import("../src/targets.mjs");
+  const targets = parseTargetSelectionFlags(flags, targetsMod);
+  const res = targetsMod.injectTargets(cfg, {
+    dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
+    targets,
+    detect: optBool(flags, "detect"),
+  });
+  warnTargetErrors(res.results);
+  return res;
+}
+
 async function handleInstallTargets({ cfg, flags }) {
-  const { KNOWN_TARGETS, installTargetIntegrations, normalizeTargetSelection } = await import("../src/targets.mjs");
-  const targets = parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection });
-  const res = await installTargetIntegrations(cfg, {
+  const targetsMod = await import("../src/targets.mjs");
+  const targets = parseTargetSelectionFlags(flags, targetsMod);
+  const res = await targetsMod.installTargetIntegrations(cfg, {
     mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
     dryRun: optBool(flags, "dry-run"),
@@ -772,12 +781,19 @@ async function handleInstallTargets({ cfg, flags }) {
 
 async function handleUninstallTargets({ cfg, flags }) {
   const targetsMod = await import("../src/targets.mjs");
-  const targets = parseInstallTargetFlags(flags, targetsMod);
+  const targets = parseTargetSelectionFlags(flags, targetsMod);
   const res = await targetsMod.uninstallTargetIntegrations(cfg, {
     dryRun: optBool(flags, "dry-run"),
     targets,
+    detect: optBool(flags, "detect"),
+    all: optBool(flags, "all"),
   });
   warnTargetErrors(res);
+  if (Array.isArray(res.warnings)) {
+    for (const warning of res.warnings) {
+      process.stderr.write(`agent-memory: warning: ${warning}\n`);
+    }
+  }
   return res;
 }
 

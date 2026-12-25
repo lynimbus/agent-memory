@@ -19317,3 +19317,368 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Symmetric target flags: inject --target/--detect/--dry-run and skipped reasons for injectPrompt:false or missing marker file", async () => {
+  const root = makeTempDir("agent-memory-symmetric-inject-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, ".claude");
+    const codexDir = path.join(root, ".codex");
+    const cursorDir = path.join(root, ".cursor");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    const cursorRulesFile = path.join(cursorDir, "rules", "agent-memory.mdc");
+
+    // Only claudeDir exists initially (for --detect)
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(claudeFile, "# Claude User Rules\n- Keep it simple\n");
+
+    const cfgPath = path.join(root, "config.json");
+    const rawConfig = JSON.stringify({
+      dataDir,
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false, dir: claudeDir, claudeFile, mcpConfigPath: path.join(root, ".claude.json") },
+        codex: { enable: false, dir: codexDir, agentsFile: codexFile, configPath: path.join(codexDir, "config.toml") },
+        cursor: {
+          enable: false,
+          dir: cursorDir,
+          rulesFile: null,
+          mcpConfigPath: path.join(cursorDir, "mcp.json"),
+        },
+      },
+    });
+    fs.writeFileSync(cfgPath, rawConfig);
+
+    const cfg = loadConfig({ configPath: cfgPath });
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Prefers symmetric CLI flags\n");
+
+    const cliPath = path.resolve(process.cwd(), "bin/agent-memory.mjs");
+
+    // 1. inject --dry-run --target claude,codex previews without writing to disk
+    const dryRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--config", cfgPath, "--target", "claude,codex", "--dry-run"],
+      { encoding: "utf8" },
+    );
+    assert.equal(dryRes.status, 0, `inject --dry-run failed: ${dryRes.stderr}`);
+    const dryOut = JSON.parse(dryRes.stdout);
+    assert.equal(dryOut.dryRun, true);
+    assert.equal(dryOut.results.claude.changed, true);
+    assert.equal(dryOut.results.claude.action, "update");
+    assert.equal(dryOut.results.codex.changed, true);
+    assert.equal(dryOut.results.codex.action, "create");
+    assert.doesNotMatch(fs.readFileSync(claudeFile, "utf8"), /agent-memory:begin/);
+    assert.equal(fs.existsSync(codexFile), false);
+
+    // 2. inject --detect injects only detected targets (claude) even when enable: false
+    const detectRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--config", cfgPath, "--detect"],
+      { encoding: "utf8" },
+    );
+    assert.equal(detectRes.status, 0, `inject --detect failed: ${detectRes.stderr}`);
+    const detectOut = JSON.parse(detectRes.stdout);
+    assert.equal(detectOut.results.claude.changed, true);
+    assert.equal(detectOut.results.codex, undefined);
+    assert.match(fs.readFileSync(claudeFile, "utf8"), /Keep it simple/);
+    assert.match(fs.readFileSync(claudeFile, "utf8"), /Prefers symmetric CLI flags/);
+
+    // 3. inject --target claude,codex writes memory markers into both even when enable: false
+    const targetRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--config", cfgPath, "--target", "claude,codex"],
+      { encoding: "utf8" },
+    );
+    assert.equal(targetRes.status, 0, `inject --target failed: ${targetRes.stderr}`);
+    const targetOut = JSON.parse(targetRes.stdout);
+    assert.equal(targetOut.results.claude.changed, false); // already up to date
+    assert.equal(targetOut.results.codex.changed, true);
+    assert.match(fs.readFileSync(codexFile, "utf8"), /Prefers symmetric CLI flags/);
+
+    // 4. inject --target cursor when cursor has no marker file reports skipped without error
+    const cursorNoFileRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--config", cfgPath, "--target", "cursor"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cursorNoFileRes.status, 0, `inject --target cursor failed: ${cursorNoFileRes.stderr}`);
+    const cursorNoFileOut = JSON.parse(cursorNoFileRes.stdout);
+    assert.equal(cursorNoFileOut.results.cursor.skipped, true);
+    assert.match(cursorNoFileOut.results.cursor.reason, /no configured marker file/i);
+
+    // 5. injectTargets with injectPrompt: false reports skipped when explicitly selected
+    const noPromptCfg = {
+      ...cfg,
+      targets: {
+        ...cfg.targets,
+        cursor: { ...cfg.targets.cursor, rulesFile: cursorRulesFile, injectPrompt: false },
+      },
+    };
+    const noPromptOut = injectTargets(noPromptCfg, { targets: ["cursor"] });
+    assert.equal(noPromptOut.results.cursor.skipped, true);
+    assert.match(noPromptOut.results.cursor.reason, /injectPrompt: false/);
+    assert.equal(fs.existsSync(cursorRulesFile), false);
+
+    // 6. config.json must remain completely untouched
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), rawConfig);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Symmetric target flags: uninstall-targets --target, --detect, --all, --dry-run, and bare orphan warnings", async () => {
+  const root = makeTempDir("agent-memory-symmetric-uninstall-");
+  try {
+    const dataDir = path.join(root, "state");
+    const almaDir = path.join(root, ".config", "alma");
+    const piDir = path.join(root, ".pi", "agent");
+    const agyDir = path.join(root, ".gemini");
+    const claudeDir = path.join(root, ".claude");
+    const codexDir = path.join(root, ".codex");
+    const cursorDir = path.join(root, ".cursor");
+
+    const almaMem = path.join(almaDir, "MEMORY.md");
+    const almaMcp = path.join(almaDir, "mcp.json");
+    const piAgents = path.join(piDir, "AGENTS.md");
+    const piExt = path.join(piDir, "extensions", "agent-memory.ts");
+    const agyGemini = path.join(agyDir, "GEMINI.md");
+    const agyMcp = path.join(agyDir, "config", "mcp_config.json");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    const claudeMcp = path.join(root, ".claude.json");
+    const codexFile = path.join(codexDir, "AGENTS.md");
+    const codexToml = path.join(codexDir, "config.toml");
+    const cursorRules = path.join(cursorDir, "rules", "agent-memory.mdc");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+
+    const cfgPath = path.join(root, "config.json");
+    const rawConfig = JSON.stringify({
+      dataDir,
+      targets: {
+        alma: { enable: true, dir: almaDir, memoryFile: almaMem },
+        pi: { enable: false, dir: piDir, agentsFile: piAgents },
+        antigravity: { enable: false, geminiFile: agyGemini, mcpConfigPath: agyMcp },
+        claude: { enable: false, dir: claudeDir, claudeFile, mcpConfigPath: claudeMcp },
+        codex: { enable: false, dir: codexDir, agentsFile: codexFile, configPath: codexToml },
+        cursor: { enable: false, dir: cursorDir, rulesFile: cursorRules, mcpConfigPath: cursorMcp },
+      },
+    });
+    fs.writeFileSync(cfgPath, rawConfig);
+
+    const cfg = loadConfig({ configPath: cfgPath });
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Notes\n- Keep user configs safe\n");
+
+    const cliPath = path.resolve(process.cwd(), "bin/agent-memory.mjs");
+
+    // Seed user-authored MCP entries and notes alongside agent-memory entries across all 6 targets
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.writeFileSync(almaMcp, JSON.stringify({ mcpServers: { "user-alma": { command: "x", args: [] } } }, null, 2));
+    fs.writeFileSync(almaMem, "Alma user note\n");
+    fs.writeFileSync(claudeMcp, JSON.stringify({ mcpServers: { "user-claude": { command: "y", args: [] } } }, null, 2));
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(codexToml, '[mcp_servers.user-codex]\ncommand = "z"\nargs = []\n');
+
+    // Install all 6 targets via CLI --target
+    const installRes = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--json",
+        "--config",
+        cfgPath,
+        "--target",
+        "alma,pi,antigravity,claude,codex,cursor",
+        "--mcp-cmd",
+        "/bin/mock-mcp",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(installRes.status, 0, `install-targets failed: ${installRes.stderr}`);
+    assert.equal(fs.existsSync(piExt), true);
+
+    // Inject markers into all 6 targets via CLI --target
+    const injectRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--config", cfgPath, "--target", "alma,pi,antigravity,claude,codex,cursor"],
+      { encoding: "utf8" },
+    );
+    assert.equal(injectRes.status, 0, `inject failed: ${injectRes.stderr}`);
+
+    // 1. Bare uninstall-targets --dry-run cleans enabled (alma) in preview and warns about disabled orphans
+    const bareDryRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--dry-run"],
+      { encoding: "utf8" },
+    );
+    assert.equal(bareDryRes.status, 0, `bare uninstall --dry-run failed: ${bareDryRes.stderr}`);
+    const bareDryOut = JSON.parse(bareDryRes.stdout);
+    assert.equal(bareDryOut.dryRun, true);
+    assert.equal(bareDryOut.almaMcp.action, "remove");
+    assert.equal(bareDryOut.markers.alma.action, "clear");
+    assert.equal(bareDryOut.claudeMcp, undefined);
+    assert.ok(Array.isArray(bareDryOut.warnings) && bareDryOut.warnings.length === 5);
+    assert.match(bareDryRes.stderr, /Disabled target "claude".*--target claude.*--all/);
+    assert.match(bareDryRes.stderr, /Disabled target "pi".*Pi extension/);
+    // Dry run must not mutate disk
+    assert.equal(JSON.parse(fs.readFileSync(almaMcp, "utf8")).mcpServers["agent-memory"].command, "/bin/mock-mcp");
+
+    // 2. Bare uninstall-targets cleans enabled alma and warns about disabled targets (non-fatal exit 0)
+    const bareRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(bareRes.status, 0, `bare uninstall failed: ${bareRes.stderr}`);
+    const bareOut = JSON.parse(bareRes.stdout);
+    assert.equal(bareOut.almaMcp.removed, true);
+    assert.equal(bareOut.markers.alma.changed, true);
+    assert.ok(Array.isArray(bareOut.warnings) && bareOut.warnings.length === 5);
+    assert.equal(JSON.parse(fs.readFileSync(almaMcp, "utf8")).mcpServers["agent-memory"], undefined);
+    assert.deepEqual(JSON.parse(fs.readFileSync(almaMcp, "utf8")).mcpServers["user-alma"], { command: "x", args: [] });
+    assert.match(fs.readFileSync(almaMem, "utf8"), /Alma user note/);
+
+    // 3. uninstall-targets --target claude removes claude MCP entry and markers while targets.claude.enable stays false
+    const claudeUninstRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--target", "claude"],
+      { encoding: "utf8" },
+    );
+    assert.equal(claudeUninstRes.status, 0, `uninstall --target claude failed: ${claudeUninstRes.stderr}`);
+    const claudeUninstOut = JSON.parse(claudeUninstRes.stdout);
+    assert.equal(claudeUninstOut.claudeMcp.removed, true);
+    assert.equal(claudeUninstOut.markers.claude.changed, true);
+    assert.equal(claudeUninstOut.warnings, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(claudeMcp, "utf8")).mcpServers["agent-memory"], undefined);
+    assert.deepEqual(JSON.parse(fs.readFileSync(claudeMcp, "utf8")).mcpServers["user-claude"], { command: "y", args: [] });
+
+    // 4. uninstall-targets --detect --target codex,cursor removes detected targets (both dirs exist)
+    const detectDryRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--detect", "--target", "codex", "--dry-run"],
+      { encoding: "utf8" },
+    );
+    assert.equal(detectDryRes.status, 0);
+    const detectDryOut = JSON.parse(detectDryRes.stdout);
+    assert.equal(detectDryOut.codexMcp.action, "remove");
+    assert.equal(detectDryOut.markers.codex.action, "clear");
+    assert.equal(detectDryOut.cursorMcp, undefined);
+
+    // 5. uninstall-targets --all --dry-run previews all 6 targets without writing
+    const allDryRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--all", "--dry-run"],
+      { encoding: "utf8" },
+    );
+    assert.equal(allDryRes.status, 0);
+    const allDryOut = JSON.parse(allDryRes.stdout);
+    assert.equal(allDryOut.dryRun, true);
+    assert.equal(allDryOut.piExtension.action, "remove");
+    assert.equal(allDryOut.codexMcp.action, "remove");
+    assert.equal(allDryOut.cursorMcp.action, "remove");
+    assert.equal(allDryOut.markers.cursor.action, "clear");
+    assert.equal(fs.existsSync(piExt), true);
+
+    // 6. uninstall-targets --all cleans remaining managed entries, Pi extension, and markers across all 6 targets
+    const allRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--all"],
+      { encoding: "utf8" },
+    );
+    assert.equal(allRes.status, 0, `uninstall --all failed: ${allRes.stderr}`);
+    const allOut = JSON.parse(allRes.stdout);
+    assert.equal(allOut.piExtension.removed, true);
+    assert.equal(allOut.antigravityMcp.removed, true);
+    assert.equal(allOut.codexMcp.removed, true);
+    assert.equal(allOut.cursorMcp.removed, true);
+    assert.equal(allOut.markers.pi.changed, true);
+    assert.equal(allOut.markers.antigravity.changed, true);
+    assert.equal(allOut.markers.codex.changed, true);
+    assert.equal(allOut.markers.cursor.changed, true);
+    assert.equal(allOut.warnings, undefined);
+    assert.equal(fs.existsSync(piExt), false);
+    assert.match(fs.readFileSync(codexToml, "utf8"), /\[mcp_servers\.user-codex\]/);
+    assert.doesNotMatch(fs.readFileSync(codexToml, "utf8"), /agent-memory/);
+    assert.doesNotMatch(fs.readFileSync(cursorRules, "utf8"), /agent-memory:begin/);
+
+    // 7. Re-running bare uninstall-targets now reports zero orphan warnings
+    const cleanBareRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cleanBareRes.status, 0);
+    const cleanBareOut = JSON.parse(cleanBareRes.stdout);
+    assert.equal(cleanBareOut.warnings, undefined);
+
+    // 8. config.json must remain completely untouched
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), rawConfig);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Shared target flag validation and accurate help text across install-targets, inject, and uninstall-targets", () => {
+  const cliPath = path.resolve(process.cwd(), "bin/agent-memory.mjs");
+  const root = makeTempDir("agent-memory-flag-validation-");
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ dataDir: path.join(root, "state") }));
+
+    const commands = ["install-targets", "inject", "uninstall-targets"];
+
+    // 1. Unknown target name produces identical error across all 3 commands
+    const unknownErrors = commands.map((cmd) => {
+      const res = spawnSync(
+        process.execPath,
+        [cliPath, cmd, "--config", cfgPath, "--target", "bogus-client"],
+        { encoding: "utf8" },
+      );
+      assert.equal(res.status, 1, `${cmd} should exit 1 on unknown target`);
+      return res.stderr.trim();
+    });
+    assert.match(unknownErrors[0], /Unknown target "bogus-client"/);
+    assert.equal(unknownErrors[1], unknownErrors[0]);
+    assert.equal(unknownErrors[2], unknownErrors[0]);
+
+    // 2. Empty --target value produces identical error across all 3 commands
+    const emptyErrors = commands.map((cmd) => {
+      const res = spawnSync(
+        process.execPath,
+        [cliPath, cmd, "--config", cfgPath, "--target", ""],
+        { encoding: "utf8" },
+      );
+      assert.equal(res.status, 1, `${cmd} should exit 1 on empty --target`);
+      return res.stderr.trim();
+    });
+    assert.match(emptyErrors[0], /--target requires a target name/);
+    assert.equal(emptyErrors[1], emptyErrors[0]);
+    assert.equal(emptyErrors[2], emptyErrors[0]);
+
+    // 3. install-targets --help accurately describes MCP/Pi extension setup without claiming to write memory markers
+    const installHelp = spawnSync(process.execPath, [cliPath, "install-targets", "--help"], { encoding: "utf8" });
+    assert.equal(installHelp.status, 0);
+    assert.match(installHelp.stdout, /Register MCP servers and install the Pi extension/);
+    assert.match(installHelp.stdout, /agent-memory inject/);
+    assert.doesNotMatch(installHelp.stdout, /Install MCP, extension, and memory markers/);
+
+    // 4. inject --help and uninstall-targets --help document symmetric flags
+    const injectHelp = spawnSync(process.execPath, [cliPath, "inject", "--help"], { encoding: "utf8" });
+    assert.equal(injectHelp.status, 0);
+    assert.match(injectHelp.stdout, /--target/);
+    assert.match(injectHelp.stdout, /--detect/);
+
+    const uninstallHelp = spawnSync(process.execPath, [cliPath, "uninstall-targets", "--help"], { encoding: "utf8" });
+    assert.equal(uninstallHelp.status, 0);
+    assert.match(uninstallHelp.stdout, /--target/);
+    assert.match(uninstallHelp.stdout, /--detect/);
+    assert.match(uninstallHelp.stdout, /--all/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
