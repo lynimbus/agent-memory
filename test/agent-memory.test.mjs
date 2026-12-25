@@ -13314,3 +13314,399 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP memory_search supports since, until, source, and raw mode (multi-hit, limit>20, empty-query scan, disabled recommender) and validates dates", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-filters-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    // 1. Verify MCP schemas expose new properties and bounds
+    const searchTool = MCP_TOOLS.find((t) => t.name === "memory_search");
+    const sessionsTool = MCP_TOOLS.find((t) => t.name === "memory_sessions");
+    assert.ok(searchTool.inputSchema.properties.since);
+    assert.ok(searchTool.inputSchema.properties.until);
+    assert.ok(searchTool.inputSchema.properties.source);
+    assert.equal(searchTool.inputSchema.properties.limit.maximum, 100);
+    assert.ok(searchTool.inputSchema.properties.mode.enum.includes("raw"));
+    assert.ok(sessionsTool.inputSchema.properties.until);
+
+    // 2. Seed local archive (including 25 hits in one session + date-separated sessions + explicit memory) and Obelisk
+    const burstMessages = [];
+    for (let i = 0; i < 25; i += 1) {
+      const minute = String(i).padStart(2, "0");
+      burstMessages.push({
+        id: `burst-${i}`,
+        session_id: "sess-burst",
+        source: "alma",
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `rawbursttoken turn ${i} discussing pipeline cache`,
+        created_at: `2026-07-10T10:${minute}:00.000Z`,
+      });
+    }
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "sess-early",
+            source: "alma",
+            title: "Early July session",
+            project: "/repos/alpha",
+            created_at: "2026-07-01T08:00:00.000Z",
+            updated_at: "2026-07-01T09:00:00.000Z",
+          },
+          {
+            id: "sess-mid",
+            source: "antigravity",
+            title: "Mid July session",
+            project: "/repos/beta",
+            created_at: "2026-07-05T08:00:00.000Z",
+            updated_at: "2026-07-05T09:00:00.000Z",
+          },
+          {
+            id: "sess-burst",
+            source: "alma",
+            title: "Burst session",
+            project: "/repos/alpha",
+            created_at: "2026-07-10T10:00:00.000Z",
+            updated_at: "2026-07-10T10:25:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "m-early",
+            session_id: "sess-early",
+            source: "alma",
+            role: "user",
+            content: "filterprobe early alma note",
+            created_at: "2026-07-01T09:00:00.000Z",
+          },
+          {
+            id: "m-mid",
+            session_id: "sess-mid",
+            source: "antigravity",
+            role: "user",
+            content: "filterprobe mid antigravity note",
+            created_at: "2026-07-05T09:00:00.000Z",
+          },
+          ...burstMessages,
+        ],
+      });
+      saveExplicitMemory(db, {
+        id: "exp-filterprobe",
+        content: "filterprobe pinned preference for alpha",
+        category: "preference",
+        project: "/repos/alpha",
+        now: new Date("2026-07-06T12:00:00.000Z"),
+      });
+    });
+
+    createMinimalObeliskDb(obeliskDbPath, {
+      sessions: [
+        {
+          id: "ob-mid",
+          source: "pi",
+          title: "Obelisk mid session",
+          project_path: "/repos/beta",
+          started_at: "2026-07-05T11:00:00.000Z",
+          ended_at: "2026-07-05T12:00:00.000Z",
+        },
+        {
+          id: "ob-late",
+          source: "pi",
+          title: "Obelisk late session",
+          project_path: "/repos/beta",
+          started_at: "2026-07-15T11:00:00.000Z",
+          ended_at: "2026-07-15T12:00:00.000Z",
+        },
+      ],
+      messages: [
+        {
+          uuid: "om-mid",
+          session_id: "ob-mid",
+          role: "user",
+          text: "filterprobe mid obelisk note",
+          timestamp: "2026-07-05T12:00:00.000Z",
+        },
+        {
+          uuid: "om-late",
+          session_id: "ob-late",
+          role: "user",
+          text: "filterprobe late obelisk note",
+          timestamp: "2026-07-15T12:00:00.000Z",
+        },
+      ],
+    });
+
+    // 3. Heuristic mode threads since/until/source filters cleanly
+    const dateBoundedHeur = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: {
+            query: "filterprobe",
+            since: "2026-07-04",
+            until: "2026-07-07",
+            limit: 10,
+            mode: "heuristic",
+          },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(dateBoundedHeur.result.isError, undefined);
+    const heurMsgIds = dateBoundedHeur.result.structuredContent.memories.map((m) => m.message_id).sort();
+    assert.deepEqual(heurMsgIds, ["exp-filterprobe", "m-mid", "om-mid"]);
+
+    // Source filtering across explicit, local, and obelisk
+    const sourceExplicit = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "filterprobe", source: "explicit", mode: "heuristic" },
+        },
+      },
+      { cfg },
+    );
+    assert.deepEqual(
+      sourceExplicit.result.structuredContent.memories.map((m) => m.message_id),
+      ["exp-filterprobe"],
+    );
+
+    const sourceObelisk = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "filterprobe", source: "obelisk:pi", until: "2026-07-10", mode: "heuristic" },
+        },
+      },
+      { cfg },
+    );
+    assert.deepEqual(
+      sourceObelisk.result.structuredContent.memories.map((m) => m.message_id),
+      ["om-mid"],
+    );
+
+    // 4. Raw mode bypasses session deduplication and allows limit > 20 (up to 100)
+    const heurBurst = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "rawbursttoken", limit: 20, mode: "heuristic" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(heurBurst.result.structuredContent.memories.length, 1);
+
+    const rawBurst = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "rawbursttoken", limit: 25, mode: "raw" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(rawBurst.result.isError, undefined);
+    assert.equal(rawBurst.result.structuredContent.mode, "raw");
+    assert.equal(rawBurst.result.structuredContent.memories.length, 25);
+    assert.ok(rawBurst.result.structuredContent.memories.every((m) => m.session_id === "sess-burst"));
+    assert.ok(rawBurst.result.structuredContent.memories.every((m) => typeof m.id === "string" && typeof m.content === "string"));
+
+    // 5. Raw mode allows empty query when at least one filter is provided, and skips when none are provided
+    const rawEmptyFiltered = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: {
+            query: "",
+            since: "2026-07-05",
+            until: "2026-07-05",
+            source: "antigravity",
+            limit: 10,
+            mode: "raw",
+          },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(rawEmptyFiltered.result.isError, undefined);
+    assert.equal(rawEmptyFiltered.result.structuredContent.mode, "raw");
+    assert.deepEqual(
+      rawEmptyFiltered.result.structuredContent.memories.map((m) => m.message_id),
+      ["m-mid"],
+    );
+
+    const rawEmptyUnfiltered = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "", mode: "raw" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(rawEmptyUnfiltered.result.isError, undefined);
+    assert.equal(rawEmptyUnfiltered.result.structuredContent.mode, "skipped");
+    assert.equal(rawEmptyUnfiltered.result.structuredContent.skipReason, "empty_query");
+
+    // 6. Raw mode skips cfg.recommender.enable guard while heuristic mode still skips as disabled
+    const disabledCfg = loadConfig({
+      dataDir: cfg.dataDir,
+      recommender: { enable: false },
+      sources: cfg.sources,
+    });
+    const disabledHeur = await recommendContext(disabledCfg, { prompt: "filterprobe", mode: "heuristic" });
+    assert.equal(disabledHeur.mode, "skipped");
+    assert.equal(disabledHeur.skipReason, "disabled");
+
+    const disabledRaw = await recommendContext(disabledCfg, {
+      prompt: "filterprobe",
+      source: "antigravity",
+      mode: "raw",
+      limit: 10,
+    });
+    assert.equal(disabledRaw.mode, "raw");
+    assert.deepEqual(disabledRaw.memories.map((m) => m.message_id), ["m-mid"]);
+
+    // 7. Limit bounds: >20 rejected for recommender modes, >100 rejected for raw mode
+    const overLimitHeur = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "filterprobe", limit: 21, mode: "heuristic" } },
+      },
+      { cfg },
+    );
+    assert.equal(overLimitHeur.result.isError, true);
+
+    const overLimitRaw = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "filterprobe", limit: 101, mode: "raw" } },
+      },
+      { cfg },
+    );
+    assert.equal(overLimitRaw.result.isError, true);
+
+    // 8. Invalid date strings and inverted date ranges (since > until) rejected consistently
+    for (const toolName of ["memory_search", "memory_sessions"]) {
+      const badSince = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `bad-since-${toolName}`,
+          method: "tools/call",
+          params: { name: toolName, arguments: { since: "not-a-date" } },
+        },
+        { cfg },
+      );
+      assert.equal(badSince.result.isError, true);
+      assert.match(badSince.result.content[0].text, /since/i);
+
+      const badUntil = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `bad-until-${toolName}`,
+          method: "tools/call",
+          params: { name: toolName, arguments: { until: "not-a-date" } },
+        },
+        { cfg },
+      );
+      assert.equal(badUntil.result.isError, true);
+      assert.match(badUntil.result.content[0].text, /until/i);
+
+      const invertedRange = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `inverted-${toolName}`,
+          method: "tools/call",
+          params: { name: toolName, arguments: { since: "2026-07-10", until: "2026-07-05" } },
+        },
+        { cfg },
+      );
+      assert.equal(invertedRange.result.isError, true);
+      assert.match(invertedRange.result.content[0].text, /since.*until/i);
+    }
+
+    // 9. memory_sessions supports until across local SQLite and Obelisk (YYYY-MM-DD and timezone offset)
+    const sessionsBounded = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "memory_sessions",
+          arguments: { since: "2026-07-04", until: "2026-07-06" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(sessionsBounded.result.isError, undefined);
+    assert.deepEqual(
+      sessionsBounded.result.structuredContent.sessions.map((s) => s.id).sort(),
+      ["ob-mid", "sess-mid"],
+    );
+
+    // Timezone offset until: 2026-07-05T18:00:00+08:00 == 2026-07-05T10:00:00.000Z includes sess-early & sess-mid (09:00Z) but excludes ob-mid (12:00Z)
+    const sessionsTzUntil = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: {
+          name: "memory_sessions",
+          arguments: { until: "2026-07-05T18:00:00+08:00" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(sessionsTzUntil.result.isError, undefined);
+    assert.deepEqual(
+      sessionsTzUntil.result.structuredContent.sessions.map((s) => s.id).sort(),
+      ["sess-early", "sess-mid"],
+    );
+
+    // Direct store session query unit checks for until
+    const directLocal = queryLocalSessions(cfg.archiveDbPath, { until: "2026-07-02" });
+    assert.deepEqual(directLocal.map((s) => s.id), ["sess-early"]);
+
+    const directObelisk = queryObeliskSessions(obeliskDbPath, { until: "2026-07-10" });
+    assert.deepEqual(directObelisk.map((s) => s.id), ["ob-mid"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

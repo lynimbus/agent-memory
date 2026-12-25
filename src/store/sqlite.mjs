@@ -569,7 +569,7 @@ export function queryLocalOverview(archiveDbPath) {
 
 export function queryLocalSessionsDb(
   db,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+  { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
   if ((source && source.startsWith("obelisk")) || !hasTable(db, "sessions")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
@@ -578,6 +578,8 @@ export function queryLocalSessionsDb(
   if (source) { where.push("source = ?"); params.push(source); }
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
   if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
+  const untilMs = parseTimeBoundMs(until, { isEnd: true });
+  if (untilMs !== null) { where.push("updated_at_ms <= ?"); params.push(untilMs); }
   const projectSql = buildProjectFilterSql("project", project);
   if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -594,11 +596,11 @@ export function queryLocalSessionsDb(
 
 export function queryLocalSessions(
   archiveDbPath,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+  { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
   if (!fs.existsSync(archiveDbPath) || (source && source.startsWith("obelisk"))) return [];
   return withArchiveDb(archiveDbPath, (db) =>
-    queryLocalSessionsDb(db, { source, since, project, limit, excludedProjects }),
+    queryLocalSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
   );
 }
 

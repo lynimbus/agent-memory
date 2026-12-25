@@ -231,7 +231,7 @@ const syncReadProviders = {
 
 export function listSessionsWithProviders(
   { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, onWarning: ctxOnWarning = null },
-  { source = null, since = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
+  { source = null, since = null, until = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
   providers = syncReadProviders,
 ) {
   const localRows =
@@ -239,7 +239,7 @@ export function listSessionsWithProviders(
       ? []
       : providers.withArchiveRead(
           archiveDbPath,
-          (db) => queryLocalSessionsDb(db, { source, since, project, limit, excludedProjects }),
+          (db) => queryLocalSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
           { fallback: [] },
         );
   const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
@@ -247,7 +247,7 @@ export function listSessionsWithProviders(
     includeObelisk && (!source || source.startsWith("obelisk"))
       ? providers.withObeliskRead(
           obeliskPath,
-          (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects }),
+          (db) => queryObeliskSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
           { fallback: [], onWarning: warningHandler },
         )
       : [];

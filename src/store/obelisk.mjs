@@ -123,7 +123,7 @@ export function queryObeliskOverview(obeliskDbPath) {
 
 export function queryObeliskSessionsDb(
   db,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+  { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
@@ -137,6 +137,11 @@ export function queryObeliskSessionsDb(
   if (sinceIso) {
     where.push("COALESCE(ended_at, started_at) >= ?");
     params.push(sinceIso);
+  }
+  const untilIso = normalizeObeliskTimeBound(until, { isEnd: true });
+  if (untilIso) {
+    where.push("COALESCE(ended_at, started_at) <= ?");
+    params.push(untilIso);
   }
   const projectSql = buildProjectFilterSql("project_path", project);
   if (projectSql) {
@@ -164,12 +169,12 @@ export function queryObeliskSessionsDb(
 
 export function queryObeliskSessions(
   obeliskDbPath,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [], onWarning = null } = {},
+  { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [], onWarning = null } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
   return withObeliskDb(
     obeliskDbPath,
-    (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects }),
+    (db) => queryObeliskSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
     { fallback: [], onWarning },
   );
 }
