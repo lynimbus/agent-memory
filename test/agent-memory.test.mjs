@@ -13314,3 +13314,80 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("CLI boundary modules (src/cli-format.mjs, src/cli-commands.mjs, src/cli.mjs) preserve re-exports, unified validation, and data-driven status summaries", async () => {
+  const cliFormatMod = await import("../src/cli-format.mjs");
+  const cliCommandsMod = await import("../src/cli-commands.mjs");
+  const cliMod = await import("../src/cli.mjs");
+
+  // 1. Re-export identity from bin/agent-memory.mjs and src/doctor.mjs
+  assert.equal(formatOutput, cliFormatMod.formatOutput);
+  assert.equal(formatConfigTty, cliFormatMod.formatConfigTty);
+  assert.equal(formatDoctorTty, cliFormatMod.formatDoctorTty);
+  assert.equal(COMMAND_HANDLERS, cliCommandsMod.COMMAND_HANDLERS);
+  assert.equal(runArchiveCommand, cliCommandsMod.runArchiveCommand);
+  assert.equal(runRecentCommand, cliCommandsMod.runRecentCommand);
+  assert.equal(runDreamCommand, cliCommandsMod.runDreamCommand);
+  assert.equal(runSyncCommand, cliCommandsMod.runSyncCommand);
+  assert.equal(runRollbackCommand, cliCommandsMod.runRollbackCommand);
+  assert.equal(runRememberCommand, cliCommandsMod.runRememberCommand);
+  assert.equal(runForgetCommand, cliCommandsMod.runForgetCommand);
+  assert.equal(runListCommand, cliCommandsMod.runListCommand);
+
+  // 2. Unified required-option error rules for --config, --language, and --project
+  assert.equal(cliMod.REQUIRED_OPTION_ERRORS.config, "--config requires a file path");
+  assert.equal(cliMod.REQUIRED_OPTION_ERRORS.language, "--language requires a non-empty language code");
+  assert.equal(cliMod.REQUIRED_OPTION_ERRORS.project, "--project requires a non-empty project path or name");
+  for (const args of [
+    ["search", "redis", "--project="],
+    ["search", "redis", "--project", "   "],
+    ["search", "redis", "--project", "--json"],
+    ["sessions", "--project"],
+  ]) {
+    assert.throws(
+      () => parseCliArgs(args),
+      /--project requires a non-empty project path or name/,
+      `expected --project error for ${args.join(" ")}`,
+    );
+  }
+
+  // 3. Data-driven handleStatus includes enabled opt-in targets while keeping default 3-target schema intact
+  const { root, cfg } = makeFixture();
+  try {
+    const claudeDir = path.join(root, ".claude");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    fs.writeFileSync(claudeFile, "# claude\n");
+    const claudeMcp = path.join(root, ".claude.json");
+    fs.writeFileSync(claudeMcp, "{}");
+
+    const defaultStatus = COMMAND_HANDLERS.status({ cfg });
+    assert.deepEqual(Object.keys(defaultStatus.targets), ["alma", "pi", "antigravity"]);
+
+    const enabledCfg = {
+      ...cfg,
+      targets: {
+        ...cfg.targets,
+        claude: {
+          enable: true,
+          dir: claudeDir,
+          claudeFile,
+          mcpConfigPath: claudeMcp,
+        },
+      },
+    };
+    const enabledStatus = COMMAND_HANDLERS.status({ cfg: enabledCfg });
+    assert.deepEqual(enabledStatus.targets.claude, {
+      enabled: true,
+      dir: claudeDir,
+      dirExists: true,
+      claudeFile,
+      claudeFileExists: true,
+      mcpConfigPath: claudeMcp,
+      mcpConfigExists: true,
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

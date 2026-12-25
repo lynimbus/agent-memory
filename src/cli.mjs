@@ -667,6 +667,23 @@ export function formatCommandHelp(cmd) {
   return lines.join("\n");
 }
 
+export const REQUIRED_OPTION_ERRORS = Object.freeze({
+  config: "--config requires a file path",
+  language: "--language requires a non-empty language code",
+  project: "--project requires a non-empty project path or name",
+});
+
+export function validateRequiredStringOption(name, value) {
+  if (value === undefined) return null;
+  if (typeof value !== "string" || !value.trim()) {
+    const message = Object.hasOwn(REQUIRED_OPTION_ERRORS, name)
+      ? REQUIRED_OPTION_ERRORS[name]
+      : `Option '--${name}' requires a non-empty value`;
+    throw new Error(message);
+  }
+  return value.trim();
+}
+
 function extractMissingOptionName(err) {
   const msg = String(err?.message || "");
   const match = msg.match(/Option '(--[a-z0-9-]+|-[a-zA-Z])(?:\s|<|')/);
@@ -674,29 +691,14 @@ function extractMissingOptionName(err) {
 }
 
 function formatMissingOptionError(optName, cmd) {
-  if (optName === "--config") {
-    return new Error("--config requires a file path");
-  }
-  if (optName === "--language") {
-    return new Error("--language requires a non-empty language code");
-  }
-  if (optName === "--project") {
-    return new Error("--project requires a non-empty project path or name");
+  const normalizedName = optName.startsWith("--") ? optName.slice(2) : optName;
+  if (Object.hasOwn(REQUIRED_OPTION_ERRORS, normalizedName)) {
+    return new Error(REQUIRED_OPTION_ERRORS[normalizedName]);
   }
   return new Error(`Option '${optName}' requires a value. Run '${CLI_NAME} help ${cmd}' for usage.`);
 }
 
-/**
- * Parse and validate CLI arguments using node:util parseArgs driven by COMMAND_REGISTRY.
- *
- * Returns one of:
- *   - { action: "help", text: string }
- *   - { action: "version", text: string }
- *   - { action: "run", cmd: string, positional: string[], flags: Record<string, any> }
- */
-export function parseCliArgs(argv) {
-  const args = Array.isArray(argv) ? argv : [];
-
+function discoverCommandOrMetaAction(args) {
   // Pass 1: discover subcommand, help, or version without rejecting command-specific flags
   // and without letting boolean flags (like --dry-run) swallow a following subcommand.
   const discovery = parseArgs({
@@ -736,15 +738,12 @@ export function parseCliArgs(argv) {
     throw unknownCommandError(cmd);
   }
 
-  const cmdSpec = COMMAND_REGISTRY[cmd];
-  const mergedFlagSpecs = { ...GLOBAL_FLAGS, ...cmdSpec.flags };
-  const strictOptions = toParseArgsOptions(mergedFlagSpecs);
-  const knownFlagTokens = buildKnownFlagTokenSet(mergedFlagSpecs);
+  return { action: "run", cmd, firstPositional };
+}
 
-  // Pass 2: strict parse against the resolved command's declared options + global options.
-  let parsed;
+function parseStrictCommandArgs(args, cmd, strictOptions) {
   try {
-    parsed = parseArgs({
+    return parseArgs({
       args,
       options: strictOptions,
       allowPositionals: true,
@@ -764,42 +763,37 @@ export function parseCliArgs(argv) {
     }
     throw new Error(`${err?.message || err}. Run '${CLI_NAME} help ${cmd}' for usage.`);
   }
+}
 
+function detectSwallowedFlagValues(tokens, mergedFlagSpecs, knownFlagTokens) {
   // Detect missing option values where a string/number flag consumed a following known flag
   // (e.g., `search redis --project --config cfg.json` or `status --config --json`).
-  for (const token of parsed.tokens) {
+  for (const token of tokens) {
     if (token.kind !== "option") continue;
     const spec = mergedFlagSpecs[token.name];
     if (!spec || spec.type === "boolean") continue;
     if (token.inlineValue === false && typeof token.value === "string" && knownFlagTokens.has(token.value)) {
-      if (token.name === "config") {
-        throw new Error("--config requires a file path");
-      }
-      if (token.name === "language") {
-        throw new Error("--language requires a non-empty language code");
-      }
-      if (token.name === "project") {
-        throw new Error("--project requires a non-empty project path or name");
+      if (Object.hasOwn(REQUIRED_OPTION_ERRORS, token.name)) {
+        throw new Error(REQUIRED_OPTION_ERRORS[token.name]);
       }
       throw new Error(
         `Option '--${token.name}' requires a value (got '${token.value}'). Use '--${token.name}=${token.value}' to pass a literal value starting with '-'.`,
       );
     }
   }
+}
 
-  // Validate --config is non-empty when provided
-  if (parsed.values.config !== undefined && !String(parsed.values.config).trim()) {
-    throw new Error("--config requires a file path");
+function validateRequiredStringOptions(values) {
+  for (const name of Object.keys(REQUIRED_OPTION_ERRORS)) {
+    if (values[name] !== undefined) {
+      validateRequiredStringOption(name, values[name]);
+    }
   }
+}
 
-  // Validate --language is non-empty when provided
-  if (parsed.values.language !== undefined && !String(parsed.values.language).trim()) {
-    throw new Error("--language requires a non-empty language code");
-  }
-
-  // Build validated flags object with strict numeric parsing
+function buildValidatedFlags(values, mergedFlagSpecs) {
   const flags = {};
-  for (const [name, rawValue] of Object.entries(parsed.values)) {
+  for (const [name, rawValue] of Object.entries(values)) {
     const spec = mergedFlagSpecs[name];
     if (!spec) continue;
     if (spec.type === "number") {
@@ -813,7 +807,34 @@ export function parseCliArgs(argv) {
       flags[name] = rawValue;
     }
   }
+  return flags;
+}
 
+/**
+ * Parse and validate CLI arguments using node:util parseArgs driven by COMMAND_REGISTRY.
+ *
+ * Returns one of:
+ *   - { action: "help", text: string }
+ *   - { action: "version", text: string }
+ *   - { action: "run", cmd: string, positional: string[], flags: Record<string, any> }
+ */
+export function parseCliArgs(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  const discovered = discoverCommandOrMetaAction(args);
+  if (discovered.action !== "run") {
+    return discovered;
+  }
+
+  const { cmd, firstPositional } = discovered;
+  const mergedFlagSpecs = { ...GLOBAL_FLAGS, ...COMMAND_REGISTRY[cmd].flags };
+  const strictOptions = toParseArgsOptions(mergedFlagSpecs);
+  const knownFlagTokens = buildKnownFlagTokenSet(mergedFlagSpecs);
+
+  const parsed = parseStrictCommandArgs(args, cmd, strictOptions);
+  detectSwallowedFlagValues(parsed.tokens, mergedFlagSpecs, knownFlagTokens);
+  validateRequiredStringOptions(parsed.values);
+  const flags = buildValidatedFlags(parsed.values, mergedFlagSpecs);
   const positional = firstPositional ? parsed.positionals.slice(1) : [];
+
   return { action: "run", cmd, positional, flags };
 }

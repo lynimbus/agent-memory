@@ -104,61 +104,7 @@ export function formatConfigView(cfg) {
   };
 }
 
-export function formatConfigTty(data) {
-  const lines = [
-    "Agent Memory Effective Configuration",
-    `  Config file: ${data.configPath} (${data.configLoaded ? "loaded" : "not found, using defaults"})`,
-    `  Config dir:  ${data.configDir}`,
-    `  Data dir:    ${data.dataDir}`,
-    ...(data.language ? [`  Language:    ${data.language}`] : []),
-    "",
-    "API & Models:",
-    `  Endpoint:          ${data.apiUrl}`,
-    `  API key:           ${data.apiKeyConfigured ? `configured (${data.apiKeySource})` : "not configured (none)"}`,
-    ...(data.apiKeyFile ? [`  API key file:      ${data.apiKeyFile}`] : []),
-    `  Dreaming model:    ${data.dreaming?.model ?? "unset"} (lookback: ${data.dreaming?.lookbackHours ?? "?"}h)`,
-    `  Recommender model: ${data.recommender?.model ?? "unset"} (mode: ${data.recommender?.mode ?? "?"}, language: ${data.recommender?.language ?? "en"})`,
-    "",
-    "Sources:",
-    ...Object.entries(data.sources || {}).map(([name, src]) => {
-      const label = `${name}:`.padEnd(12);
-      const loc = src?.dbPath ?? src?.brainDir ?? "unset";
-      return `  ${label} ${src?.enabled ? "enabled" : "disabled"} (${loc})`;
-    }),
-    "",
-    "Targets:",
-    ...Object.entries(data.targets || {}).map(([name, tgt]) => {
-      const label = `${name}:`.padEnd(12);
-      const loc =
-        tgt?.memoryFile ??
-        tgt?.agentsFile ??
-        tgt?.claudeFile ??
-        tgt?.geminiFile ??
-        tgt?.mcpConfigPath ??
-        tgt?.configPath ??
-        tgt?.dir ??
-        "unset";
-      return `  ${label} ${tgt?.enabled ? "enabled" : "disabled"} (${loc})`;
-    }),
-  ];
-
-  const excluded = data.privacy?.excludedProjects || [];
-  lines.push(
-    "",
-    "Privacy:",
-    `  stripPrivateTags: ${data.privacy?.stripPrivateTags !== false ? "true" : "false"}`,
-    `  excludedProjects: ${excluded.length > 0 ? excluded.join(", ") : "(none)"}`,
-  );
-
-  if (Array.isArray(data.warnings) && data.warnings.length > 0) {
-    lines.push("", "Warnings:");
-    for (const w of data.warnings) {
-      lines.push(`  - ${w.message}`);
-    }
-  }
-
-  return `${lines.join("\n")}\n`;
-}
+export { formatConfigTty, formatDoctorTty } from "./cli-format.mjs";
 
 function makeCheck(id, category, status, message, extra = {}) {
   return {
@@ -1267,24 +1213,4 @@ export async function runDoctor({
   checks.push(...checkTargets(resolvedCfg));
 
   return summarizeChecks(checks);
-}
-
-export function formatDoctorTty(report) {
-  const lines = ["Agent Memory Doctor"];
-  const tagMap = { pass: "PASS", warn: "WARN", fail: "FAIL" };
-
-  for (const check of report.checks || []) {
-    const tag = tagMap[check.status] || String(check.status || "INFO").toUpperCase();
-    lines.push(`  [${tag}] ${check.id}: ${check.message}`);
-    if (check.remediation && check.status !== "pass") {
-      lines.push(`         Fix: ${check.remediation}`);
-    }
-  }
-
-  const s = report.summary || { total: 0, pass: 0, warn: 0, fail: 0 };
-  lines.push(
-    "",
-    `Summary: ${s.pass} passed, ${s.warn} warning${s.warn === 1 ? "" : "s"}, ${s.fail} failed (${s.total} total)`,
-  );
-  return `${lines.join("\n")}\n`;
 }
