@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-import { loadConfig } from "../src/config.mjs";
-import { SERVER_INFO, startMcpStdioServer } from "../src/mcp.mjs";
+import "../src/suppress-warnings.mjs";
+
+const { loadConfig } = await import("../src/config.mjs");
+const { SERVER_INFO, startMcpStdioServer } = await import("../src/mcp.mjs");
 
 const args = process.argv.slice(2);
 

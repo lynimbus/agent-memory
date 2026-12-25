@@ -1379,7 +1379,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list \| config \| doctor\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: init \| sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| forget \| list \| config \| doctor\n$/,
       );
     }
     assert.equal(failed, true);

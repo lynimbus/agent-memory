@@ -1,0 +1,36 @@
+{
+  "name": "agent-memory",
+  "version": "0.1.0",
+  "description": "Unified cross-agent memory (L2 SQLite FTS5 + Dreaming v3 + Side-model Recommender)",
+  "type": "module",
+  "bin": {
+    "agent-memory": "./bin/agent-memory.mjs",
+    "agent-memory-mcp": "./bin/agent-memory-mcp.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "extensions",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "agent-memory",
+    "mcp",
+    "claude-code",
+    "codex",
+    "cursor",
+    "sqlite",
+    "memory",
+    "ai-agents"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lynimbus/agent-memory.git"
+  }
+}

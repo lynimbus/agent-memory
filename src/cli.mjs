@@ -9,6 +9,7 @@ export const CLI_VERSION = SERVER_INFO.version;
  * Canonical order of operational subcommands (also used in unknown-command errors).
  */
 export const COMMAND_ORDER = Object.freeze([
+  "init",
   "sync",
   "archive",
   "recent",
@@ -66,6 +67,76 @@ export const GLOBAL_FLAGS = Object.freeze({
  * Flag types: "boolean" | "string" | "number"
  */
 export const COMMAND_REGISTRY = Object.freeze({
+  init: Object.freeze({
+    summary: "Interactive setup wizard to configure agent-memory and connect coding agents",
+    usage: "",
+    flags: Object.freeze({
+      yes: Object.freeze({
+        type: "boolean",
+        short: "y",
+        description: "Accept defaults and run non-interactively without prompts",
+      }),
+      detect: Object.freeze({
+        type: "boolean",
+        description: "Auto-detect installed coding agents and enable only detected targets",
+      }),
+      target: Object.freeze({
+        type: "string",
+        multiple: true,
+        valueLabel: "<name>",
+        description: "Target client(s) to enable and configure (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+      }),
+      "api-url": Object.freeze({
+        type: "string",
+        valueLabel: "<url>",
+        description: "OpenAI-compatible chat completions endpoint URL",
+      }),
+      model: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Default LLM model for dreaming and recommender",
+      }),
+      "api-key-file": Object.freeze({
+        type: "string",
+        valueLabel: "<path>",
+        description: "Path to a chmod 600 API key file to reference in config.json",
+      }),
+      "mcp-cmd": Object.freeze({
+        type: "string",
+        valueLabel: "<cmd>",
+        defaultLabel: "agent-memory-mcp",
+        description: "Command path for the MCP server binary",
+      }),
+      "cli-cmd": Object.freeze({
+        type: "string",
+        valueLabel: "<cmd>",
+        defaultLabel: "agent-memory",
+        description: "Command path for the CLI binary",
+      }),
+      "pi-ext": Object.freeze({
+        type: "string",
+        valueLabel: "<path>",
+        description: "Path to the Pi extension source file",
+      }),
+      "skip-targets": Object.freeze({
+        type: "boolean",
+        description: "Write config.json without installing target integrations",
+      }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Overwrite existing config.json instead of merging and force-create target configs",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview planned config and target changes without modifying disk",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory init",
+      "agent-memory init --yes --detect",
+      "agent-memory init --yes --target claude,cursor --language en --dry-run",
+    ]),
+  }),
   status: Object.freeze({
     summary: "Show configuration, readiness diagnostics, memory stats, and archive overview (default)",
     usage: "",

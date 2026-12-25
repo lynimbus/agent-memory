@@ -5,7 +5,9 @@
  * child process startup overhead.
  */
 
-import { executeReadonlySql } from "./store/sql.mjs";
+import "./suppress-warnings.mjs";
+
+const { executeReadonlySql } = await import("./store/sql.mjs");
 
 function sendSafe(msg) {
   if (!process.connected || typeof process.send !== "function") return;

@@ -46,19 +46,44 @@ programs.agent-memory = {
 
 > **macOS note:** Never put plaintext API keys in your Nix config (which would copy them into `/nix/store`). Use `apiKeyFile` on both Linux and macOS — `environmentFile` is Linux `systemd`-only.
 
-### Option 2: Standalone Quickstart (Non-Nix, Node.js 24, Zero Dependencies)
+### Option 2: npm / npx Quickstart (Non-Nix, Node.js 24+, Zero Dependencies)
 
-Clone the repository and run the CLI directly with Node 24+ (no `npm install` needed):
+Install globally with npm (zero third-party runtime dependencies) and run the interactive setup wizard:
+
+```bash
+npm install -g agent-memory
+agent-memory init
+```
+
+Or run directly with `npx` without a global install:
+
+```bash
+npx agent-memory init
+```
+
+For non-interactive / scripted setup (CI, dotfiles, or zero-API local archiving):
+
+```bash
+# Auto-detect installed coding agents and write default config.json
+agent-memory init --yes --detect
+
+# Preview all planned config and target changes without modifying disk
+agent-memory init --dry-run
+```
+
+Both `agent-memory` and `agent-memory-mcp` are placed on `PATH` and run cleanly on Node.js 24+ without `ExperimentalWarning` stderr noise.
+
+#### Fallback: Manual Setup from Source (`git clone`)
+
+If you prefer running directly from a local git checkout without npm:
 
 ```bash
 git clone https://github.com/lynimbus/agent-memory.git
 cd agent-memory
 
-# Optional: run without SQLite ExperimentalWarning noise
-alias agent-memory='node --disable-warning=ExperimentalWarning /path/to/agent-memory/bin/agent-memory.mjs'
-
-# Check status and paths
-agent-memory status
+# Run directly with Node.js 24+ (no npm install required)
+./bin/agent-memory.mjs init
+./bin/agent-memory.mjs status
 ```
 
 ## API Key Setup
@@ -136,10 +161,13 @@ Register the `agent-memory` MCP server in **Claude Code**, **Codex CLI**, or **C
 # Preview changes without modifying any files
 agent-memory install-targets --target claude --dry-run
 
-# Configure a single client (pass --mcp-cmd if agent-memory-mcp is not on PATH)
+# Configure a single client (agent-memory-mcp is used from PATH by default; pass --mcp-cmd only if not on PATH)
+agent-memory install-targets --target claude
+agent-memory install-targets --target codex
+agent-memory install-targets --target cursor
+
+# Or override the MCP binary path explicitly when running from a source checkout
 agent-memory install-targets --target claude --mcp-cmd /path/to/agent-memory-mcp
-agent-memory install-targets --target codex --mcp-cmd /path/to/agent-memory-mcp
-agent-memory install-targets --target cursor --mcp-cmd /path/to/agent-memory-mcp
 
 # Configure multiple clients (repeatable or comma-separated)
 agent-memory install-targets --target claude,codex,cursor
@@ -206,6 +234,7 @@ args = []
 Run `agent-memory --help` (or `-h` / `help`) for the full command list, `agent-memory <command> --help` (or `agent-memory help <command>`) for command-specific flags, and `agent-memory --version` / `-V` for the installed version.
 
 ```bash
+agent-memory init [--yes] [--detect] [--target ...] [--dry-run]  # Interactive/non-interactive setup wizard
 agent-memory status                                              # Config, API key readiness, and detected sources/targets
 agent-memory config [--json]                                     # Inspect effective resolved config (API keys strictly redacted)
 agent-memory doctor [--json] [--check-api]                       # Read-only health check for runtime, storage, sources, and targets
@@ -242,6 +271,7 @@ All commands accept these flags before or after the subcommand:
 
 | Command | Usage & Flags | Description |
 | --- | --- | --- |
+| `init` | `agent-memory init [--yes] [--detect] [--target <name>] [--api-url <url>] [--model <name>] [--api-key-file <path>] [--mcp-cmd <cmd>] [--cli-cmd <cmd>] [--pi-ext <path>] [--skip-targets] [--force] [--dry-run]` | Interactive or flag-driven setup wizard to write `config.json` and connect coding agents |
 | `status` | `agent-memory [status]` | Show config/readiness diagnostics, memory stats, and archive overview (default) |
 | `sync` | `agent-memory sync [--full] [--archive-only] [--hours <n>] [--dry-run]` | Run L2 archive, Recent Conversations, Dreaming v3 synthesis, and target injection |
 | `archive` | `agent-memory archive [--full] [--no-recent] [--no-inject]` | Zero-LLM L2 ingest, Recent Conversations refresh, and target injection |

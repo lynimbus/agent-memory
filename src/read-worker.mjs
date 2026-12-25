@@ -8,17 +8,19 @@
  * fallback inside the worker thread with guaranteed temp-dir cleanup.
  */
 
+import "./suppress-warnings.mjs";
 import fs from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
 
 import { compileProjectMatcher } from "./config.mjs";
-import {
+
+const { DatabaseSync } = await import("node:sqlite");
+const {
   getTurnsWithProviders,
   listSessionsWithProviders,
   searchArchiveWithProviders,
-} from "./store/index.mjs";
-import { openSnapshotDb } from "./store/sqlite.mjs";
+} = await import("./store/index.mjs");
+const { openSnapshotDb } = await import("./store/sqlite.mjs");
 
 const handleCache = new Map();
 
