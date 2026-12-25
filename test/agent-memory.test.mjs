@@ -65,7 +65,9 @@ import {
 } from "../src/doctor.mjs";
 import {
   callDreamingLlm,
+  commitDreaming,
   ensureMemoryRepo,
+  formatTranscriptForDreaming,
   getHeadCommit,
   getHistory,
   prepareDreaming,
@@ -85,6 +87,7 @@ import {
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
 import {
+  buildDreamingUserPrompt,
   getDreamingSystemPrompt,
   getRecommenderSystemPrompt,
   normalizeLanguage,
@@ -19317,3 +19320,272 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("formatTranscriptForDreaming packs newest sessions first in chronological order, retains newest turns on single-session overflow, and exposes truncation metadata", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const mkMsg = (sessionId, title, tsIso, role, content) => ({
+      session_id: sessionId,
+      source: "pi",
+      session_title: title,
+      role,
+      content,
+      created_at: tsIso,
+      created_at_ms: Date.parse(tsIso),
+    });
+
+    // 1. Multi-session transcript exceeding maxInputChars selects newest sessions first and renders chronologically
+    const messages = [
+      mkMsg("pi:s1", "Oldest Session", "2026-12-23T08:00:00.000Z", "user", `oldest-marker ${"A".repeat(160)}`),
+      mkMsg("pi:s1", "Oldest Session", "2026-12-23T08:05:00.000Z", "assistant", `oldest-reply ${"a".repeat(120)}`),
+      mkMsg("pi:s2", "Middle Session", "2026-12-23T09:00:00.000Z", "user", `middle-marker ${"B".repeat(160)}`),
+      mkMsg("pi:s2", "Middle Session", "2026-12-23T09:05:00.000Z", "assistant", `middle-reply ${"b".repeat(120)}`),
+      mkMsg("pi:s3", "Newest Session", "2026-12-23T10:00:00.000Z", "user", `newest-marker ${"C".repeat(160)}`),
+      mkMsg("pi:s3", "Newest Session", "2026-12-23T10:05:00.000Z", "assistant", `newest-reply ${"c".repeat(120)}`),
+    ];
+
+    const multiPacked = formatTranscriptForDreaming(messages, { maxInputChars: 820 });
+    assert.equal(multiPacked.truncated, true);
+    assert.equal(multiPacked.includedSessionCount, 2);
+    assert.equal(multiPacked.omittedSessionCount, 1);
+    assert.doesNotMatch(multiPacked.transcript, /oldest-marker/);
+    assert.match(multiPacked.transcript, /middle-marker/);
+    assert.match(multiPacked.transcript, /newest-marker/);
+    assert.ok(
+      multiPacked.transcript.indexOf("middle-marker") < multiPacked.transcript.indexOf("newest-marker"),
+      "selected sessions must be rendered chronologically from oldest to newest",
+    );
+
+    // 2. Single newest session alone exceeding maxInputChars keeps newest turns instead of dropping it
+    const giantNewest = [
+      mkMsg("pi:old", "Older Session", "2026-12-23T07:00:00.000Z", "user", "older-session-marker"),
+      mkMsg("pi:big", "Huge Newest Session", "2026-12-23T11:00:00.000Z", "user", `turn-1-oldest ${"X".repeat(140)}`),
+      mkMsg("pi:big", "Huge Newest Session", "2026-12-23T11:02:00.000Z", "user", `turn-2-middle ${"Y".repeat(140)}`),
+      mkMsg("pi:big", "Huge Newest Session", "2026-12-23T11:04:00.000Z", "user", `turn-3-latest ${"Z".repeat(140)}`),
+    ];
+    const singlePacked = formatTranscriptForDreaming(giantNewest, { maxInputChars: 420 });
+    assert.equal(singlePacked.truncated, true);
+    assert.equal(singlePacked.includedSessionCount, 1);
+    assert.equal(singlePacked.omittedSessionCount, 1);
+    assert.ok(singlePacked.transcript.length <= 420, `expected transcript <= 420 chars, got ${singlePacked.transcript.length}`);
+    assert.doesNotMatch(singlePacked.transcript, /older-session-marker/);
+    assert.doesNotMatch(singlePacked.transcript, /turn-1-oldest/);
+    assert.match(singlePacked.transcript, /turn-2-middle/);
+    assert.match(singlePacked.transcript, /turn-3-latest/);
+    assert.ok(
+      singlePacked.transcript.indexOf("turn-2-middle") < singlePacked.transcript.indexOf("turn-3-latest"),
+      "retained turns within the newest session must remain chronological",
+    );
+
+    // 3. prepareDreaming and commitDreaming expose truncation metadata end-to-end
+    collectAll(cfg);
+    const tinyBudgetCfg = {
+      ...cfg,
+      dreaming: { ...cfg.dreaming, maxInputChars: 220 },
+    };
+    const prepared = prepareDreaming(tinyBudgetCfg, { now: new Date("2026-12-23T12:00:00.000Z") });
+    assert.equal(prepared.skipped, false);
+    assert.equal(prepared.truncated, true);
+    assert.equal(prepared.includedSessionCount, 1);
+    assert.ok(prepared.omittedSessionCount >= 1);
+
+    const committed = commitDreaming(
+      tinyBudgetCfg,
+      prepared,
+      {
+        memory_md: "## 画像与技术栈\n- Truncated test profile",
+        index_md: "- [2026-12-23 | pi | pi:s1] truncated test index",
+        summary: "truncated synthesis",
+      },
+      { dryRun: false },
+    );
+    assert.equal(committed.skipped, false);
+    assert.equal(committed.truncated, true);
+    assert.equal(committed.includedSessionCount, prepared.includedSessionCount);
+    assert.equal(committed.omittedSessionCount, prepared.omittedSessionCount);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Dreaming runs quiet-period reconciliation when explicit or forgotten memories change after the last commit and skips when unchanged", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    // 1. Seed initial MEMORY.md + INDEX.md with a fact that will later be forgotten
+    const initialMemory = "## 画像与技术栈\n- NixOS 用户\n## 当前活跃项目与决策\n- 使用 legacy webpack 4 bundler";
+    const initialIndex = "- [2026-12-23 | alma | alma:t1] legacy webpack 4 bundler setup";
+    const r1 = await runDreaming(cfg, {
+      now: new Date("2026-12-23T12:00:00.000Z"),
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "seed baseline memory",
+      }),
+    });
+    assert.equal(r1.skipped, false);
+    assert.equal(r1.git.committed, true);
+
+    // 2. Quiet period (10 days later, no recent messages in lookback window) and no explicit/forgotten changes -> skipped with 0 LLM calls
+    const quietNow = new Date(Date.now() + 10 * 86_400_000);
+    const quietPreparedSkip = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(quietPreparedSkip.skipped, true);
+    assert.equal(quietPreparedSkip.includedSessionCount, 0);
+    assert.equal(quietPreparedSkip.omittedSessionCount, 0);
+    assert.equal(quietPreparedSkip.truncated, false);
+
+    let llmCalls = 0;
+    const quietRunSkip = await runDreaming(cfg, {
+      lookbackHours: 24,
+      now: quietNow,
+      callApi: async () => {
+        llmCalls += 1;
+        return { memory_md: initialMemory, index_md: initialIndex, summary: "should not run" };
+      },
+    });
+    assert.equal(quietRunSkip.skipped, true);
+    assert.equal(llmCalls, 0);
+
+    // 3. Forget a memory after the last memory Git commit -> quiet reconciliation proceeds and cleans up MEMORY.md & INDEX.md
+    const toForget = await saveExplicitMemoryAndRefresh(cfg, {
+      content: "Use legacy webpack 4 bundler",
+      category: "decision",
+    });
+    await forgetExplicitMemoryAndRefresh(cfg, { id: toForget.memory.id });
+
+    const quietPreparedReconcile = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(quietPreparedReconcile.skipped, false);
+    assert.equal(quietPreparedReconcile.transcript, "");
+    assert.equal(quietPreparedReconcile.includedSessionCount, 0);
+    assert.equal(quietPreparedReconcile.omittedSessionCount, 0);
+    assert.equal(quietPreparedReconcile.truncated, false);
+    assert.equal(quietPreparedReconcile.forgottenMemories.length, 1);
+    assert.equal(quietPreparedReconcile.forgottenMemories[0].id, toForget.memory.id);
+
+    // Verify buildDreamingUserPrompt renders clear placeholders in both zh and en when transcript is empty
+    const zhPrompt = buildDreamingUserPrompt(
+      {
+        nowIso: quietNow.toISOString(),
+        maxMemoryChars: 2000,
+        maxIndexChars: 2000,
+        memoryMd: initialMemory,
+        indexMd: initialIndex,
+        forgottenBlock: `- [${toForget.memory.id}] Use legacy webpack 4 bundler`,
+        transcript: "",
+      },
+      "zh",
+    );
+    assert.match(zhPrompt, /无近期新增对话/);
+
+    const enPrompt = buildDreamingUserPrompt(
+      {
+        nowIso: quietNow.toISOString(),
+        maxMemoryChars: 2000,
+        maxIndexChars: 2000,
+        memoryMd: initialMemory,
+        indexMd: initialIndex,
+        forgottenBlock: `- [${toForget.memory.id}] Use legacy webpack 4 bundler`,
+        transcript: "",
+      },
+      "en",
+    );
+    assert.match(enPrompt, /no recent conversations/i);
+
+    const cleanedMemory = "## 画像与技术栈\n- NixOS 用户";
+    const cleanedIndex = "- [2026-12-23 | alma | alma:t1] NixOS baseline";
+    const reconcileRes = await runDreaming(cfg, {
+      lookbackHours: 24,
+      now: quietNow,
+      callApi: async (payload) => {
+        llmCalls += 1;
+        assert.equal(payload.transcript, "");
+        assert.equal(payload.forgottenMemories.length, 1);
+        return {
+          memory_md: cleanedMemory,
+          index_md: cleanedIndex,
+          summary: "remove forgotten webpack 4 fact",
+        };
+      },
+    });
+    assert.equal(llmCalls, 1);
+    assert.equal(reconcileRes.skipped, false);
+    assert.equal(reconcileRes.git.committed, true);
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8").trim(), cleanedMemory);
+    assert.equal(fs.readFileSync(cfg.indexMdPath, "utf8").trim(), cleanedIndex);
+    assert.doesNotMatch(fs.readFileSync(cfg.memoryMdPath, "utf8"), /webpack 4/i);
+    assert.doesNotMatch(fs.readFileSync(cfg.indexMdPath, "utf8"), /webpack 4/i);
+
+    // 4. Adding a new active explicit memory after the commit also triggers quiet reconciliation
+    const addedExplicit = await saveExplicitMemoryAndRefresh(cfg, {
+      content: "Always run tests with node --test before pushing",
+      category: "preference",
+    });
+    const preparedAfterExplicit = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(preparedAfterExplicit.skipped, false);
+    assert.ok(preparedAfterExplicit.explicitMemories.some((m) => m.id === addedExplicit.memory.id));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("commitDreaming treats unchanged memory_md and index_md as no-op regardless of summary wording in live and dry-run modes", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const initialMemory = "## 画像与技术栈\n- NixOS 用户，主力工具 Pi 与 Alma";
+    const initialIndex = "- [2026-12-23 | alma | alma:t1] sing-box 内存泄漏排查命令";
+    const r1 = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "initial baseline",
+      }),
+    });
+    assert.equal(r1.git.committed, true);
+    const baselineHead = r1.git.head;
+
+    const oldTime = new Date("2025-01-01T00:00:00.000Z");
+    fs.utimesSync(cfg.memoryMdPath, oldTime, oldTime);
+    fs.utimesSync(cfg.indexMdPath, oldTime, oldTime);
+    const memMtimeBefore = fs.statSync(cfg.memoryMdPath).mtimeMs;
+    const idxMtimeBefore = fs.statSync(cfg.indexMdPath).mtimeMs;
+
+    // 1. Live mode with natural-language summary skips disk writes and returns skipped: true while preserving summary
+    const liveNoOp = await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: `${initialMemory}\n`,
+        index_md: `  ${initialIndex}  `,
+        summary: "No updates needed",
+      }),
+    });
+    assert.equal(liveNoOp.skipped, true);
+    assert.equal(liveNoOp.reason, "no-op: memory and index unchanged");
+    assert.equal(liveNoOp.summary, "No updates needed");
+    assert.equal(liveNoOp.git.committed, false);
+    assert.equal(liveNoOp.git.head, baselineHead);
+    assert.equal(getHistory(cfg.repoDir).length, 1);
+    assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
+    assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
+
+    // 2. Dry-run mode with natural-language summary also returns skipped: true with exact reason and preserved summary
+    const dryRunNoOp = await runDreaming(cfg, {
+      dryRun: true,
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "No updates needed",
+      }),
+    });
+    assert.equal(dryRunNoOp.dryRun, true);
+    assert.equal(dryRunNoOp.skipped, true);
+    assert.equal(dryRunNoOp.reason, "no-op: memory and index unchanged");
+    assert.equal(dryRunNoOp.summary, "No updates needed");
+    assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
+    assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
