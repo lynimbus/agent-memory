@@ -9,13 +9,13 @@
  *      ranking on timeout or network error.
  */
 
+import { isEnabled } from "./config.mjs";
 import {
-  isEnabled,
   isProjectExcluded,
   matchesProjectFilter,
   normalizeExcludedProjects,
   normalizeProjectPath,
-} from "./config.mjs";
+} from "./project-filter.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import {
   buildRecommenderUserPrompt,

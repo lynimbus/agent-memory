@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { buildProjectFilterSql, compileProjectMatcher } from "../config.mjs";
+import { buildProjectFilterSql, compileProjectMatcher } from "../project-filter.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractQueryTerms, formatFtsTerms, hasSymbolBearingTerms,
   hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,

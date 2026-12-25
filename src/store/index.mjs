@@ -4,7 +4,8 @@
 
 import fs from "node:fs";
 
-import { compileProjectMatcher, isEnabled, normalizeExcludedProjects } from "../config.mjs";
+import { isEnabled } from "../config.mjs";
+import { compileProjectMatcher, normalizeExcludedProjects } from "../project-filter.mjs";
 import {
   canonicalSessionKey,
   parseTimeBoundMs,

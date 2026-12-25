@@ -5,7 +5,7 @@
 
 import fs from "node:fs";
 
-import { buildProjectFilterSql, compileProjectMatcher, normalizeProjectPath } from "../config.mjs";
+import { buildProjectFilterSql, compileProjectMatcher, normalizeProjectPath } from "../project-filter.mjs";
 import {
   canonicalSessionKey,
   extractQueryTerms,

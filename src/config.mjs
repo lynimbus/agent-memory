@@ -9,181 +9,32 @@ import os from "node:os";
 import path from "node:path";
 
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./i18n.mjs";
+import {
+  buildProjectFilterSql,
+  compileProjectMatcher,
+  expandHome,
+  isProjectExcluded,
+  matchesProjectFilter,
+  normalizeExcludedProjects,
+  normalizeProjectPath,
+} from "./project-filter.mjs";
 
-export { normalizeLanguage };
-
-export function expandHome(p) {
-  if (!p || typeof p !== "string") return p;
-  if (p === "~") return os.homedir();
-  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
-  return p;
-}
-
-export function normalizeProjectPath(raw) {
-  if (typeof raw !== "string") return "";
-  let s = expandHome(raw.trim()).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  if (s.length > 1 && s.endsWith("/")) {
-    s = s.replace(/\/+$/, "");
-  }
-  return s;
-}
-
-export function normalizeExcludedProjects(raw) {
-  const items = Array.isArray(raw)
-    ? raw
-    : typeof raw === "string"
-      ? raw.split(",")
-      : [];
-  const out = [];
-  const seen = new Set();
-  for (const item of items) {
-    const normalized = normalizeProjectPath(item);
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
-    out.push(normalized);
-  }
-  return out;
-}
-
-function globPatternToRegExp(pattern) {
-  if (pattern === "/") return /^\//;
-  let re = "";
-  for (let i = 0; i < pattern.length; ) {
-    if (pattern.startsWith("**/", i)) {
-      re += "(?:.*\\/)?";
-      i += 3;
-    } else if (pattern.startsWith("/**", i) && i + 3 === pattern.length) {
-      re += "(?:\\/.*)?";
-      i += 3;
-    } else if (pattern.startsWith("**", i)) {
-      re += ".*";
-      i += 2;
-    } else if (pattern[i] === "*") {
-      re += "[^/]*";
-      i += 1;
-    } else if (pattern[i] === "?") {
-      re += "[^/]";
-      i += 1;
-    } else {
-      re += pattern[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
-      i += 1;
-    }
-  }
-  const suffix = re.endsWith("(?:\\/.*)?") ? "$" : "(?:\\/.*)?$";
-  if (pattern.startsWith("/") || pattern.startsWith("**/")) {
-    return new RegExp(`^${re}${suffix}`);
-  }
-  return new RegExp(`(?:^|\\/)${re}${suffix}`);
-}
-
-export function compileProjectMatcher(excludedProjects = []) {
-  const patterns = normalizeExcludedProjects(excludedProjects);
-  if (patterns.length === 0) return () => false;
-  const regexes = patterns.map(globPatternToRegExp);
-  return (projectPath) => {
-    const normalized = normalizeProjectPath(projectPath);
-    if (!normalized) return false;
-    for (const re of regexes) {
-      if (re.test(normalized)) return true;
-    }
-    return false;
-  };
-}
-
-export function isProjectExcluded(projectPath, excludedProjects = []) {
-  if (!projectPath || !excludedProjects || excludedProjects.length === 0) return false;
-  return compileProjectMatcher(excludedProjects)(projectPath);
-}
-
-function escapeSqlLikePattern(value) {
-  return String(value ?? "").replace(/([%_\\])/g, "\\$1");
-}
+export {
+  buildProjectFilterSql,
+  compileProjectMatcher,
+  expandHome,
+  isProjectExcluded,
+  matchesProjectFilter,
+  normalizeExcludedProjects,
+  normalizeLanguage,
+  normalizeProjectPath,
+};
 
 /**
- * Match a candidate project path/label against a project filter or active cwd.
- * Supports:
- *   - Trailing slash normalization
- *   - Exact directory paths
- *   - Child paths under a repository root
- *   - Unambiguous basename filters (exact path-segment boundary, not arbitrary substrings)
- *   - Optional ancestor matching (for cwd inside a repo whose session recorded the repo root)
- */
-export function matchesProjectFilter(candidateProject, filterProject, { allowAncestor = false } = {}) {
-  const filter = normalizeProjectPath(filterProject);
-  if (!filter) return true;
-  const candidate = normalizeProjectPath(candidateProject);
-  if (!candidate) return false;
-
-  if (filter.includes("/")) {
-    if (candidate === filter) return true;
-    if (filter === "/") return false;
-    if (candidate.startsWith(`${filter}/`)) return true;
-    const filterBase = path.posix.basename(filter);
-    if (!candidate.includes("/") && filterBase && candidate === filterBase) return true;
-    if (allowAncestor && candidate.includes("/") && candidate !== "/") {
-      const homeDir = normalizeProjectPath(os.homedir());
-      if (candidate !== homeDir && filter.startsWith(`${candidate}/`)) return true;
-    }
-    return false;
-  }
-
-  return candidate === filter || candidate.endsWith(`/${filter}`);
-}
-
-/**
- * Build a parameterized SQLite WHERE predicate for project filtering.
- * Mirrors matchesProjectFilter() without mutating external/read-only databases.
- */
-export function buildProjectFilterSql(columnSql, filterProject, { allowAncestor = false } = {}) {
-  const filter = normalizeProjectPath(filterProject);
-  if (!filter) return null;
-
-  const slashed = `REPLACE(TRIM(${columnSql}), '\\', '/')`;
-  const normCol = `CASE WHEN ${slashed} = '/' THEN '/' ELSE RTRIM(${slashed}, '/') END`;
-  const nonEmpty = `${columnSql} IS NOT NULL AND TRIM(${columnSql}) != ''`;
-
-  if (filter.includes("/")) {
-    if (filter === "/") {
-      return { clause: `(${nonEmpty} AND ${normCol} = '/')`, params: [] };
-    }
-    const checks = [
-      `${normCol} = ?`,
-      `${normCol} LIKE ? ESCAPE '\\'`,
-    ];
-    const params = [filter, `${escapeSqlLikePattern(filter)}/%`];
-    const filterBase = path.posix.basename(filter);
-    if (filterBase) {
-      checks.push(`${normCol} = ?`);
-      params.push(filterBase);
-    }
-    if (allowAncestor) {
-      const homeDir = normalizeProjectPath(os.homedir());
-      checks.push(
-        `(${normCol} LIKE '/%' AND ${normCol} != '/' AND ${normCol} != ? AND SUBSTR(?, 1, LENGTH(${normCol}) + 1) = (${normCol} || '/'))`,
-      );
-      params.push(homeDir, filter);
-    }
-    return {
-      clause: `(${nonEmpty} AND (${checks.join(" OR ")}))`,
-      params,
-    };
-  }
-
-  return {
-    clause: `(${nonEmpty} AND (${normCol} = ? OR ${normCol} LIKE ? ESCAPE '\\'))`,
-    params: [filter, `%/${escapeSqlLikePattern(filter)}`],
-  };
-}
-
-/**
- * Compatible boolean switch reader for config sections.
- * Accepts both `enabled` (recentConversations, recommender) and `enable` (sources.*, targets.*)
- * without mutating or migrating existing config.json / Home Manager schemas.
- * If both boolean keys are present (e.g. after merging user config with DEFAULT_CONFIG),
- * an explicit `false` on either key disables the section.
+ * Normalize a recommender language tag, defaulting to `"en"` when unset or blank.
  */
 export function normalizeRecommenderLanguage(raw) {
-  return normalizeLanguage(raw, "en") === "zh" ? "zh" : "en";
+  return normalizeLanguage(raw, "en");
 }
 
 function hasExplicitLanguage(raw) {
@@ -196,6 +47,13 @@ function parseSwitchValue(val) {
   return undefined;
 }
 
+/**
+ * Compatible boolean switch reader for config sections.
+ * Accepts both `enabled` (recentConversations, recommender) and `enable` (sources.*, targets.*)
+ * without mutating or migrating existing config.json / Home Manager schemas.
+ * If both boolean keys are present (e.g. after merging user config with DEFAULT_CONFIG),
+ * an explicit `false` on either key disables the section.
+ */
 export function isEnabled(section, defaultValue = true) {
   if (!section || typeof section !== "object") return Boolean(defaultValue);
   const enabledVal = parseSwitchValue(section.enabled);
@@ -434,185 +292,165 @@ function readApiKeyFileDetailed(filePath) {
   }
 }
 
-export function loadConfig(overrides = {}) {
-  const { strictConfig = false, ...restOverrides } = overrides || {};
+const SOURCE_PATH_FIELDS = {
+  alma: ["dbPath"],
+  obelisk: ["dbPath"],
+  antigravity: ["brainDir"],
+};
 
-  const defaultConfigDir = getDefaultConfigDir();
-  const defaultDataDir = getDefaultDataDir();
+const TARGET_PATH_FIELDS = {
+  alma: ["dir", "memoryFile"],
+  pi: ["dir", "agentsFile"],
+  antigravity: ["geminiFile", "mcpConfigPath"],
+  claude: ["dir", "claudeFile", "mcpConfigPath"],
+  codex: ["dir", "agentsFile", "configPath"],
+  cursor: ["dir", "mcpConfigPath"],
+};
 
+function resolveConfigFileSource(restOverrides, strictConfig, defaultConfigDir, env = process.env) {
   const explicitOverrideConfigPath =
     typeof restOverrides.configPath === "string" ? restOverrides.configPath.trim() : "";
   const envConfigPath =
-    typeof process.env.AGENT_MEMORY_CONFIG === "string" ? process.env.AGENT_MEMORY_CONFIG.trim() : "";
+    typeof env.AGENT_MEMORY_CONFIG === "string" ? env.AGENT_MEMORY_CONFIG.trim() : "";
 
   const configPath = expandHome(
     explicitOverrideConfigPath ||
       envConfigPath ||
       path.join(defaultConfigDir, "config.json"),
   );
-
   const requireConfigFile = Boolean(strictConfig || (!explicitOverrideConfigPath && envConfigPath));
 
-  let fileCfg = {};
-  let configLoaded = false;
-  const configWarnings = [];
+  return { configPath, requireConfigFile };
+}
 
-  if (configPath && fs.existsSync(configPath)) {
-    let raw;
-    try {
-      raw = fs.readFileSync(configPath, "utf8");
-    } catch (err) {
-      throw new Error(`Failed to read config file ${configPath}: ${err?.message || err}`);
+function readConfigFile(configPath, requireConfigFile) {
+  const configWarnings = [];
+  if (!configPath || !fs.existsSync(configPath)) {
+    if (requireConfigFile) {
+      throw new Error(`Config file not found: ${configPath}`);
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(`Invalid JSON in config file ${configPath}: ${err?.message || err}`);
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`Invalid config file ${configPath}: expected a JSON object`);
-    }
-    fileCfg = parsed;
-    configLoaded = true;
-    collectUnknownConfigKeys(fileCfg, DEFAULT_CONFIG, "", configWarnings, configPath);
-  } else if (requireConfigFile) {
-    throw new Error(`Config file not found: ${configPath}`);
+    return { fileCfg: {}, configLoaded: false, configWarnings };
   }
 
-  const baseDefaults = {
-    ...DEFAULT_CONFIG,
-    configDir: defaultConfigDir,
-    dataDir: defaultDataDir,
-  };
-  let cfg = deepMerge(baseDefaults, fileCfg);
+  let raw;
+  try {
+    raw = fs.readFileSync(configPath, "utf8");
+  } catch (err) {
+    throw new Error(`Failed to read config file ${configPath}: ${err?.message || err}`);
+  }
 
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in config file ${configPath}: ${err?.message || err}`);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid config file ${configPath}: expected a JSON object`);
+  }
+
+  collectUnknownConfigKeys(parsed, DEFAULT_CONFIG, "", configWarnings, configPath);
+  return { fileCfg: parsed, configLoaded: true, configWarnings };
+}
+
+function extractEnvOverrides(fileCfg, env = process.env) {
   const envOverrides = {};
-  if (process.env.AGENT_MEMORY_DATA_DIR) envOverrides.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
-  const envLanguage = hasExplicitLanguage(process.env.AGENT_MEMORY_LANGUAGE)
-    ? process.env.AGENT_MEMORY_LANGUAGE.trim()
+  if (env.AGENT_MEMORY_DATA_DIR) envOverrides.dataDir = env.AGENT_MEMORY_DATA_DIR;
+
+  const envLanguage = hasExplicitLanguage(env.AGENT_MEMORY_LANGUAGE)
+    ? env.AGENT_MEMORY_LANGUAGE.trim()
     : null;
   if (envLanguage) {
     envOverrides.language = envLanguage;
   }
-  if (process.env.AGENT_MEMORY_API_URL) {
-    envOverrides.apiUrl = process.env.AGENT_MEMORY_API_URL;
-  } else if (!fileCfg.apiUrl && process.env.OPENAI_BASE_URL) {
-    envOverrides.apiUrl = `${process.env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
+
+  if (env.AGENT_MEMORY_API_URL) {
+    envOverrides.apiUrl = env.AGENT_MEMORY_API_URL;
+  } else if (!fileCfg.apiUrl && env.OPENAI_BASE_URL) {
+    envOverrides.apiUrl = `${env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
   }
-  if (process.env.AGENT_MEMORY_DREAM_MODEL) {
-    envOverrides.dreaming = { model: process.env.AGENT_MEMORY_DREAM_MODEL };
+
+  if (env.AGENT_MEMORY_DREAM_MODEL) {
+    envOverrides.dreaming = { model: env.AGENT_MEMORY_DREAM_MODEL };
   }
-  if (process.env.AGENT_MEMORY_REC_MODEL) {
-    envOverrides.recommender = { model: process.env.AGENT_MEMORY_REC_MODEL };
+  if (env.AGENT_MEMORY_REC_MODEL) {
+    envOverrides.recommender = { model: env.AGENT_MEMORY_REC_MODEL };
   }
-  if (process.env.AGENT_MEMORY_EXCLUDED_PROJECTS !== undefined && process.env.AGENT_MEMORY_EXCLUDED_PROJECTS.trim()) {
+  if (env.AGENT_MEMORY_EXCLUDED_PROJECTS !== undefined && env.AGENT_MEMORY_EXCLUDED_PROJECTS.trim()) {
     envOverrides.privacy = {
-      excludedProjects: normalizeExcludedProjects(process.env.AGENT_MEMORY_EXCLUDED_PROJECTS),
+      excludedProjects: normalizeExcludedProjects(env.AGENT_MEMORY_EXCLUDED_PROJECTS),
     };
   }
 
-  cfg = deepMerge(cfg, envOverrides);
-  cfg = deepMerge(cfg, restOverrides);
+  return { envOverrides, envLanguage };
+}
 
+function resolveApiKey(restOverrides, fileCfg, configWarnings, env = process.env) {
   const rawApiKeyFile =
     restOverrides.apiKeyFile ||
-    process.env.AGENT_MEMORY_API_KEY_FILE ||
+    env.AGENT_MEMORY_API_KEY_FILE ||
     fileCfg.apiKeyFile ||
     null;
   const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
-  cfg.apiKeyFile = apiKeyFile;
 
-  let apiKeySource = null;
+  const candidates = [
+    { type: "value", value: restOverrides.apiKey, source: "override" },
+    { type: "file", path: restOverrides.apiKeyFile, source: "override:apiKeyFile" },
+    { type: "value", value: env.AGENT_MEMORY_API_KEY, source: "env:AGENT_MEMORY_API_KEY" },
+    { type: "file", path: env.AGENT_MEMORY_API_KEY_FILE, source: "env:AGENT_MEMORY_API_KEY_FILE" },
+    { type: "value", value: fileCfg.apiKey, source: "config:apiKey" },
+    { type: "file", path: fileCfg.apiKeyFile, source: "config:apiKeyFile" },
+    { type: "value", value: env.OPENAI_API_KEY, source: "env:OPENAI_API_KEY" },
+  ];
 
-  if (restOverrides.apiKey) {
-    cfg.apiKey = restOverrides.apiKey;
-    apiKeySource = "override";
-  } else if (restOverrides.apiKeyFile) {
-    const fileRes = readApiKeyFileDetailed(expandHome(restOverrides.apiKeyFile));
+  let triedFile = false;
+  for (const candidate of candidates) {
+    if (candidate.type === "value") {
+      if (candidate.value) {
+        return { apiKey: candidate.value, apiKeyFile, apiKeySource: candidate.source };
+      }
+      continue;
+    }
+    if (triedFile || !candidate.path) continue;
+    triedFile = true;
+    const fileRes = readApiKeyFileDetailed(expandHome(candidate.path));
     if (fileRes.warning) configWarnings.push(fileRes.warning);
     if (fileRes.value) {
-      cfg.apiKey = fileRes.value;
-      apiKeySource = "override:apiKeyFile";
-    } else if (process.env.AGENT_MEMORY_API_KEY) {
-      cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
-      apiKeySource = "env:AGENT_MEMORY_API_KEY";
-    } else if (fileCfg.apiKey) {
-      cfg.apiKey = fileCfg.apiKey;
-      apiKeySource = "config:apiKey";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
-    } else {
-      cfg.apiKey = null;
-      apiKeySource = null;
-    }
-  } else if (process.env.AGENT_MEMORY_API_KEY) {
-    cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
-    apiKeySource = "env:AGENT_MEMORY_API_KEY";
-  } else if (process.env.AGENT_MEMORY_API_KEY_FILE) {
-    const fileRes = readApiKeyFileDetailed(expandHome(process.env.AGENT_MEMORY_API_KEY_FILE));
-    if (fileRes.warning) configWarnings.push(fileRes.warning);
-    if (fileRes.value) {
-      cfg.apiKey = fileRes.value;
-      apiKeySource = "env:AGENT_MEMORY_API_KEY_FILE";
-    } else if (fileCfg.apiKey) {
-      cfg.apiKey = fileCfg.apiKey;
-      apiKeySource = "config:apiKey";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
-    } else {
-      cfg.apiKey = null;
-      apiKeySource = null;
-    }
-  } else if (fileCfg.apiKey) {
-    cfg.apiKey = fileCfg.apiKey;
-    apiKeySource = "config:apiKey";
-  } else {
-    let fromFile = null;
-    if (apiKeyFile) {
-      const fileRes = readApiKeyFileDetailed(apiKeyFile);
-      if (fileRes.warning) configWarnings.push(fileRes.warning);
-      fromFile = fileRes.value;
-    }
-    if (fromFile) {
-      cfg.apiKey = fromFile;
-      apiKeySource = "config:apiKeyFile";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
-    } else {
-      cfg.apiKey = null;
-      apiKeySource = null;
+      return { apiKey: fileRes.value, apiKeyFile, apiKeySource: candidate.source };
     }
   }
 
-  const dataDir = expandHome(cfg.dataDir);
-  const configDir = expandHome(cfg.configDir);
-  const resolvedLanguage = normalizeLanguage(cfg.language, DEFAULT_LANGUAGE);
-  const rawRecommenderLanguage = hasExplicitLanguage(restOverrides.recommender?.language)
-    ? restOverrides.recommender.language
-    : hasExplicitLanguage(restOverrides.language)
-      ? restOverrides.language
-      : envLanguage
-        ? envLanguage
-        : hasExplicitLanguage(fileCfg.recommender?.language)
-          ? fileCfg.recommender.language
-          : hasExplicitLanguage(fileCfg.language)
-            ? fileCfg.language
-            : DEFAULT_CONFIG.recommender.language;
-  const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, "en");
+  return { apiKey: null, apiKeyFile, apiKeySource: null };
+}
 
+function resolveRecommenderLanguage(restOverrides, envLanguage, fileCfg) {
+  const candidates = [
+    restOverrides.recommender?.language,
+    restOverrides.language,
+    envLanguage,
+    fileCfg.recommender?.language,
+    fileCfg.language,
+    DEFAULT_CONFIG.recommender.language,
+  ];
+  const raw = candidates.find(hasExplicitLanguage) ?? DEFAULT_CONFIG.recommender.language;
+  return normalizeRecommenderLanguage(raw);
+}
+
+function expandSectionPaths(sectionMap, fieldSpec) {
+  const out = {};
+  for (const [name, fields] of Object.entries(fieldSpec)) {
+    const entry = { ...sectionMap?.[name] };
+    for (const field of fields) {
+      entry[field] = expandHome(entry[field]);
+    }
+    out[name] = entry;
+  }
+  return out;
+}
+
+function buildDerivedRuntimePaths(dataDir) {
   return {
-    ...cfg,
-    language: resolvedLanguage,
-    configPath,
-    configLoaded,
-    configWarnings,
-    apiKeySource,
-    configDir,
-    dataDir,
     archiveDbPath: path.join(dataDir, "archive.sqlite"),
     repoDir: path.join(dataDir, "memory"),
     memoryMdPath: path.join(dataDir, "memory", "MEMORY.md"),
@@ -622,61 +460,56 @@ export function loadConfig(overrides = {}) {
     almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
+  };
+}
+
+export function loadConfig(overrides = {}) {
+  const { strictConfig = false, ...restOverrides } = overrides || {};
+  const defaultConfigDir = getDefaultConfigDir();
+  const defaultDataDir = getDefaultDataDir();
+
+  const { configPath, requireConfigFile } = resolveConfigFileSource(
+    restOverrides,
+    strictConfig,
+    defaultConfigDir,
+  );
+  const { fileCfg, configLoaded, configWarnings } = readConfigFile(configPath, requireConfigFile);
+
+  const baseDefaults = {
+    ...DEFAULT_CONFIG,
+    configDir: defaultConfigDir,
+    dataDir: defaultDataDir,
+  };
+  const { envOverrides, envLanguage } = extractEnvOverrides(fileCfg);
+  const merged = deepMerge(deepMerge(deepMerge(baseDefaults, fileCfg), envOverrides), restOverrides);
+
+  const { apiKey, apiKeyFile, apiKeySource } = resolveApiKey(restOverrides, fileCfg, configWarnings);
+  const dataDir = expandHome(merged.dataDir);
+  const configDir = expandHome(merged.configDir);
+  const resolvedLanguage = normalizeLanguage(merged.language, DEFAULT_LANGUAGE);
+  const resolvedRecommenderLanguage = resolveRecommenderLanguage(restOverrides, envLanguage, fileCfg);
+
+  return {
+    ...merged,
+    apiKey,
+    apiKeyFile,
+    language: resolvedLanguage,
+    configPath,
+    configLoaded,
+    configWarnings,
+    apiKeySource,
+    configDir,
+    dataDir,
+    ...buildDerivedRuntimePaths(dataDir),
     recommender: {
-      ...cfg.recommender,
+      ...merged.recommender,
       language: resolvedRecommenderLanguage,
     },
     privacy: {
-      stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,
-      excludedProjects: normalizeExcludedProjects(cfg.privacy?.excludedProjects),
+      stripPrivateTags: merged.privacy?.stripPrivateTags !== false,
+      excludedProjects: normalizeExcludedProjects(merged.privacy?.excludedProjects),
     },
-    sources: {
-      alma: {
-        ...cfg.sources.alma,
-        dbPath: expandHome(cfg.sources.alma.dbPath),
-      },
-      obelisk: {
-        ...cfg.sources.obelisk,
-        dbPath: expandHome(cfg.sources.obelisk.dbPath),
-      },
-      antigravity: {
-        ...cfg.sources.antigravity,
-        brainDir: expandHome(cfg.sources.antigravity.brainDir),
-      },
-    },
-    targets: {
-      alma: {
-        ...cfg.targets.alma,
-        dir: expandHome(cfg.targets.alma.dir),
-        memoryFile: expandHome(cfg.targets.alma.memoryFile),
-      },
-      pi: {
-        ...cfg.targets.pi,
-        dir: expandHome(cfg.targets.pi.dir),
-        agentsFile: expandHome(cfg.targets.pi.agentsFile),
-      },
-      antigravity: {
-        ...cfg.targets.antigravity,
-        geminiFile: expandHome(cfg.targets.antigravity.geminiFile),
-        mcpConfigPath: expandHome(cfg.targets.antigravity.mcpConfigPath),
-      },
-      claude: {
-        ...cfg.targets.claude,
-        dir: expandHome(cfg.targets.claude.dir),
-        claudeFile: expandHome(cfg.targets.claude.claudeFile),
-        mcpConfigPath: expandHome(cfg.targets.claude.mcpConfigPath),
-      },
-      codex: {
-        ...cfg.targets.codex,
-        dir: expandHome(cfg.targets.codex.dir),
-        agentsFile: expandHome(cfg.targets.codex.agentsFile),
-        configPath: expandHome(cfg.targets.codex.configPath),
-      },
-      cursor: {
-        ...cfg.targets.cursor,
-        dir: expandHome(cfg.targets.cursor.dir),
-        mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
-      },
-    },
+    sources: expandSectionPaths(merged.sources, SOURCE_PATH_FIELDS),
+    targets: expandSectionPaths(merged.targets, TARGET_PATH_FIELDS),
   };
 }

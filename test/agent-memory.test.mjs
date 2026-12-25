@@ -13314,3 +13314,102 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("src/project-filter.mjs exports project filter utilities directly and src/config.mjs preserves backwards-compatible re-exports", async () => {
+  const projectFilter = await import("../src/project-filter.mjs");
+  const configMod = await import("../src/config.mjs");
+
+  for (const name of [
+    "expandHome",
+    "normalizeProjectPath",
+    "normalizeExcludedProjects",
+    "compileProjectMatcher",
+    "isProjectExcluded",
+    "matchesProjectFilter",
+    "buildProjectFilterSql",
+  ]) {
+    assert.equal(typeof projectFilter[name], "function");
+    assert.strictEqual(configMod[name], projectFilter[name]);
+  }
+
+  assert.equal(projectFilter.normalizeProjectPath("~/work/app/"), path.join(os.homedir(), "work/app").replace(/\\/g, "/"));
+  assert.deepEqual(projectFilter.normalizeExcludedProjects("a/, a, b//"), ["a", "b"]);
+  assert.equal(projectFilter.isProjectExcluded("/repo/secret/sub", ["/repo/secret"]), true);
+  assert.equal(projectFilter.matchesProjectFilter("/repo/app/src", "/repo/app"), true);
+  assert.ok(projectFilter.buildProjectFilterSql("project", "/repo/app")?.clause);
+
+  assert.equal(configMod.normalizeRecommenderLanguage("zh-CN"), "zh");
+  assert.equal(configMod.normalizeRecommenderLanguage("en-US"), "en");
+  assert.equal(configMod.normalizeRecommenderLanguage("ja"), "ja");
+  assert.equal(configMod.normalizeRecommenderLanguage("   "), "en");
+  assert.equal(configMod.normalizeRecommenderLanguage(null), "en");
+});
+
+test("loadConfig resolves API key and apiKeyFile precedence across override, env, config, and OPENAI_API_KEY fallbacks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-apikey-chain-"));
+  const savedEnv = {
+    AGENT_MEMORY_API_KEY: process.env.AGENT_MEMORY_API_KEY,
+    AGENT_MEMORY_API_KEY_FILE: process.env.AGENT_MEMORY_API_KEY_FILE,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  };
+  try {
+    delete process.env.AGENT_MEMORY_API_KEY;
+    delete process.env.AGENT_MEMORY_API_KEY_FILE;
+    delete process.env.OPENAI_API_KEY;
+
+    const overrideKeyFile = path.join(root, "override-key");
+    const envKeyFile = path.join(root, "env-key");
+    const configKeyFile = path.join(root, "config-key");
+    const missingKeyFile = path.join(root, "missing-key");
+    fs.writeFileSync(overrideKeyFile, "sk-override-file\n", "utf8");
+    fs.writeFileSync(envKeyFile, "sk-env-file\n", "utf8");
+    fs.writeFileSync(configKeyFile, "sk-config-file\n", "utf8");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ apiKey: "sk-config-inline", apiKeyFile: configKeyFile }), "utf8");
+
+    // 1. override.apiKeyFile succeeds over env/config
+    process.env.AGENT_MEMORY_API_KEY = "sk-env-inline";
+    process.env.AGENT_MEMORY_API_KEY_FILE = envKeyFile;
+    process.env.OPENAI_API_KEY = "sk-openai";
+    const c1 = loadConfig({ configPath: cfgPath, apiKeyFile: overrideKeyFile });
+    assert.equal(c1.apiKey, "sk-override-file");
+    assert.equal(c1.apiKeySource, "override:apiKeyFile");
+    assert.equal(c1.apiKeyFile, overrideKeyFile);
+    assert.equal(c1.configWarnings.length, 0);
+
+    // 2. Missing override.apiKeyFile warns once and falls back to AGENT_MEMORY_API_KEY
+    const c2 = loadConfig({ configPath: cfgPath, apiKeyFile: missingKeyFile });
+    assert.equal(c2.apiKey, "sk-env-inline");
+    assert.equal(c2.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.equal(c2.configWarnings.length, 1);
+    assert.equal(c2.configWarnings[0].code, "api_key_file_missing");
+
+    // 3. Missing override.apiKeyFile skips lower-priority apiKeyFiles and falls back to config.apiKey
+    delete process.env.AGENT_MEMORY_API_KEY;
+    const c3 = loadConfig({ configPath: cfgPath, apiKeyFile: missingKeyFile });
+    assert.equal(c3.apiKey, "sk-config-inline");
+    assert.equal(c3.apiKeySource, "config:apiKey");
+    assert.equal(c3.configWarnings.length, 1);
+
+    // 4. env:AGENT_MEMORY_API_KEY_FILE succeeds over config:apiKey
+    const c4 = loadConfig({ configPath: cfgPath });
+    assert.equal(c4.apiKey, "sk-env-file");
+    assert.equal(c4.apiKeySource, "env:AGENT_MEMORY_API_KEY_FILE");
+    assert.equal(c4.configWarnings.length, 0);
+
+    // 5. Missing env:AGENT_MEMORY_API_KEY_FILE warns once and falls back to config:apiKey
+    process.env.AGENT_MEMORY_API_KEY_FILE = missingKeyFile;
+    const c5 = loadConfig({ configPath: cfgPath });
+    assert.equal(c5.apiKey, "sk-config-inline");
+    assert.equal(c5.apiKeySource, "config:apiKey");
+    assert.equal(c5.configWarnings.length, 1);
+    assert.equal(c5.configWarnings[0].code, "api_key_file_missing");
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

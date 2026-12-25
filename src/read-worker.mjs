@@ -12,7 +12,7 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
 
-import { compileProjectMatcher } from "./config.mjs";
+import { compileProjectMatcher } from "./project-filter.mjs";
 import {
   getTurnsWithProviders,
   listSessionsWithProviders,

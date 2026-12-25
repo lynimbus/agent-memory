@@ -8,7 +8,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { compileProjectMatcher, isEnabled, normalizeProjectPath } from "./config.mjs";
+import { isEnabled } from "./config.mjs";
+import { compileProjectMatcher, normalizeProjectPath } from "./project-filter.mjs";
 import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
 import { sanitizeSingleLine, stripPrivateTags, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
