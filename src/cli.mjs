@@ -259,7 +259,7 @@ export const COMMAND_REGISTRY = Object.freeze({
       source: Object.freeze({
         type: "string",
         valueLabel: "<name>",
-        description: "Filter by source",
+        description: "Filter by source (alma, pi, antigravity, claude, codex, cursor, obelisk)",
       }),
       project: Object.freeze({
         type: "string",

@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { resolveSourceFilter } from "./source-filter.mjs";
 import {
   buildNormalizedProjectFilterSql,
   buildProjectFilterSql,
@@ -841,11 +842,12 @@ export function queryLocalSessionsDb(
   db,
   { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
-  if ((source && source.startsWith("obelisk")) || !hasTable(db, "sessions")) return [];
+  const filter = resolveSourceFilter(source);
+  if (!filter.queryLocal || !hasTable(db, "sessions")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const where = [];
   const params = [];
-  if (source) { where.push("source = ?"); params.push(source); }
+  if (filter.localSource) { where.push("source = ?"); params.push(filter.localSource); }
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
   if (sinceMs !== null) { where.push("updated_at_ms >= ?"); params.push(sinceMs); }
   const untilMs = parseTimeBoundMs(until, { isEnd: true });
@@ -868,7 +870,8 @@ export function queryLocalSessions(
   archiveDbPath,
   { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
-  if (!fs.existsSync(archiveDbPath) || (source && source.startsWith("obelisk"))) return [];
+  const filter = resolveSourceFilter(source);
+  if (!fs.existsSync(archiveDbPath) || !filter.queryLocal) return [];
   return withArchiveDb(archiveDbPath, (db) =>
     queryLocalSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
   );

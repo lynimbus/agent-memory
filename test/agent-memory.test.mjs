@@ -131,6 +131,11 @@ import {
   shutdownReadWorker,
   terminateReadWorker,
 } from "../src/store/read-worker.mjs";
+import {
+  listSessionsWithProviders,
+  resolveSourceFilter,
+  searchArchiveWithProviders,
+} from "../src/store/index.mjs";
 import * as obeliskStoreMod from "../src/store/obelisk.mjs";
 import * as sqliteStoreMod from "../src/store/sqlite.mjs";
 import {
@@ -140,6 +145,7 @@ import {
   buildObeliskUserSessionMetadataBatchSql,
   queryObeliskOverview,
   queryObeliskSessions,
+  queryObeliskSessionsDb,
   queryObeliskUserMessagesForSessions,
   queryObeliskUserSessionMetadata,
   searchObeliskDb,
@@ -19316,4 +19322,383 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("resolveSourceFilter maps empty, explicit, obelisk, obelisk:<agent>, and plain agent names", () => {
+  for (const empty of [null, undefined, "", "   "]) {
+    assert.deepEqual(resolveSourceFilter(empty), {
+      raw: null,
+      queryLocal: true,
+      queryExplicit: true,
+      queryObelisk: true,
+      localSource: null,
+      obeliskSubSource: null,
+    });
+  }
+
+  assert.deepEqual(resolveSourceFilter("explicit"), {
+    raw: "explicit",
+    queryLocal: false,
+    queryExplicit: true,
+    queryObelisk: false,
+    localSource: null,
+    obeliskSubSource: null,
+  });
+  assert.deepEqual(resolveSourceFilter("  explicit  "), {
+    raw: "explicit",
+    queryLocal: false,
+    queryExplicit: true,
+    queryObelisk: false,
+    localSource: null,
+    obeliskSubSource: null,
+  });
+
+  assert.deepEqual(resolveSourceFilter("obelisk"), {
+    raw: "obelisk",
+    queryLocal: false,
+    queryExplicit: false,
+    queryObelisk: true,
+    localSource: null,
+    obeliskSubSource: null,
+  });
+
+  assert.deepEqual(resolveSourceFilter("obelisk:pi"), {
+    raw: "obelisk:pi",
+    queryLocal: false,
+    queryExplicit: false,
+    queryObelisk: true,
+    localSource: null,
+    obeliskSubSource: "pi",
+  });
+
+  assert.deepEqual(resolveSourceFilter("obelisk:"), {
+    raw: "obelisk:",
+    queryLocal: false,
+    queryExplicit: false,
+    queryObelisk: true,
+    localSource: null,
+    obeliskSubSource: null,
+  });
+
+  for (const agent of ["pi", "claude", "codex", "alma", "antigravity"]) {
+    assert.deepEqual(resolveSourceFilter(agent), {
+      raw: agent,
+      queryLocal: true,
+      queryExplicit: false,
+      queryObelisk: true,
+      localSource: agent,
+      obeliskSubSource: agent,
+    });
+  }
+});
+
+test("Plain agent source filters route across local and Obelisk stores while preserving obelisk/explicit/dedupe semantics", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-source-routing-"));
+  try {
+    const archiveDbPath = path.join(root, "archive.sqlite");
+    const obeliskPath = path.join(root, "obelisk.sqlite");
+
+    // Seed local SQLite archive with alma + codex (including a duplicate of an Obelisk codex session) + explicit memory
+    withArchiveDb(archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:local-1",
+            source: "alma",
+            title: "Local Alma Session",
+            project: "/repo/app",
+            created_at: "2026-12-20T10:00:00.000Z",
+            updated_at: "2026-12-20T10:05:00.000Z",
+          },
+          {
+            id: "codex:shared-codex-1",
+            source: "codex",
+            title: "Local Codex Shared Session",
+            project: "/repo/app",
+            created_at: "2026-12-22T10:00:00.000Z",
+            updated_at: "2026-12-22T10:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "la1",
+            session_id: "alma:local-1",
+            source: "alma",
+            role: "user",
+            content: "deployment runbook for alma",
+            created_at: "2026-12-20T10:01:00.000Z",
+          },
+          {
+            id: "lc1",
+            session_id: "codex:shared-codex-1",
+            source: "codex",
+            role: "user",
+            content: "deployment pipeline for local codex",
+            created_at: "2026-12-22T10:01:00.000Z",
+          },
+        ],
+      });
+      saveExplicitMemory(db, {
+        content: "Always run deployment smoke tests before release",
+        category: "ops",
+        project: "/repo/app",
+      });
+    });
+
+    // Seed Obelisk SQLite DB with pi, claude, codex (including shared-codex-1 duplicate + ob-codex-only)
+    const obDb = new DatabaseSync(obeliskPath);
+    try {
+      obDb.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          source TEXT,
+          title TEXT,
+          project_path TEXT,
+          started_at TEXT,
+          ended_at TEXT,
+          message_count INTEGER
+        );
+        CREATE TABLE messages (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          uuid TEXT,
+          session_id TEXT,
+          role TEXT,
+          text TEXT,
+          timestamp TEXT,
+          visibility TEXT,
+          is_meta INTEGER
+        );
+        CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+      `);
+      const insSess = obDb.prepare(
+        "INSERT INTO sessions (id, source, title, project_path, started_at, ended_at, message_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      );
+      insSess.run("ob-pi-1", "pi", "Obelisk Pi Session", "/repo/app", "2026-12-21T08:00:00.000Z", "2026-12-21T08:10:00.000Z", 1);
+      insSess.run("ob-claude-1", "claude", "Obelisk Claude Session", "/repo/app", "2026-12-21T09:00:00.000Z", "2026-12-21T09:10:00.000Z", 1);
+      insSess.run("shared-codex-1", "codex", "Obelisk Codex Duplicate", "/repo/app", "2026-12-22T10:00:00.000Z", "2026-12-22T10:06:00.000Z", 1);
+      insSess.run("ob-codex-only", "codex", "Obelisk Codex Unique", "/repo/app", "2026-12-23T10:00:00.000Z", "2026-12-23T10:05:00.000Z", 1);
+
+      const insMsg = obDb.prepare(
+        "INSERT INTO messages (uuid, session_id, role, text, timestamp, visibility, is_meta) VALUES (?, ?, ?, ?, ?, 'visible', 0)",
+      );
+      insMsg.run("op1", "ob-pi-1", "user", "deployment steps for pi agent", "2026-12-21T08:05:00.000Z");
+      insMsg.run("ocl1", "ob-claude-1", "user", "deployment checklist for claude agent", "2026-12-21T09:05:00.000Z");
+      insMsg.run("ocdup", "shared-codex-1", "user", "deployment notes duplicate codex", "2026-12-22T10:05:00.000Z");
+      insMsg.run("oc2", "ob-codex-only", "user", "deployment script for obelisk codex", "2026-12-23T10:02:00.000Z");
+      obDb.exec("INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages;");
+    } finally {
+      obDb.close();
+    }
+
+    const ctx = {
+      archiveDbPath,
+      obeliskPath,
+      excludedProjects: [],
+      isExcludedProject: () => false,
+      stripPrivateTags: true,
+    };
+
+    const makeSpyProviders = () => {
+      const counts = { archive: 0, obelisk: 0 };
+      const providers = {
+        withArchiveRead: (dbPath, fn, { fallback = null } = {}) => {
+          counts.archive += 1;
+          if (!dbPath || !fs.existsSync(dbPath)) return fallback;
+          return withArchiveDb(dbPath, fn);
+        },
+        withObeliskRead: (dbPath, fn, { fallback = null } = {}) => {
+          counts.obelisk += 1;
+          if (!dbPath || !fs.existsSync(dbPath)) return fallback;
+          return withReadonlyDb(dbPath, fn);
+        },
+      };
+      return { counts, providers };
+    };
+
+    // 1. Plain agent names ("pi", "claude", "codex") return matching Obelisk rows when includeObelisk is true
+    {
+      const { counts, providers } = makeSpyProviders();
+      const piSessions = listSessionsWithProviders(ctx, { source: "pi", includeObelisk: true }, providers);
+      assert.deepEqual(
+        piSessions.map((s) => [s.id, s.source]),
+        [["ob-pi-1", "obelisk:pi"]],
+      );
+      assert.equal(counts.archive, 1);
+      assert.equal(counts.obelisk, 1);
+
+      const claudeSessions = listSessionsWithProviders(ctx, { source: "claude", includeObelisk: true }, providers);
+      assert.deepEqual(
+        claudeSessions.map((s) => [s.id, s.source]),
+        [["ob-claude-1", "obelisk:claude"]],
+      );
+
+      // Deduplication prefers local codex:shared-codex-1 over Obelisk shared-codex-1, while keeping ob-codex-only
+      const codexSessions = listSessionsWithProviders(ctx, { source: "codex", includeObelisk: true }, providers);
+      assert.deepEqual(
+        codexSessions.map((s) => [s.id, s.source]),
+        [
+          ["ob-codex-only", "obelisk:codex"],
+          ["codex:shared-codex-1", "codex"],
+        ],
+      );
+    }
+
+    // 2. searchArchiveWithProviders with plain agent names returns Obelisk hits when includeObelisk is true
+    {
+      const { counts, providers } = makeSpyProviders();
+      const piHits = searchArchiveWithProviders(ctx, { query: "deployment", source: "pi", includeObelisk: true }, providers);
+      assert.deepEqual(
+        piHits.map((h) => [h.id, h.source]),
+        [["op1", "obelisk:pi"]],
+      );
+      assert.equal(counts.archive, 1);
+      assert.equal(counts.obelisk, 1);
+
+      const claudeHits = searchArchiveWithProviders(ctx, { query: "deployment", source: "claude", includeObelisk: true }, providers);
+      assert.deepEqual(
+        claudeHits.map((h) => [h.id, h.source]),
+        [["ocl1", "obelisk:claude"]],
+      );
+
+      const codexHits = searchArchiveWithProviders(ctx, { query: "deployment", source: "codex", includeObelisk: true }, providers);
+      assert.ok(codexHits.some((h) => h.id === "lc1" && h.source === "codex"));
+      assert.ok(codexHits.some((h) => h.id === "oc2" && h.source === "obelisk:codex"));
+    }
+
+    // 3. "obelisk" and "obelisk:pi" skip local SQLite completely and return only Obelisk rows
+    {
+      const { counts, providers } = makeSpyProviders();
+      const obAllSessions = listSessionsWithProviders(ctx, { source: "obelisk", includeObelisk: true }, providers);
+      assert.equal(counts.archive, 0);
+      assert.equal(counts.obelisk, 1);
+      assert.deepEqual(
+        obAllSessions.map((s) => s.id),
+        ["ob-codex-only", "shared-codex-1", "ob-claude-1", "ob-pi-1"],
+      );
+
+      const obPiSessions = listSessionsWithProviders(ctx, { source: "obelisk:pi", includeObelisk: true }, providers);
+      assert.equal(counts.archive, 0);
+      assert.equal(counts.obelisk, 2);
+      assert.deepEqual(
+        obPiSessions.map((s) => [s.id, s.source]),
+        [["ob-pi-1", "obelisk:pi"]],
+      );
+
+      const obAllHits = searchArchiveWithProviders(ctx, { query: "deployment", source: "obelisk", includeObelisk: true }, providers);
+      assert.equal(counts.archive, 0);
+      assert.equal(counts.obelisk, 3);
+      assert.ok(obAllHits.length === 4 && obAllHits.every((h) => h.source.startsWith("obelisk:")));
+
+      const obPiHits = searchArchiveWithProviders(ctx, { query: "deployment", source: "obelisk:pi", includeObelisk: true }, providers);
+      assert.equal(counts.archive, 0);
+      assert.equal(counts.obelisk, 4);
+      assert.deepEqual(
+        obPiHits.map((h) => [h.id, h.source]),
+        [["op1", "obelisk:pi"]],
+      );
+    }
+
+    // 4. source: "explicit" queries only explicit memories and never queries Obelisk
+    {
+      const { counts, providers } = makeSpyProviders();
+      const explicitHits = searchArchiveWithProviders(
+        ctx,
+        { query: "deployment", source: "explicit", includeObelisk: true },
+        providers,
+      );
+      assert.equal(counts.archive, 1);
+      assert.equal(counts.obelisk, 0);
+      assert.equal(explicitHits.length, 1);
+      assert.equal(explicitHits[0].source, "explicit");
+      assert.match(explicitHits[0].content, /deployment smoke tests/);
+
+      const explicitSessions = listSessionsWithProviders(ctx, { source: "explicit", includeObelisk: true }, providers);
+      assert.deepEqual(explicitSessions, []);
+      assert.equal(counts.obelisk, 0);
+    }
+
+    // 5. includeObelisk: false never reads Obelisk
+    {
+      const { counts, providers } = makeSpyProviders();
+      assert.deepEqual(listSessionsWithProviders(ctx, { source: "pi", includeObelisk: false }, providers), []);
+      assert.deepEqual(searchArchiveWithProviders(ctx, { query: "deployment", source: "pi", includeObelisk: false }, providers), []);
+      assert.deepEqual(listSessionsWithProviders(ctx, { source: "obelisk", includeObelisk: false }, providers), []);
+      assert.deepEqual(searchArchiveWithProviders(ctx, { query: "deployment", source: "obelisk:pi", includeObelisk: false }, providers), []);
+      assert.equal(counts.obelisk, 0);
+    }
+
+    // 6. Direct Obelisk adapter functions accept plain agent names, obelisk, obelisk:<agent>, and skip explicit
+    withReadonlyDb(obeliskPath, (db) => {
+      assert.deepEqual(
+        queryObeliskSessionsDb(db, { source: "pi" }).map((s) => [s.id, s.source]),
+        [["ob-pi-1", "obelisk:pi"]],
+      );
+      assert.deepEqual(
+        queryObeliskSessionsDb(db, { source: "claude" }).map((s) => [s.id, s.source]),
+        [["ob-claude-1", "obelisk:claude"]],
+      );
+      assert.deepEqual(
+        queryObeliskSessionsDb(db, { source: "obelisk:pi" }).map((s) => [s.id, s.source]),
+        [["ob-pi-1", "obelisk:pi"]],
+      );
+      assert.equal(queryObeliskSessionsDb(db, { source: "obelisk" }).length, 4);
+      assert.deepEqual(queryObeliskSessionsDb(db, { source: "explicit" }), []);
+
+      assert.deepEqual(
+        searchObeliskWithDb(db, { query: "deployment", source: "pi" }).map((h) => [h.id, h.source]),
+        [["op1", "obelisk:pi"]],
+      );
+      assert.deepEqual(
+        searchObeliskWithDb(db, { query: "deployment", source: "claude" }).map((h) => [h.id, h.source]),
+        [["ocl1", "obelisk:claude"]],
+      );
+      assert.deepEqual(
+        searchObeliskWithDb(db, { query: "deployment", source: "obelisk:pi" }).map((h) => [h.id, h.source]),
+        [["op1", "obelisk:pi"]],
+      );
+      assert.equal(searchObeliskWithDb(db, { query: "deployment", source: "obelisk" }).length, 4);
+      assert.deepEqual(searchObeliskWithDb(db, { query: "deployment", source: "explicit" }), []);
+    });
+
+    assert.deepEqual(
+      queryObeliskSessions(obeliskPath, { source: "pi" }).map((s) => [s.id, s.source]),
+      [["ob-pi-1", "obelisk:pi"]],
+    );
+    assert.deepEqual(queryObeliskSessions(obeliskPath, { source: "explicit" }), []);
+    assert.deepEqual(
+      searchObeliskDb(obeliskPath, { query: "deployment", source: "claude" }).map((h) => [h.id, h.source]),
+      [["ocl1", "obelisk:claude"]],
+    );
+    assert.deepEqual(searchObeliskDb(obeliskPath, { query: "deployment", source: "explicit" }), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP schemas and CLI help document plain agent source names without obelisk:pi", () => {
+  const searchTool = MCP_TOOLS.find((t) => t.name === "memory_search");
+  const sessionsTool = MCP_TOOLS.find((t) => t.name === "memory_sessions");
+  assert.ok(searchTool);
+  assert.ok(sessionsTool);
+
+  const searchSourceDesc = searchTool.inputSchema.properties.source.description;
+  const sessionsSourceDesc = sessionsTool.inputSchema.properties.source.description;
+  assert.ok(!searchSourceDesc.includes("obelisk:pi"), `memory_search source should not leak obelisk:pi: ${searchSourceDesc}`);
+  assert.ok(!sessionsSourceDesc.includes("obelisk:pi"), `memory_sessions source should not leak obelisk:pi: ${sessionsSourceDesc}`);
+  for (const agent of ["alma", "pi", "claude", "codex", "antigravity"]) {
+    assert.ok(searchSourceDesc.includes(agent), `memory_search source should mention ${agent}`);
+    assert.ok(sessionsSourceDesc.includes(agent), `memory_sessions source should mention ${agent}`);
+  }
+
+  const cliSearchSourceDesc = COMMAND_REGISTRY.search.flags.source.description;
+  const cliSessionsSourceDesc = COMMAND_REGISTRY.sessions.flags.source.description;
+  assert.ok(!cliSearchSourceDesc.includes("obelisk:pi"));
+  assert.ok(!cliSessionsSourceDesc.includes("obelisk:pi"));
+  for (const agent of ["alma", "pi", "claude", "codex", "antigravity"]) {
+    assert.ok(cliSearchSourceDesc.includes(agent), `CLI search --source should mention ${agent}`);
+    assert.ok(cliSessionsSourceDesc.includes(agent), `CLI sessions --source should mention ${agent}`);
+  }
+
+  assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
+  assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
 });
