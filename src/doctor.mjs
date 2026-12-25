@@ -14,6 +14,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
+import { discoverCursorDbPaths } from "./collectors.mjs";
 import { buildConfigOverrides, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
 import { rebuildArchiveFts, withReadonlyDb } from "./store.mjs";
@@ -104,7 +105,13 @@ export function formatConfigTty(data) {
     "Sources:",
     ...Object.entries(data.sources || {}).map(([name, src]) => {
       const label = `${name}:`.padEnd(12);
-      const loc = src?.dbPath ?? src?.brainDir ?? "unset";
+      const loc =
+        src?.dbPath ??
+        src?.brainDir ??
+        src?.projectsDir ??
+        src?.sessionsDir ??
+        src?.storageDir ??
+        "unset";
       return `  ${label} ${src?.enabled ? "enabled" : "disabled"} (${loc})`;
     }),
     "",
@@ -116,6 +123,7 @@ export function formatConfigTty(data) {
         tgt?.agentsFile ??
         tgt?.claudeFile ??
         tgt?.geminiFile ??
+        tgt?.rulesFile ??
         tgt?.mcpConfigPath ??
         tgt?.configPath ??
         tgt?.dir ??
@@ -875,10 +883,10 @@ function checkSources(cfg) {
           "source.obelisk",
           "sources",
           "warn",
-          `Obelisk source enabled but database not found: ${dbPath}`,
+          `Obelisk optional federation enabled but database not found: ${dbPath}`,
           {
             path: dbPath,
-            remediation: `Set sources.obelisk.dbPath or set sources.obelisk.enable=false in "${cfg.configPath}".`,
+            remediation: `Obelisk is optional. Set sources.obelisk.dbPath or set sources.obelisk.enable=false in "${cfg.configPath}".`,
           },
         ),
       );
@@ -974,6 +982,167 @@ function checkSources(cfg) {
             {
               path: brainDir,
               remediation: `Ensure "${brainDir}" is a readable directory or disable sources.antigravity in "${cfg.configPath}".`,
+            },
+          ),
+        );
+      }
+    }
+  }
+
+  if (isEnabled(cfg.sources?.claude, false)) {
+    const projectsDir = cfg.sources.claude.projectsDir;
+    if (!projectsDir || !fs.existsSync(projectsDir)) {
+      checks.push(
+        makeCheck(
+          "source.claude",
+          "sources",
+          "warn",
+          `Claude Code source enabled but projects directory not found: ${projectsDir}`,
+          {
+            path: projectsDir,
+            remediation: `Set sources.claude.projectsDir or set sources.claude.enable=false in "${cfg.configPath}".`,
+          },
+        ),
+      );
+    } else {
+      try {
+        const st = fs.statSync(projectsDir);
+        if (!st.isDirectory()) {
+          throw new Error("path is not a directory");
+        }
+        fs.accessSync(projectsDir, fs.constants.R_OK);
+        checks.push(
+          makeCheck(
+            "source.claude",
+            "sources",
+            "pass",
+            `Claude Code projects directory is readable: ${projectsDir}`,
+            { path: projectsDir },
+          ),
+        );
+      } catch (err) {
+        checks.push(
+          makeCheck(
+            "source.claude",
+            "sources",
+            "fail",
+            `Claude Code projects directory is unreadable: ${err?.message || err}`,
+            {
+              path: projectsDir,
+              remediation: `Ensure "${projectsDir}" is a readable directory or disable sources.claude in "${cfg.configPath}".`,
+            },
+          ),
+        );
+      }
+    }
+  }
+
+  if (isEnabled(cfg.sources?.codex, false)) {
+    const sessionsDir = cfg.sources.codex.sessionsDir;
+    if (!sessionsDir || !fs.existsSync(sessionsDir)) {
+      checks.push(
+        makeCheck(
+          "source.codex",
+          "sources",
+          "warn",
+          `Codex CLI source enabled but sessions directory not found: ${sessionsDir}`,
+          {
+            path: sessionsDir,
+            remediation: `Set sources.codex.sessionsDir or set sources.codex.enable=false in "${cfg.configPath}".`,
+          },
+        ),
+      );
+    } else {
+      try {
+        const st = fs.statSync(sessionsDir);
+        if (!st.isDirectory()) {
+          throw new Error("path is not a directory");
+        }
+        fs.accessSync(sessionsDir, fs.constants.R_OK);
+        checks.push(
+          makeCheck(
+            "source.codex",
+            "sources",
+            "pass",
+            `Codex CLI sessions directory is readable: ${sessionsDir}`,
+            { path: sessionsDir },
+          ),
+        );
+      } catch (err) {
+        checks.push(
+          makeCheck(
+            "source.codex",
+            "sources",
+            "fail",
+            `Codex CLI sessions directory is unreadable: ${err?.message || err}`,
+            {
+              path: sessionsDir,
+              remediation: `Ensure "${sessionsDir}" is a readable directory or disable sources.codex in "${cfg.configPath}".`,
+            },
+          ),
+        );
+      }
+    }
+  }
+
+  if (isEnabled(cfg.sources?.cursor, false)) {
+    const storageDir = cfg.sources.cursor.storageDir;
+    if (!storageDir || !fs.existsSync(storageDir)) {
+      checks.push(
+        makeCheck(
+          "source.cursor",
+          "sources",
+          "warn",
+          `Cursor source enabled but storage path not found: ${storageDir}`,
+          {
+            path: storageDir,
+            remediation: `Set sources.cursor.storageDir or set sources.cursor.enable=false in "${cfg.configPath}".`,
+          },
+        ),
+      );
+    } else {
+      try {
+        fs.accessSync(storageDir, fs.constants.R_OK);
+        const dbs = discoverCursorDbPaths(storageDir);
+        if (dbs.length === 0) {
+          checks.push(
+            makeCheck(
+              "source.cursor",
+              "sources",
+              "warn",
+              `Cursor storage path is readable but no state.vscdb found: ${storageDir}`,
+              {
+                path: storageDir,
+                remediation: `Verify sources.cursor.storageDir points to Cursor's User storage directory or state.vscdb.`,
+              },
+            ),
+          );
+        } else {
+          for (const entry of dbs) {
+            probeSqliteReadonly(entry.dbPath, (db) => {
+              db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+            });
+          }
+          checks.push(
+            makeCheck(
+              "source.cursor",
+              "sources",
+              "pass",
+              `Cursor storage is readable (${dbs.length} SQLite database${dbs.length === 1 ? "" : "s"}): ${storageDir}`,
+              { path: storageDir },
+            ),
+          );
+        }
+      } catch (err) {
+        checks.push(
+          makeCheck(
+            "source.cursor",
+            "sources",
+            "fail",
+            `Cursor storage is unreadable or corrupt: ${err?.message || err}`,
+            {
+              path: storageDir,
+              remediation: `Check read permissions or SQLite integrity under "${storageDir}", or disable sources.cursor in "${cfg.configPath}".`,
             },
           ),
         );
@@ -1627,7 +1796,11 @@ function checkTargets(cfg) {
     const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
     if (isEnabled(cfg.targets.cursor, false)) {
       checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
-    } else if (hasMcpJsonServerEntry(mcpPath, serverName)) {
+      if (cfg.targets.cursor.injectPrompt !== false && cfg.targets.cursor.rulesFile) {
+        checks.push(checkMarkerFile("target.cursor.markers", "Cursor", cfg.targets.cursor.rulesFile));
+      }
+    } else {
+      if (hasMcpJsonServerEntry(mcpPath, serverName)) {
       checks.push(
         toUnmanagedTargetCheck(
           checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName),
@@ -1635,6 +1808,16 @@ function checkTargets(cfg) {
           cfg.configPath,
         ),
       );
+      }
+      if (cfg.targets.cursor.rulesFile && hasMemoryMarkerBlock(cfg.targets.cursor.rulesFile)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.cursor.markers", "Cursor", cfg.targets.cursor.rulesFile),
+            "cursor",
+            cfg.configPath,
+          ),
+        );
+      }
     }
   }
 

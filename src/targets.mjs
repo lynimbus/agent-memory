@@ -1,8 +1,8 @@
 /**
  * Target synchronization:
  *   1. Injects shared L0 (MEMORY.md) + L0.5 (RECENT.md) + L1 (INDEX.md) into Alma,
- *      Pi, Antigravity, and (when enabled) Claude Code and Codex CLI using safe
- *      marker blocks that never disturb Magpie or user-authored rules.
+ *      Pi, Antigravity, and (when enabled) Claude Code, Codex CLI, and Cursor using
+ *      safe marker blocks that never disturb Magpie, `.mdc` frontmatter, or user rules.
  *   2. Registers the unified `agent-memory` MCP server in Alma, Antigravity,
  *      Claude Code, Codex CLI, and Cursor.
  *   3. Installs the Pi side-model Recommender extension.
@@ -47,10 +47,21 @@ function existingFileMode(filePath) {
   }
 }
 
+const DEFAULT_CURSOR_MDC_FRONTMATTER = [
+  "---",
+  "description: Shared long-term memory and recent context from agent-memory",
+  "alwaysApply: true",
+  "---",
+].join("\n");
+
 function syncMarkerFile(filePath, innerBody, { dryRun = false } = {}) {
   const exists = fs.existsSync(filePath);
   const prev = exists ? fs.readFileSync(filePath, "utf8") : "";
-  const next = upsertMarkerBlock(prev, innerBody);
+  const seed =
+    !prev.trim() && innerBody && filePath.endsWith(".mdc")
+      ? `${DEFAULT_CURSOR_MDC_FRONTMATTER}\n`
+      : prev;
+  const next = upsertMarkerBlock(seed, innerBody);
   if (next === prev) {
     return { path: filePath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
   }
@@ -171,7 +182,13 @@ function resolveTargetBaseDir(name, targetCfg) {
     if (targetCfg.agentsFile) return path.dirname(targetCfg.agentsFile);
     if (targetCfg.configPath) return path.dirname(targetCfg.configPath);
   }
-  if (name === "cursor" && targetCfg.mcpConfigPath) return path.dirname(targetCfg.mcpConfigPath);
+  if (name === "cursor") {
+    if (targetCfg.mcpConfigPath) return path.dirname(targetCfg.mcpConfigPath);
+    if (targetCfg.rulesFile) {
+      const parent = path.dirname(targetCfg.rulesFile);
+      return path.basename(parent) === "rules" ? path.dirname(parent) : parent;
+    }
+  }
   return null;
 }
 
@@ -217,6 +234,13 @@ function enabledMarkerTargets(cfg, { targets = null } = {}) {
     cfg.targets?.codex?.agentsFile
   ) {
     list.push(["codex", cfg.targets.codex.agentsFile, cfg.targets.codex]);
+  }
+  if (
+    isEnabled(cfg.targets?.cursor, false) &&
+    cfg.targets?.cursor?.injectPrompt !== false &&
+    cfg.targets?.cursor?.rulesFile
+  ) {
+    list.push(["cursor", cfg.targets.cursor.rulesFile, cfg.targets.cursor]);
   }
   return list;
 }

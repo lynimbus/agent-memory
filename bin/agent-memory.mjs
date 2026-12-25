@@ -117,11 +117,20 @@ function formatStatusTty(data) {
     if (obelisk && typeof obelisk === "object") {
       if (obelisk.available || obelisk.exists || (obelisk.sessionCount ?? 0) > 0) {
         lines.push(
-          `    Obelisk archive: ${obelisk.sessionCount ?? 0} sessions, ${obelisk.messageCount ?? 0} messages`,
+          `    Obelisk archive (optional): ${obelisk.sessionCount ?? 0} sessions, ${obelisk.messageCount ?? 0} messages`,
         );
       } else {
-        lines.push("    Obelisk archive: not available");
+        lines.push("    Obelisk archive (optional): not available");
       }
+    }
+  }
+
+  if (data.sources && typeof data.sources === "object") {
+    const detected = Object.entries(data.sources)
+      .filter(([, s]) => s && s.enabled)
+      .map(([name, s]) => `${name}=${s.exists ? "found" : "missing"}`);
+    if (detected.length > 0) {
+      lines.push(`  Sources: ${detected.join(", ")}`);
     }
   }
 
@@ -189,10 +198,21 @@ function formatSyncLikeTty(cmd, data) {
   if (data?.archive) {
     const a = data.archive;
     const totalAdded = Object.values(a).reduce(
-      (sum, v) => sum + (typeof v?.messagesAdded === "number" ? v.messagesAdded : 0),
+      (sum, v) =>
+        sum +
+        (typeof v?.messagesInserted === "number"
+          ? v.messagesInserted
+          : typeof v?.messagesAdded === "number"
+            ? v.messagesAdded
+            : 0),
       0,
     );
-    lines.push(`  Archive: ${totalAdded} new messages ingested`);
+    const sourceParts = Object.entries(a)
+      .filter(([, v]) => v && typeof v === "object" && !v.skipped)
+      .map(([name, v]) => `${name}=+${v.messagesInserted ?? v.messagesAdded ?? 0}`);
+    lines.push(
+      `  Archive: ${totalAdded} new messages ingested${sourceParts.length > 0 ? ` (${sourceParts.join(", ")})` : ""}`,
+    );
   }
   if (data?.recent) {
     const r = data.recent;
@@ -868,6 +888,21 @@ function handleStatus({ cfg }) {
         path: cfg.sources?.antigravity?.brainDir ?? null,
         exists: pathExists(cfg.sources?.antigravity?.brainDir),
       },
+      claude: {
+        enabled: isEnabled(cfg.sources?.claude, false),
+        path: cfg.sources?.claude?.projectsDir ?? null,
+        exists: pathExists(cfg.sources?.claude?.projectsDir),
+      },
+      codex: {
+        enabled: isEnabled(cfg.sources?.codex, false),
+        path: cfg.sources?.codex?.sessionsDir ?? null,
+        exists: pathExists(cfg.sources?.codex?.sessionsDir),
+      },
+      cursor: {
+        enabled: isEnabled(cfg.sources?.cursor, false),
+        path: cfg.sources?.cursor?.storageDir ?? null,
+        exists: pathExists(cfg.sources?.cursor?.storageDir),
+      },
     },
     targets: {
       alma: {
@@ -890,6 +925,33 @@ function handleStatus({ cfg }) {
         geminiFileExists: pathExists(cfg.targets?.antigravity?.geminiFile),
         mcpConfigPath: cfg.targets?.antigravity?.mcpConfigPath ?? null,
         mcpConfigExists: pathExists(cfg.targets?.antigravity?.mcpConfigPath),
+      },
+      claude: {
+        enabled: isEnabled(cfg.targets?.claude, false),
+        dir: cfg.targets?.claude?.dir ?? null,
+        dirExists: pathExists(cfg.targets?.claude?.dir),
+        claudeFile: cfg.targets?.claude?.claudeFile ?? null,
+        claudeFileExists: pathExists(cfg.targets?.claude?.claudeFile),
+        mcpConfigPath: cfg.targets?.claude?.mcpConfigPath ?? null,
+        mcpConfigExists: pathExists(cfg.targets?.claude?.mcpConfigPath),
+      },
+      codex: {
+        enabled: isEnabled(cfg.targets?.codex, false),
+        dir: cfg.targets?.codex?.dir ?? null,
+        dirExists: pathExists(cfg.targets?.codex?.dir),
+        agentsFile: cfg.targets?.codex?.agentsFile ?? null,
+        agentsFileExists: pathExists(cfg.targets?.codex?.agentsFile),
+        configPath: cfg.targets?.codex?.configPath ?? null,
+        configExists: pathExists(cfg.targets?.codex?.configPath),
+      },
+      cursor: {
+        enabled: isEnabled(cfg.targets?.cursor, false),
+        dir: cfg.targets?.cursor?.dir ?? null,
+        dirExists: pathExists(cfg.targets?.cursor?.dir),
+        rulesFile: cfg.targets?.cursor?.rulesFile ?? null,
+        rulesFileExists: pathExists(cfg.targets?.cursor?.rulesFile),
+        mcpConfigPath: cfg.targets?.cursor?.mcpConfigPath ?? null,
+        mcpConfigExists: pathExists(cfg.targets?.cursor?.mcpConfigPath),
       },
     },
     dreamingModel: cfg.dreaming.model,
