@@ -8486,6 +8486,305 @@ test("Pi extension retains recommender fallback metadata and stays compatible wi
   }
 });
 
+test("Pi extension /memory-recall on and enable restore healthy and degraded states identically to toggle", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-resume-"));
+  const pidsFile = path.join(root, "resume-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "resume-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query;",
+        '  const isFallback = query === "DEGRADED_QUERY";',
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        "    result: {",
+        "      structuredContent: isFallback",
+        "        ? {",
+        '            rendered: "Fallback snippet",',
+        '            memories: [{ id: "f1", content: "Fallback snippet" }, { id: "f2", content: "Second" }],',
+        '            mode: "heuristic",',
+        "            fallback: true,",
+        '            fallbackReason: "HTTP 503",',
+        "            candidateCount: 5,",
+        "          }",
+        "        : {",
+        '            rendered: "Healthy snippet",',
+        '            memories: [{ id: "h1", content: "Healthy snippet" }],',
+        '            mode: "llm",',
+        "            fallback: false,",
+        "            candidateCount: 3,",
+        "          },",
+        "    },",
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?resume=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    const handlers = new Map();
+    const commands = new Map();
+    const statuses = [];
+    const ui = {
+      setStatus(_key, text) {
+        statuses.push(text);
+      },
+      notify() {},
+    };
+
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2000 },
+    );
+
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const cmd = commands.get("memory-recall");
+
+    // 1. Healthy recall -> pause via off -> resume via on/enable/toggle all restore healthy
+    const sHealthy = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "HEALTHY_QUERY", systemPromptOptions: { sections: sHealthy } },
+      { cwd: root, ui },
+    );
+    assert.equal(sHealthy.recalled_memory, "Healthy snippet");
+    assert.equal(statuses.at(-1), "memory: ok (1)");
+
+    cmd.handler("off", { ui });
+    assert.equal(statuses.at(-1), "memory: paused");
+    assert.match(cmd.handler("status", { ui }), /Memory recall status: paused/);
+
+    const onHealthyMsg = cmd.handler("on", { ui });
+    assert.match(onHealthyMsg, /Memory recall enabled\./);
+    assert.match(onHealthyMsg, /Memory recall status: healthy/);
+    assert.equal(statuses.at(-1), "memory: ok (1)");
+
+    cmd.handler("pause", { ui });
+    const enableHealthyMsg = cmd.handler("enable", { ui });
+    assert.match(enableHealthyMsg, /Memory recall status: healthy/);
+    assert.equal(statuses.at(-1), "memory: ok (1)");
+
+    cmd.handler("toggle", { ui });
+    assert.equal(statuses.at(-1), "memory: paused");
+    cmd.handler("toggle", { ui });
+    assert.equal(statuses.at(-1), "memory: ok (1)");
+    assert.match(cmd.handler("status", { ui }), /Memory recall status: healthy/);
+
+    // 2. Degraded (fallback) recall -> pause via disable -> resume via on/enable/toggle all restore degraded
+    const sDegraded = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "DEGRADED_QUERY", systemPromptOptions: { sections: sDegraded } },
+      { cwd: root, ui },
+    );
+    assert.equal(sDegraded.recalled_memory, "Fallback snippet");
+    assert.equal(statuses.at(-1), "memory: fallback (2)");
+
+    cmd.handler("disable", { ui });
+    assert.equal(statuses.at(-1), "memory: paused");
+
+    const onDegradedMsg = cmd.handler("on", { ui });
+    assert.match(onDegradedMsg, /Memory recall status: degraded/);
+    assert.equal(statuses.at(-1), "memory: fallback (2)");
+
+    cmd.handler("off", { ui });
+    const enableDegradedMsg = cmd.handler("enable", { ui });
+    assert.match(enableDegradedMsg, /Memory recall status: degraded/);
+    assert.equal(statuses.at(-1), "memory: fallback (2)");
+
+    cmd.handler("toggle", { ui });
+    assert.equal(statuses.at(-1), "memory: paused");
+    cmd.handler("toggle", { ui });
+    assert.equal(statuses.at(-1), "memory: fallback (2)");
+    assert.match(cmd.handler("status", { ui }), /Memory recall status: degraded/);
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension settles and cleans up pending requests across timeout, close, and stdin write-failure paths", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-pending-"));
+  const pidsFile = path.join(root, "pending-pids.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "pending-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query;",
+        '  if (query === "HANG_QUERY") return;',
+        '  if (query === "CLOSE_MID_REQUEST") {',
+        "    process.exit(1);",
+        "  }",
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        '    result: { structuredContent: { rendered: `OK:${query}`, memories: [{ id: "m1" }], mode: "llm", fallback: false } },',
+        '  }) + "\\n");',
+        '  if (query === "PRIME_THEN_CLOSE_STDIN") {',
+        "    // Keep worker alive while closing stdin fd so the next parent stdin.write fails with EPIPE.",
+        "    setInterval(() => {}, 1000);",
+        "    rl.close();",
+        "    process.stdin.destroy();",
+        "    fs.closeSync(0);",
+        "  }",
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?pending=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    const handlers = new Map();
+    const commands = new Map();
+    const ui = { setStatus() {}, notify() {} };
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 2500, failureThreshold: 10 },
+    );
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const cmd = commands.get("memory-recall");
+
+    // 1. Close mid-request: settles/rejects promptly without waiting for the 2500ms timeout
+    const closeStart = Date.now();
+    const sClose = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "CLOSE_MID_REQUEST", systemPromptOptions: { sections: sClose } },
+      { cwd: root, ui },
+    );
+    const closeElapsed = Date.now() - closeStart;
+    assert.equal("recalled_memory" in sClose, false);
+    assert.ok(closeElapsed < 2000, `Expected fast rejection on close, took ${closeElapsed}ms`);
+    assert.match(cmd.handler("status", { ui }), /Last error: MCP worker closed/);
+
+    // 2. Write-failure path (EPIPE on closed child stdin): settles promptly and respawns on next turn
+    const sPrime = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "PRIME_THEN_CLOSE_STDIN", systemPromptOptions: { sections: sPrime } },
+      { cwd: root, ui },
+    );
+    assert.equal(sPrime.recalled_memory, "OK:PRIME_THEN_CLOSE_STDIN");
+    // Give child a moment to close fd 0
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const writeFailStart = Date.now();
+    const sWriteFail = { recalled_memory: "stale" };
+    await beforeAgentStart(
+      { messageType: "user", prompt: "TRIGGER_EPIPE", systemPromptOptions: { sections: sWriteFail } },
+      { cwd: root, ui },
+    );
+    const writeFailElapsed = Date.now() - writeFailStart;
+    assert.equal("recalled_memory" in sWriteFail, false);
+    assert.ok(writeFailElapsed < 2000, `Expected fast rejection on write failure, took ${writeFailElapsed}ms`);
+    assert.match(cmd.handler("status", { ui }), /Last error:.*EPIPE/i);
+
+    // Next turn respawns a clean worker and succeeds
+    const sAfterWriteFail = {};
+    await beforeAgentStart(
+      { messageType: "user", prompt: "AFTER_EPIPE", systemPromptOptions: { sections: sAfterWriteFail } },
+      { cwd: root, ui },
+    );
+    assert.equal(sAfterWriteFail.recalled_memory, "OK:AFTER_EPIPE");
+
+    // 3. Timeout path (separate instance with short timeoutMs): cleans up pending request and recovers
+    const timeoutHandlers = new Map();
+    const timeoutCommands = new Map();
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          timeoutHandlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          timeoutCommands.set(name, def);
+        },
+      },
+      { mcpBin: mockWorker, timeoutMs: 300, failureThreshold: 5 },
+    );
+    const timeoutBefore = timeoutHandlers.get("before_agent_start");
+    const timeoutCmd = timeoutCommands.get("memory-recall");
+
+    const sTimeout = { recalled_memory: "stale" };
+    await timeoutBefore(
+      { messageType: "user", prompt: "HANG_QUERY", systemPromptOptions: { sections: sTimeout } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sTimeout, false);
+    assert.match(timeoutCmd.handler("status", { ui }), /Last error: MCP memory_search timed out after 300ms/);
+
+    const sRecovered = {};
+    await timeoutBefore(
+      { messageType: "user", prompt: "AFTER_TIMEOUT", systemPromptOptions: { sections: sRecovered } },
+      { cwd: root, ui },
+    );
+    assert.equal(sRecovered.recalled_memory, "OK:AFTER_TIMEOUT");
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("installTargetIntegrations propagates recommender.timeoutMs with >= 2500ms headroom to Pi extension", async () => {
   const { root, cfg, piDir } = makeFixture();
   try {
