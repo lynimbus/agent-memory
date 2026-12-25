@@ -110,9 +110,20 @@ import {
   terminateReadWorker,
 } from "../src/store/read-worker.mjs";
 import * as obeliskStoreMod from "../src/store/obelisk.mjs";
-import { queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
 import * as sqliteStoreMod from "../src/store/sqlite.mjs";
-import { queryLocalSessions, saveExplicitMemory, searchExplicitMemoriesDb, searchLocalDb } from "../src/store/sqlite.mjs";
+import {
+  OBELISK_VISIBLE_MESSAGE_FILTER,
+  queryObeliskSessions,
+  queryObeliskUserMessagesForSessions,
+  searchObeliskDb,
+} from "../src/store/obelisk.mjs";
+import {
+  queryLocalSessions,
+  queryLocalUserMessagesForSessions,
+  saveExplicitMemory,
+  searchExplicitMemoriesDb,
+  searchLocalDb,
+} from "../src/store/sqlite.mjs";
 import {
   buildSharedMemoryBlock,
   derivePiExtensionTimeoutMs,
@@ -14954,6 +14965,404 @@ test("runDoctor handles memoryRepo states (clean, dirty, unborn, corrupt, bare),
       ],
     );
     assert.equal(overlapReport.checks.find((c) => c.id === "api.endpoint")?.status, "pass");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb creates idx_messages_user_session_turn on fresh and pre-existing archives and windowed queries use expected plans", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-user-turn-index-"));
+  try {
+    // 1. Fresh archive database creates partial covering index idx_messages_user_session_turn
+    const freshPath = path.join(root, "fresh", "archive.sqlite");
+    const freshDb = openArchiveDb(freshPath);
+    try {
+      const indexes = freshDb.prepare("PRAGMA index_list(messages)").all();
+      const idx = indexes.find((row) => row.name === "idx_messages_user_session_turn");
+      assert.ok(idx, "fresh archive must have idx_messages_user_session_turn");
+      assert.equal(idx.partial, 1);
+      const indexSql = freshDb
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_user_session_turn'")
+        .get()?.sql;
+      assert.match(String(indexSql || ""), /WHERE role = 'user'/i);
+    } finally {
+      freshDb.close();
+    }
+
+    // 2. Pre-existing archive database without idx_messages_user_session_turn gets it on openArchiveDb
+    const legacyPath = path.join(root, "legacy", "archive.sqlite");
+    fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    const t1 = Date.parse("2026-12-20T10:00:00.000Z");
+    const legacyDb = new DatabaseSync(legacyPath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+          message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+          role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_messages_session_turn ON messages(session_id, turn_index);
+        CREATE INDEX idx_messages_created_ms ON messages(created_at_ms, id);
+      `);
+      legacyDb.prepare(
+        "INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run("s1", "pi", "Legacy", null, new Date(t1).toISOString(), t1, new Date(t1).toISOString(), t1, 1, t1);
+      legacyDb.prepare(
+        "INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run("m1", "s1", 0, "pi", "user", "Hello legacy", "hello legacy", null, new Date(t1).toISOString(), t1);
+
+      const beforeIndexes = legacyDb.prepare("PRAGMA index_list(messages)").all();
+      assert.equal(beforeIndexes.some((row) => row.name === "idx_messages_user_session_turn"), false);
+    } finally {
+      legacyDb.close();
+    }
+
+    const migratedDb = openArchiveDb(legacyPath);
+    try {
+      const afterIndexes = migratedDb.prepare("PRAGMA index_list(messages)").all();
+      assert.ok(afterIndexes.some((row) => row.name === "idx_messages_user_session_turn"));
+
+      // 3. EXPLAIN QUERY PLAN for local windowed query uses covering index and deferred rowid lookup
+      const localPlan = migratedDb
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           WITH ranked AS (
+             SELECT
+               rowid AS msg_rowid,
+               session_id,
+               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
+               COUNT(*) OVER (PARTITION BY session_id) AS total_cnt
+             FROM messages
+             WHERE role = 'user' AND session_id IN (?, ?)
+           )
+           SELECT
+             r.session_id,
+             m.content,
+             m.created_at,
+             m.created_at_ms,
+             r.rn_asc,
+             (r.total_cnt - r.rn_asc + 1) AS rn_desc
+           FROM ranked r
+           JOIN messages m ON m.rowid = r.msg_rowid
+           WHERE r.rn_asc <= ? OR (r.total_cnt - r.rn_asc + 1) <= ?
+           ORDER BY r.session_id, r.rn_asc ASC`,
+        )
+        .all("s1", "s2", 16, 16);
+      const localDetails = localPlan.map((row) => String(row.detail || "")).join(" | ");
+      assert.match(
+        localDetails,
+        /SEARCH messages USING COVERING INDEX idx_messages_user_session_turn \(session_id=\?\)/,
+      );
+      assert.match(localDetails, /SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/);
+      assert.doesNotMatch(localDetails, /USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY/i);
+    } finally {
+      migratedDb.close();
+    }
+
+    // 4. EXPLAIN QUERY PLAN for Obelisk windowed query uses deferred rowid lookup without 2-term tail sort
+    const obeliskPath = path.join(root, "obelisk.sqlite");
+    const obDb = new DatabaseSync(obeliskPath);
+    try {
+      obDb.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, created_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE messages (
+          uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER
+        );
+        CREATE INDEX idx_obelisk_messages_session ON messages(session_id);
+      `);
+      const obPlan = obDb
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           WITH ranked AS (
+             SELECT
+               m.rowid AS msg_rowid,
+               m.session_id,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp ASC, m.rowid ASC) AS rn_asc,
+               COUNT(*) OVER (PARTITION BY m.session_id) AS total_cnt
+             FROM messages m
+             WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+               AND m.session_id IN (?, ?)
+           )
+           SELECT
+             r.session_id,
+             m.text AS content,
+             m.timestamp AS created_at,
+             r.rn_asc,
+             (r.total_cnt - r.rn_asc + 1) AS rn_desc
+           FROM ranked r
+           JOIN messages m ON m.rowid = r.msg_rowid
+           WHERE r.rn_asc <= ? OR (r.total_cnt - r.rn_asc + 1) <= ?
+           ORDER BY r.session_id, r.rn_asc ASC`,
+        )
+        .all("ob-1", "ob-2", 16, 16);
+      const obDetails = obPlan.map((row) => String(row.detail || "")).join(" | ");
+      assert.match(obDetails, /SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\)/);
+      assert.doesNotMatch(obDetails, /USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY/i);
+    } finally {
+      obDb.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queryLocalUserMessagesForSessions and queryObeliskUserMessagesForSessions preserve exact tie-breaking, rn_asc/rn_desc, and truncation flags", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-window-parity-"));
+  try {
+    const obeliskPath = path.join(root, "obelisk.sqlite");
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskPath },
+      },
+    });
+    const edgeTurnLimit = 2; // edgeTurnLimit * 2 = 4
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    // Seed local archive with:
+    // - local-short: 3 user turns (< 4) with a tie on (turn_index, created_at_ms) broken by id ASC
+    // - local-exact: 4 user turns (== 4) with ties on turn_index (broken by created_at_ms, then id)
+    // - local-long:  7 user turns (> 4) with ties at both head and tail boundaries
+    const localDb = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const insSess = localDb.prepare(
+        `INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+         VALUES (?, 'pi', ?, '/workspace/app', ?, ?, ?, ?, ?, ?)`,
+      );
+      const insMsg = localDb.prepare(
+        `INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+         VALUES (?, ?, ?, 'pi', ?, ?, '', null, ?, ?)`,
+      );
+      const addLocal = (id, sid, turnIndex, role, content, offsetMs) => {
+        const ms = baseMs + offsetMs;
+        insMsg.run(id, sid, turnIndex, role, content, new Date(ms).toISOString(), ms);
+      };
+
+      for (const sid of ["local-short", "local-exact", "local-long"]) {
+        insSess.run(sid, sid, new Date(baseMs).toISOString(), baseMs, new Date(baseMs + 90_000).toISOString(), baseMs + 90_000, 10, baseMs + 90_000);
+      }
+
+      // local-short (3 user turns, inserted out of id order for tied turn_index/timestamp)
+      addLocal("ls-b", "local-short", 0, "user", "short-tie-b", 1000);
+      addLocal("ls-a", "local-short", 0, "user", "short-tie-a", 1000);
+      addLocal("ls-asst", "local-short", 1, "assistant", "ignored assistant", 2000);
+      addLocal("ls-c", "local-short", 2, "user", "short-last", 3000);
+
+      // local-exact (4 user turns == edgeTurnLimit * 2)
+      addLocal("le-2", "local-exact", 1, "user", "exact-2", 2000);
+      addLocal("le-1", "local-exact", 1, "user", "exact-1", 1000);
+      addLocal("le-4", "local-exact", 2, "user", "exact-4", 3000);
+      addLocal("le-3", "local-exact", 2, "user", "exact-3", 3000);
+
+      // local-long (7 user turns > edgeTurnLimit * 2, with ties at head and tail)
+      addLocal("ll-2", "local-long", 0, "user", "long-head-2", 1000);
+      addLocal("ll-1", "local-long", 0, "user", "long-head-1", 1000);
+      addLocal("ll-3", "local-long", 1, "user", "long-mid-3", 2000);
+      addLocal("ll-asst", "local-long", 2, "assistant", "long-asst", 2500);
+      addLocal("ll-4", "local-long", 3, "user", "long-mid-4", 3000);
+      addLocal("ll-5", "local-long", 4, "user", "long-mid-5", 4000);
+      addLocal("ll-7", "local-long", 5, "user", "long-tail-7", 5000);
+      addLocal("ll-6", "local-long", 5, "user", "long-tail-6", 5000);
+
+      // Reference dual-window query for local parity check
+      const localIds = ["local-short", "local-exact", "local-long"];
+      const expectedLocal = localDb
+        .prepare(
+          `WITH ranked AS (
+             SELECT
+               session_id,
+               content,
+               created_at,
+               created_at_ms,
+               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
+               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, created_at_ms DESC, id DESC) AS rn_desc
+             FROM messages
+             WHERE role = 'user' AND session_id IN (?, ?, ?)
+           )
+           SELECT session_id, content, created_at, created_at_ms, rn_asc, rn_desc
+           FROM ranked
+           WHERE rn_asc <= ? OR rn_desc <= ?
+           ORDER BY session_id, rn_asc ASC`,
+        )
+        .all(...localIds, edgeTurnLimit, edgeTurnLimit);
+
+      const actualLocal = queryLocalUserMessagesForSessions(cfg.archiveDbPath, localIds, { edgeTurnLimit });
+      assert.deepEqual(actualLocal, expectedLocal);
+      assert.deepEqual(
+        actualLocal.map((r) => [r.session_id, r.content, r.rn_asc, r.rn_desc]),
+        [
+          ["local-exact", "exact-1", 1, 4],
+          ["local-exact", "exact-2", 2, 3],
+          ["local-exact", "exact-3", 3, 2],
+          ["local-exact", "exact-4", 4, 1],
+          ["local-long", "long-head-1", 1, 7],
+          ["local-long", "long-head-2", 2, 6],
+          ["local-long", "long-tail-6", 6, 2],
+          ["local-long", "long-tail-7", 7, 1],
+          ["local-short", "short-tie-a", 1, 3],
+          ["local-short", "short-tie-b", 2, 2],
+          ["local-short", "short-last", 3, 1],
+        ],
+      );
+    } finally {
+      localDb.close();
+    }
+
+    // Seed read-only Obelisk DB with short (3), exact (4), and long (7) sessions,
+    // including tied timestamps (broken by rowid ASC), hidden/meta rows, and assistant rows.
+    const obDb = new DatabaseSync(obeliskPath);
+    try {
+      obDb.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, created_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE messages (
+          uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER
+        );
+      `);
+      const insSess = obDb.prepare(
+        `INSERT INTO sessions (id, source, title, project_path, created_at, updated_at) VALUES (?, 'pi', ?, '/workspace/app', ?, ?)`,
+      );
+      const insMsg = obDb.prepare(
+        `INSERT INTO messages (uuid, session_id, role, text, timestamp, visibility, is_meta) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const ts = (offsetMs) => new Date(baseMs + offsetMs).toISOString();
+
+      for (const sid of ["ob-short", "ob-exact", "ob-long"]) {
+        insSess.run(sid, sid, ts(0), ts(90_000));
+      }
+
+      // ob-short (3 visible user turns, 2 with identical timestamp broken by rowid)
+      insMsg.run("os-1", "ob-short", "user", "ob-short-1", ts(1000), "visible", 0);
+      insMsg.run("os-hidden", "ob-short", "user", "ob-hidden", ts(1000), "hidden", 0);
+      insMsg.run("os-2", "ob-short", "user", "ob-short-2", ts(1000), "visible", 0);
+      insMsg.run("os-meta", "ob-short", "user", "ob-meta", ts(2000), "visible", 1);
+      insMsg.run("os-3", "ob-short", "user", "ob-short-3", ts(3000), "visible", 0);
+
+      // ob-exact (4 visible user turns == edgeTurnLimit * 2)
+      insMsg.run("oe-1", "ob-exact", "user", "ob-exact-1", ts(1000), "visible", 0);
+      insMsg.run("oe-2", "ob-exact", "user", "ob-exact-2", ts(1000), "visible", 0);
+      insMsg.run("oe-3", "ob-exact", "user", "ob-exact-3", ts(2000), "visible", 0);
+      insMsg.run("oe-4", "ob-exact", "user", "ob-exact-4", ts(2000), "visible", 0);
+
+      // ob-long (7 visible user turns > edgeTurnLimit * 2, ties at head & tail)
+      insMsg.run("ol-1", "ob-long", "user", "ob-long-1", ts(1000), "visible", 0);
+      insMsg.run("ol-2", "ob-long", "user", "ob-long-2", ts(1000), "visible", 0);
+      insMsg.run("ol-3", "ob-long", "user", "ob-long-3", ts(2000), "visible", 0);
+      insMsg.run("ol-asst", "ob-long", "assistant", "ob-asst", ts(2500), "visible", 0);
+      insMsg.run("ol-4", "ob-long", "user", "ob-long-4", ts(3000), "visible", 0);
+      insMsg.run("ol-5", "ob-long", "user", "ob-long-5", ts(4000), "visible", 0);
+      insMsg.run("ol-6", "ob-long", "user", "ob-long-6", ts(5000), "visible", 0);
+      insMsg.run("ol-7", "ob-long", "user", "ob-long-7", ts(5000), "visible", 0);
+
+      const obIds = ["ob-short", "ob-exact", "ob-long"];
+      const expectedOb = obDb
+        .prepare(
+          `WITH ranked AS (
+             SELECT
+               m.session_id,
+               m.text AS content,
+               m.timestamp AS created_at,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp ASC, m.rowid ASC) AS rn_asc,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp DESC, m.rowid DESC) AS rn_desc
+             FROM messages m
+             WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+               AND m.session_id IN (?, ?, ?)
+           )
+           SELECT session_id, content, created_at, rn_asc, rn_desc
+           FROM ranked
+           WHERE rn_asc <= ? OR rn_desc <= ?
+           ORDER BY session_id, rn_asc ASC`,
+        )
+        .all(...obIds, edgeTurnLimit, edgeTurnLimit);
+
+      const actualOb = queryObeliskUserMessagesForSessions(obeliskPath, obIds, { edgeTurnLimit });
+      assert.deepEqual(actualOb, expectedOb);
+      assert.deepEqual(
+        actualOb.map((r) => [r.session_id, r.content, r.rn_asc, r.rn_desc]),
+        [
+          ["ob-exact", "ob-exact-1", 1, 4],
+          ["ob-exact", "ob-exact-2", 2, 3],
+          ["ob-exact", "ob-exact-3", 3, 2],
+          ["ob-exact", "ob-exact-4", 4, 1],
+          ["ob-long", "ob-long-1", 1, 7],
+          ["ob-long", "ob-long-2", 2, 6],
+          ["ob-long", "ob-long-6", 6, 2],
+          ["ob-long", "ob-long-7", 7, 1],
+          ["ob-short", "ob-short-1", 1, 3],
+          ["ob-short", "ob-short-2", 2, 2],
+          ["ob-short", "ob-short-3", 3, 1],
+        ],
+      );
+    } finally {
+      obDb.close();
+    }
+
+    // Verify loadUserMessagesForSessions truncation flags & head/tail splits for both local and Obelisk
+    const store = createStoreApi(cfg);
+    const loaded = store.loadUserMessagesForSessions(
+      [
+        { session_id: "local-short", origin: "archive", source: "pi" },
+        { session_id: "local-exact", origin: "archive", source: "pi" },
+        { session_id: "local-long", origin: "archive", source: "pi" },
+        { session_id: "ob-short", origin: "obelisk", source: "obelisk:pi" },
+        { session_id: "ob-exact", origin: "obelisk", source: "obelisk:pi" },
+        { session_id: "ob-long", origin: "obelisk", source: "obelisk:pi" },
+      ],
+      { edgeTurnLimit },
+    );
+
+    assert.equal(loaded.get("local-short").truncated, false);
+    assert.deepEqual(
+      loaded.get("local-short").messages.map((m) => m.content),
+      ["short-tie-a", "short-tie-b", "short-last"],
+    );
+    assert.equal(loaded.get("local-exact").truncated, false);
+    assert.deepEqual(
+      loaded.get("local-exact").messages.map((m) => m.content),
+      ["exact-1", "exact-2", "exact-3", "exact-4"],
+    );
+    assert.equal(loaded.get("local-long").truncated, true);
+    assert.deepEqual(
+      loaded.get("local-long").headMessages.map((m) => m.content),
+      ["long-head-1", "long-head-2"],
+    );
+    assert.deepEqual(
+      loaded.get("local-long").tailMessages.map((m) => m.content),
+      ["long-tail-6", "long-tail-7"],
+    );
+
+    assert.equal(loaded.get("ob-short").truncated, false);
+    assert.deepEqual(
+      loaded.get("ob-short").messages.map((m) => m.content),
+      ["ob-short-1", "ob-short-2", "ob-short-3"],
+    );
+    assert.equal(loaded.get("ob-exact").truncated, false);
+    assert.deepEqual(
+      loaded.get("ob-exact").messages.map((m) => m.content),
+      ["ob-exact-1", "ob-exact-2", "ob-exact-3", "ob-exact-4"],
+    );
+    assert.equal(loaded.get("ob-long").truncated, true);
+    assert.deepEqual(
+      loaded.get("ob-long").headMessages.map((m) => m.content),
+      ["ob-long-1", "ob-long-2"],
+    );
+    assert.deepEqual(
+      loaded.get("ob-long").tailMessages.map((m) => m.content),
+      ["ob-long-6", "ob-long-7"],
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

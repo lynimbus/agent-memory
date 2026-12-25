@@ -409,19 +409,24 @@ export function queryObeliskUserMessagesForSessions(obeliskDbPath, obeliskIds, {
         return db.prepare(
           `WITH ranked AS (
              SELECT
+               m.rowid AS msg_rowid,
                m.session_id,
-               m.text AS content,
-               m.timestamp AS created_at,
                ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp ASC, m.rowid ASC) AS rn_asc,
-               ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp DESC, m.rowid DESC) AS rn_desc
+               COUNT(*) OVER (PARTITION BY m.session_id) AS total_cnt
              FROM messages m
              WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
                AND m.session_id IN (${placeholders})
            )
-           SELECT session_id, content, created_at, rn_asc, rn_desc
-           FROM ranked
-           WHERE rn_asc <= ? OR rn_desc <= ?
-           ORDER BY session_id, rn_asc ASC`,
+           SELECT
+             r.session_id,
+             m.text AS content,
+             m.timestamp AS created_at,
+             r.rn_asc,
+             (r.total_cnt - r.rn_asc + 1) AS rn_desc
+           FROM ranked r
+           JOIN messages m ON m.rowid = r.msg_rowid
+           WHERE r.rn_asc <= ? OR (r.total_cnt - r.rn_asc + 1) <= ?
+           ORDER BY r.session_id, r.rn_asc ASC`,
         ).all(...obeliskIds, edgeTurnLimit, edgeTurnLimit);
       }
       return db.prepare(
