@@ -9,6 +9,7 @@ import {
   canonicalSessionKey,
   parseTimeBoundMs,
   sanitizeSingleLine,
+  stripPrivateTags,
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
@@ -97,11 +98,13 @@ function appendLoadedUserMessages(
 }
 
 function getRecentUserSessionMetadata(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject },
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags: shouldStripPrivate = true },
   { limit = 120 } = {},
 ) {
   const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
   const byKey = new Map();
+  const formatTitle = (rawTitle) =>
+    sanitizeSingleLine(shouldStripPrivate ? stripPrivateTags(rawTitle ?? "") : String(rawTitle ?? ""));
 
   for (const s of queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects })) {
     if (isExcludedProject(s.project)) continue;
@@ -109,7 +112,7 @@ function getRecentUserSessionMetadata(
     byKey.set(canonicalSessionKey(s.id), {
       session_id: s.id,
       source: s.source,
-      title: sanitizeSingleLine(s.title || ""),
+      title: formatTitle(s.title),
       project: s.project || null,
       last_user_at: new Date(lastMs).toISOString(),
       last_user_ms: lastMs,
@@ -125,7 +128,7 @@ function getRecentUserSessionMetadata(
     byKey.set(key, {
       session_id: s.id,
       source: `obelisk:${s.source || "unknown"}`,
-      title: sanitizeSingleLine(s.title || ""),
+      title: formatTitle(s.title),
       project: s.project || null,
       last_user_at: ts.iso,
       last_user_ms: ts.ms,
@@ -225,7 +228,7 @@ const syncReadProviders = {
 };
 
 export function listSessionsWithProviders(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, onWarning: ctxOnWarning = null },
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags = true, onWarning: ctxOnWarning = null },
   { source = null, since = null, project = null, limit = 25, includeObelisk = true, onWarning = null } = {},
   providers = syncReadProviders,
 ) {
@@ -242,7 +245,7 @@ export function listSessionsWithProviders(
     includeObelisk && (!source || source.startsWith("obelisk"))
       ? providers.withObeliskRead(
           obeliskPath,
-          (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects }),
+          (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects, stripPrivateTags }),
           { fallback: [], onWarning: warningHandler },
         )
       : [];

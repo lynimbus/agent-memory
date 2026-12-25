@@ -14,6 +14,7 @@ import {
   isStopwordOnlyQuery,
   parseTimeBoundMs,
   sanitizeSingleLine,
+  stripPrivateTags,
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
@@ -51,12 +52,18 @@ export function withObeliskDb(obeliskDbPath, fn, { fallback = null, onError = nu
   }
 }
 
-function normalizeObeliskSession(row) {
+function sanitizeObeliskTitle(rawTitle, { stripPrivateTags: shouldStripPrivate = true, fallback = "(untitled)" } = {}) {
+  const base = shouldStripPrivate ? stripPrivateTags(rawTitle ?? "") : String(rawTitle ?? "");
+  const clean = sanitizeSingleLine(base);
+  return clean || fallback;
+}
+
+function normalizeObeliskSession(row, { stripPrivateTags = true } = {}) {
   const u = toIsoAndMs(row.updated_at);
   return {
     id: row.id,
     source: `obelisk:${row.source || "unknown"}`,
-    title: sanitizeSingleLine(row.title || "(untitled)"),
+    title: sanitizeObeliskTitle(row.title, { stripPrivateTags }),
     project: row.project || null,
     created_at: row.created_at,
     updated_at: u.iso,
@@ -77,7 +84,7 @@ function normalizeObeliskMessage(row, { stripPrivateTags = true } = {}) {
     content: stripSystemWrappers(row.content, { source, role, stripPrivateTags }),
     created_at: ts.iso,
     created_at_ms: ts.ms,
-    session_title: sanitizeSingleLine(row.session_title || "(untitled)"),
+    session_title: sanitizeObeliskTitle(row.session_title, { stripPrivateTags }),
     project: row.project || null,
   };
 }
@@ -124,7 +131,7 @@ export function queryObeliskOverview(obeliskDbPath) {
 
 export function queryObeliskSessionsDb(
   db,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [] } = {},
+  { source = null, since = null, project = null, limit = 25, excludedProjects = [], stripPrivateTags = true } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
@@ -151,17 +158,17 @@ export function queryObeliskSessionsDb(
     params,
     limit,
     isExcluded,
-  ).map(normalizeObeliskSession);
+  ).map((r) => normalizeObeliskSession(r, { stripPrivateTags }));
 }
 
 export function queryObeliskSessions(
   obeliskDbPath,
-  { source = null, since = null, project = null, limit = 25, excludedProjects = [], onWarning = null } = {},
+  { source = null, since = null, project = null, limit = 25, excludedProjects = [], stripPrivateTags = true, onWarning = null } = {},
 ) {
   if (source && !source.startsWith("obelisk")) return [];
   return withObeliskDb(
     obeliskDbPath,
-    (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects }),
+    (db) => queryObeliskSessionsDb(db, { source, since, project, limit, excludedProjects, stripPrivateTags }),
     { fallback: [], onWarning },
   );
 }
@@ -179,12 +186,23 @@ function buildObeliskSearchWhere({ since, until, subSource, project = null, allo
   return { where, params };
 }
 
-function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTags, safeLimit }) {
+function matchesLiteralTerms(normalized, literalTerms) {
+  if (!literalTerms || literalTerms.length === 0) return true;
+  const contentLower = String(normalized.content || "").toLowerCase();
+  const titleLower = String(normalized.session_title || "").toLowerCase();
+  return literalTerms.every((term) => {
+    const needle = String(term).toLowerCase();
+    return contentLower.includes(needle) || titleLower.includes(needle);
+  });
+}
+
+function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTags, safeLimit, literalTerms = null }) {
   const out = [];
   for (const r of rows) {
     if (isExcluded && isExcluded(r.project)) continue;
     const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
     if (!normalized.content) continue;
+    if (stripPrivateTags && literalTerms && !matchesLiteralTerms(normalized, literalTerms)) continue;
     out.push({ ...normalized, turn_index: 0, rank: Number(r.rank ?? 0) });
     if (out.length >= safeLimit) break;
   }
@@ -231,6 +249,7 @@ function runObeliskLiteralPhase(
     isExcluded,
     stripPrivateTags,
     safeLimit,
+    literalTerms,
   });
 }
 
@@ -474,7 +493,11 @@ export function queryObeliskTurnsDb(
     .get(sessionId);
   if (!session || (isExcluded && isExcluded(session.project))) return null;
   const source = `obelisk:${session.source}`;
-  const sessionEnvelope = { ...session, source };
+  const sessionEnvelope = {
+    ...session,
+    source,
+    title: sanitizeObeliskTitle(session.title, { stripPrivateTags }),
+  };
   const totalMessages = Number(
     db.prepare(`SELECT COUNT(*) AS c FROM messages m WHERE m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER}`)
       .get(sessionId)?.c ?? 0,
