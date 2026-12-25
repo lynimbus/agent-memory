@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS messages (
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_messages_user_session_turn ON messages(session_id, turn_index, created_at_ms, id) WHERE role = 'user';
 CREATE INDEX IF NOT EXISTS idx_messages_created_ms ON messages(created_at_ms, id);
 CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
@@ -646,19 +647,24 @@ export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { e
       return db.prepare(
         `WITH ranked AS (
            SELECT
+             rowid AS msg_rowid,
              session_id,
-             content,
-             created_at,
-             created_at_ms,
              ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
-             ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, created_at_ms DESC, id DESC) AS rn_desc
+             COUNT(*) OVER (PARTITION BY session_id) AS total_cnt
            FROM messages
            WHERE role = 'user' AND session_id IN (${placeholders})
          )
-         SELECT session_id, content, created_at, created_at_ms, rn_asc, rn_desc
-         FROM ranked
-         WHERE rn_asc <= ? OR rn_desc <= ?
-         ORDER BY session_id, rn_asc ASC`,
+         SELECT
+           r.session_id,
+           m.content,
+           m.created_at,
+           m.created_at_ms,
+           r.rn_asc,
+           (r.total_cnt - r.rn_asc + 1) AS rn_desc
+         FROM ranked r
+         JOIN messages m ON m.rowid = r.msg_rowid
+         WHERE r.rn_asc <= ? OR (r.total_cnt - r.rn_asc + 1) <= ?
+         ORDER BY r.session_id, r.rn_asc ASC`,
       ).all(...archiveIds, edgeTurnLimit, edgeTurnLimit);
     }
     return db.prepare(
