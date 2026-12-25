@@ -141,6 +141,7 @@ export function buildDreamingUserPrompt(
   language = DEFAULT_LANGUAGE,
 ) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  const hasTranscript = Boolean(String(transcript ?? "").trim());
   if (locale.templateKey === "zh") {
     const sections = [
       `当前时间（UTC）：${nowIso}`,
@@ -158,7 +159,13 @@ export function buildDreamingUserPrompt(
     if (forgottenBlock) {
       sections.push("", "=== 近期已遗忘条目（禁止重新引入）===", forgottenBlock);
     }
-    sections.push("", "=== 近期跨 Agent 对话记录 ===", transcript);
+    sections.push(
+      "",
+      "=== 近期跨 Agent 对话记录 ===",
+      hasTranscript
+        ? transcript
+        : "(无近期新增对话；请仅根据置顶显式记忆与近期已遗忘条目核对并清理现有 MEMORY.md 和 INDEX.md)",
+    );
     return sections.join("\n");
   }
 
@@ -178,7 +185,13 @@ export function buildDreamingUserPrompt(
   if (forgottenBlock) {
     sections.push("", "=== Recently Forgotten Entries (Do Not Reintroduce) ===", forgottenBlock);
   }
-  sections.push("", "=== Recent Cross-Agent Conversations ===", transcript);
+  sections.push(
+    "",
+    "=== Recent Cross-Agent Conversations ===",
+    hasTranscript
+      ? transcript
+      : "(no recent conversations; reconcile and clean up existing MEMORY.md and INDEX.md based on pinned explicit memories and recently forgotten entries)",
+  );
   return sections.join("\n");
 }
 
