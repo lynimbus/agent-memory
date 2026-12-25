@@ -19317,3 +19317,208 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("formatOutput TTY contract for runArchiveCommand reports true messagesInserted, sessionsUpserted, and collector errors", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. Healthy archive run reports true messagesInserted and sessionsUpserted
+    const archiveRes = await runArchiveCommand(cfg);
+    assert.equal(archiveRes.archive.alma.messagesInserted, 2);
+    assert.equal(archiveRes.archive.antigravity.messagesInserted, 2);
+
+    const ttyHealthy = formatOutput("archive", archiveRes, { isTTY: true });
+    assert.match(ttyHealthy, /^Archive complete\n/);
+    assert.match(ttyHealthy, /Archive: 4 new messages ingested, 2 sessions upserted \(alma=\+2, antigravity=\+2\)/);
+    assert.doesNotMatch(ttyHealthy, /\berror\b/i);
+
+    // JSON parity in piped and --json modes
+    assert.deepEqual(JSON.parse(formatOutput("archive", archiveRes, { isTTY: false })), archiveRes);
+    assert.deepEqual(JSON.parse(formatOutput("archive", archiveRes, { isTTY: true, json: true })), archiveRes);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  // 2. Partial failures: Alma DB error, Antigravity parseErrors, Claude ioErrors
+  const fx2 = makeFixture();
+  try {
+    // Corrupt Alma DB -> collector error
+    fs.writeFileSync(fx2.cfg.sources.alma.dbPath, "corrupted sqlite database");
+
+    // Append malformed JSONL line to Antigravity transcript -> parseErrors
+    const agyTranscript = path.join(
+      fx2.cfg.sources.antigravity.brainDir,
+      "conv-1",
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    fs.appendFileSync(agyTranscript, "{not-valid-json\n");
+
+    // Enable Claude source with a broken symlink -> ioErrors
+    const claudeProjectsDir = path.join(fx2.root, "claude-projects");
+    fs.mkdirSync(claudeProjectsDir, { recursive: true });
+    fs.symlinkSync(path.join(fx2.root, "missing-target.jsonl"), path.join(claudeProjectsDir, "broken.jsonl"));
+    const cfgWithIssues = loadConfig({
+      dataDir: fx2.cfg.dataDir,
+      sources: {
+        ...fx2.cfg.sources,
+        claude: { enable: true, projectsDir: claudeProjectsDir },
+      },
+      targets: fx2.cfg.targets,
+    });
+
+    const partialRes = await runArchiveCommand(cfgWithIssues);
+    assert.equal(partialRes.archive.alma.ok, false);
+    assert.ok(partialRes.archive.alma.error);
+    assert.equal(partialRes.archive.antigravity.messagesInserted, 2);
+    assert.ok(partialRes.archive.antigravity.parseErrors >= 1);
+    assert.ok(partialRes.archive.claude.ioErrors >= 1);
+
+    const ttyPartial = formatOutput("archive", partialRes, { isTTY: true });
+    assert.match(ttyPartial, /Archive: 2 new messages ingested, 1 session upserted \(alma=error, antigravity=\+2, claude=\+0\)/);
+    assert.match(ttyPartial, /- alma: error \(/);
+    assert.ok(ttyPartial.includes(partialRes.archive.alma.error), "TTY archive output must include Alma error message");
+    assert.match(ttyPartial, /- antigravity: warning \(1 parse error\)/);
+    assert.match(ttyPartial, /- claude: warning \(1 I\/O error\)/);
+  } finally {
+    fs.rmSync(fx2.root, { recursive: true, force: true });
+  }
+});
+
+test("formatOutput TTY contract for runRecentCommand distinguishes dry-run previews from updated/unchanged runs", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    await runArchiveCommand(cfg, { noRecent: true, noInject: true });
+
+    // 1. Dry-run preview must not say (unchanged) and must print markdown preview
+    const dryRes = await runRecentCommand(cfg, { dryRun: true });
+    assert.equal(dryRes.recent.dryRun, true);
+    assert.equal(dryRes.recent.skipped, false);
+    assert.ok(dryRes.recent.sessionCount > 0);
+    assert.ok(dryRes.recent.totalChars > 0);
+    assert.ok(dryRes.recent.markdown.length > 0);
+
+    const ttyDry = formatOutput("recent", dryRes, { isTTY: true });
+    assert.match(ttyDry, /^Recent conversations refresh\n/);
+    assert.match(
+      ttyDry,
+      new RegExp(`Recent conversations: preview \\(dry-run — ${dryRes.recent.sessionCount} sessions?, ${dryRes.recent.totalChars} chars\\)`),
+    );
+    assert.doesNotMatch(ttyDry, /\(unchanged\)/);
+    assert.ok(ttyDry.includes(dryRes.recent.markdown), "TTY recent --dry-run output must include rendered markdown");
+
+    // JSON parity preserved
+    assert.deepEqual(JSON.parse(formatOutput("recent", dryRes, { isTTY: false })), dryRes);
+    assert.deepEqual(JSON.parse(formatOutput("recent", dryRes, { isTTY: true, json: true })), dryRes);
+
+    // 2. Real runs still show (updated) then (unchanged)
+    const firstWrite = await runRecentCommand(cfg, { dryRun: false, noInject: true });
+    assert.equal(firstWrite.recent.changed, true);
+    assert.match(formatOutput("recent", firstWrite, { isTTY: true }), /Recent conversations: \d+ sessions \(updated\)/);
+
+    const secondWrite = await runRecentCommand(cfg, { dryRun: false, noInject: true });
+    assert.equal(secondWrite.recent.changed, false);
+    assert.match(formatOutput("recent", secondWrite, { isTTY: true }), /Recent conversations: \d+ sessions \(unchanged\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("formatOutput TTY contract for runDreamCommand and runSyncCommand renders synthesis and degraded dream.recovery", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. Degraded runSyncCommand prints true messagesInserted and dream.recovery below degraded status line
+    const degradedSync = await runSyncCommand(cfg, {
+      callApi: async () => {
+        throw new Error("Dreaming API HTTP 503: upstream unavailable");
+      },
+    });
+    assert.equal(degradedSync.dream.degraded, true);
+    assert.ok(degradedSync.dream.recovery.length > 0);
+
+    const ttySync = formatOutput("sync", degradedSync, { isTTY: true });
+    assert.match(ttySync, /^Sync complete\n/);
+    assert.match(ttySync, /Archive: 4 new messages ingested, 2 sessions upserted \(alma=\+2, antigravity=\+2\)/);
+    assert.match(ttySync, /Dreaming: degraded \(Dreaming API HTTP 503: upstream unavailable\)/);
+    const degradedIdx = ttySync.indexOf("Dreaming: degraded");
+    const recoveryIdx = ttySync.indexOf(degradedSync.dream.recovery);
+    assert.ok(recoveryIdx > degradedIdx, "dream.recovery must appear below the degraded dreaming status line");
+
+    // Also verify degraded dream payload formatted via "dream" command prints dream.recovery
+    const ttyDreamDegraded = formatOutput("dream", { dreamed: degradedSync.dream, recent: null, injected: null }, { isTTY: true });
+    assert.match(ttyDreamDegraded, /Dreaming: degraded \(Dreaming API HTTP 503: upstream unavailable\)/);
+    assert.ok(
+      ttyDreamDegraded.indexOf(degradedSync.dream.recovery) > ttyDreamDegraded.indexOf("Dreaming: degraded"),
+      "dream command TTY output must print dream.recovery below degraded status line",
+    );
+
+    // JSON parity preserved
+    assert.deepEqual(JSON.parse(formatOutput("sync", degradedSync, { isTTY: false })), degradedSync);
+    assert.deepEqual(JSON.parse(formatOutput("sync", degradedSync, { isTTY: true, json: true })), degradedSync);
+
+    // 2. Successful runDreamCommand (dryRun and normal) renders summary and char counts
+    const mockDreamApi = async () => ({
+      summary: "Captured NixOS and Magpie notes",
+      memory_md: "# Core Memory\n\n- Host runs NixOS with Magpie.\n",
+      index_md: "# Topic Index\n\n- NixOS\n- Magpie\n",
+    });
+
+    const dryDream = await runDreamCommand(cfg, { dryRun: true, callApi: mockDreamApi });
+    const ttyDryDream = formatOutput("dream", dryDream, { isTTY: true });
+    assert.match(ttyDryDream, /^Dreaming synthesis\n/);
+    assert.match(ttyDryDream, /Dreaming: preview — Captured NixOS and Magpie notes/);
+
+    const realDream = await runDreamCommand(cfg, { dryRun: false, callApi: mockDreamApi });
+    const ttyRealDream = formatOutput("dream", realDream, { isTTY: true });
+    assert.match(ttyRealDream, /Dreaming: updated — Captured NixOS and Magpie notes/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("formatOutput TTY contract for runListCommand displays status tags for forgotten and mixed-status memories", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const activeMem = await runRememberCommand(cfg, {
+      content: "Prefer strict TypeScript settings",
+      category: "preference",
+      project: "agent-memory",
+    });
+    const forgottenMem = await runRememberCommand(cfg, {
+      content: "Legacy deployment command to retire",
+      category: "workflow",
+      project: "agent-memory",
+    });
+    await runForgetCommand(cfg, { id: forgottenMem.id });
+
+    // 1. Active-only list stays concise without redundant active tag
+    const activeList = runListCommand(cfg, { status: "active" });
+    assert.equal(activeList.count, 1);
+    const ttyActive = formatOutput("list", activeList, { isTTY: true });
+    assert.match(ttyActive, /Explicit memories \(1\)/);
+    assert.match(ttyActive, new RegExp(`\\[${activeMem.id} \\| preference \\| project:agent-memory\\]`));
+    assert.doesNotMatch(ttyActive, /\bactive\b/);
+
+    // 2. Forgotten-only list displays forgotten status tag
+    const forgottenList = runListCommand(cfg, { status: "forgotten" });
+    assert.equal(forgottenList.count, 1);
+    const ttyForgotten = formatOutput("list", forgottenList, { isTTY: true });
+    assert.match(ttyForgotten, /Explicit memories \(1\)/);
+    assert.match(ttyForgotten, new RegExp(`\\[${forgottenMem.id} \\| forgotten \\| workflow \\| project:agent-memory\\]`));
+
+    // 3. Mixed status=all list displays distinct status tags for both active and forgotten entries
+    const allList = runListCommand(cfg, { status: "all" });
+    assert.equal(allList.count, 2);
+    const ttyAll = formatOutput("list", allList, { isTTY: true });
+    assert.match(ttyAll, /Explicit memories \(2\)/);
+    assert.match(ttyAll, new RegExp(`\\[${activeMem.id} \\| active \\| preference \\| project:agent-memory\\]`));
+    assert.match(ttyAll, new RegExp(`\\[${forgottenMem.id} \\| forgotten \\| workflow \\| project:agent-memory\\]`));
+
+    // JSON parity preserved
+    assert.deepEqual(JSON.parse(formatOutput("list", allList, { isTTY: false })), allList);
+    assert.deepEqual(JSON.parse(formatOutput("list", allList, { isTTY: true, json: true })), allList);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
