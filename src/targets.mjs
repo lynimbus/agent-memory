@@ -17,7 +17,7 @@ import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
 import { getTargetMemoryTemplates } from "./i18n.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import { renderStandalonePromptFilter } from "./text-search.mjs";
-import { atomicWriteText, upsertMarkerBlock } from "./utils.mjs";
+import { atomicWriteText, inspectMarkerBlock, upsertMarkerBlock } from "./utils.mjs";
 
 export function buildSharedMemoryBlock(cfg, { memoryOverride = null, language = cfg?.language } = {}) {
   const explicitMd = isEnabled(cfg.explicitMemories, true) ? readExplicitMemoriesMarkdown(cfg) : "";
@@ -207,51 +207,96 @@ function shouldSkipMissingTarget(name, targetCfg, { force = false } = {}) {
   return { disabled: false, skip: false, baseDir, reason: null };
 }
 
-function enabledMarkerTargets(cfg, { targets = null } = {}) {
+function resolveMarkerFilePath(name, targetCfg) {
+  if (!targetCfg || typeof targetCfg !== "object") return null;
+  switch (name) {
+    case "alma":
+      return targetCfg.memoryFile || null;
+    case "pi":
+      return targetCfg.agentsFile || null;
+    case "antigravity":
+      return targetCfg.geminiFile || null;
+    case "claude":
+      return targetCfg.claudeFile || null;
+    case "codex":
+      return targetCfg.agentsFile || null;
+    case "cursor":
+      return targetCfg.rulesFile || null;
+    default:
+      return null;
+  }
+}
+
+export function resolveTargetSet(cfg, { targets = null, detect = false, all = false } = {}) {
   const requested = normalizeTargetSelection(targets);
-  const explicitSet = requested && requested.length > 0 ? new Set(requested) : null;
-  const include = (name) => (explicitSet ? explicitSet.has(name) : isEnabled(cfg.targets?.[name], false));
-  const list = [];
-  if (include("alma") && cfg.targets?.alma?.memoryFile) {
-    list.push(["alma", cfg.targets.alma.memoryFile, cfg.targets.alma]);
+  if (all) {
+    return {
+      selected: new Set(KNOWN_TARGETS),
+      explicitlySelected: true,
+    };
   }
-  if (include("pi") && cfg.targets?.pi?.agentsFile) {
-    list.push(["pi", cfg.targets.pi.agentsFile, cfg.targets.pi]);
+  if (requested && requested.length > 0) {
+    return {
+      selected: new Set(detect ? requested.filter((t) => isTargetConfigDirDetected(cfg, t)) : requested),
+      explicitlySelected: true,
+    };
   }
-  if (include("antigravity") && cfg.targets?.antigravity?.geminiFile) {
-    list.push(["antigravity", cfg.targets.antigravity.geminiFile, cfg.targets.antigravity]);
+  if (detect) {
+    return {
+      selected: new Set(KNOWN_TARGETS.filter((t) => isTargetConfigDirDetected(cfg, t))),
+      explicitlySelected: true,
+    };
   }
-  if (
-    include("claude") &&
-    (explicitSet || cfg.targets?.claude?.injectPrompt !== false) &&
-    cfg.targets?.claude?.claudeFile
-  ) {
-    list.push(["claude", cfg.targets.claude.claudeFile, cfg.targets.claude]);
-  }
-  if (
-    include("codex") &&
-    (explicitSet || cfg.targets?.codex?.injectPrompt !== false) &&
-    cfg.targets?.codex?.agentsFile
-  ) {
-    list.push(["codex", cfg.targets.codex.agentsFile, cfg.targets.codex]);
-  }
-  if (
-    isEnabled(cfg.targets?.cursor, false) &&
-    cfg.targets?.cursor?.injectPrompt !== false &&
-    cfg.targets?.cursor?.rulesFile
-  ) {
-    list.push(["cursor", cfg.targets.cursor.rulesFile, cfg.targets.cursor]);
-  }
-  return list;
+  return {
+    selected: new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false))),
+    explicitlySelected: false,
+  };
 }
 
 export function injectTargets(
   cfg,
-  { clearIfEmpty = true, dryRun = false, memoryOverride = null, force = false } = {},
+  {
+    clearIfEmpty = true,
+    dryRun = false,
+    memoryOverride = null,
+    force = false,
+    targets = null,
+    detect = false,
+  } = {},
 ) {
   const shared = buildSharedMemoryBlock(cfg, { memoryOverride });
   const results = {};
-  const targets = enabledMarkerTargets(cfg);
+  const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect });
+  const runnableTargets = [];
+
+  for (const name of KNOWN_TARGETS) {
+    if (!selected.has(name)) continue;
+    const targetCfg = cfg.targets?.[name];
+    if (!targetCfg) {
+      if (explicitlySelected) {
+        results[name] = buildSkippedTargetResult(null, "target is not configured", { dryRun });
+      }
+      continue;
+    }
+    const targetPath = resolveMarkerFilePath(name, targetCfg);
+    if (!targetPath) {
+      if (explicitlySelected) {
+        results[name] = buildSkippedTargetResult(null, "target has no configured marker file", { dryRun });
+      }
+      continue;
+    }
+    if (targetCfg.injectPrompt === false) {
+      if (explicitlySelected) {
+        results[name] = buildSkippedTargetResult(
+          targetPath,
+          "prompt injection disabled (injectPrompt: false)",
+          { dryRun },
+        );
+      }
+      continue;
+    }
+    runnableTargets.push([name, targetPath, targetCfg]);
+  }
 
   if (!shared) {
     if (!clearIfEmpty) {
@@ -262,7 +307,7 @@ export function injectTargets(
         results,
       };
     }
-    for (const [name, targetPath] of targets) {
+    for (const [name, targetPath] of runnableTargets) {
       if (fs.existsSync(targetPath)) {
         results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, "", { dryRun }));
       }
@@ -275,11 +320,13 @@ export function injectTargets(
     };
   }
 
-  for (const [name, targetPath, targetCfg] of targets) {
-    const check = shouldSkipMissingTarget(name, targetCfg, { force });
-    if (check.skip) {
-      results[name] = buildSkippedTargetResult(targetPath, check.reason, { dryRun });
-      continue;
+  for (const [name, targetPath, targetCfg] of runnableTargets) {
+    if (!explicitlySelected) {
+      const check = shouldSkipMissingTarget(name, targetCfg, { force });
+      if (check.skip) {
+        results[name] = buildSkippedTargetResult(targetPath, check.reason, { dryRun });
+        continue;
+      }
     }
     results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, shared, { dryRun }));
   }
@@ -1052,26 +1099,6 @@ export function derivePiExtensionTimeoutMs(cfg) {
   return recommenderTimeoutMs + PI_EXTENSION_TIMEOUT_HEADROOM_MS;
 }
 
-function resolveInstallTargetSet(cfg, { targets = null, detect = false } = {}) {
-  const requested = normalizeTargetSelection(targets);
-  if (requested && requested.length > 0) {
-    return {
-      selected: new Set(detect ? requested.filter((t) => isTargetConfigDirDetected(cfg, t)) : requested),
-      explicitlySelected: true,
-    };
-  }
-  if (detect) {
-    return {
-      selected: new Set(KNOWN_TARGETS.filter((t) => isTargetConfigDirDetected(cfg, t))),
-      explicitlySelected: true,
-    };
-  }
-  return {
-    selected: new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false))),
-    explicitlySelected: false,
-  };
-}
-
 function getMcpServerName(targetCfg) {
   return targetCfg.mcpServerName || "agent-memory";
 }
@@ -1190,7 +1217,7 @@ export async function installTargetIntegrations(
     dryRun,
     removeLegacyAlmaMemory,
   };
-  const { selected, explicitlySelected } = resolveInstallTargetSet(cfg, { targets, detect });
+  const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect });
 
   for (const descriptor of TARGET_DESCRIPTORS) {
     const targetCfg = cfg.targets?.[descriptor.name];
@@ -1218,9 +1245,80 @@ export async function installTargetIntegrations(
   return out;
 }
 
+function hasManagedJsonMcpEntry(jsonPath, serverName) {
+  if (!jsonPath || !fs.existsSync(jsonPath)) return false;
+  try {
+    const doc = readMcpJson(jsonPath);
+    return Boolean(
+      doc.mcpServers &&
+        typeof doc.mcpServers === "object" &&
+        !Array.isArray(doc.mcpServers) &&
+        Object.hasOwn(doc.mcpServers, serverName),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasManagedCodexTomlEntry(tomlPath, serverName) {
+  if (!tomlPath || !fs.existsSync(tomlPath)) return false;
+  try {
+    const raw = fs.readFileSync(tomlPath, "utf8");
+    const { lines } = splitTomlLines(raw);
+    return findTomlSectionBounds(lines, serverName).headerIdx !== -1;
+  } catch {
+    return false;
+  }
+}
+
+function hasManagedMarkerBlock(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    return inspectMarkerBlock(raw).status !== "missing";
+  } catch {
+    return false;
+  }
+}
+
+function inspectDisabledTargetOrphans(cfg, selected) {
+  const warnings = [];
+  for (const name of KNOWN_TARGETS) {
+    if (selected.has(name)) continue;
+    const targetCfg = cfg.targets?.[name];
+    if (!targetCfg) continue;
+
+    const artifacts = [];
+    const serverName = getMcpServerName(targetCfg);
+    if (name === "alma") {
+      const mcpPath = targetCfg.dir ? path.join(targetCfg.dir, "mcp.json") : null;
+      if (hasManagedJsonMcpEntry(mcpPath, serverName)) artifacts.push("MCP entry");
+    } else if (name === "antigravity" || name === "claude" || name === "cursor") {
+      if (hasManagedJsonMcpEntry(targetCfg.mcpConfigPath, serverName)) artifacts.push("MCP entry");
+    } else if (name === "codex") {
+      if (hasManagedCodexTomlEntry(targetCfg.configPath, serverName)) artifacts.push("MCP entry");
+    } else if (name === "pi") {
+      const extPath = targetCfg.dir ? path.join(targetCfg.dir, "extensions", "agent-memory.ts") : null;
+      if (extPath && fs.existsSync(extPath)) artifacts.push("Pi extension");
+    }
+
+    const markerPath = resolveMarkerFilePath(name, targetCfg);
+    if (hasManagedMarkerBlock(markerPath)) {
+      artifacts.push("memory markers");
+    }
+
+    if (artifacts.length > 0) {
+      warnings.push(
+        `Disabled target "${name}" still has managed agent-memory ${artifacts.join(" and ")} on disk. Pass --target ${name} or --all to remove.`,
+      );
+    }
+  }
+  return warnings;
+}
+
 export async function uninstallTargetIntegrations(
   cfg,
-  { fetchImpl = fetch, dryRun = false, targets = null } = {},
+  { fetchImpl = fetch, dryRun = false, targets = null, detect = false, all = false } = {},
 ) {
   const out = {
     ...(dryRun ? { dryRun: true } : {}),
@@ -1232,13 +1330,16 @@ export async function uninstallTargetIntegrations(
     snapshotPath: resolveAlmaSnapshotPath(cfg),
     dryRun,
   };
-  const requested = normalizeTargetSelection(targets);
-  const selected =
-    requested && requested.length > 0
-      ? new Set(requested)
-      : new Set(KNOWN_TARGETS.filter((t) => isEnabled(cfg.targets?.[t], false)));
+  const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect, all });
 
-  for (const [name, targetPath] of enabledMarkerTargets(cfg, { targets: requested })) {
+  for (const name of KNOWN_TARGETS) {
+    if (!selected.has(name)) continue;
+    const targetCfg = cfg.targets?.[name];
+    if (!targetCfg) continue;
+    if (!explicitlySelected && targetCfg.injectPrompt === false) continue;
+    const targetPath = resolveMarkerFilePath(name, targetCfg);
+    if (!targetPath) continue;
+
     if (!fs.existsSync(targetPath)) {
       out.markers[name] = {
         path: targetPath,
@@ -1260,6 +1361,13 @@ export async function uninstallTargetIntegrations(
     );
     if (descriptor.afterUninstall) {
       await descriptor.afterUninstall(out, targetCfg, ctx);
+    }
+  }
+
+  if (!explicitlySelected) {
+    const warnings = inspectDisabledTargetOrphans(cfg, selected);
+    if (warnings.length > 0) {
+      out.warnings = warnings;
     }
   }
 
