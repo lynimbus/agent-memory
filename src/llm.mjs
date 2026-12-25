@@ -4,6 +4,8 @@
  * fallback retry, Markdown JSON code-fence stripping, and JSON parsing.
  */
 
+import { redactSecret } from "./utils.mjs";
+
 function tryParseJson(text) {
   try {
     JSON.parse(text);
@@ -101,8 +103,29 @@ export function isLoopbackUrl(apiUrl) {
   }
 }
 
-function formatHttpError(errorPrefix, status, rawBody) {
-  const detail = String(rawBody ?? "").trim().slice(0, 300);
+function redactError(err, secret, depth = 0) {
+  if (!secret || depth > 4) return err;
+  if (err instanceof Error) {
+    const safeMessage = redactSecret(err.message, secret);
+    const hasCause = "cause" in err && err.cause !== undefined;
+    const redactedCause = hasCause ? redactError(err.cause, secret, depth + 1) : undefined;
+    if (safeMessage === err.message && (!hasCause || redactedCause === err.cause)) {
+      return err;
+    }
+    const wrapped = new Error(safeMessage);
+    wrapped.name = err.name;
+    if ("code" in err) wrapped.code = err.code;
+    if (hasCause) wrapped.cause = redactedCause;
+    return wrapped;
+  }
+  if (typeof err === "string") {
+    return redactSecret(err, secret);
+  }
+  return err;
+}
+
+function formatHttpError(errorPrefix, status, rawBody, apiKey = "") {
+  const detail = redactSecret(String(rawBody ?? "").trim(), apiKey).slice(0, 300);
   const head = detail ? `${errorPrefix} HTTP ${status}: ${detail}` : `${errorPrefix} HTTP ${status}`;
   let hint;
   if (status === 401 || status === 403) {
@@ -130,15 +153,16 @@ async function readResponseText(res) {
   return "";
 }
 
-async function readResponseJson(res, errorPrefix) {
+async function readResponseJson(res, errorPrefix, apiKey = "") {
   if (typeof res?.text === "function") {
     const rawBody = await res.text();
     try {
       return JSON.parse(rawBody);
     } catch (err) {
-      const snippet = String(rawBody ?? "").trim().slice(0, 160);
+      const safeErrMsg = redactSecret(err?.message || String(err), apiKey);
+      const snippet = redactSecret(String(rawBody ?? "").trim(), apiKey).slice(0, 160);
       throw new Error(
-        `${errorPrefix} returned invalid JSON response (${err.message})${snippet ? `: ${snippet}` : ""}. ` +
+        `${errorPrefix} returned invalid JSON response (${safeErrMsg})${snippet ? `: ${snippet}` : ""}. ` +
           "Verify that apiUrl points to an OpenAI-compatible /chat/completions endpoint.",
       );
     }
@@ -147,8 +171,9 @@ async function readResponseJson(res, errorPrefix) {
     try {
       return await res.json();
     } catch (err) {
+      const safeErrMsg = redactSecret(err?.message || String(err), apiKey);
       throw new Error(
-        `${errorPrefix} returned invalid JSON response (${err.message}). ` +
+        `${errorPrefix} returned invalid JSON response (${safeErrMsg}). ` +
           "Verify that apiUrl points to an OpenAI-compatible /chat/completions endpoint.",
       );
     }
@@ -187,49 +212,54 @@ export async function callOpenAiJsonChat({
     messages,
   };
 
-  let res = await fetchImpl(apiUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
-  if (res.status === 400 && payload.response_format) {
-    const errText = await readResponseText(res);
-    if (errText.includes("response_format")) {
-      const retryPayload = { ...payload };
-      delete retryPayload.response_format;
-      res = await fetchImpl(apiUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(retryPayload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } else {
-      throw new Error(formatHttpError(errorPrefix, 400, errText));
-    }
-  }
-
-  if (!res.ok) {
-    const rawBody = await readResponseText(res);
-    throw new Error(formatHttpError(errorPrefix, res.status, rawBody));
-  }
-
-  const parsed = await readResponseJson(res, errorPrefix);
-  const content = parsed?.choices?.[0]?.message?.content;
-  if (typeof content !== "string") {
-    throw new Error(
-      `${errorPrefix} returned empty message.content. Verify the configured model returns chat completion text.`,
-    );
-  }
-  const extracted = stripJsonCodeFence(content);
   try {
-    return JSON.parse(extracted);
+    let res = await fetchImpl(apiUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (res.status === 400 && payload.response_format) {
+      const errText = await readResponseText(res);
+      if (errText.includes("response_format")) {
+        const retryPayload = { ...payload };
+        delete retryPayload.response_format;
+        res = await fetchImpl(apiUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(retryPayload),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } else {
+        throw new Error(formatHttpError(errorPrefix, 400, errText, normalizedApiKey));
+      }
+    }
+
+    if (!res.ok) {
+      const rawBody = await readResponseText(res);
+      throw new Error(formatHttpError(errorPrefix, res.status, rawBody, normalizedApiKey));
+    }
+
+    const parsed = await readResponseJson(res, errorPrefix, normalizedApiKey);
+    const content = parsed?.choices?.[0]?.message?.content;
+    if (typeof content !== "string") {
+      throw new Error(
+        `${errorPrefix} returned empty message.content. Verify the configured model returns chat completion text.`,
+      );
+    }
+    const extracted = stripJsonCodeFence(content);
+    try {
+      return JSON.parse(extracted);
+    } catch (err) {
+      const safeErrMsg = redactSecret(err?.message || String(err), normalizedApiKey);
+      const snippet = redactSecret(String(content ?? "").trim(), normalizedApiKey).slice(0, 160);
+      throw new Error(
+        `${errorPrefix} returned non-JSON message.content (${safeErrMsg})${snippet ? `: ${snippet}` : ""}. ` +
+          "Ensure the configured model supports JSON output or retry with a JSON-capable model.",
+      );
+    }
   } catch (err) {
-    const snippet = String(content ?? "").trim().slice(0, 160);
-    throw new Error(
-      `${errorPrefix} returned non-JSON message.content (${err.message})${snippet ? `: ${snippet}` : ""}. ` +
-        "Ensure the configured model supports JSON output or retry with a JSON-capable model.",
-    );
+    throw redactError(err, normalizedApiKey);
   }
 }

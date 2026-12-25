@@ -132,6 +132,7 @@ import {
   canonicalSessionKey,
   inspectMarkerBlock,
   makeTempDir,
+  redactSecret,
   stripMemoryMarkers,
   stripPrivateTags,
   stripSystemWrappers,
@@ -14141,6 +14142,375 @@ test("Explicit memory pagination applies excludedProjects before offset/limit an
     assert.equal(preserved.category, "ops<private>KEEP_CAT</private>");
     assert.equal(preserved.project, "/tmp/proj<private>KEEP_PROJ</private>");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("redactSecret redacts literal and URL-encoded secrets and handles edge cases safely", () => {
+  const canary = "sk-test/INERT+CANARY=987654";
+  const encodedUpper = encodeURIComponent(canary);
+  const encodedLower = encodedUpper.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+
+  assert.equal(
+    redactSecret(`key=${canary} again=${canary}`, `  ${canary}  `),
+    "key=[REDACTED] again=[REDACTED]",
+  );
+  assert.equal(
+    redactSecret(`url=?k=${encodedUpper}&alt=${encodedLower}`, canary),
+    "url=?k=[REDACTED]&alt=[REDACTED]",
+  );
+
+  // Empty, whitespace-only, and non-string secrets leave text unchanged and never throw
+  const msg = "LLM API HTTP 401: invalid_api_key";
+  assert.equal(redactSecret(msg, ""), msg);
+  assert.equal(redactSecret(msg, "   \t\n "), msg);
+  assert.equal(redactSecret(msg, null), msg);
+  assert.equal(redactSecret(msg, undefined), msg);
+  assert.equal(redactSecret(msg, 12345), msg);
+  assert.equal(redactSecret(msg, { key: "abc" }), msg);
+  assert.equal(redactSecret(null, canary), "");
+  assert.equal(redactSecret(undefined, canary), "");
+});
+
+test("callOpenAiJsonChat redacts API key across HTTP 401/400, invalid JSON, non-JSON content, and fetchImpl errors", async () => {
+  const canary = "sk-test-INERT-CANARY-987654";
+  const urlCanary = "sk-test/INERT+CANARY=987654";
+  const encodedCanary = encodeURIComponent(urlCanary);
+
+  // 1. HTTP 401 body echoing canary key (including boundary truncation past 300 chars)
+  const pad = "x".repeat(285);
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: `  ${canary}  `,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => `{"error":"Incorrect API key: ${canary}"}`,
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Recommender HTTP 401:/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.match(err.message, /Check your API key/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => `${pad} ${canary}`,
+        }),
+      }),
+    (err) => {
+      assert.equal(err.message.includes("sk-test-"), false, "partial secret prefix must not leak at slice boundary");
+      assert.equal(err.message.includes(canary), false);
+      assert.match(err.message, /\[REDACTED\]/);
+      return true;
+    },
+  );
+
+  // 2. HTTP 400 non-response_format body echoing canary key
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 400,
+          text: async () => `bad request for key ${canary}`,
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API HTTP 400:/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  // 3. HTTP 400 response_format retry still works and redacts errors from retry response
+  let retryCalls = 0;
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => {
+          retryCalls += 1;
+          if (retryCalls === 1) {
+            return {
+              ok: false,
+              status: 400,
+              text: async () => `response_format unsupported for ${canary}`,
+            };
+          }
+          return {
+            ok: false,
+            status: 500,
+            text: async () => `upstream failure with ${canary}`,
+          };
+        },
+      }),
+    (err) => {
+      assert.match(err.message, /Recommender HTTP 500:/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+  assert.equal(retryCalls, 2);
+
+  // 4. Invalid JSON response via res.text() and res.json() echoing canary key
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => `<html>Auth failed for ${canary}</html>`,
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API returned invalid JSON response/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new Error(`Unexpected token near ${canary}`);
+          },
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API returned invalid JSON response/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  // 5. Non-JSON message.content echoing canary key
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: canary,
+        model: "test-model",
+        errorPrefix: "Dreaming API",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: `Invalid token ${canary} in reply` } }],
+            }),
+        }),
+      }),
+    (err) => {
+      assert.match(err.message, /Dreaming API returned non-JSON message\.content/);
+      assert.match(err.message, /\[REDACTED\]/);
+      assert.equal(err.message.includes(canary), false);
+      return true;
+    },
+  );
+
+  // 6. Thrown fetchImpl error with literal and URL-encoded canary key (and cause)
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: urlCanary,
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => {
+          const cause = new Error(`upstream rejected token=${encodedCanary}`);
+          throw new Error(`fetch failed for Bearer ${urlCanary}`, { cause });
+        },
+      }),
+    (err) => {
+      assert.match(err.message, /fetch failed for Bearer \[REDACTED\]/);
+      assert.equal(err.message.includes(urlCanary), false);
+      assert.equal(err.message.includes(encodedCanary), false);
+      assert.match(err.cause.message, /upstream rejected token=\[REDACTED\]/);
+      assert.equal(err.cause.message.includes(encodedCanary), false);
+      return true;
+    },
+  );
+
+  // 7. Empty/whitespace apiKey on loopback endpoint leaves error text unchanged
+  await assert.rejects(
+    () =>
+      callOpenAiJsonChat({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKey: "   ",
+        model: "test-model",
+        errorPrefix: "Recommender",
+        messages: [{ role: "user", content: "hi" }],
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          text: async () => "invalid_api_key",
+        }),
+      }),
+    /Recommender HTTP 401: invalid_api_key\. Check your API key/,
+  );
+});
+
+test("CLI recommend and MCP memory_search redact echoed API key from upstream HTTP 401 errors", async () => {
+  const canary = "sk-test-INERT-CANARY-987654";
+  const { root, cfg } = makeFixture();
+
+  const server = http.createServer((req, res) => {
+    const auth = String(req.headers.authorization || "");
+    const token = auth.replace(/^Bearer\s+/i, "");
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${token}` } }));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    collectAll(cfg);
+    const { port } = server.address();
+    const cfgPath = path.join(root, "redaction-config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir: cfg.dataDir,
+          apiUrl: `http://127.0.0.1:${port}/v1/chat/completions`,
+          recommender: {
+            enable: true,
+            mode: "auto",
+            model: "test-model",
+          },
+          sources: {
+            alma: { enable: false },
+            obelisk: { enable: false },
+            antigravity: { enable: false },
+          },
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const env = {
+      ...process.env,
+      AGENT_MEMORY_CONFIG: cfgPath,
+      AGENT_MEMORY_API_KEY: canary,
+      OPENAI_API_KEY: "",
+    };
+
+    const runChild = (args, { input } = {}) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+        if (input !== undefined) {
+          child.stdin.end(input);
+        } else {
+          child.stdin.end();
+        }
+      });
+
+    // 1. CLI `recommend --mode llm` writes redacted error to stderr
+    const cliBin = path.resolve("bin/agent-memory.mjs");
+    const cliRes = await runChild([cliBin, "recommend", "--config", cfgPath, "--mode", "llm", "Magpie 3425"]);
+    assert.notEqual(cliRes.status, 0);
+    assert.equal(cliRes.stderr.includes(canary), false, "CLI stderr must not leak API key");
+    assert.equal(cliRes.stdout.includes(canary), false, "CLI stdout must not leak API key");
+    assert.match(cliRes.stderr, /HTTP 401:/);
+    assert.match(cliRes.stderr, /\[REDACTED\]/);
+
+    // 2. MCP `memory_search` in auto mode redacts API key in fallbackReason
+    const mcpBin = path.resolve("bin/agent-memory-mcp.mjs");
+    const mcpReq = `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "memory_search",
+        arguments: { query: "Magpie 3425", mode: "auto" },
+      },
+    })}\n`;
+    const mcpRes = await runChild([mcpBin, "--config", cfgPath], { input: mcpReq });
+    assert.equal(mcpRes.status, 0, `MCP exited with ${mcpRes.status}: ${mcpRes.stderr}`);
+    assert.equal(mcpRes.stdout.includes(canary), false, "MCP stdout must not leak API key");
+    assert.equal(mcpRes.stderr.includes(canary), false, "MCP stderr must not leak API key");
+
+    const lines = mcpRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    assert.ok(lines.length >= 1, "MCP server should return a JSON-RPC response line");
+    const rpcResp = JSON.parse(lines[0]);
+    const fallbackReason = rpcResp?.result?.structuredContent?.fallbackReason || "";
+    assert.match(fallbackReason, /HTTP 401:/);
+    assert.match(fallbackReason, /\[REDACTED\]/);
+    assert.equal(fallbackReason.includes(canary), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

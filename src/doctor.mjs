@@ -17,15 +17,7 @@ import { buildConfigOverrides, isEnabled, loadConfig } from "./config.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
 import { withReadonlyDb } from "./store.mjs";
 import { inspectCodexMcpToml } from "./targets.mjs";
-import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END } from "./utils.mjs";
-
-function redactSecret(text, secret) {
-  const s = String(text ?? "");
-  if (!secret || typeof secret !== "string") return s;
-  const trimmed = secret.trim();
-  if (!trimmed) return s;
-  return s.replaceAll(trimmed, "[REDACTED]");
-}
+import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END, redactSecret } from "./utils.mjs";
 
 /**
  * Produce a strictly redacted view of the effective resolved configuration.
