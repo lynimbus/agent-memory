@@ -327,7 +327,7 @@ export const DEFAULT_CONFIG = {
   recommender: {
     enabled: true,
     mode: "auto", // auto | llm | heuristic | off
-    language: "en", // en | zh
+    language: null, // null = inherit top-level language
     model: "gpt-4o-mini",
     timeoutMs: 4500,
     maxCandidates: 14,
@@ -702,10 +702,8 @@ export function loadConfig(overrides = {}) {
         ? envLanguage
         : hasExplicitLanguage(fileCfg.recommender?.language)
           ? fileCfg.recommender.language
-          : hasExplicitLanguage(fileCfg.language)
-            ? fileCfg.language
-            : DEFAULT_CONFIG.recommender.language;
-  const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, "en");
+          : resolvedLanguage;
+  const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, resolvedLanguage);
 
   const cursorDirExpanded = expandHome(cfg.targets.cursor.dir);
   const hasExplicitCursorRulesFile =

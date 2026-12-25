@@ -905,14 +905,14 @@ test("buildRecentConversations matches full-scan behavior across batching, dedup
     assert.match(lines[0], /Noisy Head Session/);
     assert.match(
       lines[0],
-      /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/,
+      /TRUE_HEAD_ANCHOR_IN_MIDDLE \|\|\|\| \[\.\.\. 已省略 7 条 \.\.\.\] \|\|\|\| tail valid turn 6 \|\|\|\| tail valid turn 7 \|\|\|\| tail valid turn 8$/,
     );
 
     // Line 1: noisy-tail must anchor on OPENING_ANCHOR_TURN + omission marker + last 3 valid middle turns
     assert.match(lines[1], /Noisy Tail Session/);
     assert.match(
       lines[1],
-      /OPENING_ANCHOR_TURN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/,
+      /OPENING_ANCHOR_TURN \|\|\|\| \[\.\.\. 已省略 7 条 \.\.\.\] \|\|\|\| valid turn 8 \|\|\|\| valid turn 9 \|\|\|\| valid turn 10$/,
     );
 
     // Line 2: legacy archive session stripped & archive took precedence over Obelisk duplicate
@@ -1148,11 +1148,11 @@ test("buildRecentConversations batches full-history fallback queries per 16-sess
     assert.deepEqual(fallbackCalls[1].ids, ["alma:b2-nh-1", "pi:b2-nt-1", "alma:b2-nt-2"]);
 
     const fullLines = fullBuilt.markdown.split("\n");
-    assert.match(fullLines[0], /B1_ARCH_NH_ANCHOR \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_ARCH_NH_tail_6/);
-    assert.match(fullLines[1], /B1_OB_NT_OPEN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_OB_NT_valid_8/);
+    assert.match(fullLines[0], /B1_ARCH_NH_ANCHOR \|\|\|\| \[\.\.\. 已省略 7 条 \.\.\.\] \|\|\|\| B1_ARCH_NH_tail_6/);
+    assert.match(fullLines[1], /B1_OB_NT_OPEN \|\|\|\| \[\.\.\. 已省略 7 条 \.\.\.\] \|\|\|\| B1_OB_NT_valid_8/);
     assert.match(fullLines[2], /B1_ARCH_CLEAN_clean_turn_1 \|\|\|\| \[\.\.\.\] \|\|\|\| B1_ARCH_CLEAN_clean_turn_18/);
-    assert.match(fullLines[3], /B1_ARCH_NT_OPEN \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_ARCH_NT_valid_8/);
-    assert.match(fullLines[4], /B1_OB_NH_ANCHOR \|\|\|\| \[\.\.\. 7 omitted \.\.\.\] \|\|\|\| B1_OB_NH_tail_6/);
+    assert.match(fullLines[3], /B1_ARCH_NT_OPEN \|\|\|\| \[\.\.\. 已省略 7 条 \.\.\.\] \|\|\|\| B1_ARCH_NT_valid_8/);
+    assert.match(fullLines[4], /B1_OB_NH_ANCHOR \|\|\|\| \[\.\.\. 已省略 7 条 \.\.\.\] \|\|\|\| B1_OB_NH_tail_6/);
     assert.match(fullLines[5], /B1_OB_CLEAN_clean_turn_1 \|\|\|\| \[\.\.\.\] \|\|\|\| B1_OB_CLEAN_clean_turn_18/);
 
     // 2. Early-stop parity on maxSessions (mid-batch 1 and mid-batch 2)
@@ -5137,7 +5137,7 @@ test("Target injection enforces explicitMemories.maxTotalChars budget cap and ne
 
     const rendered = readExplicitMemoriesMarkdown(cappedCfg);
     assert.ok(rendered.length <= 240, `Expected rendered length <= 240, got ${rendered.length}`);
-    assert.match(rendered, /omitted due to budget/);
+    assert.match(rendered, /因字符预算限制，另有 \d+ 条置顶记忆未显示/);
     assert.doesNotMatch(rendered, /<!--\s*agent-memory:end\s*-->/i);
 
     const piAgents = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
@@ -6154,9 +6154,9 @@ test("MCP explicit memory_search handles short terms/symbols, exposes skipReason
       },
     );
     assert.ok(capturedBody, "LLM should have been invoked for limit=20");
-    assert.match(capturedBody.messages[0].content, /0\.\.20 items/);
-    assert.doesNotMatch(capturedBody.messages[0].content, /0\.\.3 items/);
-    assert.match(capturedBody.messages[1].content, /Select up to 20 items/);
+    assert.match(capturedBody.messages[0].content, /0~20 条记录/);
+    assert.doesNotMatch(capturedBody.messages[0].content, /0~3 条记录/);
+    assert.match(capturedBody.messages[1].content, /最多选择 20 条/);
     assert.equal(llm20.result.structuredContent.mode, "llm");
     assert.equal(llm20.result.structuredContent.memories.length, 20);
     assert.ok(llm20.result.structuredContent.candidateCount >= 20);
@@ -7144,9 +7144,9 @@ test("buildRecentConversations renders UTC labels and omission markers for both 
     assert.match(lines[0], /window turn 1 \|\|\|\| \[\.\.\.\] \|\|\|\| window turn 18 \|\|\|\| window turn 19 \|\|\|\| window turn 20$/);
     assert.equal(built.entries[0].turn_count, 4);
 
-    // Full path uses exact [... N omitted ...] marker and UTC label
+    // Full path uses localized exact omission marker and UTC label
     assert.match(lines[1], /^-\s+\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \| alma \| Exact Truncated Session\]/);
-    assert.match(lines[1], /exact turn 1 \|\|\|\| \[\.\.\. 3 omitted \.\.\.\] \|\|\|\| exact turn 5 \|\|\|\| exact turn 6 \|\|\|\| exact turn 7$/);
+    assert.match(lines[1], /exact turn 1 \|\|\|\| \[\.\.\. 已省略 3 条 \.\.\.\] \|\|\|\| exact turn 5 \|\|\|\| exact turn 6 \|\|\|\| exact turn 7$/);
     assert.equal(built.entries[1].turn_count, 4);
 
     // Short session has UTC label and no omission marker
@@ -10036,10 +10036,10 @@ test("memory_read reports initialized/missingFiles and resources/read returns cl
     assert.equal(uninitData.recentMd, "");
 
     for (const [uri, expected] of [
-      ["memory://MEMORY.md", /MEMORY\.md has not been initialized yet/],
-      ["memory://INDEX.md", /INDEX\.md has not been initialized yet/],
-      ["memory://RECENT.md", /RECENT\.md has not been initialized yet/],
-      ["memory://EXPLICIT.md", /No explicit pinned memories/],
+      ["memory://MEMORY.md", /MEMORY\.md 尚未初始化.*`agent-memory sync`.*`agent-memory dream`/],
+      ["memory://INDEX.md", /INDEX\.md 尚未初始化.*`agent-memory sync`.*`agent-memory dream`/],
+      ["memory://RECENT.md", /RECENT\.md 尚未初始化.*`agent-memory sync`.*`agent-memory recent`/],
+      ["memory://EXPLICIT.md", /尚未保存任何置顶显式记忆.*`memory_save`.*`agent-memory remember`/],
     ]) {
       const res = await handleMcpMessage(
         { jsonrpc: "2.0", id: uri, method: "resources/read", params: { uri } },
@@ -10069,7 +10069,7 @@ test("memory_read reports initialized/missingFiles and resources/read returns cl
   }
 });
 
-test("Recommender defaults to English output and supports recommender.language='zh'", async () => {
+test("Recommender inherits top-level language ('zh' default) and supports explicit recommender.language override", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lang-"));
   try {
     const baseCfg = loadConfig({
@@ -10077,7 +10077,8 @@ test("Recommender defaults to English output and supports recommender.language='
       apiKey: "test-key",
       sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
     });
-    assert.equal(baseCfg.recommender.language, "en");
+    assert.equal(baseCfg.language, "zh");
+    assert.equal(baseCfg.recommender.language, "zh");
 
     withArchiveDb(baseCfg.archiveDbPath, (db) => {
       ingestBatch(db, {
@@ -10103,8 +10104,8 @@ test("Recommender defaults to English output and supports recommender.language='
       });
     });
 
-    // 1. Default config emits English heuristic reason and rendered header
-    const enRes = await handleMcpMessage(
+    // 1. Default config inherits "zh" and emits Chinese heuristic reason and rendered header
+    const zhRes = await handleMcpMessage(
       {
         jsonrpc: "2.0",
         id: 1,
@@ -10113,36 +10114,37 @@ test("Recommender defaults to English output and supports recommender.language='
       },
       { cfg: baseCfg },
     );
-    const enData = enRes.result.structuredContent;
-    assert.equal(enData.memories.length, 1);
-    assert.match(enData.memories[0].reason, /^Matched \d+ keywords? \(alma\)$/);
-    assert.match(enData.rendered, /automatically recalled for the current request/i);
-    assert.doesNotMatch(enData.rendered, /以下为系统/);
+    const zhData = zhRes.result.structuredContent;
+    assert.equal(zhData.memories.length, 1);
+    assert.match(zhData.memories[0].reason, /命中 \d+ 个关键词（alma）/);
+    assert.match(zhData.rendered, /以下为系统根据当前提问自动召回的历史上下文/);
 
-    // 2. recommender.language = "zh" emits Chinese heuristic reason and rendered header
-    const zhCfg = loadConfig({
+    // 2. Explicit recommender.language = "en" emits English heuristic reason and rendered header
+    const enCfg = loadConfig({
       dataDir: path.join(root, "data"),
       apiKey: "test-key",
-      recommender: { language: "zh" },
+      recommender: { language: "en" },
       sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
     });
-    assert.equal(zhCfg.recommender.language, "zh");
+    assert.equal(enCfg.language, "zh");
+    assert.equal(enCfg.recommender.language, "en");
 
-    const zhRes = await handleMcpMessage(
+    const enRes = await handleMcpMessage(
       {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
         params: { name: "memory_search", arguments: { query: "langalignwebpack timeout", mode: "heuristic" } },
       },
-      { cfg: zhCfg },
+      { cfg: enCfg },
     );
-    const zhData = zhRes.result.structuredContent;
-    assert.equal(zhData.memories.length, 1);
-    assert.match(zhData.memories[0].reason, /命中 \d+ 个关键词（alma）/);
-    assert.match(zhData.rendered, /以下为系统根据当前提问自动召回的历史上下文/);
+    const enData = enRes.result.structuredContent;
+    assert.equal(enData.memories.length, 1);
+    assert.match(enData.memories[0].reason, /^Matched \d+ keywords? \(alma\)$/);
+    assert.match(enData.rendered, /automatically recalled for the current request/i);
+    assert.doesNotMatch(enData.rendered, /以下为系统/);
 
-    // 3. LLM mode sends English prompts by default and Chinese prompts when language='zh'
+    // 3. LLM mode sends Chinese prompts by default and English prompts when recommender.language='en'
     const capturedPrompts = [];
     const mockFetch = async (_url, init) => {
       capturedPrompts.push(JSON.parse(init.body));
@@ -10157,13 +10159,13 @@ test("Recommender defaults to English output and supports recommender.language='
     };
 
     await recommendContext(baseCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
-    await recommendContext(zhCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
+    await recommendContext(enCfg, { prompt: "langalignwebpack timeout", mode: "llm", fetchImpl: mockFetch, explicit: true });
 
     assert.equal(capturedPrompts.length, 2);
-    assert.match(capturedPrompts[0].messages[0].content, /real-time memory recommender/i);
-    assert.match(capturedPrompts[0].messages[1].content, /Current prompt:/);
-    assert.match(capturedPrompts[1].messages[0].content, /实时记忆推荐器/);
-    assert.match(capturedPrompts[1].messages[1].content, /当前提问：/);
+    assert.match(capturedPrompts[0].messages[0].content, /实时记忆推荐器/);
+    assert.match(capturedPrompts[0].messages[1].content, /当前提问：/);
+    assert.match(capturedPrompts[1].messages[0].content, /real-time memory recommender/i);
+    assert.match(capturedPrompts[1].messages[1].content, /Current prompt:/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -11760,11 +11762,12 @@ test("loadConfig resolves language with precedence (override > env > config > de
     delete process.env.AGENT_MEMORY_LANGUAGE;
     const missingCfgPath = path.join(root, "nonexistent.json");
 
-    // 1. Default is "zh" while recommender.language retains its PR #36 default "en"
+    // 1. Default is "zh" for both top-level language and inherited recommender.language
     assert.equal(DEFAULT_CONFIG.language, "zh");
+    assert.equal(DEFAULT_CONFIG.recommender.language, null);
     const defCfg = loadConfig({ configPath: missingCfgPath, dataDir: path.join(root, "data") });
     assert.equal(defCfg.language, "zh");
-    assert.equal(defCfg.recommender.language, "en");
+    assert.equal(defCfg.recommender.language, "zh");
 
     // 2. Config file language sets both top-level and recommender.language without unknown-key warnings
     const cfgPath = path.join(root, "config.json");
@@ -16411,7 +16414,7 @@ test("handleMemoryRead queries explicit memories once without sync file I/O and 
       { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
       { cfg: disabledCfg },
     );
-    assert.match(disabledResource.result.contents[0].text, /No explicit pinned memories/);
+    assert.match(disabledResource.result.contents[0].text, /尚未保存任何置顶显式记忆/);
 
     // Non-ENOENT filesystem error (EISDIR) propagates as tool error and JSON-RPC error
     const dirAsMemoryFile = path.join(root, "memory-dir-error");
@@ -19313,6 +19316,249 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
         );
       }
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Language inheritance preserves BCP-47 tags and localizes MCP empty states, recent omission markers, explicit overflow footers, and recommender fallback reasons", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-unify-"));
+  try {
+    // 1. Custom BCP-47 tags are preserved across both language and recommender.language,
+    //    and explicit recommender.language overrides work without unknown-key warnings.
+    const jaCfgPath = path.join(root, "ja-config.json");
+    fs.writeFileSync(jaCfgPath, JSON.stringify({ language: "ja" }), "utf8");
+    const jaCfg = loadConfig({ configPath: jaCfgPath, dataDir: path.join(root, "data-ja") });
+    assert.equal(jaCfg.language, "ja");
+    assert.equal(jaCfg.recommender.language, "ja");
+    assert.deepEqual(jaCfg.configWarnings, []);
+
+    const ptCfgPath = path.join(root, "pt-config.json");
+    fs.writeFileSync(ptCfgPath, JSON.stringify({ language: "pt_BR" }), "utf8");
+    const ptCfg = loadConfig({ configPath: ptCfgPath, dataDir: path.join(root, "data-pt") });
+    assert.equal(ptCfg.language, "pt-BR");
+    assert.equal(ptCfg.recommender.language, "pt-BR");
+
+    const overrideRecPath = path.join(root, "override-rec.json");
+    fs.writeFileSync(
+      overrideRecPath,
+      JSON.stringify({ language: "zh", recommender: { language: "fr-CA" } }),
+      "utf8",
+    );
+    const overrideRecCfg = loadConfig({ configPath: overrideRecPath, dataDir: path.join(root, "data-rec") });
+    assert.equal(overrideRecCfg.language, "zh");
+    assert.equal(overrideRecCfg.recommender.language, "fr-CA");
+    assert.deepEqual(overrideRecCfg.configWarnings, []);
+
+    // 2. Uninitialized MCP resources return localized guidance for "zh" and "en"
+    const zhCfg = loadConfig({
+      configPath: path.join(root, "missing.json"),
+      dataDir: path.join(root, "data-zh"),
+      apiKey: "test-key",
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    const enCfg = loadConfig({
+      configPath: path.join(root, "missing.json"),
+      dataDir: path.join(root, "data-en"),
+      language: "en",
+      apiKey: "test-key",
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+
+    for (const [uri, zhRe, enRe] of [
+      ["memory://EXPLICIT.md", /尚未保存任何置顶显式记忆.*`agent-memory remember`/, /No explicit pinned memories.*`agent-memory remember`/],
+      ["memory://MEMORY.md", /MEMORY\.md 尚未初始化.*`agent-memory sync`.*`agent-memory dream`/, /MEMORY\.md has not been initialized yet.*`agent-memory sync`.*`agent-memory dream`/],
+      ["memory://RECENT.md", /RECENT\.md 尚未初始化.*`agent-memory sync`.*`agent-memory recent`/, /RECENT\.md has not been initialized yet.*`agent-memory sync`.*`agent-memory recent`/],
+      ["memory://INDEX.md", /INDEX\.md 尚未初始化.*`agent-memory sync`.*`agent-memory dream`/, /INDEX\.md has not been initialized yet.*`agent-memory sync`.*`agent-memory dream`/],
+    ]) {
+      const zhRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: `zh-${uri}`, method: "resources/read", params: { uri } },
+        { cfg: zhCfg },
+      );
+      assert.match(zhRes.result.contents[0].text, zhRe);
+
+      const enRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: `en-${uri}`, method: "resources/read", params: { uri } },
+        { cfg: enCfg },
+      );
+      assert.match(enRes.result.contents[0].text, enRe);
+    }
+
+    // 3. Explicit memory budget overflow footer localizes cleanly in "zh" and "en"
+    const manyMemories = Array.from({ length: 6 }, (_, i) => ({
+      id: `mem_${i + 1}`,
+      content: `Pinned preference #${i + 1} with enough length to overflow the character budget`,
+    }));
+    const zhExplicit = renderExplicitMemoriesMarkdown(manyMemories, {
+      maxTotalChars: 180,
+      maxEntryChars: 100,
+      language: "zh",
+    });
+    const enExplicit = renderExplicitMemoriesMarkdown(manyMemories, {
+      maxTotalChars: 180,
+      maxEntryChars: 100,
+      language: "en",
+    });
+    assert.match(zhExplicit, /因字符预算限制，另有 \d+ 条置顶记忆未显示/);
+    assert.match(enExplicit, /\+\d+ more pinned memories omitted due to budget/);
+
+    // 4. Recent conversations omitted-turn marker localizes cleanly in "zh" and "en"
+    const recentDbCfg = zhCfg;
+    withArchiveDb(recentDbCfg.archiveDbPath, (db) => {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "i18n-recent-s1",
+            source: "alma",
+            title: "I18n Recent Session",
+            created_at_ms: startMs,
+            updated_at_ms: startMs + 7000,
+          },
+        ],
+        messages: Array.from({ length: 7 }, (_, i) => ({
+          id: `i18n-recent-m${i}`,
+          session_id: "i18n-recent-s1",
+          source: "alma",
+          role: "user",
+          content: `i18n recent turn ${i + 1} with uniquelocalizetoken`,
+          created_at_ms: startMs + i * 1000,
+        })),
+      });
+    });
+
+    const zhRecent = buildRecentConversations(recentDbCfg, {
+      maxSessions: 5,
+      maxMsgChars: 220,
+      maxMsgsPerSession: 4,
+      maxTotalChars: 10_000,
+    });
+    const enRecent = buildRecentConversations(
+      { ...recentDbCfg, language: "en" },
+      {
+        maxSessions: 5,
+        maxMsgChars: 220,
+        maxMsgsPerSession: 4,
+        maxTotalChars: 10_000,
+      },
+    );
+    assert.match(zhRecent.markdown, /\[\.\.\. 已省略 3 条 \.\.\.\]/);
+    assert.match(enRecent.markdown, /\[\.\.\. 3 omitted \.\.\.\]/);
+
+    // 5. Recommender LLM fallback reason (when side-model omits reason) localizes in "zh" and "en"
+    const emptyReasonFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, reason: "", summary: "summary" }] }) } }],
+        }),
+    });
+    const zhRec = await recommendContext(recentDbCfg, {
+      prompt: "uniquelocalizetoken",
+      mode: "llm",
+      fetchImpl: emptyReasonFetch,
+      explicit: true,
+    });
+    const enRec = await recommendContext(
+      { ...recentDbCfg, language: "en", recommender: { ...recentDbCfg.recommender, language: "en" } },
+      {
+        prompt: "uniquelocalizetoken",
+        mode: "llm",
+        fetchImpl: emptyReasonFetch,
+        explicit: true,
+      },
+    );
+    assert.equal(zhRec.memories[0].reason, "由侧模型选中");
+    assert.equal(enRec.memories[0].reason, "side-model selected");
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI install-targets auto-resolves sibling bin/agent-memory-mcp.mjs when absent from PATH, keeps bare command when on PATH, and honors --mcp-cmd", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-path-"));
+  try {
+    const cliBin = path.resolve("bin/agent-memory.mjs");
+    const expectedSiblingMcp = path.resolve("bin/agent-memory-mcp.mjs");
+    const claudeDir = path.join(root, ".claude");
+    const claudeMcpPath = path.join(root, ".claude.json");
+    const codexDir = path.join(root, ".codex");
+    const codexConfigPath = path.join(root, ".codex", "config.toml");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: path.join(root, "state"),
+        targets: {
+          claude: {
+            enable: true,
+            dir: claudeDir,
+            claudeFile: path.join(claudeDir, "CLAUDE.md"),
+            mcpConfigPath: claudeMcpPath,
+            injectPrompt: false,
+          },
+          codex: {
+            enable: true,
+            dir: codexDir,
+            agentsFile: path.join(codexDir, "AGENTS.md"),
+            configPath: codexConfigPath,
+            injectPrompt: false,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const runInstall = (extraArgs, envPath) => {
+      const res = spawnSync(process.execPath, [cliBin, "--config", cfgPath, "install-targets", "--target", "claude,codex", ...extraArgs], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: envPath,
+          HOME: root,
+        },
+      });
+      assert.equal(res.status, 0, `install-targets failed: ${res.stderr}`);
+      return res;
+    };
+
+    // 1. Absent from PATH (and non-executable decoy ignored) -> falls back to resolved sibling bin/agent-memory-mcp.mjs
+    const nonExecDir = path.join(root, "non-exec-bin");
+    fs.mkdirSync(nonExecDir, { recursive: true });
+    const nonExecFile = path.join(nonExecDir, "agent-memory-mcp");
+    fs.writeFileSync(nonExecFile, "#!/bin/sh\nexit 0\n", "utf8");
+    fs.chmodSync(nonExecFile, 0o644);
+
+    runInstall([], nonExecDir);
+    const claudeFallback = JSON.parse(fs.readFileSync(claudeMcpPath, "utf8"));
+    assert.deepEqual(claudeFallback.mcpServers["agent-memory"], { command: expectedSiblingMcp, args: [] });
+    const codexFallback = fs.readFileSync(codexConfigPath, "utf8");
+    assert.ok(codexFallback.includes(`command = "${expectedSiblingMcp}"`));
+
+    // 2. Executable agent-memory-mcp on PATH -> keeps bare "agent-memory-mcp"
+    const execDir = path.join(root, "exec-bin");
+    fs.mkdirSync(execDir, { recursive: true });
+    const execFile = path.join(execDir, "agent-memory-mcp");
+    fs.writeFileSync(execFile, "#!/bin/sh\nexit 0\n", "utf8");
+    fs.chmodSync(execFile, 0o755);
+
+    runInstall([], execDir);
+    const claudeOnPath = JSON.parse(fs.readFileSync(claudeMcpPath, "utf8"));
+    assert.deepEqual(claudeOnPath.mcpServers["agent-memory"], { command: "agent-memory-mcp", args: [] });
+    const codexOnPath = fs.readFileSync(codexConfigPath, "utf8");
+    assert.ok(codexOnPath.includes('command = "agent-memory-mcp"'));
+
+    // 3. Explicit --mcp-cmd always wins regardless of PATH
+    runInstall(["--mcp-cmd", "/custom/bin/agent-memory-mcp"], execDir);
+    const claudeExplicit = JSON.parse(fs.readFileSync(claudeMcpPath, "utf8"));
+    assert.deepEqual(claudeExplicit.mcpServers["agent-memory"], { command: "/custom/bin/agent-memory-mcp", args: [] });
+    const codexExplicit = fs.readFileSync(codexConfigPath, "utf8");
+    assert.ok(codexExplicit.includes('command = "/custom/bin/agent-memory-mcp"'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

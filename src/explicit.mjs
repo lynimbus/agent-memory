@@ -5,6 +5,7 @@
  */
 
 import { isEnabled } from "./config.mjs";
+import { DEFAULT_LANGUAGE, formatExplicitMemoryBudgetFooter } from "./i18n.mjs";
 import { createStoreApi } from "./store.mjs";
 import { injectTargets } from "./targets.mjs";
 import { sanitizeSingleLine, stripMemoryMarkers, truncateText, withLock } from "./utils.mjs";
@@ -14,7 +15,11 @@ const DEFAULT_MAX_ENTRY_CHARS = 500;
 
 export function renderExplicitMemoriesMarkdown(
   memories,
-  { maxTotalChars = DEFAULT_MAX_TOTAL_CHARS, maxEntryChars = DEFAULT_MAX_ENTRY_CHARS } = {},
+  {
+    maxTotalChars = DEFAULT_MAX_TOTAL_CHARS,
+    maxEntryChars = DEFAULT_MAX_ENTRY_CHARS,
+    language = DEFAULT_LANGUAGE,
+  } = {},
 ) {
   if (!Array.isArray(memories) || memories.length === 0) return "";
 
@@ -47,13 +52,13 @@ export function renderExplicitMemoriesMarkdown(
   }
 
   if (omitted > 0) {
-    const note = `- … (+${omitted} more pinned memories omitted due to budget)`;
+    const note = formatExplicitMemoryBudgetFooter(omitted, language);
     while (lines.length > 0 && usedChars + 1 + note.length > totalCap) {
       const removed = lines.pop();
       usedChars -= removed.length + (lines.length > 0 ? 1 : 0);
       omitted += 1;
     }
-    const finalNote = `- … (+${omitted} more pinned memories omitted due to budget)`;
+    const finalNote = formatExplicitMemoryBudgetFooter(omitted, language);
     const sep = lines.length > 0 ? 1 : 0;
     if (usedChars + sep + finalNote.length <= totalCap) {
       lines.push(finalNote);
@@ -68,6 +73,7 @@ export function formatExplicitMemoriesMarkdown(cfg, memories) {
   return renderExplicitMemoriesMarkdown(memories, {
     maxTotalChars: cfg?.explicitMemories?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
     maxEntryChars: cfg?.explicitMemories?.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
+    language: cfg?.language ?? DEFAULT_LANGUAGE,
   });
 }
 

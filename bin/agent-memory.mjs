@@ -8,6 +8,32 @@ import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { formatConfigTty, formatConfigView, formatDoctorTty } from "../src/doctor-format.mjs";
 
 const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
+const DEFAULT_MCP_BIN = path.resolve(import.meta.dirname, "agent-memory-mcp.mjs");
+
+function isExecutableFile(filePath) {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveDefaultMcpCommand({
+  commandName = "agent-memory-mcp",
+  envPath = process.env.PATH,
+  fallbackPath = DEFAULT_MCP_BIN,
+} = {}) {
+  const dirs = typeof envPath === "string" ? envPath.split(path.delimiter) : [];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    if (isExecutableFile(path.join(dir, commandName))) {
+      return commandName;
+    }
+  }
+  return fallbackPath;
+}
 
 function formatSignedDelta(n) {
   if (!Number.isFinite(n) || n === 0) return "0";
@@ -757,8 +783,9 @@ function parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelectio
 async function handleInstallTargets({ cfg, flags }) {
   const { KNOWN_TARGETS, installTargetIntegrations, normalizeTargetSelection } = await import("../src/targets.mjs");
   const targets = parseInstallTargetFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection });
+  const explicitMcpCmd = optStr(flags, "mcp-cmd");
   const res = await installTargetIntegrations(cfg, {
-    mcpCommand: optStr(flags, "mcp-cmd", "agent-memory-mcp"),
+    mcpCommand: explicitMcpCmd || resolveDefaultMcpCommand(),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),

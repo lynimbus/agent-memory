@@ -23,6 +23,7 @@ Add this flake to your Home Manager configuration. On Linux (`x86_64-linux`, `aa
 ```nix
 programs.agent-memory = {
   enable = true;
+  language = "en"; # default is "zh"; supports "zh", "en", or any BCP-47 tag (e.g. "ja", "fr")
   apiUrl = "https://api.openai.com/v1/chat/completions"; # or OpenRouter, Ollama, LiteLLM, etc.
   apiKeyFile = "/run/secrets/openai-api-key"; # recommended cross-platform secret file
   dreaming.model = "gpt-4o-mini";
@@ -61,6 +62,8 @@ alias agent-memory='node --disable-warning=ExperimentalWarning /path/to/agent-me
 agent-memory status
 ```
 
+> **Standalone MCP path resolution:** When you run `agent-memory install-targets` without `--mcp-cmd`, it checks whether `agent-memory-mcp` is executable on `PATH`; if not (as in a standalone alias-only setup), it automatically writes the resolved absolute path to the sibling `bin/agent-memory-mcp.mjs` into your target MCP configs.
+
 ## API Key Setup
 
 Local archiving (`archive`), recent-window refreshes (`recent`), and keyword search (`search`) require **no API key**.
@@ -77,12 +80,15 @@ To enable LLM-powered memory synthesis (`dream` / `sync`) and LLM context recomm
 
    ```json
    {
+     "language": "en",
      "apiUrl": "https://api.openai.com/v1/chat/completions",
      "apiKeyFile": "~/.config/agent-memory/api-key",
      "dreaming": { "model": "gpt-4o-mini" },
      "recommender": { "model": "gpt-4o-mini" }
    }
    ```
+
+   > **Language default:** `"language"` defaults to `"zh"` (matching Home Manager). Set `"language": "en"` (or any BCP-47 tag such as `"ja"` or `"fr"`) once at the top level — `recommender.language` inherits `"language"` automatically unless explicitly overridden.
 
 2. **Environment variables:** Export `AGENT_MEMORY_API_KEY` (or `AGENT_MEMORY_API_KEY_FILE`, or fallback `OPENAI_API_KEY`). On Linux Home Manager, you can also pass a `systemd` `environmentFile`.
 
@@ -136,10 +142,11 @@ Register the `agent-memory` MCP server in **Claude Code**, **Codex CLI**, or **C
 # Preview changes without modifying any files
 agent-memory install-targets --target claude --dry-run
 
-# Configure a single client (pass --mcp-cmd if agent-memory-mcp is not on PATH)
+# Configure a single client (auto-resolves bin/agent-memory-mcp.mjs if agent-memory-mcp is not on PATH; pass --mcp-cmd to override)
+agent-memory install-targets --target claude
+agent-memory install-targets --target codex
+agent-memory install-targets --target cursor
 agent-memory install-targets --target claude --mcp-cmd /path/to/agent-memory-mcp
-agent-memory install-targets --target codex --mcp-cmd /path/to/agent-memory-mcp
-agent-memory install-targets --target cursor --mcp-cmd /path/to/agent-memory-mcp
 
 # Configure multiple clients (repeatable or comma-separated)
 agent-memory install-targets --target claude,codex,cursor

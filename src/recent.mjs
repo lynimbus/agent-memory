@@ -11,6 +11,7 @@
 import fs from "node:fs";
 
 import { isEnabled } from "./config.mjs";
+import { DEFAULT_LANGUAGE, formatOmittedTurnsMarker } from "./i18n.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
@@ -66,7 +67,10 @@ function cleanUserMessages(rawMessages, { filterNoise }) {
   return cleaned;
 }
 
-function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession, filterNoise }) {
+function selectSessionUserMessages(
+  rawMessages,
+  { maxMsgChars, maxMsgsPerSession, filterNoise, language = DEFAULT_LANGUAGE },
+) {
   const cleaned = cleanUserMessages(rawMessages, { filterNoise });
   if (cleaned.length === 0) return { parts: [], turnCount: 0 };
 
@@ -82,7 +86,7 @@ function selectSessionUserMessages(rawMessages, { maxMsgChars, maxMsgsPerSession
       .slice(-(maxMsgsPerSession - 1))
       .map((line) => truncateText(line, maxMsgChars))
       .filter(Boolean);
-    const parts = [head, `[... ${omittedCount} omitted ...]`, ...tail].filter(Boolean);
+    const parts = [head, formatOmittedTurnsMarker(omittedCount, language), ...tail].filter(Boolean);
     return { parts, turnCount: (head ? 1 : 0) + tail.length };
   }
   const parts = cleaned.map((line) => truncateText(line, maxMsgChars)).filter(Boolean);
@@ -97,6 +101,7 @@ export function buildRecentConversations(
     maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 8,
     maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 10_000,
     filterNoise = cfg.recentConversations?.filterNoise ?? true,
+    language = cfg?.language ?? DEFAULT_LANGUAGE,
     store = createStoreApi(cfg),
   } = {},
 ) {
@@ -190,6 +195,7 @@ export function buildRecentConversations(
           maxMsgChars,
           maxMsgsPerSession,
           filterNoise,
+          language,
         });
         userTurns = selected.parts;
         turnCount = selected.turnCount;
