@@ -2,6 +2,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import {
+  formatBackupTty,
+  formatRestoreTty,
+  getBackupStatus,
+  listBackups,
+  restoreBackup,
+  runBackup,
+} from "../src/backup.mjs";
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { buildConfigOverrides, isEnabled, loadConfig } from "../src/config.mjs";
@@ -261,7 +269,7 @@ function formatExplicitTty(cmd, data) {
     }
     return `Forgot ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`;
   }
-  if (cmd === "restore") {
+  if (cmd === "unforget") {
     const count = data?.count ?? data?.ids?.length ?? 0;
     return `Restored ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`;
   }
@@ -323,7 +331,7 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
     case "remember":
     case "edit":
     case "forget":
-    case "restore":
+    case "unforget":
     case "list":
       return formatExplicitTty(cmd, data);
     case "inject":
@@ -334,6 +342,10 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatConfigTty(data);
     case "doctor":
       return formatDoctorTty(data);
+    case "backup":
+      return formatBackupTty(data);
+    case "restore":
+      return formatRestoreTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -820,7 +832,7 @@ function handleForget({ cfg, positional, flags }) {
   });
 }
 
-function handleRestore({ cfg, positional, flags }) {
+function handleUnforget({ cfg, positional, flags }) {
   let id = optStr(flags, "id");
   let query = optStr(flags, "query");
   if (!id && !query && positional.length > 0) {
@@ -980,6 +992,32 @@ function handleDoctor({ configPath, language = null, flags }) {
   });
 }
 
+function handleBackup({ cfg, positional, flags }) {
+  const action = (positional[0] || "status").trim();
+  const outDir = optStr(flags, "out");
+  const keep = flags.keep !== undefined ? optNum(flags, "keep", null) : null;
+
+  if (action === "run") {
+    return runBackup(cfg, { outDir, keep });
+  }
+  if (action === "list") {
+    return listBackups(cfg, { outDir });
+  }
+  if (action === "status") {
+    return getBackupStatus(cfg, { outDir });
+  }
+  throw new Error(`Unknown backup action: ${action}. Use: run | list | status`);
+}
+
+function handleRestore({ cfg, positional, flags }) {
+  const snapshotRef = positional[0];
+  return restoreBackup(cfg, snapshotRef, {
+    dryRun: optBool(flags, "dry-run"),
+    force: optBool(flags, "force"),
+    noInject: optBool(flags, "no-inject"),
+  });
+}
+
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
@@ -998,11 +1036,13 @@ export const COMMAND_HANDLERS = Object.freeze({
   remember: handleRemember,
   edit: handleEdit,
   forget: handleForget,
-  restore: handleRestore,
+  unforget: handleUnforget,
   list: handleList,
   status: handleStatus,
   config: handleConfig,
   doctor: handleDoctor,
+  backup: handleBackup,
+  restore: handleRestore,
 });
 
 async function main() {

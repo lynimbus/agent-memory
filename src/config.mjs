@@ -339,6 +339,10 @@ export const DEFAULT_CONFIG = {
     stripPrivateTags: true,
     excludedProjects: [],
   },
+  backup: {
+    dir: null,
+    keep: null,
+  },
   sources: {
     alma: {
       enable: true,
@@ -731,6 +735,7 @@ export function loadConfig(overrides = {}) {
     almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
+    backupsDir: cfg.backup?.dir ? expandHome(cfg.backup.dir) : path.join(dataDir, "backups"),
     recommender: {
       ...cfg.recommender,
       language: resolvedRecommenderLanguage,

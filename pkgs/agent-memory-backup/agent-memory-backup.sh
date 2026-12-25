@@ -49,7 +49,8 @@ flock -n 9 || {
 }
 
 tmp_db=""
-trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi' EXIT
+tmp_bundle=""
+trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi; if [[ -n "$tmp_bundle" ]]; then rm -f "$tmp_bundle"; fi' EXIT
 
 clone_repo() {
   rm -rf "$REPO_DIR"
@@ -81,6 +82,16 @@ if [[ -d "$DATA_DIR/memory" ]]; then
   rsync -a --delete --exclude='.git' --exclude='*.lock' --exclude='*.tmp' "$DATA_DIR/memory/" "$DEST/memory/"
 else
   rm -rf "${DEST:?}/memory"
+fi
+
+# Preserve memory/.git commit history as a portable Git bundle alongside the plain Markdown files.
+if [[ -d "$DATA_DIR/memory/.git" ]] && git -C "$DATA_DIR/memory" rev-parse --verify HEAD >/dev/null 2>&1; then
+  tmp_bundle="$(mktemp "$CACHE_DIR/memory.bundle.XXXXXX")"
+  git -C "$DATA_DIR/memory" bundle create "$tmp_bundle" HEAD --all >/dev/null
+  mv -f "$tmp_bundle" "$DEST/memory.bundle"
+  tmp_bundle=""
+else
+  rm -f "$DEST/memory.bundle"
 fi
 
 # Explicit whitelist of additional persisted state files; excludes locks, WAL/SHM, and rebuildable caches.

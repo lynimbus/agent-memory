@@ -568,6 +568,17 @@ in
         description = "systemd RandomizedDelaySec for agent-memory-backup.";
       };
 
+      launchdStartCalendarInterval = lib.mkOption {
+        type = lib.types.listOf (lib.types.attrsOf lib.types.int);
+        default = [
+          {
+            Hour = 3;
+            Minute = 0;
+          }
+        ];
+        description = "macOS launchd StartCalendarInterval entries for periodic agent-memory-backup.";
+      };
+
       cacheDir = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -730,6 +741,28 @@ in
           AccuracySec = "1m";
         };
         Install.WantedBy = [ "timers.target" ];
+      };
+
+      launchd.agents.agent-memory-backup = lib.mkIf pkgs.stdenv.isDarwin {
+        enable = true;
+        config = {
+          ProgramArguments = [
+            "${cfg.backup.package}/bin/agent-memory-backup"
+          ];
+          EnvironmentVariables = {
+            XDG_CACHE_HOME = config.xdg.cacheHome;
+            XDG_STATE_HOME = config.xdg.stateHome;
+            AGENT_MEMORY_DATA_DIR = cfg.dataDir;
+            AGENT_MEMORY_BACKUP_REPO = cfg.backup.repo;
+            AGENT_MEMORY_BACKUP_SUBDIR = cfg.backup.subdir;
+            AGENT_MEMORY_BACKUP_BRANCH = cfg.backup.branch;
+          }
+          // lib.optionalAttrs (cfg.backup.cacheDir != null) {
+            AGENT_MEMORY_BACKUP_CACHE = cfg.backup.cacheDir;
+          };
+          StartCalendarInterval = cfg.backup.launchdStartCalendarInterval;
+          ProcessType = "Background";
+        };
       };
     })
   ];
