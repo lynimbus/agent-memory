@@ -15,13 +15,10 @@ import {
 import {
   queryObeliskOverview,
   queryObeliskRecentMessages,
-  queryObeliskSessions,
   queryObeliskSessionsDb,
-  queryObeliskTurns,
   queryObeliskTurnsDb,
   queryObeliskUserMessagesForSessions,
   queryObeliskUserSessionMetadata,
-  searchObeliskDb,
   searchObeliskWithDb,
   withObeliskDb,
 } from "./obelisk.mjs";
@@ -38,9 +35,7 @@ import {
   listRecentForgottenMemories,
   queryLocalOverview,
   queryLocalRecentMessages,
-  queryLocalSessions,
   queryLocalSessionsDb,
-  queryLocalTurns,
   queryLocalTurnsDb,
   queryLocalUserMessagesForSessions,
   queryLocalUserSessionMetadata,
