@@ -346,9 +346,19 @@ export const COMMAND_REGISTRY = Object.freeze({
     ]),
   }),
   inject: Object.freeze({
-    summary: "Inject MEMORY.md, RECENT.md, and explicit memories into configured targets",
+    summary: "Inject MEMORY.md, RECENT.md, and explicit memories into configured or selected targets",
     usage: "",
     flags: Object.freeze({
+      target: Object.freeze({
+        type: "string",
+        multiple: true,
+        valueLabel: "<name>",
+        description: "Target client(s) to inject (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+      }),
+      detect: Object.freeze({
+        type: "boolean",
+        description: "Auto-detect and inject only targets whose config directory already exists",
+      }),
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Preview target file updates without writing",
@@ -358,10 +368,16 @@ export const COMMAND_REGISTRY = Object.freeze({
         description: "Create and inject auto-mode targets even if their base directory does not exist yet",
       }),
     }),
-    examples: Object.freeze(["agent-memory inject", "agent-memory inject --dry-run", "agent-memory inject --force"]),
+    examples: Object.freeze([
+      "agent-memory inject",
+      "agent-memory inject --target claude,codex",
+      "agent-memory inject --detect",
+      "agent-memory inject --dry-run",
+      "agent-memory inject --force",
+    ]),
   }),
   "install-targets": Object.freeze({
-    summary: "Install MCP, extension, and memory markers into configured agent targets",
+    summary: "Register MCP servers and install the Pi extension (run 'agent-memory inject' for memory markers)",
     usage: "",
     flags: Object.freeze({
       "mcp-cmd": Object.freeze({
@@ -405,7 +421,7 @@ export const COMMAND_REGISTRY = Object.freeze({
     ]),
   }),
   "uninstall-targets": Object.freeze({
-    summary: "Remove agent-memory markers and integrations from configured agent targets",
+    summary: "Remove agent-memory markers and integrations from configured or selected agent targets",
     usage: "",
     flags: Object.freeze({
       target: Object.freeze({
@@ -413,6 +429,14 @@ export const COMMAND_REGISTRY = Object.freeze({
         multiple: true,
         valueLabel: "<name>",
         description: "Target client(s) to uninstall (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+      }),
+      detect: Object.freeze({
+        type: "boolean",
+        description: "Auto-detect and uninstall only targets whose config directory already exists",
+      }),
+      all: Object.freeze({
+        type: "boolean",
+        description: "Uninstall managed markers and integrations across all known targets regardless of enable state",
       }),
       "dry-run": Object.freeze({
         type: "boolean",
@@ -422,6 +446,8 @@ export const COMMAND_REGISTRY = Object.freeze({
     examples: Object.freeze([
       "agent-memory uninstall-targets --dry-run",
       "agent-memory uninstall-targets --target claude,codex",
+      "agent-memory uninstall-targets --detect",
+      "agent-memory uninstall-targets --all",
     ]),
   }),
   history: Object.freeze({
