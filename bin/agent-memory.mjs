@@ -366,52 +366,6 @@ export async function runRecentCommand(
   );
 }
 
-export async function runDreamCommand(
-  cfg,
-  {
-    lookbackHours = cfg.dreaming.lookbackHours,
-    dryRun = false,
-    now,
-    callApi,
-    fetchImpl,
-  } = {},
-) {
-  return await withLock(
-    cfg.dreamLockPath,
-    async () => {
-      const prepared = prepareDreaming(cfg, { lookbackHours, ...(now ? { now } : {}) });
-      if (prepared.skipped) {
-        if (dryRun) {
-          return { dreamed: prepared, recent: null, injected: null };
-        }
-        return await withLock(cfg.lockPath, () => {
-          const recent = refreshRecentConversations(cfg);
-          const injected = !recent?.changed ? null : injectTargets(cfg);
-          return { dreamed: prepared, recent, injected };
-        });
-      }
-
-      const synthesized = await synthesizeDreaming(cfg, prepared, {
-        ...(callApi ? { callApi } : {}),
-        ...(fetchImpl ? { fetchImpl } : {}),
-      });
-
-      if (dryRun) {
-        const dreamed = commitDreaming(cfg, prepared, synthesized, { dryRun: true });
-        return { dreamed, recent: null, injected: null };
-      }
-
-      return await withLock(cfg.lockPath, () => {
-        const dreamed = commitDreaming(cfg, prepared, synthesized, { dryRun: false });
-        const recent = refreshRecentConversations(cfg);
-        const injected = dreamed.skipped && !recent?.changed ? null : injectTargets(cfg);
-        return { dreamed, recent, injected };
-      });
-    },
-    { enabled: !dryRun },
-  );
-}
-
 function formatDreamDegradedResult(err, { messageCount = 0, dryRun = false } = {}) {
   const message = err instanceof Error ? err.message : String(err || "Unknown dreaming error");
   return {
@@ -427,6 +381,65 @@ function formatDreamDegradedResult(err, { messageCount = 0, dryRun = false } = {
   };
 }
 
+async function runDreamingPipeline(
+  cfg,
+  { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now, callApi, fetchImpl, degradeOnError = false, finalize },
+) {
+  const commit = (prepared, synthesized) => {
+    try {
+      return commitDreaming(cfg, prepared, synthesized, { dryRun });
+    } catch (err) {
+      if (!degradeOnError) throw err;
+      return formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun });
+    }
+  };
+
+  return await withLock(
+    cfg.dreamLockPath,
+    async () => {
+      const prepared = prepareDreaming(cfg, { lookbackHours, ...(now ? { now } : {}) });
+      let dream = prepared.skipped ? prepared : null;
+      let synthesized = null;
+
+      if (!dream) {
+        try {
+          synthesized = await synthesizeDreaming(cfg, prepared, {
+            ...(callApi ? { callApi } : {}),
+            ...(fetchImpl ? { fetchImpl } : {}),
+          });
+        } catch (err) {
+          if (!degradeOnError) throw err;
+          dream = formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun });
+        }
+      }
+
+      if (dryRun) {
+        return finalize(dream ?? commit(prepared, synthesized), { dryRun: true });
+      }
+
+      return await withLock(cfg.lockPath, () =>
+        finalize(dream ?? commit(prepared, synthesized), { dryRun: false }),
+      );
+    },
+    { enabled: !dryRun },
+  );
+}
+
+export async function runDreamCommand(
+  cfg,
+  { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now, callApi, fetchImpl } = {},
+) {
+  return await runDreamingPipeline(cfg, {
+    lookbackHours, dryRun, now, callApi, fetchImpl,
+    finalize: (dreamed, { dryRun: isDryRun }) => {
+      if (isDryRun) return { dreamed, recent: null, injected: null };
+      const recent = refreshRecentConversations(cfg);
+      const injected = dreamed.skipped && !recent?.changed ? null : injectTargets(cfg);
+      return { dreamed, recent, injected };
+    },
+  });
+}
+
 export async function runSyncCommand(
   cfg,
   {
@@ -439,81 +452,29 @@ export async function runSyncCommand(
     fetchImpl,
   } = {},
 ) {
-  if (archiveOnly) {
-    return await withLock(
-      cfg.lockPath,
-      () => {
-        const archive = collectAll(cfg, { full });
-        const recent = dryRun ? null : refreshRecentConversations(cfg);
-        const inject = dryRun ? null : injectTargets(cfg);
-        return { archive, recent, dream: null, inject };
-      },
-      { enabled: !dryRun },
-    );
-  }
-
-  const { archive, recent } = await withLock(
+  const { archive, recent, inject: archiveInject } = await withLock(
     cfg.lockPath,
     () => {
       const archiveRes = collectAll(cfg, { full });
       const recentRes = dryRun ? null : refreshRecentConversations(cfg);
-      return { archive: archiveRes, recent: recentRes };
+      const injectRes = archiveOnly && !dryRun ? injectTargets(cfg) : null;
+      return { archive: archiveRes, recent: recentRes, inject: injectRes };
     },
     { enabled: !dryRun },
   );
 
-  const { dream, inject } = await withLock(
-    cfg.dreamLockPath,
-    async () => {
-      const prepared = prepareDreaming(cfg, { lookbackHours, ...(now ? { now } : {}) });
-      if (prepared.skipped) {
-        if (dryRun) {
-          return { dream: prepared, inject: null };
-        }
-        const injectRes = await withLock(cfg.lockPath, () => injectTargets(cfg));
-        return { dream: prepared, inject: injectRes };
-      }
+  if (archiveOnly) {
+    return { archive, recent, dream: null, inject: archiveInject };
+  }
 
-      let synthesized;
-      try {
-        synthesized = await synthesizeDreaming(cfg, prepared, {
-          ...(callApi ? { callApi } : {}),
-          ...(fetchImpl ? { fetchImpl } : {}),
-        });
-      } catch (err) {
-        const dreamErr = formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun });
-        if (dryRun) {
-          return { dream: dreamErr, inject: null };
-        }
-        const injectRes = await withLock(cfg.lockPath, () => injectTargets(cfg));
-        return { dream: dreamErr, inject: injectRes };
-      }
-
-      if (dryRun) {
-        try {
-          const dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: true });
-          return { dream: dreamRes, inject: null };
-        } catch (err) {
-          return {
-            dream: formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun: true }),
-            inject: null,
-          };
-        }
-      }
-
-      return await withLock(cfg.lockPath, () => {
-        let dreamRes;
-        try {
-          dreamRes = commitDreaming(cfg, prepared, synthesized, { dryRun: false });
-        } catch (err) {
-          dreamRes = formatDreamDegradedResult(err, { messageCount: prepared.messageCount, dryRun: false });
-        }
-        const injectRes = injectTargets(cfg);
-        return { dream: dreamRes, inject: injectRes };
-      });
-    },
-    { enabled: !dryRun },
-  );
+  const { dream, inject } = await runDreamingPipeline(cfg, {
+    lookbackHours, dryRun, now, callApi, fetchImpl,
+    degradeOnError: true,
+    finalize: (dreamRes, { dryRun: isDryRun }) => ({
+      dream: dreamRes,
+      inject: isDryRun ? null : injectTargets(cfg),
+    }),
+  });
 
   return { archive, recent, dream, inject };
 }
