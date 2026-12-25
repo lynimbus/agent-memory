@@ -81,6 +81,14 @@ export function formatConfigView(cfg) {
       ...rest.recommender,
       enabled: isEnabled(rest.recommender, true),
     },
+    embeddings: (() => {
+      const { apiKey: embApiKey, ...embRest } = rest.embeddings || {};
+      return {
+        ...embRest,
+        enabled: isEnabled(rest.embeddings, false),
+        apiKeyConfigured: Boolean(embApiKey || apiKey),
+      };
+    })(),
     privacy: rest.privacy,
     sources: Object.fromEntries(
       Object.entries(rest.sources || {}).map(([name, section]) => [
@@ -118,6 +126,7 @@ export function formatConfigTty(data) {
     ...(data.apiKeyFile ? [`  API key file:      ${data.apiKeyFile}`] : []),
     `  Dreaming model:    ${data.dreaming?.model ?? "unset"} (lookback: ${data.dreaming?.lookbackHours ?? "?"}h)`,
     `  Recommender model: ${data.recommender?.model ?? "unset"} (mode: ${data.recommender?.mode ?? "?"}, language: ${data.recommender?.language ?? "en"})`,
+    `  Embeddings:        ${data.embeddings?.enabled ? `enabled (${data.embeddings?.model ?? "unset"})` : "disabled"}`,
     "",
     "Sources:",
     ...Object.entries(data.sources || {}).map(([name, src]) => {

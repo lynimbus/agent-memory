@@ -9,6 +9,8 @@
  *      ranking on timeout or network error.
  */
 
+import fs from "node:fs";
+
 import {
   isEnabled,
   isProjectExcluded,
@@ -17,10 +19,12 @@ import {
   normalizeProjectPath,
 } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
+import { embedQuery, resolveEmbeddingsConfig } from "./embeddings.mjs";
 import {
   buildRecommenderUserPrompt,
   DEFAULT_LANGUAGE,
   formatHeuristicReason,
+  formatSemanticHeuristicReason,
   getRecallIntroHeader,
   getRecommenderSystemPrompt,
   normalizeLanguage,
@@ -77,11 +81,12 @@ export function scoreHeuristic(
   } = {},
 ) {
   const terms = Array.isArray(precomputedTerms) ? precomputedTerms : resolveScoringTerms(query);
-  if (terms.length === 0) return [];
+  const hasSemanticHits = hits.some((h) => typeof h?.similarity === "number" && Number.isFinite(h.similarity) && h.similarity > 0);
+  if (terms.length === 0 && !hasSemanticHits) return [];
 
   const activeProject = normalizeProjectPath(project || cwd);
   const allowAncestor = !normalizeProjectPath(project);
-  const denom = Math.max(1, Math.min(terms.length, HEURISTIC_TERM_DENOM_CAP));
+  const denom = Math.max(1, Math.min(terms.length || 1, HEURISTIC_TERM_DENOM_CAP));
   const scored = [];
   const seenSession = new Set();
 
@@ -111,10 +116,19 @@ export function scoreHeuristic(
         }
       }
     }
-    if (matched === 0) continue;
+    const semanticSim =
+      typeof h.similarity === "number" && Number.isFinite(h.similarity) && h.similarity > 0
+        ? Math.min(1, h.similarity)
+        : 0;
+    if (matched === 0 && semanticSim === 0) continue;
 
     const projectMatch = Boolean(activeProject && matchesProjectFilter(h.project, activeProject, { allowAncestor }));
-    let score = Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT;
+    const lexicalComponent = matched > 0 ? Math.min(1, matched / denom) * HEURISTIC_TERM_COVERAGE_WEIGHT : 0;
+    const semanticComponent = semanticSim > 0 ? semanticSim * HEURISTIC_TERM_COVERAGE_WEIGHT : 0;
+    let score = Math.max(lexicalComponent, semanticComponent);
+    if (matched > 0 && semanticSim > 0) {
+      score = Math.min(HEURISTIC_TERM_COVERAGE_WEIGHT, score + 0.08);
+    }
     if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
     if (projectMatch) score += HEURISTIC_PROJECT_MATCH_BONUS;
     if (h.source === "explicit" || h.explicit) score += 0.08;
@@ -133,7 +147,10 @@ export function scoreHeuristic(
       hit: h,
       score: rounded,
       projectMatch,
-      reason: formatHeuristicReason(matched, h.source, language),
+      reason:
+        matched > 0
+          ? formatHeuristicReason(matched, h.source, language)
+          : formatSemanticHeuristicReason(semanticSim, h.source, language),
       summary: "",
     });
   }
@@ -394,6 +411,7 @@ export async function recommendContext(
     project = null,
     limit = cfg.recommender.maxSelected,
     mode = cfg.recommender.mode,
+    searchType = "hybrid",
     timeoutMs = cfg.recommender.timeoutMs,
     fetchImpl = fetch,
     explicit = false,
@@ -436,10 +454,58 @@ export async function recommendContext(
     if (msg && !warnings.includes(msg)) warnings.push(msg);
   };
   const resolvedStore = store || createStoreApi(cfg, { onWarning });
+  const normalizedSearchType =
+    searchType === "hybrid" || searchType === "vector" || searchType === "text" ? searchType : "hybrid";
+
+  let effectiveSearchType = normalizedSearchType;
+  let precomputedVector = null;
+  let precomputedModel = null;
+  let maxScanRows;
+  let minSimilarity;
+
+  if (normalizedSearchType !== "text") {
+    const embCfg = resolveEmbeddingsConfig(cfg);
+    maxScanRows = embCfg.maxScanRows;
+    minSimilarity = embCfg.minSimilarity;
+    if (!embCfg.enabled) {
+      if (normalizedSearchType === "vector") {
+        onWarning("Embeddings are disabled; falling back to lexical FTS5 search.");
+      }
+      effectiveSearchType = "text";
+    } else if (!embCfg.configured) {
+      onWarning(`Embeddings enabled but not configured (${embCfg.reason}); falling back to lexical FTS5 search.`);
+      effectiveSearchType = "text";
+    } else if (!cfg?.archiveDbPath || !fs.existsSync(cfg.archiveDbPath)) {
+      effectiveSearchType = "text";
+    } else {
+      try {
+        const embedded = await embedQuery(cfg, cleanPrompt, { fetchImpl });
+        precomputedVector = embedded.vector;
+        precomputedModel = embCfg.model;
+      } catch (err) {
+        onWarning(`Embeddings query failed (${err?.message || err}); falling back to lexical FTS5 search.`);
+        effectiveSearchType = "text";
+      }
+    }
+  }
+
+  const vectorSearchArgs =
+    effectiveSearchType !== "text" && precomputedVector && precomputedModel
+      ? {
+          searchType: effectiveSearchType,
+          queryVector: precomputedVector,
+          embeddingModel: precomputedModel,
+          maxScanRows,
+          minSimilarity,
+        }
+      : { searchType: "text" };
+
   const searchFn =
-    useReadWorker && typeof resolvedStore.searchAsync === "function"
-      ? (opts) => resolvedStore.searchAsync({ ...opts, onWarning })
-      : (opts) => resolvedStore.search({ ...opts, onWarning });
+    typeof resolvedStore.hybridSearch === "function"
+      ? (opts) => resolvedStore.hybridSearch({ ...opts, ...vectorSearchArgs, useReadWorker, fetchImpl, onWarning })
+      : useReadWorker && typeof resolvedStore.searchAsync === "function"
+        ? (opts) => resolvedStore.searchAsync({ ...opts, ...vectorSearchArgs, onWarning })
+        : (opts) => resolvedStore.search({ ...opts, ...vectorSearchArgs, onWarning });
   const rawHits = await retrieveCandidates(searchFn, {
     cleanPrompt,
     cleanProject,

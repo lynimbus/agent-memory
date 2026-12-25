@@ -253,6 +253,15 @@ export function formatHeuristicReason(matched, source, language = DEFAULT_LANGUA
   return `Matched ${matched} ${matched === 1 ? "keyword" : "keywords"} (${source})`;
 }
 
+export function formatSemanticHeuristicReason(similarity, source, language = DEFAULT_LANGUAGE) {
+  const pct = Math.round(Math.max(0, Math.min(1, Number(similarity) || 0)) * 100);
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  if (locale.templateKey === "zh") {
+    return `语义匹配 ${pct}%（${source}）`;
+  }
+  return `Semantic match ${pct}% (${source})`;
+}
+
 export function getRecallIntroHeader(language = DEFAULT_LANGUAGE) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
   if (locale.templateKey === "zh") {

@@ -5,6 +5,7 @@
 import fs from "node:fs";
 
 import { compileProjectMatcher, isEnabled, normalizeExcludedProjects } from "../config.mjs";
+import { embedQuery, resolveEmbeddingsConfig } from "../embeddings.mjs";
 import {
   canonicalSessionKey,
   parseTimeBoundMs,
@@ -12,6 +13,7 @@ import {
   stripSystemWrappers,
   toIsoAndMs,
 } from "../utils.mjs";
+import { fuseWithRrf } from "../vector.mjs";
 import {
   queryObeliskOverview,
   queryObeliskRecentMessages,
@@ -33,7 +35,9 @@ import {
   validateReadonlySql,
 } from "./sql.mjs";
 import {
+  DEFAULT_VECTOR_SCAN_LIMIT,
   forgetExplicitMemory,
+  getEmbeddingStatsDb,
   listExplicitMemories,
   listRecentForgottenMemories,
   queryLocalOverview,
@@ -46,7 +50,9 @@ import {
   queryLocalUserSessionMetadata,
   saveExplicitMemory,
   searchExplicitMemoriesDb,
+  searchExplicitVectorsDb,
   searchLocalDb,
+  searchLocalVectorsDb,
   withArchiveDb,
 } from "./sqlite.mjs";
 
@@ -271,45 +277,159 @@ export function searchArchiveWithProviders(
     limit = 15,
     includeObelisk = true,
     rawFts = false,
+    searchType = "text",
+    queryVector = null,
+    embeddingModel = null,
+    maxScanRows = DEFAULT_VECTOR_SCAN_LIMIT,
+    minSimilarity = 0.15,
     onWarning = null,
   } = {},
   providers = syncReadProviders,
 ) {
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
   const queryLocal = !source || !source.startsWith("obelisk");
-  const { explicitHits, localHits } = queryLocal
+  const normalizedSearchType =
+    searchType === "hybrid" || searchType === "vector" || searchType === "text" ? searchType : "text";
+  const wantVector =
+    queryLocal &&
+    !rawFts &&
+    (normalizedSearchType === "hybrid" || normalizedSearchType === "vector") &&
+    Boolean(queryVector && queryVector.length > 0 && embeddingModel);
+
+  const localResult = queryLocal
     ? providers.withArchiveRead(
         archiveDbPath,
-        (db) => ({
-          explicitHits: searchExplicitMemoriesDb(db, {
-            query,
-            since,
-            until,
-            source,
-            project,
-            allowAncestor,
-            limit,
-            rawFts,
-            excludedProjects,
-          }),
-          localHits:
-            source === "explicit"
-              ? []
-              : searchLocalDb(db, {
-                  query,
-                  since,
-                  until,
-                  source,
-                  project,
-                  allowAncestor,
-                  limit,
-                  rawFts,
-                  excludedProjects,
-                }),
-        }),
-        { fallback: { explicitHits: [], localHits: [] } },
+        (db) => {
+          let explicitHits = [];
+          let localHits = [];
+          let explicitVectorHits = [];
+          let localVectorHits = [];
+          let vectorWarning = null;
+          let fellBackToLexical = false;
+
+          if (wantVector) {
+            const stats = getEmbeddingStatsDb(db, embeddingModel, queryVector.length);
+            if (stats.totalForModelAndDims === 0) {
+              fellBackToLexical = true;
+              if (stats.totalForModel > 0) {
+                vectorWarning =
+                  `Embeddings dimension mismatch for model "${embeddingModel}" ` +
+                  `(query dims=${queryVector.length}, indexed dims=${stats.dimensionsForModel.join(", ")}); ` +
+                  "falling back to lexical FTS5 search.";
+              } else if (stats.otherModels.length > 0) {
+                vectorWarning =
+                  `Embeddings model mismatch: no vectors indexed for model "${embeddingModel}" ` +
+                  `(existing vectors use: ${stats.otherModels.join(", ")}); ` +
+                  "falling back to lexical FTS5 search.";
+              } else {
+                vectorWarning =
+                  `No embeddings indexed for model "${embeddingModel}"; ` +
+                  "falling back to lexical FTS5 search.";
+              }
+            } else {
+              explicitVectorHits = searchExplicitVectorsDb(db, {
+                queryVector,
+                model: embeddingModel,
+                since,
+                until,
+                source,
+                project,
+                allowAncestor,
+                limit,
+                excludedProjects,
+                maxScanRows,
+                minSimilarity,
+              });
+              localVectorHits =
+                source === "explicit"
+                  ? []
+                  : searchLocalVectorsDb(db, {
+                      queryVector,
+                      model: embeddingModel,
+                      since,
+                      until,
+                      source,
+                      project,
+                      allowAncestor,
+                      limit,
+                      excludedProjects,
+                      maxScanRows,
+                      minSimilarity,
+                    });
+            }
+          }
+
+          const runLexical = !wantVector || normalizedSearchType === "hybrid" || fellBackToLexical;
+          if (runLexical) {
+            explicitHits = searchExplicitMemoriesDb(db, {
+              query,
+              since,
+              until,
+              source,
+              project,
+              allowAncestor,
+              limit,
+              rawFts,
+              excludedProjects,
+            });
+            localHits =
+              source === "explicit"
+                ? []
+                : searchLocalDb(db, {
+                    query,
+                    since,
+                    until,
+                    source,
+                    project,
+                    allowAncestor,
+                    limit,
+                    rawFts,
+                    excludedProjects,
+                  });
+          }
+
+          return {
+            explicitHits,
+            localHits,
+            explicitVectorHits,
+            localVectorHits,
+            vectorWarning,
+            fellBackToLexical,
+          };
+        },
+        {
+          fallback: {
+            explicitHits: [],
+            localHits: [],
+            explicitVectorHits: [],
+            localVectorHits: [],
+            vectorWarning: null,
+            fellBackToLexical: wantVector,
+          },
+        },
       )
-    : { explicitHits: [], localHits: [] };
-  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
+    : {
+        explicitHits: [],
+        localHits: [],
+        explicitVectorHits: [],
+        localVectorHits: [],
+        vectorWarning: null,
+        fellBackToLexical: false,
+      };
+
+  if (localResult.vectorWarning && typeof warningHandler === "function") {
+    warningHandler(localResult.vectorWarning);
+  }
+
+  if (wantVector && !localResult.fellBackToLexical && normalizedSearchType === "vector") {
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+    return [...localResult.explicitVectorHits, ...localResult.localVectorHits]
+      .filter((hit) => !isExcludedProject(hit.project))
+      .sort((a, b) => (b.similarity ?? 0) - (a.similarity ?? 0) || Number(b.created_at_ms || 0) - Number(a.created_at_ms || 0))
+      .slice(0, safeLimit)
+      .map((hit) => ({ ...hit, match_type: "vector" }));
+  }
+
   const obHits =
     includeObelisk && source !== "explicit" && (!source || source.startsWith("obelisk"))
       ? providers.withObeliskRead(
@@ -330,11 +450,100 @@ export function searchArchiveWithProviders(
           { fallback: [], onWarning: warningHandler },
         )
       : [];
-  return [...explicitHits, ...localHits, ...obHits].filter((hit) => !isExcludedProject(hit.project));
+
+  const lexicalHits = [...localResult.explicitHits, ...localResult.localHits, ...obHits].filter(
+    (hit) => !isExcludedProject(hit.project),
+  );
+
+  if (wantVector && !localResult.fellBackToLexical && normalizedSearchType === "hybrid") {
+    const vectorHits = [...localResult.explicitVectorHits, ...localResult.localVectorHits]
+      .filter((hit) => !isExcludedProject(hit.project))
+      .sort((a, b) => (b.similarity ?? 0) - (a.similarity ?? 0) || Number(b.created_at_ms || 0) - Number(a.created_at_ms || 0));
+    return fuseWithRrf(lexicalHits, vectorHits, { limit });
+  }
+
+  return lexicalHits;
 }
 
 function searchArchive(ctx, opts = {}) {
   return searchArchiveWithProviders(ctx, opts, syncReadProviders);
+}
+
+async function hybridSearchArchive(ctx, opts = {}) {
+  const {
+    searchType = "hybrid",
+    useReadWorker = false,
+    fetchImpl = fetch,
+    queryVector: providedVector = null,
+    embeddingModel: providedModel = null,
+    onWarning = null,
+    ...restOpts
+  } = opts || {};
+
+  const normalizedSearchType =
+    searchType === "hybrid" || searchType === "vector" || searchType === "text" ? searchType : "hybrid";
+  const warningHandler = resolveWarningHandler(ctx.onWarning, onWarning);
+  const runSearch = (searchOpts) =>
+    useReadWorker
+      ? runReadInWorker("search", ctx, { ...searchOpts, onWarning })
+      : Promise.resolve(searchArchive(ctx, { ...searchOpts, onWarning }));
+
+  const cleanQuery = sanitizeSingleLine(restOpts.query);
+  if (normalizedSearchType === "text" || restOpts.rawFts || !cleanQuery) {
+    return await runSearch({ ...restOpts, searchType: "text" });
+  }
+
+  if (restOpts.source && String(restOpts.source).startsWith("obelisk")) {
+    return await runSearch({ ...restOpts, searchType: "text" });
+  }
+
+  if (providedVector && providedVector.length > 0 && providedModel) {
+    const embCfg = resolveEmbeddingsConfig(ctx.cfg);
+    return await runSearch({
+      ...restOpts,
+      searchType: normalizedSearchType,
+      queryVector: providedVector,
+      embeddingModel: providedModel,
+      maxScanRows: restOpts.maxScanRows ?? embCfg.maxScanRows,
+      minSimilarity: restOpts.minSimilarity ?? embCfg.minSimilarity,
+    });
+  }
+
+  const embCfg = resolveEmbeddingsConfig(ctx.cfg);
+  if (!embCfg.enabled) {
+    if (normalizedSearchType === "vector" && typeof warningHandler === "function") {
+      warningHandler("Embeddings are disabled; falling back to lexical FTS5 search.");
+    }
+    return await runSearch({ ...restOpts, searchType: "text" });
+  }
+  if (!embCfg.configured) {
+    if (typeof warningHandler === "function") {
+      warningHandler(`Embeddings enabled but not configured (${embCfg.reason}); falling back to lexical FTS5 search.`);
+    }
+    return await runSearch({ ...restOpts, searchType: "text" });
+  }
+  if (!ctx.archiveDbPath || !fs.existsSync(ctx.archiveDbPath)) {
+    return await runSearch({ ...restOpts, searchType: "text" });
+  }
+
+  let embedded;
+  try {
+    embedded = await embedQuery(ctx.cfg, cleanQuery, { fetchImpl });
+  } catch (err) {
+    if (typeof warningHandler === "function") {
+      warningHandler(`Embeddings query failed (${err?.message || err}); falling back to lexical FTS5 search.`);
+    }
+    return await runSearch({ ...restOpts, searchType: "text" });
+  }
+
+  return await runSearch({
+    ...restOpts,
+    searchType: normalizedSearchType,
+    queryVector: embedded.vector,
+    embeddingModel: embCfg.model,
+    maxScanRows: restOpts.maxScanRows ?? embCfg.maxScanRows,
+    minSimilarity: restOpts.minSimilarity ?? embCfg.minSimilarity,
+  });
 }
 
 function saveExplicit({ archiveDbPath }, opts = {}) {
@@ -479,6 +688,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
   const stripPrivateTags = cfg.privacy?.stripPrivateTags !== false;
   const ctx = {
+    cfg,
     archiveDbPath: cfg.archiveDbPath,
     obeliskPath,
     obeliskEnabled,
@@ -494,6 +704,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     sessionsAsync: (opts) => runReadInWorker("sessions", ctx, opts),
     search: (opts) => searchArchive(ctx, opts),
     searchAsync: (opts) => runReadInWorker("search", ctx, opts),
+    hybridSearch: (opts) => hybridSearchArchive(ctx, opts),
     recentMessages: (opts) => getRecentMessages(ctx, opts),
     recentUserSessionMetadata: (opts) => getRecentUserSessionMetadata(ctx, opts),
     loadUserMessagesForSessions: (sessionMetas, opts) => loadUserMessagesForSessions(ctx, sessionMetas, opts),

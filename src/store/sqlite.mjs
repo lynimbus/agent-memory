@@ -13,6 +13,7 @@ import {
   hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs, safeChmodSync,
   sanitizeSingleLine, segmentForFts, stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
+import { cosineSimilarity, decodeVectorBlob, encodeVectorBlob } from "../vector.mjs";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -70,7 +71,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
   content,
   search_text,
   tokenize = 'unicode61'
-);`;
+);
+CREATE TABLE IF NOT EXISTS embeddings (
+  item_type TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dimensions INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  vector BLOB NOT NULL,
+  created_at TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (item_type, item_id, model)
+);
+CREATE INDEX IF NOT EXISTS idx_embeddings_model_type
+  ON embeddings(model, item_type, item_id);
+CREATE TRIGGER IF NOT EXISTS messages_embeddings_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM embeddings WHERE item_type = 'message' AND item_id = old.id;
+END;`;
 
 const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
 const MESSAGES_FTS_EXTERNAL_CONTENT_KEY = "migration:messages_fts_external_content_v1";
@@ -925,9 +942,13 @@ export function forgetExplicitMemory(
          WHERE id = ?`,
       );
       const delFtsStmt = db.prepare("DELETE FROM explicit_memories_fts WHERE memory_id = ?");
+      const delEmbStmt = hasTable(db, "embeddings")
+        ? db.prepare("DELETE FROM embeddings WHERE item_type = 'explicit' AND item_id = ?")
+        : null;
       for (const r of matchedRows) {
         markStmt.run(ts.iso, ts.ms, ts.iso, ts.ms, r.id);
         delFtsStmt.run(r.id);
+        if (delEmbStmt) delEmbStmt.run(r.id);
       }
     }
   });
@@ -1101,4 +1122,297 @@ export function searchExplicitMemoriesDb(
     rank: Number(r.rank ?? 0),
     explicit: true,
   }));
+}
+
+export const DEFAULT_VECTOR_SCAN_LIMIT = 10_000;
+
+export function upsertEmbeddingsBatch(db, items = []) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  let upserted = 0;
+  runImmediateTx(db, () => {
+    const stmt = db.prepare(
+      `INSERT INTO embeddings (item_type, item_id, model, dimensions, content_hash, vector, created_at, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(item_type, item_id, model) DO UPDATE SET
+         dimensions = excluded.dimensions,
+         content_hash = excluded.content_hash,
+         vector = excluded.vector,
+         created_at = excluded.created_at,
+         created_at_ms = excluded.created_at_ms`,
+    );
+    for (const item of items) {
+      const blob = item.vector instanceof Float32Array ? encodeVectorBlob(item.vector) : item.vector;
+      const dims = item.dimensions ?? (item.vector instanceof Float32Array ? item.vector.length : 0);
+      const ts = toIsoAndMs(item.created_at_ms ?? item.created_at ?? Date.now());
+      stmt.run(item.item_type, item.item_id, item.model, dims, item.content_hash || "", blob, ts.iso, ts.ms);
+      upserted += 1;
+    }
+  });
+  return upserted;
+}
+
+export function getEmbeddingStatsDb(db, model = null, expectedDims = null) {
+  if (!hasTable(db, "embeddings")) {
+    return {
+      totalAll: 0,
+      totalForModel: 0,
+      totalForModelAndDims: 0,
+      otherModels: [],
+      dimensionsForModel: [],
+    };
+  }
+  const totalAll = Number(db.prepare("SELECT COUNT(*) AS c FROM embeddings").get()?.c ?? 0);
+  if (!model) {
+    return {
+      totalAll,
+      totalForModel: 0,
+      totalForModelAndDims: 0,
+      otherModels: [],
+      dimensionsForModel: [],
+    };
+  }
+  const modelRows = db
+    .prepare("SELECT model, dimensions, COUNT(*) AS c FROM embeddings GROUP BY model, dimensions")
+    .all();
+  let totalForModel = 0;
+  let totalForModelAndDims = 0;
+  const otherModelsSet = new Set();
+  const dimsSet = new Set();
+  for (const r of modelRows) {
+    const c = Number(r.c ?? 0);
+    const d = Number(r.dimensions ?? 0);
+    if (r.model === model) {
+      totalForModel += c;
+      dimsSet.add(d);
+      if (expectedDims === null || expectedDims === undefined || d === expectedDims) {
+        totalForModelAndDims += c;
+      }
+    } else if (c > 0) {
+      otherModelsSet.add(r.model);
+    }
+  }
+  return {
+    totalAll,
+    totalForModel,
+    totalForModelAndDims,
+    otherModels: [...otherModelsSet],
+    dimensionsForModel: [...dimsSet],
+  };
+}
+
+export function listPendingEmbeddingItemsDb(
+  db,
+  { model, force = false, excludedProjects = [], limit = null } = {},
+) {
+  if (!model || !hasTable(db, "embeddings")) {
+    return { explicit: [], messages: [] };
+  }
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const maxTotal = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.trunc(Number(limit)) : Infinity;
+
+  const explicit = [];
+  if (hasTable(db, "explicit_memories") && explicit.length < maxTotal) {
+    const sql = force
+      ? `SELECT e.id, e.content, e.category, e.project, e.source, e.updated_at_ms
+         FROM explicit_memories e
+         WHERE e.status = 'active'
+         ORDER BY e.updated_at_ms DESC, e.id DESC`
+      : `SELECT e.id, e.content, e.category, e.project, e.source, e.updated_at_ms
+         FROM explicit_memories e
+         LEFT JOIN embeddings emb
+           ON emb.item_type = 'explicit' AND emb.item_id = e.id AND emb.model = ?
+         WHERE e.status = 'active' AND emb.item_id IS NULL
+         ORDER BY e.updated_at_ms DESC, e.id DESC`;
+    const stmt = db.prepare(sql);
+    const iter = force ? stmt.iterate() : stmt.iterate(model);
+    for (const row of iter) {
+      if (isExcluded && isExcluded(row.project)) continue;
+      explicit.push(row);
+      if (explicit.length >= maxTotal) break;
+    }
+  }
+
+  const messages = [];
+  const remaining = maxTotal === Infinity ? Infinity : Math.max(0, maxTotal - explicit.length);
+  if (hasTable(db, "messages") && hasTable(db, "sessions") && remaining > 0) {
+    const sql = force
+      ? `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at_ms,
+                s.title AS session_title, s.project
+         FROM messages m
+         LEFT JOIN sessions s ON s.id = m.session_id
+         ORDER BY m.created_at_ms DESC, m.id DESC`
+      : `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at_ms,
+                s.title AS session_title, s.project
+         FROM messages m
+         LEFT JOIN sessions s ON s.id = m.session_id
+         LEFT JOIN embeddings emb
+           ON emb.item_type = 'message' AND emb.item_id = m.id AND emb.model = ?
+         WHERE emb.item_id IS NULL
+         ORDER BY m.created_at_ms DESC, m.id DESC`;
+    const stmt = db.prepare(sql);
+    const iter = force ? stmt.iterate() : stmt.iterate(model);
+    for (const row of iter) {
+      if (isExcluded && isExcluded(row.project)) continue;
+      messages.push(row);
+      if (messages.length >= remaining) break;
+    }
+  }
+
+  return { explicit, messages };
+}
+
+export function searchLocalVectorsDb(
+  db,
+  {
+    queryVector,
+    model,
+    since = null,
+    until = null,
+    source = null,
+    project = null,
+    allowAncestor = false,
+    limit = 15,
+    excludedProjects = [],
+    maxScanRows = DEFAULT_VECTOR_SCAN_LIMIT,
+    minSimilarity = 0.15,
+  } = {},
+) {
+  if (
+    !queryVector ||
+    queryVector.length === 0 ||
+    !model ||
+    !hasTable(db, "embeddings") ||
+    !hasTable(db, "messages") ||
+    !hasTable(db, "sessions")
+  ) {
+    return [];
+  }
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const safeScanLimit = Math.max(100, Math.min(200_000, Math.trunc(Number(maxScanRows) || DEFAULT_VECTOR_SCAN_LIMIT)));
+  const threshold = Number.isFinite(Number(minSimilarity)) ? Number(minSimilarity) : 0.15;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+
+  const { where, params } = buildLocalSearchWhere({ since, until, source, project, allowAncestor });
+  where.push("emb.item_type = 'message'");
+  where.push("emb.model = ?");
+  params.push(model);
+  where.push("emb.dimensions = ?");
+  params.push(queryVector.length);
+
+  const stmt = db.prepare(
+    `SELECT ${LOCAL_SEARCH_COLS}, emb.vector
+     FROM embeddings emb
+     JOIN messages m ON m.id = emb.item_id
+     LEFT JOIN sessions s ON s.id = m.session_id
+     WHERE ${where.join(" AND ")}
+     ORDER BY m.created_at_ms DESC
+     LIMIT ?`,
+  );
+
+  const scored = [];
+  for (const r of stmt.iterate(...params, safeScanLimit)) {
+    if (isExcluded && isExcluded(r.project)) continue;
+    const vec = decodeVectorBlob(r.vector, queryVector.length);
+    if (!vec) continue;
+    const sim = cosineSimilarity(queryVector, vec);
+    if (sim === null || sim < threshold) continue;
+    scored.push({
+      id: r.id,
+      session_id: r.session_id,
+      session_title: r.session_title || "(untitled)",
+      project: r.project || null,
+      turn_index: Number(r.turn_index),
+      source: r.source,
+      role: r.role,
+      content: r.content,
+      created_at: r.created_at,
+      created_at_ms: Number(r.created_at_ms),
+      rank: -sim,
+      similarity: Math.round(sim * 10_000) / 10_000,
+    });
+  }
+
+  scored.sort((a, b) => b.similarity - a.similarity || b.created_at_ms - a.created_at_ms);
+  return scored.slice(0, safeLimit);
+}
+
+export function searchExplicitVectorsDb(
+  db,
+  {
+    queryVector,
+    model,
+    since = null,
+    until = null,
+    source = null,
+    project = null,
+    allowAncestor = false,
+    limit = 15,
+    excludedProjects = [],
+    maxScanRows = DEFAULT_VECTOR_SCAN_LIMIT,
+    minSimilarity = 0.15,
+  } = {},
+) {
+  if (source && source !== "explicit") return [];
+  if (
+    !queryVector ||
+    queryVector.length === 0 ||
+    !model ||
+    !hasTable(db, "embeddings") ||
+    !hasTable(db, "explicit_memories")
+  ) {
+    return [];
+  }
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const safeScanLimit = Math.max(100, Math.min(200_000, Math.trunc(Number(maxScanRows) || DEFAULT_VECTOR_SCAN_LIMIT)));
+  const threshold = Number.isFinite(Number(minSimilarity)) ? Number(minSimilarity) : 0.15;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+
+  const where = ["e.status = 'active'", "emb.item_type = 'explicit'", "emb.model = ?", "emb.dimensions = ?"];
+  const params = [model, queryVector.length];
+  const sinceMs = parseTimeBoundMs(since, { isEnd: false });
+  const untilMs = parseTimeBoundMs(until, { isEnd: true });
+  if (sinceMs !== null) { where.push("e.updated_at_ms >= ?"); params.push(sinceMs); }
+  if (untilMs !== null) { where.push("e.updated_at_ms <= ?"); params.push(untilMs); }
+  const projectSql = buildProjectFilterSql("e.project", project, { allowAncestor });
+  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
+
+  const stmt = db.prepare(
+    `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
+            e.updated_at, e.updated_at_ms, emb.vector
+     FROM embeddings emb
+     JOIN explicit_memories e ON e.id = emb.item_id
+     WHERE ${where.join(" AND ")}
+     ORDER BY e.updated_at_ms DESC, e.id DESC
+     LIMIT ?`,
+  );
+
+  const scored = [];
+  for (const r of stmt.iterate(...params, safeScanLimit)) {
+    if (isExcluded && isExcluded(r.project)) continue;
+    const vec = decodeVectorBlob(r.vector, queryVector.length);
+    if (!vec) continue;
+    const sim = cosineSimilarity(queryVector, vec);
+    if (sim === null || sim < threshold) continue;
+    scored.push({
+      id: r.id,
+      session_id: `explicit:${r.id}`,
+      session_title: r.category ? `Pinned Memory (${r.category})` : "Pinned Memory",
+      project: r.project || null,
+      category: r.category || null,
+      turn_index: 0,
+      source: "explicit",
+      role: "explicit",
+      content: r.content,
+      created_at: r.created_at,
+      created_at_ms: Number(r.created_at_ms),
+      updated_at: r.updated_at,
+      updated_at_ms: Number(r.updated_at_ms),
+      rank: -sim,
+      similarity: Math.round(sim * 10_000) / 10_000,
+      explicit: true,
+    });
+  }
+
+  scored.sort((a, b) => b.similarity - a.similarity || b.updated_at_ms - a.updated_at_ms);
+  return scored.slice(0, safeLimit);
 }

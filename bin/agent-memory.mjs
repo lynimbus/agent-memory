@@ -22,6 +22,7 @@ import {
   rollbackMemory,
   synthesizeDreaming,
 } from "../src/dreaming.mjs";
+import { backfillEmbeddings } from "../src/embeddings.mjs";
 import { forgetExplicitMemoryAndRefresh, saveExplicitMemoryAndRefresh } from "../src/explicit.mjs";
 import { readRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
@@ -197,6 +198,18 @@ function formatSyncLikeTty(cmd, data) {
       `  Recent conversations: ${r.skipped ? `skipped (${r.reason || "no changes"})` : `${r.sessionCount ?? 0} sessions${r.changed ? " (updated)" : " (unchanged)"}`}`,
     );
   }
+  if (data?.embeddings) {
+    const e = data.embeddings;
+    if (e.degraded) {
+      lines.push(`  Embeddings: degraded (${e.error || e.reason || "failed"})`);
+    } else if (e.skipped) {
+      lines.push(`  Embeddings: skipped (${e.reason || "up_to_date"})`);
+    } else {
+      lines.push(
+        `  Embeddings: indexed ${e.totalIndexed ?? 0} items (${e.indexedMessages ?? 0} messages, ${e.indexedExplicit ?? 0} explicit, model=${e.model || "?"})`,
+      );
+    }
+  }
   const dream = data?.dream ?? data?.dreamed;
   if (dream) {
     if (dream.degraded) {
@@ -264,6 +277,23 @@ function formatTargetsCommandTty(cmd, data) {
   return `${lines.join("\n")}\n`;
 }
 
+function formatEmbedTty(data) {
+  const dryTag = data?.dryRun ? " (dry-run)" : "";
+  const lines = [`Embeddings backfill${dryTag}`];
+  if (data?.skipped) {
+    lines.push(`  Skipped: ${data.reason || "nothing to embed"} (model=${data.model || "?"})`);
+  } else if (data?.dryRun) {
+    lines.push(
+      `  Pending: ${data.pendingMessages ?? 0} messages, ${data.pendingExplicit ?? 0} explicit memories (model=${data.model || "?"})`,
+    );
+  } else {
+    lines.push(
+      `  Indexed: ${data.totalIndexed ?? 0} items (${data.indexedMessages ?? 0} messages, ${data.indexedExplicit ?? 0} explicit) in ${data.batches ?? 0} batch(es) (model=${data.model || "?"}, dims=${data.dimensions ?? "?"})`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY), json = false } = {}) {
   if (json || !isTTY) {
     return `${JSON.stringify(data, null, 2)}\n`;
@@ -275,6 +305,8 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatRollbackTty(data);
     case "history":
       return formatHistoryTty(data);
+    case "embed":
+      return formatEmbedTty(data);
     case "archive":
     case "recent":
     case "dream":
@@ -331,6 +363,14 @@ function parseProjectFlag(flags) {
   return flags.project.trim();
 }
 
+function parseSearchTypeFlag(flags) {
+  const raw = optStr(flags, "search-type", "hybrid");
+  if (raw !== "hybrid" && raw !== "vector" && raw !== "text") {
+    throw new Error(`Invalid --search-type '${raw}': expected hybrid, vector, or text`);
+  }
+  return raw;
+}
+
 export async function runArchiveCommand(cfg, { full = false, noRecent = false, noInject = false } = {}) {
   return await withLock(cfg.lockPath, () => {
     const archive = collectAll(cfg, { full });
@@ -338,6 +378,13 @@ export async function runArchiveCommand(cfg, { full = false, noRecent = false, n
     const inject = noInject ? null : injectTargets(cfg);
     return { archive, recent, inject };
   });
+}
+
+export async function runEmbedCommand(
+  cfg,
+  { limit = null, batchSize = null, force = false, dryRun = false, fetchImpl = fetch, now = new Date() } = {},
+) {
+  return await backfillEmbeddings(cfg, { limit, batchSize, force, dryRun, fetchImpl, now });
 }
 
 export async function runRecentCommand(
@@ -429,6 +476,20 @@ function formatDreamDegradedResult(err, { messageCount = 0, dryRun = false } = {
   };
 }
 
+async function runBestEffortEmbeddingsBackfill(cfg, { dryRun = false, fetchImpl = fetch } = {}) {
+  if (dryRun || !isEnabled(cfg?.embeddings, false)) return null;
+  try {
+    return await backfillEmbeddings(cfg, { fetchImpl });
+  } catch (err) {
+    return {
+      skipped: true,
+      degraded: true,
+      reason: "embeddings backfill failed; continued with archive and sync",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function runSyncCommand(
   cfg,
   {
@@ -442,7 +503,7 @@ export async function runSyncCommand(
   } = {},
 ) {
   if (archiveOnly) {
-    return await withLock(
+    const res = await withLock(
       cfg.lockPath,
       () => {
         const archive = collectAll(cfg, { full });
@@ -452,6 +513,8 @@ export async function runSyncCommand(
       },
       { enabled: !dryRun },
     );
+    const embeddings = await runBestEffortEmbeddingsBackfill(cfg, { dryRun, fetchImpl });
+    return embeddings ? { ...res, embeddings } : res;
   }
 
   const { archive, recent } = await withLock(
@@ -463,6 +526,8 @@ export async function runSyncCommand(
     },
     { enabled: !dryRun },
   );
+
+  const embeddings = await runBestEffortEmbeddingsBackfill(cfg, { dryRun, fetchImpl });
 
   const { dream, inject } = await withLock(
     cfg.dreamLockPath,
@@ -517,7 +582,7 @@ export async function runSyncCommand(
     { enabled: !dryRun },
   );
 
-  return { archive, recent, dream, inject };
+  return embeddings ? { archive, recent, embeddings, dream, inject } : { archive, recent, dream, inject };
 }
 
 export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
@@ -584,6 +649,15 @@ function handleArchive({ cfg, flags }) {
   });
 }
 
+function handleEmbed({ cfg, flags }) {
+  return runEmbedCommand(cfg, {
+    limit: flags.limit !== undefined ? optNum(flags, "limit", null) : null,
+    batchSize: flags["batch-size"] !== undefined ? optNum(flags, "batch-size", null) : null,
+    force: optBool(flags, "force"),
+    dryRun: optBool(flags, "dry-run"),
+  });
+}
+
 function handleRecent({ cfg, flags }) {
   return runRecentCommand(cfg, {
     dryRun: optBool(flags, "dry-run"),
@@ -619,19 +693,25 @@ function handleRecommend({ cfg, positional, flags }) {
     project: parseProjectFlag(flags),
     limit: optNum(flags, "limit", cfg.recommender.maxSelected),
     mode: optStr(flags, "mode", cfg.recommender.mode),
+    searchType: parseSearchTypeFlag(flags),
   });
 }
 
-function handleSearch({ cfg, positional, flags }) {
-  const store = createStoreApi(cfg);
+async function handleSearch({ cfg, positional, flags }) {
+  const store = createStoreApi(cfg, {
+    onWarning: (msg) => {
+      process.stderr.write(`agent-memory: warning: ${msg}\n`);
+    },
+  });
   const query = String(flags.query ?? positional.join(" "));
-  return store.search({
+  return await store.hybridSearch({
     query,
     source: optStr(flags, "source"),
     project: parseProjectFlag(flags),
     since: optStr(flags, "since"),
     until: optStr(flags, "until"),
     limit: optNum(flags, "limit", 15),
+    searchType: parseSearchTypeFlag(flags),
   });
 }
 
@@ -864,6 +944,7 @@ function handleDoctor({ configPath, language = null, flags }) {
 
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
+  embed: handleEmbed,
   recent: handleRecent,
   dream: handleDream,
   sync: handleSync,

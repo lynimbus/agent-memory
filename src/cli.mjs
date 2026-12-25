@@ -11,6 +11,7 @@ export const CLI_VERSION = SERVER_INFO.version;
 export const COMMAND_ORDER = Object.freeze([
   "sync",
   "archive",
+  "embed",
   "recent",
   "dream",
   "recommend",
@@ -116,6 +117,32 @@ export const COMMAND_REGISTRY = Object.freeze({
     }),
     examples: Object.freeze(["agent-memory archive", "agent-memory archive --full --no-inject"]),
   }),
+  embed: Object.freeze({
+    summary: "Backfill vector embeddings for archived messages and explicit memories",
+    usage: "",
+    flags: Object.freeze({
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        description: "Maximum number of items to embed in this run",
+      }),
+      "batch-size": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config embeddings.batchSize",
+        description: "Number of items per embeddings API request",
+      }),
+      force: Object.freeze({
+        type: "boolean",
+        description: "Re-embed items even if vectors already exist for the configured model",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Report pending items without calling the embeddings API or writing vectors",
+      }),
+    }),
+    examples: Object.freeze(["agent-memory embed", "agent-memory embed --dry-run", "agent-memory embed --limit=100"]),
+  }),
   recent: Object.freeze({
     summary: "Refresh the Recent Conversations (RECENT.md) window and inject targets",
     usage: "",
@@ -201,6 +228,12 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "config recommender.mode",
         description: "Recommender mode (auto, llm, heuristic)",
       }),
+      "search-type": Object.freeze({
+        type: "string",
+        valueLabel: "<type>",
+        defaultLabel: "hybrid",
+        description: "Retrieval mode (hybrid, vector, text)",
+      }),
     }),
     examples: Object.freeze([
       'agent-memory recommend --prompt "redis sentinel setup"',
@@ -241,6 +274,12 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<n>",
         defaultLabel: "15",
         description: "Maximum number of search results",
+      }),
+      "search-type": Object.freeze({
+        type: "string",
+        valueLabel: "<type>",
+        defaultLabel: "hybrid",
+        description: "Retrieval mode (hybrid, vector, text)",
       }),
     }),
     examples: Object.freeze([

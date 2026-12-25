@@ -49,7 +49,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_search",
     description:
-      "Search unified cross-agent memory (Alma, Pi, Claude, Codex, Antigravity) using FTS5 + fast side-model recommender. Returns Alma-native `memories` (`[{id, content}]`).",
+      "Search unified cross-agent memory (Alma, Pi, Claude, Codex, Antigravity) using hybrid FTS5 + embedding cosine similarity (RRF) and a fast side-model recommender. Returns Alma-native `memories` (`[{id, content}]`).",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -63,6 +63,12 @@ export const MCP_TOOLS = [
         },
         limit: { type: "integer", minimum: 1, maximum: 20 },
         mode: { type: "string", enum: ["auto", "llm", "heuristic", "off"] },
+        search_type: {
+          type: "string",
+          enum: ["hybrid", "vector", "text"],
+          description:
+            "Retrieval mode: 'hybrid' (default, FTS5 + vector RRF), 'vector' (semantic cosine similarity), or 'text' (lexical FTS5 only).",
+        },
       },
       additionalProperties: false,
     },
@@ -318,7 +324,7 @@ function handleResourceRead(uri, cfg, { ok, fail }) {
 }
 
 function handleMemorySearch({ cfg, store, args, fetchImpl }) {
-  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "limit", "mode"]));
+  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "limit", "mode", "search_type"]));
   return recommendContext(cfg, {
     prompt: parseStringArg(args.query, "query", { defaultValue: "" }),
     cwd: parseStringArg(args.cwd, "cwd", { defaultValue: null }),
@@ -331,6 +337,10 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
     mode: parseStringArg(args.mode, "mode", {
       defaultValue: cfg.recommender.mode,
       enumValues: ["auto", "llm", "heuristic", "off"],
+    }),
+    searchType: parseStringArg(args.search_type, "search_type", {
+      defaultValue: "hybrid",
+      enumValues: ["hybrid", "vector", "text"],
     }),
     fetchImpl,
     explicit: true,

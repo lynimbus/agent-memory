@@ -269,6 +269,18 @@ export const DEFAULT_CONFIG = {
     minScore: 0.28,
     snippetChars: 240,
   },
+  embeddings: {
+    enabled: false,
+    apiUrl: null,
+    apiKey: null,
+    apiKeyFile: null,
+    model: "text-embedding-3-small",
+    timeoutMs: 3000,
+    batchSize: 32,
+    maxChars: 4000,
+    maxScanRows: 10_000,
+    minSimilarity: 0.15,
+  },
   privacy: {
     stripPrivateTags: true,
     excludedProjects: [],
@@ -506,6 +518,24 @@ export function loadConfig(overrides = {}) {
   if (process.env.AGENT_MEMORY_REC_MODEL) {
     envOverrides.recommender = { model: process.env.AGENT_MEMORY_REC_MODEL };
   }
+  const envEmbeddings = {};
+  if (process.env.AGENT_MEMORY_EMBEDDINGS_ENABLED !== undefined && process.env.AGENT_MEMORY_EMBEDDINGS_ENABLED.trim()) {
+    const rawFlag = process.env.AGENT_MEMORY_EMBEDDINGS_ENABLED.trim().toLowerCase();
+    if (rawFlag === "true" || rawFlag === "1" || rawFlag === "yes") {
+      envEmbeddings.enabled = true;
+    } else if (rawFlag === "false" || rawFlag === "0" || rawFlag === "no") {
+      envEmbeddings.enabled = false;
+    }
+  }
+  if (process.env.AGENT_MEMORY_EMBEDDINGS_URL) {
+    envEmbeddings.apiUrl = process.env.AGENT_MEMORY_EMBEDDINGS_URL.trim();
+  }
+  if (process.env.AGENT_MEMORY_EMBEDDINGS_MODEL) {
+    envEmbeddings.model = process.env.AGENT_MEMORY_EMBEDDINGS_MODEL.trim();
+  }
+  if (Object.keys(envEmbeddings).length > 0) {
+    envOverrides.embeddings = envEmbeddings;
+  }
   if (process.env.AGENT_MEMORY_EXCLUDED_PROJECTS !== undefined && process.env.AGENT_MEMORY_EXCLUDED_PROJECTS.trim()) {
     envOverrides.privacy = {
       excludedProjects: normalizeExcludedProjects(process.env.AGENT_MEMORY_EXCLUDED_PROJECTS),
@@ -588,6 +618,46 @@ export function loadConfig(overrides = {}) {
     }
   }
 
+  const rawEmbApiKeyFile =
+    restOverrides.embeddings?.apiKeyFile ||
+    process.env.AGENT_MEMORY_EMBEDDINGS_API_KEY_FILE ||
+    fileCfg.embeddings?.apiKeyFile ||
+    null;
+  const embApiKeyFile = rawEmbApiKeyFile ? expandHome(rawEmbApiKeyFile) : null;
+  let resolvedEmbApiKey = null;
+  let embApiKeySource = null;
+  if (restOverrides.embeddings?.apiKey) {
+    resolvedEmbApiKey = restOverrides.embeddings.apiKey;
+    embApiKeySource = "override:embeddings.apiKey";
+  } else if (restOverrides.embeddings?.apiKeyFile) {
+    const fileRes = readApiKeyFileDetailed(expandHome(restOverrides.embeddings.apiKeyFile));
+    if (fileRes.warning) configWarnings.push(fileRes.warning);
+    if (fileRes.value) {
+      resolvedEmbApiKey = fileRes.value;
+      embApiKeySource = "override:embeddings.apiKeyFile";
+    }
+  } else if (process.env.AGENT_MEMORY_EMBEDDINGS_API_KEY) {
+    resolvedEmbApiKey = process.env.AGENT_MEMORY_EMBEDDINGS_API_KEY;
+    embApiKeySource = "env:AGENT_MEMORY_EMBEDDINGS_API_KEY";
+  } else if (process.env.AGENT_MEMORY_EMBEDDINGS_API_KEY_FILE) {
+    const fileRes = readApiKeyFileDetailed(expandHome(process.env.AGENT_MEMORY_EMBEDDINGS_API_KEY_FILE));
+    if (fileRes.warning) configWarnings.push(fileRes.warning);
+    if (fileRes.value) {
+      resolvedEmbApiKey = fileRes.value;
+      embApiKeySource = "env:AGENT_MEMORY_EMBEDDINGS_API_KEY_FILE";
+    }
+  } else if (fileCfg.embeddings?.apiKey) {
+    resolvedEmbApiKey = fileCfg.embeddings.apiKey;
+    embApiKeySource = "config:embeddings.apiKey";
+  } else if (embApiKeyFile) {
+    const fileRes = readApiKeyFileDetailed(embApiKeyFile);
+    if (fileRes.warning) configWarnings.push(fileRes.warning);
+    if (fileRes.value) {
+      resolvedEmbApiKey = fileRes.value;
+      embApiKeySource = "config:embeddings.apiKeyFile";
+    }
+  }
+
   const dataDir = expandHome(cfg.dataDir);
   const configDir = expandHome(cfg.configDir);
   const resolvedLanguage = normalizeLanguage(cfg.language, DEFAULT_LANGUAGE);
@@ -625,6 +695,21 @@ export function loadConfig(overrides = {}) {
     recommender: {
       ...cfg.recommender,
       language: resolvedRecommenderLanguage,
+    },
+    embeddings: {
+      ...cfg.embeddings,
+      enabled: Boolean(
+        restOverrides.embeddings?.enabled ??
+          restOverrides.embeddings?.enable ??
+          envOverrides.embeddings?.enabled ??
+          fileCfg.embeddings?.enabled ??
+          fileCfg.embeddings?.enable ??
+          DEFAULT_CONFIG.embeddings.enabled,
+      ),
+      enable: undefined,
+      apiKey: resolvedEmbApiKey,
+      apiKeyFile: embApiKeyFile,
+      apiKeySource: embApiKeySource,
     },
     privacy: {
       stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,
