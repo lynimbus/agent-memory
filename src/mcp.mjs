@@ -136,6 +136,7 @@ export const MCP_TOOLS = [
       "ingest_meta(key, value); explicit_memories(id, content, category, project, status, created_at, updated_at). " +
       "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
       "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
+      "Results respect privacy.excludedProjects and privacy.stripPrivateTags. " +
       "Discover full schemas via SELECT name FROM sqlite_master WHERE type='table' or PRAGMA table_info(<table>).",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
@@ -395,8 +396,13 @@ async function handleMemorySql({ store, args, sqlOptions }) {
     defaultValue: "local",
     enumValues: ["local", "obelisk"],
   });
+  const { maxSqlLength, maxRows, maxBytes, timeoutMs } = sqlOptions;
   const { rows, truncated, truncatedReason } = await store.sqlAsync(sql, params, {
-    ...sqlOptions,
+    maxSqlLength,
+    maxParams,
+    maxRows,
+    maxBytes,
+    timeoutMs,
     target,
   });
   return truncated

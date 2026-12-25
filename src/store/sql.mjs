@@ -4,8 +4,12 @@
 
 import { fork } from "node:child_process";
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
+import { compileProjectMatcher, normalizeExcludedProjects } from "../config.mjs";
+import { stripPrivateTags as stripPrivateTagBlocks } from "../message-clean.mjs";
+import { segmentForFts } from "../text-search.mjs";
 import { withReadonlyDb } from "./sqlite.mjs";
 
 export const SQL_LIMITS = Object.freeze({
@@ -122,6 +126,392 @@ function normalizeSqlParams(params) {
   return params.map((p) => (typeof p === "boolean" ? (p ? 1 : 0) : p));
 }
 
+function quoteSqlIdent(name) {
+  return `"${String(name).replace(/"/g, '""')}"`;
+}
+
+function redactRowStrings(row) {
+  const out = {};
+  for (const [key, value] of Object.entries(row)) {
+    out[key] = typeof value === "string" ? stripPrivateTagBlocks(value) : value;
+  }
+  return out;
+}
+
+const VIRTUAL_TABLE_SHADOW_SUFFIXES = [
+  "_data",
+  "_idx",
+  "_content",
+  "_docsize",
+  "_config",
+  "_segments",
+  "_segdir",
+  "_stat",
+];
+
+function parseFts5Info(ddl) {
+  const isFts5 = /\bUSING\s+fts5\s*\(/i.test(ddl);
+  if (!isFts5) return { isFts5: false, isContentless: false, contentTable: null };
+  const match = /\bcontent\s*=\s*(?:'([^']*)'|"([^"]*)"|([a-zA-Z_][a-zA-Z0-9_]*))/i.exec(ddl);
+  if (!match) return { isFts5: true, isContentless: false, contentTable: null };
+  const target = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+  if (!target) return { isFts5: true, isContentless: true, contentTable: null };
+  return { isFts5: true, isContentless: false, contentTable: target };
+}
+
+function getTableColumns(db, tableName) {
+  return db.prepare(`PRAGMA table_info(${quoteSqlIdent(tableName)})`).all();
+}
+
+function hasIntegerPrimaryKeyAlias(cols, tableSql) {
+  if (/\bWITHOUT\s+ROWID\b/i.test(tableSql)) return false;
+  if (/\bPRIMARY\s+KEY\s+DESC\b/i.test(tableSql)) return false;
+  const pkCols = cols.filter((c) => Number(c.pk) > 0);
+  return pkCols.length === 1 && String(pkCols[0].type || "").trim().toUpperCase() === "INTEGER";
+}
+
+function collectExcludedIds(sourceDb, regularTablesByLower, isExcluded) {
+  const excludedSessionIds = new Set();
+  const excludedMemoryIds = new Set();
+  if (!isExcluded) return { excludedSessionIds, excludedMemoryIds };
+
+  const sessionsTable = regularTablesByLower.get("sessions");
+  if (sessionsTable) {
+    const cols = getTableColumns(sourceDb, sessionsTable.name);
+    const idCol = cols.find((c) => c.name.toLowerCase() === "id")?.name;
+    const projCols = cols
+      .filter((c) => {
+        const lower = c.name.toLowerCase();
+        return lower === "project" || lower === "project_path";
+      })
+      .map((c) => c.name);
+    if (idCol && projCols.length > 0) {
+      const selectCols = [quoteSqlIdent(idCol), ...projCols.map(quoteSqlIdent)].join(", ");
+      const stmt = sourceDb.prepare(`SELECT ${selectCols} FROM ${quoteSqlIdent(sessionsTable.name)}`);
+      for (const row of stmt.iterate()) {
+        if (projCols.some((col) => isExcluded(row[col]))) {
+          excludedSessionIds.add(row[idCol]);
+        }
+      }
+    }
+  }
+
+  const memoriesTable = regularTablesByLower.get("explicit_memories");
+  if (memoriesTable) {
+    const cols = getTableColumns(sourceDb, memoriesTable.name);
+    const idCol = cols.find((c) => c.name.toLowerCase() === "id")?.name;
+    const projCols = cols
+      .filter((c) => {
+        const lower = c.name.toLowerCase();
+        return lower === "project" || lower === "project_path";
+      })
+      .map((c) => c.name);
+    if (idCol && projCols.length > 0) {
+      const selectCols = [quoteSqlIdent(idCol), ...projCols.map(quoteSqlIdent)].join(", ");
+      const stmt = sourceDb.prepare(`SELECT ${selectCols} FROM ${quoteSqlIdent(memoriesTable.name)}`);
+      for (const row of stmt.iterate()) {
+        if (projCols.some((col) => isExcluded(row[col]))) {
+          excludedMemoryIds.add(row[idCol]);
+        }
+      }
+    }
+  }
+
+  return { excludedSessionIds, excludedMemoryIds };
+}
+
+function buildFilteredMemoryDb(sourceDb, { excludedProjects = [], stripPrivateTags = false } = {}) {
+  const memDb = new DatabaseSync(":memory:");
+  try {
+    const masterRows = sourceDb
+      .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL")
+      .all();
+
+    const virtualTables = [];
+    const virtualTableNamesLower = new Set();
+    const shadowTableNamesLower = new Set();
+
+    for (const entry of masterRows) {
+      if (entry.type === "table" && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(entry.sql)) {
+        virtualTables.push(entry);
+        const lower = entry.name.toLowerCase();
+        virtualTableNamesLower.add(lower);
+        for (const suffix of VIRTUAL_TABLE_SHADOW_SUFFIXES) {
+          shadowTableNamesLower.add(`${lower}${suffix}`);
+        }
+      }
+    }
+
+    const regularTables = [];
+    const regularTablesByLower = new Map();
+    const indexes = [];
+    const views = [];
+
+    for (const entry of masterRows) {
+      const nameLower = entry.name.toLowerCase();
+      const tblLower = String(entry.tbl_name || "").toLowerCase();
+      if (nameLower.startsWith("sqlite_") || tblLower.startsWith("sqlite_")) continue;
+      if (entry.type === "table") {
+        if (virtualTableNamesLower.has(nameLower) || shadowTableNamesLower.has(nameLower)) continue;
+        regularTables.push(entry);
+        regularTablesByLower.set(nameLower, entry);
+      } else if (entry.type === "index") {
+        if (virtualTableNamesLower.has(tblLower) || shadowTableNamesLower.has(tblLower)) continue;
+        indexes.push(entry);
+      } else if (entry.type === "view") {
+        views.push(entry);
+      }
+    }
+
+    const isExcluded = excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+    const { excludedSessionIds, excludedMemoryIds } = collectExcludedIds(
+      sourceDb,
+      regularTablesByLower,
+      isExcluded,
+    );
+
+    const allowedMessageRowids = new Set();
+    const redactedSessionTitles = new Map();
+    const hasMessagesTable = regularTablesByLower.has("messages");
+
+    memDb.exec("PRAGMA foreign_keys = OFF;");
+    memDb.exec("BEGIN;");
+
+    // Copy sessions first so redactedSessionTitles is populated before messages.
+    const orderedTables = [
+      ...regularTables.filter((t) => t.name.toLowerCase() === "sessions"),
+      ...regularTables.filter((t) => t.name.toLowerCase() !== "sessions"),
+    ];
+
+    for (const table of orderedTables) {
+      memDb.exec(table.sql);
+      const cols = getTableColumns(sourceDb, table.name);
+      if (cols.length === 0) continue;
+
+      const tableLower = table.name.toLowerCase();
+      const colNames = cols.map((c) => c.name);
+      const colNamesLower = new Set(colNames.map((n) => n.toLowerCase()));
+      const isWithoutRowid = /\bWITHOUT\s+ROWID\b/i.test(table.sql);
+      const intPkAlias = hasIntegerPrimaryKeyAlias(cols, table.sql);
+      const includeExplicitRowid =
+        !isWithoutRowid &&
+        !intPkAlias &&
+        !colNamesLower.has("rowid") &&
+        !colNamesLower.has("_rowid_") &&
+        !colNamesLower.has("oid");
+      const trackMessageRowid = tableLower === "messages" && !isWithoutRowid;
+
+      const projCols = colNames.filter((n) => {
+        const l = n.toLowerCase();
+        return l === "project" || l === "project_path";
+      });
+      const idCol = colNames.find((n) => n.toLowerCase() === "id") ?? null;
+      const sessionIdCol = colNames.find((n) => n.toLowerCase() === "session_id") ?? null;
+      const titleCol = colNames.find((n) => n.toLowerCase() === "title") ?? null;
+      const contentCol = colNames.find((n) => n.toLowerCase() === "content") ?? null;
+      const searchTextCol = colNames.find((n) => n.toLowerCase() === "search_text") ?? null;
+
+      const selectParts = [];
+      if (includeExplicitRowid || trackMessageRowid) {
+        selectParts.push("rowid AS __am_rowid");
+      }
+      for (const col of colNames) {
+        selectParts.push(quoteSqlIdent(col));
+      }
+
+      const insertCols = includeExplicitRowid ? ["rowid", ...colNames] : colNames;
+      const placeholders = insertCols.map(() => "?").join(", ");
+      const insertStmt = memDb.prepare(
+        `INSERT INTO ${quoteSqlIdent(table.name)} (${insertCols.map(quoteSqlIdent).join(", ")}) VALUES (${placeholders})`,
+      );
+      const selectStmt = sourceDb.prepare(
+        `SELECT ${selectParts.join(", ")} FROM ${quoteSqlIdent(table.name)}`,
+      );
+
+      for (const row of selectStmt.iterate()) {
+        if (isExcluded) {
+          if (tableLower === "sessions" && idCol && excludedSessionIds.has(row[idCol])) continue;
+          if (tableLower === "explicit_memories" && idCol && excludedMemoryIds.has(row[idCol])) continue;
+          if (projCols.length > 0 && projCols.some((c) => isExcluded(row[c]))) continue;
+          if (sessionIdCol && excludedSessionIds.has(row[sessionIdCol])) continue;
+        }
+
+        const values = [];
+        if (includeExplicitRowid) {
+          values.push(row.__am_rowid);
+        }
+
+        let contentChanged = false;
+        let redactedContentValue = null;
+
+        for (const col of colNames) {
+          let val = row[col];
+          if (stripPrivateTags && typeof val === "string") {
+            const cleaned = stripPrivateTagBlocks(val);
+            if (col === contentCol && cleaned !== val) {
+              contentChanged = true;
+              redactedContentValue = cleaned;
+            }
+            if (tableLower === "sessions" && col === titleCol && idCol && cleaned !== val) {
+              redactedSessionTitles.set(row[idCol], cleaned);
+            }
+            val = cleaned;
+          }
+          values.push(val);
+        }
+
+        if (stripPrivateTags && searchTextCol) {
+          const searchTextIdx = (includeExplicitRowid ? 1 : 0) + colNames.indexOf(searchTextCol);
+          const sessionTitleChanged =
+            tableLower === "messages" && sessionIdCol && redactedSessionTitles.has(row[sessionIdCol]);
+          if (contentChanged || sessionTitleChanged) {
+            const contentVal = contentChanged
+              ? redactedContentValue
+              : contentCol
+                ? values[(includeExplicitRowid ? 1 : 0) + colNames.indexOf(contentCol)]
+                : "";
+            const bodySeg = segmentForFts(String(contentVal ?? ""));
+            const titleSeg = sessionTitleChanged
+              ? segmentForFts(String(redactedSessionTitles.get(row[sessionIdCol]) ?? ""))
+              : "";
+            values[searchTextIdx] = titleSeg ? (bodySeg ? `${titleSeg} ${bodySeg}` : titleSeg) : bodySeg;
+          }
+        }
+
+        insertStmt.run(...values);
+        if (trackMessageRowid) {
+          allowedMessageRowids.add(row.__am_rowid);
+        }
+      }
+    }
+
+    for (const vt of virtualTables) {
+      const ftsInfo = parseFts5Info(vt.sql);
+      if (!ftsInfo.isFts5) {
+        throw new Error(`Unsupported virtual table '${vt.name}' cannot be privacy-filtered`);
+      }
+      if (ftsInfo.isContentless) {
+        throw new Error(`Contentless FTS5 table '${vt.name}' cannot be privacy-filtered`);
+      }
+
+      memDb.exec(vt.sql);
+
+      if (ftsInfo.contentTable) {
+        if (!regularTablesByLower.has(ftsInfo.contentTable.toLowerCase())) {
+          throw new Error(
+            `External-content FTS5 table '${vt.name}' references missing table '${ftsInfo.contentTable}'`,
+          );
+        }
+        memDb.exec(
+          `INSERT INTO ${quoteSqlIdent(vt.name)}(${quoteSqlIdent(vt.name)}) VALUES('rebuild');`,
+        );
+        continue;
+      }
+
+      const cols = getTableColumns(sourceDb, vt.name);
+      if (cols.length === 0) continue;
+      const colNames = cols.map((c) => c.name);
+      const vtLower = vt.name.toLowerCase();
+      const projCols = colNames.filter((n) => {
+        const l = n.toLowerCase();
+        return l === "project" || l === "project_path";
+      });
+      const sessionIdCol = colNames.find((n) => n.toLowerCase() === "session_id") ?? null;
+      const memoryIdCol = colNames.find((n) => n.toLowerCase() === "memory_id") ?? null;
+      const contentCol = colNames.find((n) => n.toLowerCase() === "content") ?? null;
+      const searchTextCol = colNames.find((n) => n.toLowerCase() === "search_text") ?? null;
+
+      const selectStmt = sourceDb.prepare(
+        `SELECT rowid AS __am_rowid, ${colNames.map(quoteSqlIdent).join(", ")} FROM ${quoteSqlIdent(vt.name)}`,
+      );
+      const insertCols = ["rowid", ...colNames];
+      const insertStmt = memDb.prepare(
+        `INSERT INTO ${quoteSqlIdent(vt.name)} (${insertCols.map(quoteSqlIdent).join(", ")}) VALUES (${insertCols.map(() => "?").join(", ")})`,
+      );
+
+      for (const row of selectStmt.iterate()) {
+        if (isExcluded) {
+          if (projCols.length > 0 && projCols.some((c) => isExcluded(row[c]))) continue;
+          if (sessionIdCol && excludedSessionIds.has(row[sessionIdCol])) continue;
+          if (memoryIdCol && excludedMemoryIds.has(row[memoryIdCol])) continue;
+          if (vtLower === "messages_fts" && hasMessagesTable && !allowedMessageRowids.has(row.__am_rowid)) {
+            continue;
+          }
+        }
+
+        const values = [row.__am_rowid];
+        let contentChanged = false;
+        let redactedContentValue = null;
+        for (const col of colNames) {
+          let val = row[col];
+          if (stripPrivateTags && typeof val === "string") {
+            const cleaned = stripPrivateTagBlocks(val);
+            if (col === contentCol && cleaned !== val) {
+              contentChanged = true;
+              redactedContentValue = cleaned;
+            }
+            val = cleaned;
+          }
+          values.push(val);
+        }
+        if (stripPrivateTags && searchTextCol && contentChanged) {
+          const searchTextIdx = 1 + colNames.indexOf(searchTextCol);
+          values[searchTextIdx] = segmentForFts(String(redactedContentValue ?? ""));
+        }
+        insertStmt.run(...values);
+      }
+    }
+
+    for (const idx of indexes) {
+      memDb.exec(idx.sql);
+    }
+    for (const view of views) {
+      memDb.exec(view.sql);
+    }
+
+    memDb.exec("COMMIT;");
+    memDb.exec("PRAGMA query_only = ON;");
+    return memDb;
+  } catch (err) {
+    try { memDb.exec("ROLLBACK;"); } catch {}
+    try { memDb.close(); } catch {}
+    throw new Error(`Failed to apply SQL privacy filtering: ${err?.message || String(err)}`);
+  }
+}
+
+function runReadonlyStatement(db, clean, boundParams, { rowCap, byteCap, stripPrivateTags }) {
+  const stmt = db.prepare(clean);
+  const rows = [];
+  let totalBytes = 2; // "[]"
+  let truncated = false;
+  let truncatedReason = null;
+
+  for (const row of stmt.iterate(...boundParams)) {
+    if (rows.length >= rowCap) {
+      truncated = true;
+      truncatedReason = "row_limit";
+      break;
+    }
+    const plainRow = stripPrivateTags ? redactRowStrings(row) : { ...row };
+    const rowBytes = Buffer.byteLength(JSON.stringify(plainRow), "utf8");
+    const separatorBytes = rows.length > 0 ? 1 : 0;
+    if (totalBytes + separatorBytes + rowBytes > byteCap) {
+      if (rows.length === 0) {
+        throw new Error(
+          `SQL query result exceeds maximum output size (first row is ${rowBytes} bytes, limit is ${byteCap} bytes). Try selecting fewer columns or truncating large text columns with substr(content, 1, 2000).`,
+        );
+      }
+      truncated = true;
+      truncatedReason = "byte_limit";
+      break;
+    }
+    rows.push(plainRow);
+    totalBytes += separatorBytes + rowBytes;
+  }
+
+  return { rows, truncated, truncatedReason };
+}
+
 export function executeReadonlySql(
   dbPath,
   statement,
@@ -131,6 +521,8 @@ export function executeReadonlySql(
     maxParams = SQL_LIMITS.maxParams,
     maxRows = SQL_LIMITS.maxRows,
     maxBytes = SQL_LIMITS.maxBytes,
+    excludedProjects = [],
+    stripPrivateTags = false,
     onTempDir = null,
   } = {},
 ) {
@@ -138,41 +530,34 @@ export function executeReadonlySql(
   const boundParams = normalizeSqlParams(params);
   const rowCap = Math.max(1, Math.floor(Number(maxRows) || SQL_LIMITS.maxRows));
   const byteCap = Math.max(64, Math.floor(Number(maxBytes) || SQL_LIMITS.maxBytes));
+  const normalizedExcluded = normalizeExcludedProjects(excludedProjects);
+  const shouldStripPrivate = Boolean(stripPrivateTags);
+  const needsPrivacyFilter = normalizedExcluded.length > 0 || shouldStripPrivate;
+
+  if (needsPrivacyFilter) {
+    const filteredDb = withReadonlyDb(
+      dbPath,
+      (sourceDb) =>
+        buildFilteredMemoryDb(sourceDb, {
+          excludedProjects: normalizedExcluded,
+          stripPrivateTags: shouldStripPrivate,
+        }),
+      { onTempDir },
+    );
+    try {
+      return runReadonlyStatement(filteredDb, clean, boundParams, {
+        rowCap,
+        byteCap,
+        stripPrivateTags: shouldStripPrivate,
+      });
+    } finally {
+      try { filteredDb.close(); } catch {}
+    }
+  }
 
   return withReadonlyDb(
     dbPath,
-    (db) => {
-      const stmt = db.prepare(clean);
-      const rows = [];
-      let totalBytes = 2; // "[]"
-      let truncated = false;
-      let truncatedReason = null;
-
-      for (const row of stmt.iterate(...boundParams)) {
-        if (rows.length >= rowCap) {
-          truncated = true;
-          truncatedReason = "row_limit";
-          break;
-        }
-        const plainRow = { ...row };
-        const rowBytes = Buffer.byteLength(JSON.stringify(plainRow), "utf8");
-        const separatorBytes = rows.length > 0 ? 1 : 0;
-        if (totalBytes + separatorBytes + rowBytes > byteCap) {
-          if (rows.length === 0) {
-            throw new Error(
-              `SQL query result exceeds maximum output size (first row is ${rowBytes} bytes, limit is ${byteCap} bytes). Try selecting fewer columns or truncating large text columns with substr(content, 1, 2000).`,
-            );
-          }
-          truncated = true;
-          truncatedReason = "byte_limit";
-          break;
-        }
-        rows.push(plainRow);
-        totalBytes += separatorBytes + rowBytes;
-      }
-
-      return { rows, truncated, truncatedReason };
-    },
+    (db) => runReadonlyStatement(db, clean, boundParams, { rowCap, byteCap, stripPrivateTags: false }),
     { onTempDir },
   );
 }
@@ -374,13 +759,26 @@ function pumpQueue() {
     abortActiveWorker(child, current, new Error(`SQL query timed out after ${current.req.timeoutMs}ms`));
   }, current.req.timeoutMs);
 
-  const { dbPath, statement, params, maxRows, maxBytes } = current.req;
+  const { dbPath, statement, params, maxRows, maxBytes, excludedProjects, stripPrivateTags } = current.req;
   try {
-    child.send({ type: "query", id: current.id, dbPath, statement, params, maxRows, maxBytes }, (err) => {
-      if (err && !current.settled) {
-        abortActiveWorker(child, current, err);
-      }
-    });
+    child.send(
+      {
+        type: "query",
+        id: current.id,
+        dbPath,
+        statement,
+        params,
+        maxRows,
+        maxBytes,
+        excludedProjects,
+        stripPrivateTags,
+      },
+      (err) => {
+        if (err && !current.settled) {
+          abortActiveWorker(child, current, err);
+        }
+      },
+    );
   } catch (err) {
     if (!current.settled) {
       abortActiveWorker(child, current, err);
@@ -411,11 +809,20 @@ export function shutdownSqlWorker() {
   terminateIdleWorker(child);
 }
 
-export function runSqlInWorker({ dbPath, statement, params, maxRows, maxBytes, timeoutMs }) {
+export function runSqlInWorker({
+  dbPath,
+  statement,
+  params,
+  maxRows,
+  maxBytes,
+  timeoutMs,
+  excludedProjects = [],
+  stripPrivateTags = false,
+}) {
   return new Promise((resolve, reject) => {
     requestQueue.push({
       id: nextRequestId++,
-      req: { dbPath, statement, params, maxRows, maxBytes, timeoutMs },
+      req: { dbPath, statement, params, maxRows, maxBytes, timeoutMs, excludedProjects, stripPrivateTags },
       resolve,
       reject,
     });

@@ -27,11 +27,13 @@ process.on("message", (payload) => {
     return;
   }
 
-  const { id, dbPath, statement, params, maxRows, maxBytes } = payload;
+  const { id, dbPath, statement, params, maxRows, maxBytes, excludedProjects, stripPrivateTags } = payload;
   try {
     const result = executeReadonlySql(dbPath, statement, params, {
       maxRows,
       maxBytes,
+      excludedProjects,
+      stripPrivateTags,
       onTempDir(dir) {
         sendSafe({ type: "tmpDir", id, path: dir });
       },

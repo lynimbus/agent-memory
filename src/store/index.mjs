@@ -429,6 +429,12 @@ function resolveSqlTargetPath({ archiveDbPath, obeliskPath, obeliskEnabled }, ta
   return archiveDbPath;
 }
 
+function resolveSqlPrivacyOptions(ctx) {
+  const excludedProjects = normalizeExcludedProjects(ctx?.excludedProjects);
+  const stripPrivateTags = ctx?.stripPrivateTags !== false;
+  return { excludedProjects, stripPrivateTags };
+}
+
 function runReadonlySql(
   ctx,
   statement,
@@ -443,7 +449,15 @@ function runReadonlySql(
 ) {
   const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
   const dbPath = resolveSqlTargetPath(ctx, target);
-  const { rows } = executeReadonlySql(dbPath, clean, params, { maxRows, maxBytes, maxSqlLength, maxParams });
+  const { excludedProjects, stripPrivateTags } = resolveSqlPrivacyOptions(ctx);
+  const { rows } = executeReadonlySql(dbPath, clean, params, {
+    maxRows,
+    maxBytes,
+    maxSqlLength,
+    maxParams,
+    excludedProjects,
+    stripPrivateTags,
+  });
   return rows;
 }
 
@@ -463,7 +477,17 @@ async function runReadonlySqlAsync(
   const clean = validateReadonlySql(statement, params, { maxSqlLength, maxParams });
   const dbPath = resolveSqlTargetPath(ctx, target);
   const effectiveTimeoutMs = Math.max(50, Math.floor(Number(timeoutMs) || SQL_LIMITS.timeoutMs));
-  return await runSqlInWorker({ dbPath, statement: clean, params, maxRows, maxBytes, timeoutMs: effectiveTimeoutMs });
+  const { excludedProjects, stripPrivateTags } = resolveSqlPrivacyOptions(ctx);
+  return await runSqlInWorker({
+    dbPath,
+    statement: clean,
+    params,
+    maxRows,
+    maxBytes,
+    timeoutMs: effectiveTimeoutMs,
+    excludedProjects,
+    stripPrivateTags,
+  });
 }
 
 /**

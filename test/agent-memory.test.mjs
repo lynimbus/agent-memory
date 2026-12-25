@@ -13314,3 +13314,423 @@ test("CLI doctor runs strictly read-only diagnostics with pass, warn, fail, --js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("read-only SQL enforces privacy.excludedProjects and privacy.stripPrivateTags on local and obelisk targets", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const excludedProject = path.join(root, "secret-proj");
+    const allowedProject = path.join(root, "public-proj");
+    const nowIso = "2026-12-20T12:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+
+    // 1. Seed local archive.sqlite directly with both excluded-project and <private> canaries
+    const localDb = openArchiveDb(cfg.archiveDbPath);
+    localDb.prepare(
+      `INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run("local-excluded", "alma", "Secret Local Session", excludedProject, nowIso, nowMs, nowIso, nowMs, 1, nowMs);
+    localDb.prepare(
+      `INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "local-allowed",
+      "alma",
+      "Public Title <private>LOCAL_TITLE_SECRET</private>",
+      allowedProject,
+      nowIso,
+      nowMs,
+      nowIso,
+      nowMs,
+      1,
+      nowMs,
+    );
+
+    const insLocalMsg = localDb.prepare(
+      `INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insLocalMsg.run(
+      "m-local-excluded",
+      "local-excluded",
+      0,
+      "alma",
+      "user",
+      "EXCLUDED_LOCAL_CANARY confidential roadmap",
+      "EXCLUDED_LOCAL_CANARY confidential roadmap",
+      null,
+      nowIso,
+      nowMs,
+    );
+    insLocalMsg.run(
+      "m-local-allowed",
+      "local-allowed",
+      0,
+      "alma",
+      "user",
+      "ALLOWED_LOCAL_PUBLIC before <private>PRIVATE_LOCAL_CANARY 秘密密码</private> after",
+      "LOCAL_TITLE_SECRET ALLOWED_LOCAL_PUBLIC before <private>PRIVATE_LOCAL_CANARY 秘密密码</private> after 秘密 密密 密码",
+      null,
+      nowIso,
+      nowMs,
+    );
+    localDb.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+
+    localDb.prepare(
+      `INSERT INTO explicit_memories (id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, 'explicit', 'active', ?, ?, ?, ?)`,
+    ).run(
+      "mem-excluded",
+      "EXCLUDED_EXPLICIT_CANARY secret decision",
+      "EXCLUDED_EXPLICIT_CANARY secret decision",
+      "decision",
+      excludedProject,
+      nowIso,
+      nowMs,
+      nowIso,
+      nowMs,
+    );
+    localDb.prepare(
+      `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text) VALUES (?, ?, ?, ?, ?)`,
+    ).run("mem-excluded", "decision", excludedProject, "EXCLUDED_EXPLICIT_CANARY secret decision", "EXCLUDED_EXPLICIT_CANARY secret decision");
+    localDb.prepare(
+      `INSERT INTO explicit_memories (id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, 'explicit', 'active', ?, ?, ?, ?)`,
+    ).run(
+      "mem-allowed",
+      "ALLOWED_EXPLICIT_PUBLIC <private>PRIVATE_EXPLICIT_CANARY</private>",
+      "ALLOWED_EXPLICIT_PUBLIC <private>PRIVATE_EXPLICIT_CANARY</private>",
+      "preference",
+      allowedProject,
+      nowIso,
+      nowMs,
+      nowIso,
+      nowMs,
+    );
+    localDb.prepare(
+      `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text) VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      "mem-allowed",
+      "preference",
+      allowedProject,
+      "ALLOWED_EXPLICIT_PUBLIC <private>PRIVATE_EXPLICIT_CANARY</private>",
+      "ALLOWED_EXPLICIT_PUBLIC <private>PRIVATE_EXPLICIT_CANARY</private>",
+    );
+    localDb.close();
+
+    // 2. Seed obelisk.sqlite with excluded-project and <private> canaries + FTS5
+    const obeliskDbPath = path.join(root, "obelisk-privacy.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT,
+        started_at TEXT, ended_at TEXT, message_count INTEGER
+      );
+      CREATE TABLE messages (
+        uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT,
+        timestamp TEXT, visibility TEXT, is_meta INTEGER
+      );
+      CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid');
+    `);
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "ob-excluded",
+      "pi",
+      "Secret Obelisk Session",
+      excludedProject,
+      nowIso,
+      nowIso,
+      1,
+    );
+    obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "ob-allowed",
+      "pi",
+      "Public Obelisk Session",
+      allowedProject,
+      nowIso,
+      nowIso,
+      1,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-m-excluded",
+      "ob-excluded",
+      "user",
+      "EXCLUDED_OBELISK_CANARY top secret",
+      nowIso,
+    );
+    obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)").run(
+      "ob-m-allowed",
+      "ob-allowed",
+      "user",
+      "ALLOWED_OBELISK_PUBLIC <private>PRIVATE_OBELISK_CANARY</private> tail",
+      nowIso,
+    );
+    obDb.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+    obDb.close();
+
+    const privCfgPath = path.join(root, "privacy-config.json");
+    fs.writeFileSync(
+      privCfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          antigravity: { enable: false },
+          obelisk: { enable: true, dbPath: obeliskDbPath },
+        },
+        privacy: {
+          excludedProjects: [excludedProject],
+          stripPrivateTags: true,
+        },
+      }),
+    );
+    const privCfg = loadConfig({ configPath: privCfgPath });
+
+    const store = createStoreApi(privCfg);
+    const forbiddenCanaries = [
+      "EXCLUDED_LOCAL_CANARY",
+      "PRIVATE_LOCAL_CANARY",
+      "LOCAL_TITLE_SECRET",
+      "EXCLUDED_EXPLICIT_CANARY",
+      "PRIVATE_EXPLICIT_CANARY",
+      "EXCLUDED_OBELISK_CANARY",
+      "PRIVATE_OBELISK_CANARY",
+      "秘密",
+    ];
+
+    // 3. Verify memory_sql tool description documents privacy enforcement while staying concise
+    const listRes = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, { cfg: privCfg });
+    const sqlTool = listRes.result.tools.find((t) => t.name === "memory_sql");
+    assert.ok(sqlTool.description.includes("privacy.excludedProjects"));
+    assert.ok(sqlTool.description.includes("privacy.stripPrivateTags"));
+    assert.ok(sqlTool.description.length < 1200);
+
+    // 4. store.sql and store.sqlAsync on local target
+    const localRows = store.sql(
+      "SELECT s.id, s.title, s.project, m.content, m.search_text FROM messages m JOIN sessions s ON s.id = m.session_id ORDER BY m.id",
+    );
+    assert.equal(localRows.length, 1);
+    assert.equal(localRows[0].id, "local-allowed");
+    assert.match(localRows[0].content, /ALLOWED_LOCAL_PUBLIC/);
+    assert.match(localRows[0].content, /after/);
+    const localSerialized = JSON.stringify(localRows);
+    for (const canary of forbiddenCanaries) {
+      assert.equal(localSerialized.includes(canary), false, `Local SQL leaked canary: ${canary}`);
+    }
+
+    const localAsync = await store.sqlAsync(
+      "SELECT id, content, project FROM explicit_memories ORDER BY id",
+    );
+    assert.equal(localAsync.rows.length, 1);
+    assert.equal(localAsync.rows[0].id, "mem-allowed");
+    assert.match(localAsync.rows[0].content, /ALLOWED_EXPLICIT_PUBLIC/);
+    assert.equal(JSON.stringify(localAsync.rows).includes("PRIVATE_EXPLICIT_CANARY"), false);
+    assert.equal(JSON.stringify(localAsync.rows).includes("EXCLUDED_EXPLICIT_CANARY"), false);
+
+    // 5. store.sql and store.sqlAsync on obelisk target
+    const obRows = store.sql(
+      "SELECT s.id, s.project_path, m.text FROM messages m JOIN sessions s ON s.id = m.session_id ORDER BY m.uuid",
+      [],
+      { target: "obelisk" },
+    );
+    assert.equal(obRows.length, 1);
+    assert.equal(obRows[0].id, "ob-allowed");
+    assert.match(obRows[0].text, /ALLOWED_OBELISK_PUBLIC/);
+    assert.match(obRows[0].text, /tail/);
+    for (const canary of forbiddenCanaries) {
+      assert.equal(JSON.stringify(obRows).includes(canary), false, `Obelisk SQL leaked canary: ${canary}`);
+    }
+
+    // 6. Side-channel WHERE, LIKE, INSTR, SUBSTR, COUNT(*), and FTS5 probes must disclose nothing
+    const localProbes = [
+      "SELECT COUNT(*) AS c FROM sessions WHERE project LIKE '%secret-proj%'",
+      "SELECT COUNT(*) AS c FROM messages WHERE content LIKE '%PRIVATE_LOCAL_CANARY%'",
+      "SELECT COUNT(*) AS c FROM messages WHERE INSTR(content, 'EXCLUDED_LOCAL_CANARY') > 0",
+      "SELECT COUNT(*) AS c FROM messages WHERE SUBSTR(search_text, 1, 500) LIKE '%秘密%'",
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'EXCLUDED_LOCAL_CANARY'",
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'PRIVATE_LOCAL_CANARY'",
+      "SELECT COUNT(*) AS c FROM explicit_memories_fts WHERE explicit_memories_fts MATCH 'EXCLUDED_EXPLICIT_CANARY'",
+      "SELECT COUNT(*) AS c FROM explicit_memories_fts WHERE explicit_memories_fts MATCH 'PRIVATE_EXPLICIT_CANARY'",
+    ];
+    for (const probeSql of localProbes) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "memory_sql", arguments: { sql: probeSql } } },
+        { cfg: privCfg },
+      );
+      assert.notEqual(res.result.isError, true, res.result.content?.[0]?.text);
+      assert.equal(Number(res.result.structuredContent.rows[0].c), 0, `Local probe leaked data: ${probeSql}`);
+    }
+
+    const obProbes = [
+      "SELECT COUNT(*) AS c FROM sessions WHERE project_path LIKE '%secret-proj%'",
+      "SELECT COUNT(*) AS c FROM messages WHERE text LIKE '%PRIVATE_OBELISK_CANARY%'",
+      "SELECT COUNT(*) AS c FROM messages WHERE INSTR(text, 'EXCLUDED_OBELISK_CANARY') > 0",
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'EXCLUDED_OBELISK_CANARY'",
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'PRIVATE_OBELISK_CANARY'",
+    ];
+    for (const probeSql of obProbes) {
+      const res = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "memory_sql", arguments: { sql: probeSql, target: "obelisk" } },
+        },
+        { cfg: privCfg },
+      );
+      assert.notEqual(res.result.isError, true, res.result.content?.[0]?.text);
+      assert.equal(Number(res.result.structuredContent.rows[0].c), 0, `Obelisk probe leaked data: ${probeSql}`);
+    }
+
+    // Allowed FTS5 queries still work on both targets
+    const allowedLocalFts = store.sql("SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'ALLOWED_LOCAL_PUBLIC'");
+    assert.equal(Number(allowedLocalFts[0].c), 1);
+    const allowedObFts = store.sql(
+      "SELECT COUNT(*) AS c FROM messages_fts WHERE messages_fts MATCH 'ALLOWED_OBELISK_PUBLIC'",
+      [],
+      { target: "obelisk" },
+    );
+    assert.equal(Number(allowedObFts[0].c), 1);
+
+    // 7. CLI `agent-memory sql` respects privacy settings on both targets
+    const cliBin = path.resolve("bin/agent-memory.mjs");
+    const cliLocalOut = execFileSync(
+      process.execPath,
+      [
+        cliBin,
+        "--config",
+        privCfgPath,
+        "--json",
+        "sql",
+        "SELECT s.id, m.content FROM messages m JOIN sessions s ON s.id = m.session_id ORDER BY m.id",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(cliLocalOut, /ALLOWED_LOCAL_PUBLIC/);
+    for (const canary of forbiddenCanaries) {
+      assert.equal(cliLocalOut.includes(canary), false, `CLI local sql leaked canary: ${canary}`);
+    }
+
+    // 8. Real MCP stdio server reproducer check on both obelisk and local targets
+    const mcpBin = path.resolve("bin/agent-memory-mcp.mjs");
+    const mcpChild = spawn(process.execPath, [mcpBin], {
+      env: { ...process.env, AGENT_MEMORY_CONFIG: privCfgPath },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    try {
+      const responses = [];
+      const rl = readline.createInterface({ input: mcpChild.stdout });
+      const waitForResponses = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("MCP stdio test timed out")), 10_000);
+        rl.on("line", (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          responses.push(JSON.parse(trimmed));
+          if (responses.length >= 3) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      mcpChild.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n` +
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "memory_sql",
+              arguments: {
+                target: "obelisk",
+                sql: "SELECT s.id, s.project_path, m.text FROM messages m JOIN sessions s ON s.id = m.session_id ORDER BY m.uuid",
+              },
+            },
+          })}\n` +
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "memory_sql",
+              arguments: {
+                target: "local",
+                sql: "SELECT s.id, s.project, m.content FROM messages m JOIN sessions s ON s.id = m.session_id ORDER BY m.id",
+              },
+            },
+          })}\n`,
+      );
+      mcpChild.stdin.end();
+      await waitForResponses;
+
+      const obResp = responses.find((r) => r.id === 2);
+      const localResp = responses.find((r) => r.id === 3);
+      assert.notEqual(obResp?.result?.isError, true, obResp?.result?.content?.[0]?.text);
+      assert.notEqual(localResp?.result?.isError, true, localResp?.result?.content?.[0]?.text);
+
+      const combinedText = `${JSON.stringify(obResp)}${JSON.stringify(localResp)}`;
+      assert.match(combinedText, /ALLOWED_OBELISK_PUBLIC/);
+      assert.match(combinedText, /ALLOWED_LOCAL_PUBLIC/);
+      for (const canary of [
+        "EXCLUDED_OBELISK_CANARY",
+        "PRIVATE_OBELISK_CANARY",
+        "EXCLUDED_LOCAL_CANARY",
+        "PRIVATE_LOCAL_CANARY",
+      ]) {
+        assert.equal(combinedText.includes(canary), false, `MCP stdio memory_sql leaked canary: ${canary}`);
+      }
+    } finally {
+      try { mcpChild.kill("SIGTERM"); } catch {}
+    }
+  } finally {
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("read-only SQL blocks unfiltered fallback when privacy filtering cannot be applied", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const unsupportedDbPath = path.join(root, "unsupported-fts.sqlite");
+    const db = new DatabaseSync(unsupportedDbPath);
+    db.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, project TEXT);
+      INSERT INTO sessions VALUES ('s1', '/tmp/excluded-secret');
+      CREATE VIRTUAL TABLE contentless_fts USING fts5(body, content='');
+    `);
+    db.close();
+
+    const strictCfg = {
+      ...loadConfig({
+        dataDir: cfg.dataDir,
+        sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+        privacy: { excludedProjects: ["/tmp/excluded-secret"], stripPrivateTags: true },
+      }),
+      archiveDbPath: unsupportedDbPath,
+    };
+    const store = createStoreApi(strictCfg);
+
+    assert.throws(
+      () => store.sql("SELECT * FROM sessions"),
+      /Failed to apply SQL privacy filtering/i,
+    );
+    await assert.rejects(
+      () => store.sqlAsync("SELECT * FROM sessions"),
+      /Failed to apply SQL privacy filtering/i,
+    );
+    const mcpRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_sql", arguments: { sql: "SELECT * FROM sessions" } },
+      },
+      { cfg: strictCfg },
+    );
+    assert.equal(mcpRes.result.isError, true);
+    assert.match(mcpRes.result.content[0].text, /Failed to apply SQL privacy filtering/i);
+    assert.equal(mcpRes.result.content[0].text.includes("excluded-secret"), false);
+  } finally {
+    shutdownSqlWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
