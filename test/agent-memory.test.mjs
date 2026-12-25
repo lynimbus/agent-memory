@@ -19317,3 +19317,130 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runSyncCommand dry-run skips archive ingestion, leaves archive.sqlite untouched/uncreated while locks are held, and formats preview TTY output", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. Fresh fixture without archive.sqlite: neither default dry-run nor archiveOnly dry-run creates archive.sqlite
+    assert.equal(fs.existsSync(cfg.archiveDbPath), false);
+
+    await withLock(cfg.dreamLockPath, async () => {
+      await withLock(cfg.lockPath, async () => {
+        const dryArchiveOnly = await runSyncCommand(cfg, { dryRun: true, archiveOnly: true });
+        assert.deepEqual(dryArchiveOnly, {
+          dryRun: true,
+          archive: { skipped: true, reason: "dry-run" },
+          recent: null,
+          dream: null,
+          inject: null,
+        });
+        assert.equal(fs.existsSync(cfg.archiveDbPath), false, "sync --dry-run --archive-only must not create archive.sqlite");
+
+        const dryDefault = await runSyncCommand(cfg, { dryRun: true });
+        assert.equal(dryDefault.dryRun, true);
+        assert.deepEqual(dryDefault.archive, { skipped: true, reason: "dry-run" });
+        assert.equal(dryDefault.recent, null);
+        assert.equal(dryDefault.inject, null);
+        assert.equal(dryDefault.dream.skipped, true);
+        assert.ok(Object.hasOwn(dryDefault, "archive"));
+        assert.ok(Object.hasOwn(dryDefault, "recent"));
+        assert.ok(Object.hasOwn(dryDefault, "dream"));
+        assert.ok(Object.hasOwn(dryDefault, "inject"));
+        assert.equal(fs.existsSync(cfg.archiveDbPath), false, "sync --dry-run must not create archive.sqlite");
+
+        const ttyArchiveOnly = formatOutput("sync", dryArchiveOnly, { isTTY: true, json: false });
+        assert.match(ttyArchiveOnly, /^Sync preview \(dry-run\)\n/);
+        assert.doesNotMatch(ttyArchiveOnly, /Sync complete/);
+        assert.match(ttyArchiveOnly, /  Archive: skipped \(dry-run\)\n/);
+
+        const ttyDefault = formatOutput("sync", dryDefault, { isTTY: true, json: false });
+        assert.match(ttyDefault, /^Sync preview \(dry-run\)\n/);
+        assert.doesNotMatch(ttyDefault, /Sync complete/);
+        assert.match(ttyDefault, /  Archive: skipped \(dry-run\)\n/);
+      });
+    });
+
+    // 2. Existing archive.sqlite with new uncollected source messages: dry-run leaves archive.sqlite untouched
+    collectAll(cfg);
+    assert.equal(fs.existsSync(cfg.archiveDbPath), true);
+
+    const storeBefore = createStoreApi(cfg);
+    const countBefore = Number(storeBefore.sql("SELECT COUNT(*) AS c FROM messages")[0].c);
+    const metaBefore = storeBefore.sql("SELECT key, value FROM ingest_meta ORDER BY key");
+
+    // Insert a brand-new message into Alma source DB that collectAll would normally ingest
+    const almaDb = new DatabaseSync(cfg.sources.alma.dbPath);
+    try {
+      const later = new Date(Date.now() + 60_000).toISOString();
+      almaDb
+        .prepare("INSERT INTO chat_messages (id, thread_id, message, created_at) VALUES (?, ?, ?, ?)")
+        .run(
+          "m-new-uncollected",
+          "t1",
+          JSON.stringify({ role: "user", parts: [{ type: "text", text: "uncollected dry-run sentinel message" }] }),
+          later,
+        );
+    } finally {
+      almaDb.close();
+    }
+
+    await withLock(cfg.dreamLockPath, async () => {
+      await withLock(cfg.lockPath, async () => {
+        const dryArchiveOnlyExisting = await runSyncCommand(cfg, { dryRun: true, archiveOnly: true });
+        assert.equal(dryArchiveOnlyExisting.dryRun, true);
+        assert.equal(dryArchiveOnlyExisting.archive.skipped, true);
+        assert.equal(dryArchiveOnlyExisting.archive.reason, "dry-run");
+        assert.equal(dryArchiveOnlyExisting.recent, null);
+        assert.equal(dryArchiveOnlyExisting.dream, null);
+        assert.equal(dryArchiveOnlyExisting.inject, null);
+
+        const drySyncExisting = await runSyncCommand(cfg, {
+          dryRun: true,
+          callApi: async () => ({
+            memory_md: "## 画像与技术栈\n- dry-run preview",
+            index_md: "- [2026-12-23 | alma | alma:t1] dry-run preview",
+            summary: "dry-run preview",
+          }),
+        });
+        assert.equal(drySyncExisting.dryRun, true);
+        assert.deepEqual(drySyncExisting.archive, { skipped: true, reason: "dry-run" });
+        assert.equal(drySyncExisting.recent, null);
+        assert.equal(drySyncExisting.inject, null);
+        assert.equal(drySyncExisting.dream.dryRun, true);
+
+        const ttyDryPreview = formatOutput("sync", drySyncExisting, { isTTY: true, json: false });
+        assert.match(ttyDryPreview, /^Sync preview \(dry-run\)\n/);
+        assert.match(ttyDryPreview, /  Archive: skipped \(dry-run\)\n/);
+        assert.match(ttyDryPreview, /  Dreaming: preview — dry-run preview/);
+      });
+    });
+
+    const storeAfter = createStoreApi(cfg);
+    const countAfter = Number(storeAfter.sql("SELECT COUNT(*) AS c FROM messages")[0].c);
+    const metaAfter = storeAfter.sql("SELECT key, value FROM ingest_meta ORDER BY key");
+    assert.equal(countAfter, countBefore, "sync --dry-run must not ingest new messages into archive.sqlite");
+    assert.deepEqual(metaAfter, metaBefore, "sync --dry-run must not update collector cursors in archive.sqlite");
+
+    // 3. formatOutput detects dry-run from nested flags and preserves normal Sync complete output
+    for (const payload of [
+      { archive: { skipped: true, reason: "dry-run" }, dream: { dryRun: true, summary: "p" } },
+      { archive: { skipped: true, reason: "dry-run" }, dreamed: { dryRun: true, summary: "p" } },
+      { archive: { skipped: true, reason: "dry-run" }, recent: { dryRun: true, skipped: false, sessionCount: 1 } },
+    ]) {
+      const tty = formatOutput("sync", payload, { isTTY: true, json: false });
+      assert.match(tty, /^Sync preview \(dry-run\)\n/);
+      assert.match(tty, /  Archive: skipped \(dry-run\)\n/);
+    }
+
+    const normalTty = formatOutput(
+      "sync",
+      { archive: { alma: { messagesInserted: 1 } }, recent: null, dream: { skipped: true, reason: "no updates" }, inject: null },
+      { isTTY: true, json: false },
+    );
+    assert.match(normalTty, /^Sync complete\n/);
+    assert.match(normalTty, /  Archive: 1 new messages ingested \(alma=\+1\)\n/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
