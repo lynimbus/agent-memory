@@ -12568,9 +12568,9 @@ test("default.nix suppresses SQLite ExperimentalWarning and modules/home-manager
   assert.equal(autoDefaults.length, 3, "alma, pi, and antigravity targets must default to \"auto\"");
   assert.doesNotMatch(hmNix, />\/dev\/null\s*\|\|\s*true/);
   assert.match(hmNix, /exit 1/);
-  assert.match(hmNix, /systemd\.user\.services\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isLinux/);
-  assert.match(hmNix, /systemd\.user\.timers\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isLinux/);
-  assert.match(hmNix, /launchd\.agents\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isDarwin/);
+  assert.match(hmNix, /systemd\.user\.services\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isLinux/);
+  assert.match(hmNix, /systemd\.user\.timers\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isLinux/);
+  assert.match(hmNix, /launchd\.agents\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
   assert.match(hmNix, /agent-memory-archive\s*=\s*\{[\s\S]*StartInterval\s*=\s*cfg\.launchd\.archiveStartInterval;/);
   assert.match(hmNix, /agent-memory-dream\s*=\s*\{[\s\S]*StartCalendarInterval\s*=\s*cfg\.launchd\.dreamStartCalendarInterval;/);
   assert.doesNotMatch(hmNix, /AGENT_MEMORY_API_KEY\s*=/, "launchd.agents must never serialize plaintext API keys into /nix/store");
@@ -19185,7 +19185,7 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
 
   const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
   assert.match(hmNix, /launchdStartCalendarInterval\s*=\s*lib\.mkOption/);
-  assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.isDarwin/);
+  assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
 });
