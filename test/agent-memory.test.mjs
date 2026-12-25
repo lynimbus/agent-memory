@@ -13496,3 +13496,163 @@ test("refreshRecentConversations forwards option overrides to buildRecentConvers
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("installTargetIntegrations injects canonical prompt filter into standalone Pi extension with full parity and idempotency", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-filter-parity-"));
+  const pidsFile = path.join(root, "worker-pids.log");
+  const queriesFile = path.join(root, "worker-queries.log");
+  const readPids = () =>
+    fs.existsSync(pidsFile)
+      ? fs
+          .readFileSync(pidsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number)
+      : [];
+  const readQueries = () =>
+    fs.existsSync(queriesFile)
+      ? fs
+          .readFileSync(queriesFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+      : [];
+
+  try {
+    // 1. Canonical exports in src/text-search.mjs and re-export in src/utils.mjs
+    assert.ok(textSearch.LOW_INFO_EXACT instanceof Set);
+    assert.equal(textSearch.LOW_INFO_EXACT.size, 27);
+    assert.equal(typeof textSearch.renderStandalonePromptFilter, "function");
+    assert.equal(utils.isLowInformationQuery, textSearch.isLowInformationQuery);
+
+    // 2. Unrendered template has placeholder block (no hardcoded LOW_INFO_EXACT) and stays valid TypeScript
+    const templatePath = path.resolve("extensions/pi-agent-memory.ts");
+    const templateSrc = fs.readFileSync(templatePath, "utf8");
+    assert.equal(templateSrc.includes("const LOW_INFO_EXACT"), false);
+    assert.ok(templateSrc.includes("// __AGENT_MEMORY_PROMPT_FILTER_BEGIN__"));
+    assert.ok(templateSrc.includes("// __AGENT_MEMORY_PROMPT_FILTER_END__"));
+    const directMod = await import(`${pathToFileURL(templatePath).href}?template-check=${Date.now()}`);
+    assert.equal(typeof directMod.default, "function");
+
+    // 3. Install standalone Pi extension and verify placeholder replacement + no runtime import
+    const mockWorker = path.join(root, "parity-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `fs.appendFileSync(${JSON.stringify(pidsFile)}, \`\${process.pid}\\n\`);`,
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const query = msg.params?.arguments?.query ?? '';",
+        `  fs.appendFileSync(${JSON.stringify(queriesFile)}, \`\${query}\\n\`);`,
+        "  process.stdout.write(JSON.stringify({",
+        '    jsonrpc: "2.0",',
+        "    id: msg.id,",
+        '    result: { structuredContent: { rendered: `recalled:${query}`, memories: [{ id: 1 }] } },',
+        '  }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const piDir = path.join(root, ".pi", "agent");
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        pi: { enable: true, dir: piDir, agentsFile: path.join(piDir, "AGENTS.md") },
+      },
+    });
+
+    const installOpts = {
+      mcpCommand: mockWorker,
+      cliCommand: "/nix/store/fake/bin/agent-memory",
+      piExtensionSrc: templatePath,
+    };
+    const firstInstall = await installTargetIntegrations(cfg, installOpts);
+    assert.equal(firstInstall.piExtension.changed, true);
+
+    const extDest = path.join(piDir, "extensions", "agent-memory.ts");
+    const installedSrc = fs.readFileSync(extDest, "utf8");
+    assert.equal(installedSrc.includes("__AGENT_MEMORY_PROMPT_FILTER_BEGIN__"), false);
+    assert.equal(installedSrc.includes("__AGENT_MEMORY_PROMPT_FILTER_END__"), false);
+    assert.equal(installedSrc.includes("__AGENT_MEMORY_MCP__"), false);
+    assert.equal(installedSrc.includes("__AGENT_MEMORY_PI_TIMEOUT_MS__"), false);
+    assert.equal(/text-search\.mjs/.test(installedSrc), false);
+    assert.ok(installedSrc.includes(textSearch.renderStandalonePromptFilter()));
+
+    // 4. Re-running installTargetIntegrations with unchanged inputs is idempotent
+    const secondInstall = await installTargetIntegrations(cfg, installOpts);
+    assert.equal(secondInstall.piExtension.changed, false);
+
+    // 5. Standalone execution and full parity with src/text-search.mjs
+    const { default: installedExt } = await import(`${pathToFileURL(extDest).href}?parity=${Date.now()}`);
+    const handlers = new Map();
+    installedExt({
+      on(eventName, handler) {
+        handlers.set(eventName, handler);
+      },
+    });
+    const beforeAgentStart = handlers.get("before_agent_start");
+    assert.equal(typeof beforeAgentStart, "function");
+
+    const lowInfoPrompts = [
+      ...textSearch.LOW_INFO_EXACT,
+      "",
+      "   ",
+      "  HI  ",
+      "  OK  ",
+      "  好的  ",
+      "\t谢谢\n",
+    ];
+    for (const prompt of lowInfoPrompts) {
+      assert.equal(
+        textSearch.isLowInformationQuery(prompt),
+        true,
+        `expected canonical isLowInformationQuery(${JSON.stringify(prompt)}) to be true`,
+      );
+      const sections = { recalled_memory: "stale" };
+      await beforeAgentStart(
+        { messageType: "user", prompt, systemPromptOptions: { sections } },
+        { cwd: root },
+      );
+      assert.equal(
+        "recalled_memory" in sections,
+        false,
+        `expected installed extension to clear recalled_memory for ${JSON.stringify(prompt)}`,
+      );
+    }
+    assert.deepEqual(readPids(), [], "low-information prompts must never spawn the MCP worker");
+    assert.deepEqual(readQueries(), []);
+
+    const substantivePrompts = ["pi", "go", "db", "C++", "a", "valgrind sing-box memory leak"];
+    for (const prompt of substantivePrompts) {
+      assert.equal(
+        textSearch.isLowInformationQuery(prompt),
+        false,
+        `expected canonical isLowInformationQuery(${JSON.stringify(prompt)}) to be false`,
+      );
+      const sections = {};
+      await beforeAgentStart(
+        { messageType: "user", prompt, systemPromptOptions: { sections } },
+        { cwd: root },
+      );
+      assert.equal(sections.recalled_memory, `recalled:${prompt}`);
+    }
+    assert.equal(readPids().length, 1, "substantive prompts should share one persistent MCP worker");
+    assert.deepEqual(readQueries(), substantivePrompts);
+  } finally {
+    for (const pid of readPids()) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

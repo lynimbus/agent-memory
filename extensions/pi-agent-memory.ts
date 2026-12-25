@@ -23,17 +23,11 @@ const DEFAULT_STDERR_MAX_LINES = 20;
 const STDERR_EXCERPT_MAX_CHARS = 240;
 const FATAL_SPAWN_ERROR_CODES = new Set(["ENOENT", "EACCES", "EISDIR", "ENOEXEC"]);
 
-const LOW_INFO_EXACT = new Set([
-  "hi", "hello", "hey", "ok", "okay", "yes", "no", "thanks", "thx", "ty", "good", "nice", "cool",
-  "继续", "好的", "好", "嗯", "嗯嗯", "谢谢", "收到", "明白", "可以", "行", "开始", "确认", "是的", "对",
-]);
-
+// __AGENT_MEMORY_PROMPT_FILTER_BEGIN__
 function isLowInformationQuery(query: string): boolean {
-  const clean = String(query ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-  if (!clean) return true;
-  if (LOW_INFO_EXACT.has(clean)) return true;
-  return false;
+  return !String(query ?? "").trim();
 }
+// __AGENT_MEMORY_PROMPT_FILTER_END__
 
 function isFatalSpawnError(err: any): boolean {
   const code = err && typeof err === "object" ? err.code : null;
