@@ -99,22 +99,51 @@ export function buildObeliskFtsSearchSql(whereClauses = []) {
          LIMIT ?`;
 }
 
+export const OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL = `SELECT s.source, SUM(mc.c) AS c
+FROM (
+  SELECT session_id, COUNT(*) AS c
+  FROM messages
+  WHERE visibility = 'visible'
+  GROUP BY session_id
+) mc
+LEFT JOIN sessions s ON s.id = mc.session_id
+GROUP BY s.source
+ORDER BY s.source`;
+
+const OBELISK_SESSION_ID_CHUNK_SIZE = 200;
+
+export function buildObeliskUserSessionMetadataBatchSql(batchSize) {
+  const count = Math.max(1, Math.trunc(Number(batchSize) || 1));
+  const placeholders = Array.from({ length: count }, () => "?").join(", ");
+  return `SELECT m.session_id, MAX(m.timestamp) AS last_user_at
+          FROM messages m
+          WHERE m.session_id IN (${placeholders})
+            AND m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+          GROUP BY m.session_id`;
+}
+
 export function queryObeliskOverview(obeliskDbPath) {
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
       const s = db.prepare("SELECT COUNT(*) AS c, MIN(started_at) AS min_at, MAX(ended_at) AS max_at FROM sessions").get();
-      const m = db.prepare("SELECT COUNT(*) AS c FROM messages WHERE visibility = 'visible'").get();
-      const bySource = db
-        .prepare("SELECT s.source, COUNT(*) AS c FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.visibility = 'visible' GROUP BY s.source ORDER BY s.source")
-        .all();
+      const sourceRows = db.prepare(OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL).all();
+      let messageCount = 0;
+      const bySource = [];
+      for (const r of sourceRows) {
+        const count = Number(r.c ?? 0);
+        messageCount += count;
+        if (r.source !== null && r.source !== undefined) {
+          bySource.push({ source: `obelisk:${r.source}`, count });
+        }
+      }
       return {
         dbPath: obeliskDbPath,
         sessionCount: Number(s?.c ?? 0),
-        messageCount: Number(m?.c ?? 0),
+        messageCount,
         earliestAt: s?.min_at ?? null,
         latestAt: s?.max_at ?? null,
-        bySource: bySource.map((r) => ({ source: `obelisk:${r.source}`, count: Number(r.c) })),
+        bySource,
       };
     },
     { fallback: null, onError: (err) => ({ dbPath: obeliskDbPath, error: err.message }) },
@@ -380,32 +409,74 @@ export function queryObeliskRecentMessages(
   );
 }
 
+function queryObeliskLastUserAtForCandidates(db, candidates) {
+  const lastUserBySession = new Map();
+  for (let i = 0; i < candidates.length; i += OBELISK_SESSION_ID_CHUNK_SIZE) {
+    const chunk = candidates.slice(i, i + OBELISK_SESSION_ID_CHUNK_SIZE);
+    const ids = chunk.map((s) => s.id);
+    const rows = db.prepare(buildObeliskUserSessionMetadataBatchSql(ids.length)).all(...ids);
+    for (const r of rows) {
+      lastUserBySession.set(r.session_id, r.last_user_at);
+    }
+  }
+  return lastUserBySession;
+}
+
 export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { excludedProjects = [] } = {}) {
+  const safeLimit = clampNonNegativeInt(fetchLimit);
+  if (safeLimit === 0) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
-      if (isExcluded) {
-        const stmt = db.prepare(
-          `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
-           FROM messages m JOIN sessions s ON s.id = m.session_id
-           WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-           GROUP BY m.session_id ORDER BY last_user_at DESC`,
-        );
-        const rows = [];
-        for (const r of stmt.iterate()) {
-          if (isExcluded(r.project)) continue;
-          rows.push(r);
-          if (rows.length >= fetchLimit) break;
+      const sessStmt = db.prepare(
+        `SELECT id, source, title, project_path AS project
+         FROM sessions
+         ORDER BY COALESCE(ended_at, started_at) DESC`,
+      );
+      const collected = [];
+      let candidateBatch = [];
+      let targetBatchSize = Math.max(safeLimit + 32, Math.ceil(safeLimit * 1.25));
+
+      const flushBatch = () => {
+        if (candidateBatch.length === 0) return;
+        const lastUserBySession = queryObeliskLastUserAtForCandidates(db, candidateBatch);
+        for (const s of candidateBatch) {
+          if (!lastUserBySession.has(s.id)) continue;
+          collected.push({
+            id: s.id,
+            source: s.source,
+            title: s.title,
+            project: s.project,
+            last_user_at: lastUserBySession.get(s.id),
+          });
         }
-        return rows;
+        candidateBatch = [];
+      };
+
+      for (const s of sessStmt.iterate()) {
+        if (isExcluded && isExcluded(s.project)) continue;
+        candidateBatch.push(s);
+        if (candidateBatch.length >= targetBatchSize) {
+          flushBatch();
+          if (collected.length >= safeLimit) break;
+          const remaining = safeLimit - collected.length;
+          targetBatchSize = Math.max(remaining + 32, Math.ceil(remaining * 1.25));
+        }
       }
-      return db.prepare(
-        `SELECT s.id, s.source, s.title, s.project_path AS project, MAX(m.timestamp) AS last_user_at
-         FROM messages m JOIN sessions s ON s.id = m.session_id
-         WHERE m.role = 'user' AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
-         GROUP BY m.session_id ORDER BY last_user_at DESC LIMIT ?`,
-      ).all(fetchLimit);
+
+      if (collected.length < safeLimit && candidateBatch.length > 0) {
+        flushBatch();
+      }
+
+      collected.sort((a, b) => {
+        const ta = a.last_user_at ?? "";
+        const tb = b.last_user_at ?? "";
+        if (tb > ta) return 1;
+        if (tb < ta) return -1;
+        return 0;
+      });
+      return collected.slice(0, safeLimit);
     },
     { fallback: [] },
   );
