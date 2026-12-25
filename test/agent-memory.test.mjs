@@ -13814,3 +13814,333 @@ test("Shared canonical helpers (isLoopbackUrl, buildConfigOverrides, inspectMark
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Explicit memory privacy enforces excludedProjects across CLI list, inject, MCP list/read/EXPLICIT.md, and prepareDreaming", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-explicit-privacy-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cleanEnv = {
+    ...process.env,
+    HOME: root,
+    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+    XDG_STATE_HOME: path.join(root, "xdg-state"),
+  };
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, ".claude");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(claudeFile, "# Claude Instructions\n", "utf8");
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          privacy: {
+            excludedProjects: ["/tmp/excluded-proj"],
+            stripPrivateTags: true,
+          },
+          sources: {
+            alma: { enable: false },
+            obelisk: { enable: false },
+            antigravity: { enable: false },
+          },
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: true, dir: claudeDir, claudeFile, mcpConfigPath: path.join(root, ".claude.json") },
+            codex: { enable: false },
+            cursor: { enable: false },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const runCli = (...args) => {
+      const res = spawnSync(process.execPath, [cliPath, ...args, "--config", cfgPath], {
+        encoding: "utf8",
+        env: cleanEnv,
+      });
+      assert.equal(res.status, 0, `CLI ${args.join(" ")} failed: ${res.stderr}\n${res.stdout}`);
+      return res.stdout;
+    };
+
+    // Save excluded active (with private tag in category), excluded forgotten, allowed active, allowed forgotten, and global active
+    runCli(
+      "remember",
+      "--project",
+      "/tmp/excluded-proj",
+      "--category",
+      "ops<private>EXPLICIT_PRIVATE_CAT_CANARY</private>",
+      "EXPLICIT_EXCLUDED_ACTIVE_CANARY",
+    );
+    runCli("remember", "--project", "/tmp/excluded-proj", "EXPLICIT_EXCLUDED_FORGOTTEN_CANARY");
+    runCli("forget", "EXPLICIT_EXCLUDED_FORGOTTEN_CANARY");
+
+    runCli("remember", "--project", "/tmp/allowed-proj", "--category", "ops", "EXPLICIT_ALLOWED_ACTIVE_CANARY");
+    runCli("remember", "--project", "/tmp/allowed-proj", "EXPLICIT_ALLOWED_FORGOTTEN_CANARY");
+    runCli("forget", "EXPLICIT_ALLOWED_FORGOTTEN_CANARY");
+
+    runCli("remember", "EXPLICIT_GLOBAL_ACTIVE_CANARY");
+
+    const leakedCanaries = [
+      "EXPLICIT_EXCLUDED_ACTIVE_CANARY",
+      "EXPLICIT_EXCLUDED_FORGOTTEN_CANARY",
+      "EXPLICIT_PRIVATE_CAT_CANARY",
+    ];
+    const assertNoLeaks = (text, label) => {
+      for (const canary of leakedCanaries) {
+        assert.ok(!text.includes(canary), `${label} must not leak ${canary}`);
+      }
+    };
+
+    // 1. CLI list (active, forgotten, all)
+    const listActiveOut = runCli("list", "--json");
+    assertNoLeaks(listActiveOut, "CLI list active");
+    assert.ok(listActiveOut.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY"));
+    assert.ok(listActiveOut.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY"));
+
+    const listForgottenOut = runCli("list", "--status", "forgotten", "--json");
+    assertNoLeaks(listForgottenOut, "CLI list forgotten");
+    assert.ok(listForgottenOut.includes("EXPLICIT_ALLOWED_FORGOTTEN_CANARY"));
+
+    const listAllOut = runCli("list", "--status", "all", "--json");
+    assertNoLeaks(listAllOut, "CLI list all");
+    assert.ok(listAllOut.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY"));
+    assert.ok(listAllOut.includes("EXPLICIT_ALLOWED_FORGOTTEN_CANARY"));
+    assert.ok(listAllOut.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY"));
+
+    // 2. CLI inject + target file
+    const injectOut = runCli("inject", "--force", "--json");
+    assertNoLeaks(injectOut, "CLI inject output");
+    const claudeText = fs.readFileSync(claudeFile, "utf8");
+    assertNoLeaks(claudeText, "Injected CLAUDE.md");
+    assert.ok(claudeText.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY"));
+    assert.ok(claudeText.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY"));
+
+    // 3. MCP memory_list, memory_read, and resources/read memory://EXPLICIT.md
+    const cfg = loadConfig({ configPath: cfgPath });
+    const mcpListActive = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_list", arguments: { status: "active" } },
+      },
+      { cfg },
+    );
+    const mcpListActiveText = mcpListActive.result.content[0].text;
+    assertNoLeaks(mcpListActiveText, "MCP memory_list active");
+    assert.ok(mcpListActiveText.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY"));
+    assert.ok(mcpListActiveText.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY"));
+
+    const mcpListAll = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_list", arguments: { status: "all" } },
+      },
+      { cfg },
+    );
+    assertNoLeaks(mcpListAll.result.content[0].text, "MCP memory_list all");
+
+    const mcpRead = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_read", arguments: {} },
+      },
+      { cfg },
+    );
+    const mcpReadText = mcpRead.result.content[0].text;
+    assertNoLeaks(mcpReadText, "MCP memory_read");
+    assert.ok(mcpReadText.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY"));
+    assert.ok(mcpReadText.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY"));
+
+    const mcpExplicitRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "resources/read",
+        params: { uri: "memory://EXPLICIT.md" },
+      },
+      { cfg },
+    );
+    const explicitResText = mcpExplicitRes.result.contents[0].text;
+    assertNoLeaks(explicitResText, "MCP resources/read memory://EXPLICIT.md");
+    assert.ok(explicitResText.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY"));
+    assert.ok(explicitResText.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY"));
+
+    // 4. prepareDreaming (both active explicitMemories and recent forgottenMemories)
+    const now = new Date();
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "sess-allowed-1",
+            source: "pi",
+            title: "Allowed Session",
+            project: "/tmp/allowed-proj",
+            created_at: now.toISOString(),
+            created_at_ms: now.getTime() - 10_000,
+            updated_at: now.toISOString(),
+            updated_at_ms: now.getTime(),
+          },
+        ],
+        messages: [
+          {
+            id: "msg-allowed-1",
+            session_id: "sess-allowed-1",
+            turn_index: 0,
+            source: "pi",
+            role: "user",
+            content: "Let us review the deployment checklist for allowed-proj.",
+            created_at: now.toISOString(),
+            created_at_ms: now.getTime() - 5_000,
+          },
+        ],
+      });
+    });
+
+    const prepared = prepareDreaming(cfg, { now });
+    assert.equal(prepared.skipped, false);
+    const preparedJson = JSON.stringify({
+      explicitMemories: prepared.explicitMemories,
+      forgottenMemories: prepared.forgottenMemories,
+    });
+    assertNoLeaks(preparedJson, "prepareDreaming payload");
+    assert.ok(prepared.explicitMemories.some((m) => m.content.includes("EXPLICIT_ALLOWED_ACTIVE_CANARY")));
+    assert.ok(prepared.explicitMemories.some((m) => m.content.includes("EXPLICIT_GLOBAL_ACTIVE_CANARY")));
+    assert.ok(prepared.forgottenMemories.some((m) => m.content.includes("EXPLICIT_ALLOWED_FORGOTTEN_CANARY")));
+
+    // 5. Verify <private> block in category never entered SQLite table or FTS
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const rawRows = db.prepare("SELECT category, project, content, search_text FROM explicit_memories").all();
+      const ftsRows = db.prepare("SELECT category, project, content, search_text FROM explicit_memories_fts").all();
+      assert.ok(
+        !JSON.stringify(rawRows).includes("EXPLICIT_PRIVATE_CAT_CANARY"),
+        "explicit_memories table must not contain stripped <private> category token",
+      );
+      assert.ok(
+        !JSON.stringify(ftsRows).includes("EXPLICIT_PRIVATE_CAT_CANARY"),
+        "explicit_memories_fts table must not contain stripped <private> category token",
+      );
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Explicit memory pagination applies excludedProjects before offset/limit and strips <private> tags in category, project, and content", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-explicit-page-strip-"));
+  try {
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "state"),
+      privacy: {
+        excludedProjects: ["/tmp/excluded-proj"],
+        stripPrivateTags: true,
+      },
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+    });
+    const store = createStoreApi(cfg);
+
+    // 1. Pre-pagination filtering: excluded rows must not shrink result pages or distort offset
+    const baseMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    store.saveExplicit({ id: "m1", content: "kept-1", project: "/tmp/allowed-a", now: new Date(baseMs + 1_000) });
+    store.saveExplicit({ id: "m2", content: "excl-1", project: "/tmp/excluded-proj", now: new Date(baseMs + 2_000) });
+    store.saveExplicit({ id: "m3", content: "kept-2", project: null, now: new Date(baseMs + 3_000) });
+    store.saveExplicit({ id: "m4", content: "excl-2", project: "/tmp/excluded-proj/sub", now: new Date(baseMs + 4_000) });
+    store.saveExplicit({ id: "m5", content: "kept-3", project: "/tmp/allowed-b", now: new Date(baseMs + 5_000) });
+
+    const page0 = store.listExplicit({ limit: 2, offset: 0 });
+    assert.deepEqual(
+      page0.map((m) => m.id),
+      ["m5", "m3"],
+      "offset=0 limit=2 must skip excluded rows before pagination and return a full page",
+    );
+
+    const page1 = store.listExplicit({ limit: 2, offset: 1 });
+    assert.deepEqual(
+      page1.map((m) => m.id),
+      ["m3", "m1"],
+      "offset=1 limit=2 must count only non-excluded rows",
+    );
+
+    const page2 = store.listExplicit({ limit: 2, offset: 2 });
+    assert.deepEqual(
+      page2.map((m) => m.id),
+      ["m1"],
+    );
+
+    // 2. recentForgotten also skips excluded projects before applying limit
+    store.forgetExplicit({ id: "m1", now: new Date(baseMs + 10_000) });
+    store.forgetExplicit({ id: "m2", now: new Date(baseMs + 11_000) });
+    store.forgetExplicit({ id: "m3", now: new Date(baseMs + 12_000) });
+    store.forgetExplicit({ id: "m4", now: new Date(baseMs + 13_000) });
+    const recentForgotten = store.recentForgotten({ limit: 2 });
+    assert.deepEqual(
+      recentForgotten.map((m) => m.id),
+      ["m3", "m1"],
+    );
+
+    // 3. <private> tag stripping in category, project, and content (including empty-after-strip -> null)
+    const partial = store.saveExplicit({
+      id: "strip-partial",
+      content: "keep <private>SECRET_CONTENT_TOKEN</private> visible",
+      category: "ops<private>SECRET_CAT_TOKEN</private>",
+      project: "/tmp/proj<private>SECRET_PROJ_TOKEN</private>",
+      now: new Date(baseMs + 20_000),
+    });
+    assert.equal(partial.category, "ops");
+    assert.equal(partial.project, "/tmp/proj");
+    assert.ok(!partial.content.includes("SECRET_CONTENT_TOKEN"));
+    assert.ok(partial.content.includes("keep"));
+    assert.ok(partial.content.includes("visible"));
+
+    const emptyAfterStrip = store.saveExplicit({
+      id: "strip-empty",
+      content: "public memory body",
+      category: "  <private>ONLY_SECRET_CAT</private>  ",
+      project: "<PRIVATE>ONLY_SECRET_PROJ</PRIVATE>",
+      now: new Date(baseMs + 21_000),
+    });
+    assert.equal(emptyAfterStrip.category, null);
+    assert.equal(emptyAfterStrip.project, null);
+
+    // Ensure stripped tokens are not searchable via FTS
+    assert.equal(store.search({ query: "SECRET_CAT_TOKEN", source: "explicit" }).length, 0);
+    assert.equal(store.search({ query: "SECRET_PROJ_TOKEN", source: "explicit" }).length, 0);
+    assert.equal(store.search({ query: "SECRET_CONTENT_TOKEN", source: "explicit" }).length, 0);
+
+    // 4. stripPrivateTags: false preserves <private> tags in category, project, and content
+    const cfgNoStrip = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "state-nostrip"),
+      privacy: {
+        excludedProjects: [],
+        stripPrivateTags: false,
+      },
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+    });
+    const storeNoStrip = createStoreApi(cfgNoStrip);
+    const preserved = storeNoStrip.saveExplicit({
+      id: "keep-private",
+      content: "body <private>KEEP_CONTENT</private>",
+      category: "ops<private>KEEP_CAT</private>",
+      project: "/tmp/proj<private>KEEP_PROJ</private>",
+    });
+    assert.equal(preserved.content, "body <private>KEEP_CONTENT</private>");
+    assert.equal(preserved.category, "ops<private>KEEP_CAT</private>");
+    assert.equal(preserved.project, "/tmp/proj<private>KEEP_PROJ</private>");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

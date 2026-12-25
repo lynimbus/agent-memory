@@ -332,16 +332,21 @@ function searchArchive(ctx, opts = {}) {
   return searchArchiveWithProviders(ctx, opts, syncReadProviders);
 }
 
-function saveExplicit({ archiveDbPath }, opts = {}) {
-  return withArchiveDb(archiveDbPath, (db) => saveExplicitMemory(db, opts));
+function saveExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
+  return withArchiveDb(archiveDbPath, (db) =>
+    saveExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
+  );
 }
 
-function listExplicit({ archiveDbPath }, opts = {}) {
+function listExplicit({ archiveDbPath, excludedProjects, isExcludedProject }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) return [];
-  return withArchiveDb(archiveDbPath, (db) => listExplicitMemories(db, opts));
+  const rows = withArchiveDb(archiveDbPath, (db) =>
+    listExplicitMemories(db, { ...opts, excludedProjects }),
+  );
+  return rows.filter((row) => !isExcludedProject(row.project));
 }
 
-function forgetExplicit({ archiveDbPath }, opts = {}) {
+function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) {
     const cleanId = opts?.id ? String(opts.id).trim() : "";
     const cleanQuery = opts?.query ? String(opts.query).trim() : "";
@@ -350,12 +355,17 @@ function forgetExplicit({ archiveDbPath }, opts = {}) {
     }
     return { forgotten: false, count: 0, ids: [], memories: [] };
   }
-  return withArchiveDb(archiveDbPath, (db) => forgetExplicitMemory(db, opts));
+  return withArchiveDb(archiveDbPath, (db) =>
+    forgetExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
+  );
 }
 
-function recentForgotten({ archiveDbPath }, opts = {}) {
+function recentForgotten({ archiveDbPath, excludedProjects, isExcludedProject }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) return [];
-  return withArchiveDb(archiveDbPath, (db) => listRecentForgottenMemories(db, opts));
+  const rows = withArchiveDb(archiveDbPath, (db) =>
+    listRecentForgottenMemories(db, { ...opts, excludedProjects }),
+  );
+  return rows.filter((row) => !isExcludedProject(row.project));
 }
 
 function getRecentMessages(
