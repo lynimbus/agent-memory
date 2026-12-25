@@ -336,7 +336,7 @@
               SENTINEL="$TMPDIR/trigger-conflict"
               touch "$SENTINEL"
               cat > "$CACHE_DIR/repo/.git/hooks/pre-push" <<EOF
-              #!/usr/bin/env bash
+              #!${lib.getExe pkgs.bash}
               set -euo pipefail
               if [[ -f "$SENTINEL" ]]; then
                 rm -f "$SENTINEL"
