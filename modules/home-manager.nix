@@ -372,7 +372,7 @@ in
         storageDir = lib.mkOption {
           type = lib.types.str;
           default =
-            if pkgs.stdenv.isDarwin then
+            if pkgs.stdenv.hostPlatform.isDarwin then
               "~/Library/Application Support/Cursor/User"
             else
               "~/.config/Cursor/User";
@@ -593,7 +593,7 @@ in
 
       xdg.configFile."agent-memory/config.json".text = configJson;
 
-      warnings = lib.optional (pkgs.stdenv.isDarwin && cfg.environmentFile != null) ''
+      warnings = lib.optional (pkgs.stdenv.hostPlatform.isDarwin && cfg.environmentFile != null) ''
         programs.agent-memory.environmentFile is only used by systemd user services on Linux.
         On macOS (launchd), use programs.agent-memory.apiKeyFile to load your API key from a runtime file.
       '';
@@ -607,7 +607,7 @@ in
         fi
       '';
 
-      systemd.user.services = lib.mkIf pkgs.stdenv.isLinux {
+      systemd.user.services = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
         agent-memory-archive = {
           Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
           Service = {
@@ -641,7 +641,7 @@ in
         };
       };
 
-      systemd.user.timers = lib.mkIf pkgs.stdenv.isLinux {
+      systemd.user.timers = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
         agent-memory-archive = {
           Unit.Description = "Periodic lossless L2 conversation archiving";
           Timer = {
@@ -662,7 +662,7 @@ in
         };
       };
 
-      launchd.agents = lib.mkIf pkgs.stdenv.isDarwin {
+      launchd.agents = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
         agent-memory-archive = {
           enable = true;
           config = {
@@ -707,7 +707,7 @@ in
 
       home.packages = [ cfg.backup.package ];
 
-      systemd.user.services.agent-memory-backup = lib.mkIf pkgs.stdenv.isLinux {
+      systemd.user.services.agent-memory-backup = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
         Unit = {
           Description = "Hot backup of agent-memory SQLite archive and Markdown state";
           After = [ "network-online.target" ];
@@ -732,7 +732,7 @@ in
         };
       };
 
-      systemd.user.timers.agent-memory-backup = lib.mkIf pkgs.stdenv.isLinux {
+      systemd.user.timers.agent-memory-backup = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
         Unit.Description = "Periodic hot backup of agent-memory data";
         Timer = {
           OnCalendar = cfg.backup.calendar;
@@ -743,7 +743,7 @@ in
         Install.WantedBy = [ "timers.target" ];
       };
 
-      launchd.agents.agent-memory-backup = lib.mkIf pkgs.stdenv.isDarwin {
+      launchd.agents.agent-memory-backup = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
         enable = true;
         config = {
           ProgramArguments = [
