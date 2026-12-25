@@ -8,14 +8,17 @@
  *   - Offline and fast by default; network probes run only with `checkApi: true`.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 
 import { isEnabled, loadConfig } from "./config.mjs";
 import { withReadonlyDb } from "./store.mjs";
 import { inspectLockFile, MARKER_BEGIN, MARKER_END } from "./utils.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const MARKER_BEGIN_RE = /<!--\s*agent-memory\s*:\s*begin\s*-->/i;
 const MARKER_END_RE = /<!--\s*agent-memory\s*:\s*end\s*-->/i;
@@ -220,12 +223,12 @@ function checkRuntimeSqlite() {
   }
 }
 
-function checkRuntimeGit() {
+async function checkRuntimeGit() {
   try {
-    const version = execFileSync("git", ["--version"], {
+    const { stdout } = await execFileAsync("git", ["--version"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    });
+    const version = stdout.trim();
     return makeCheck("runtime.git", "runtime", "pass", `git available (${version})`);
   } catch (err) {
     return makeCheck(
@@ -382,7 +385,7 @@ function checkArchiveDb(archiveDbPath) {
   }
 }
 
-function checkMemoryRepo(repoDir) {
+async function checkMemoryRepo(repoDir) {
   const gitDir = path.join(repoDir, ".git");
   if (!fs.existsSync(repoDir) || !fs.existsSync(gitDir)) {
     return makeCheck(
@@ -397,14 +400,13 @@ function checkMemoryRepo(repoDir) {
     );
   }
 
+  let stdout;
   try {
-    const inside = execFileSync("git", ["-C", repoDir, "rev-parse", "--is-inside-work-tree"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    if (inside !== "true") {
-      throw new Error("not inside a git work tree");
-    }
+    ({ stdout } = await execFileAsync(
+      "git",
+      ["-C", repoDir, "status", "--porcelain=v2", "--branch"],
+      { encoding: "utf8" },
+    ));
   } catch (err) {
     return makeCheck(
       "storage.memoryRepo",
@@ -419,24 +421,19 @@ function checkMemoryRepo(repoDir) {
   }
 
   let head = null;
-  try {
-    head = execFileSync("git", ["-C", repoDir, "rev-parse", "--short", "HEAD"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  } catch {
-    head = null;
-  }
-
-  let dirtyLines = [];
-  try {
-    const status = execFileSync("git", ["-C", repoDir, "status", "--porcelain"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    dirtyLines = status ? status.split("\n").filter(Boolean) : [];
-  } catch {
-    dirtyLines = [];
+  let dirtyCount = 0;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    if (line.startsWith("# ")) {
+      if (line.startsWith("# branch.oid ")) {
+        const oid = line.slice("# branch.oid ".length).trim();
+        if (oid && oid !== "(initial)") {
+          head = oid.slice(0, 7);
+        }
+      }
+      continue;
+    }
+    dirtyCount += 1;
   }
 
   if (!head) {
@@ -452,12 +449,12 @@ function checkMemoryRepo(repoDir) {
     );
   }
 
-  if (dirtyLines.length > 0) {
+  if (dirtyCount > 0) {
     return makeCheck(
       "storage.memoryRepo",
       "storage",
       "warn",
-      `memory Git repository has uncommitted changes (${dirtyLines.length} path${dirtyLines.length === 1 ? "" : "s"}, HEAD ${head})`,
+      `memory Git repository has uncommitted changes (${dirtyCount} path${dirtyCount === 1 ? "" : "s"}, HEAD ${head})`,
       {
         path: repoDir,
         remediation: `git -C "${repoDir}" status`,
@@ -1176,11 +1173,9 @@ export async function runDoctor({
   fetchImpl = fetch,
   killFn = process.kill,
 } = {}) {
-  const checks = [];
-
-  // 1. Runtime prerequisites
-  checks.push(checkRuntimeSqlite());
-  checks.push(checkRuntimeGit());
+  // 1. Start async runtime git probe before synchronous runtime & config checks
+  const runtimeGitPromise = checkRuntimeGit();
+  const runtimeSqliteCheck = checkRuntimeSqlite();
 
   // 2. Configuration loading & validation
   let resolvedCfg = cfg;
@@ -1196,7 +1191,10 @@ export async function runDoctor({
       }
       resolvedCfg = loadConfig(overrides);
     } catch (err) {
-      checks.push(
+      const runtimeGitCheck = await runtimeGitPromise;
+      return summarizeChecks([
+        runtimeSqliteCheck,
+        runtimeGitCheck,
         makeCheck(
           "config.file",
           "config",
@@ -1209,62 +1207,76 @@ export async function runDoctor({
               : "Verify your config.json syntax or unset AGENT_MEMORY_CONFIG.",
           },
         ),
-      );
-      return summarizeChecks(checks);
+      ]);
     }
   }
 
-  if (resolvedCfg.configLoaded) {
-    checks.push(
-      makeCheck("config.file", "config", "pass", `Config loaded from ${resolvedCfg.configPath}`, {
+  // Kick off async API probe (optional) and memory repo git check before sync local checks
+  const apiEndpointPromise = checkApi
+    ? checkApiEndpoint(resolvedCfg, { fetchImpl })
+    : null;
+  const memoryRepoPromise = checkMemoryRepo(resolvedCfg.repoDir);
+
+  const configFileCheck = resolvedCfg.configLoaded
+    ? makeCheck("config.file", "config", "pass", `Config loaded from ${resolvedCfg.configPath}`, {
         path: resolvedCfg.configPath,
-      }),
-    );
-  } else {
-    checks.push(
-      makeCheck(
+      })
+    : makeCheck(
         "config.file",
         "config",
         "pass",
         `Using built-in defaults (no config file at ${resolvedCfg.configPath})`,
         { path: resolvedCfg.configPath },
-      ),
-    );
-  }
+      );
 
   const warnings = Array.isArray(resolvedCfg.configWarnings) ? resolvedCfg.configWarnings : [];
-  if (warnings.length > 0) {
-    checks.push(
-      makeCheck(
-        "config.warnings",
-        "config",
-        "warn",
-        `${warnings.length} config warning${warnings.length === 1 ? "" : "s"}: ${warnings.map((w) => w.message).join("; ")}`,
-        {
-          path: resolvedCfg.configPath,
-          remediation: `Review and fix the warned keys or apiKeyFile in "${resolvedCfg.configPath}", then run \`agent-memory config\`.`,
-        },
-      ),
-    );
-  } else {
-    checks.push(makeCheck("config.warnings", "config", "pass", "No configuration warnings"));
-  }
+  const configWarningsCheck =
+    warnings.length > 0
+      ? makeCheck(
+          "config.warnings",
+          "config",
+          "warn",
+          `${warnings.length} config warning${warnings.length === 1 ? "" : "s"}: ${warnings.map((w) => w.message).join("; ")}`,
+          {
+            path: resolvedCfg.configPath,
+            remediation: `Review and fix the warned keys or apiKeyFile in "${resolvedCfg.configPath}", then run \`agent-memory config\`.`,
+          },
+        )
+      : makeCheck("config.warnings", "config", "pass", "No configuration warnings");
 
-  // 3. API credentials & optional live endpoint check
-  checks.push(checkApiCredentials(resolvedCfg));
-  if (checkApi) {
-    checks.push(await checkApiEndpoint(resolvedCfg, { fetchImpl }));
-  }
+  // 3. API credentials
+  const apiCredentialsCheck = checkApiCredentials(resolvedCfg);
 
-  // 4. Storage, archive DB, memory Git repo, and lock files
-  checks.push(checkDataDirWritability(resolvedCfg.dataDir));
-  checks.push(checkArchiveDb(resolvedCfg.archiveDbPath));
-  checks.push(checkMemoryRepo(resolvedCfg.repoDir));
-  checks.push(...checkLocks(resolvedCfg, { killFn }));
+  // 4. Synchronous storage, archive DB, and lock file checks
+  const dataDirCheck = checkDataDirWritability(resolvedCfg.dataDir);
+  const archiveDbCheck = checkArchiveDb(resolvedCfg.archiveDbPath);
+  const lockChecks = checkLocks(resolvedCfg, { killFn });
 
   // 5. Enabled sources & targets
-  checks.push(...checkSources(resolvedCfg));
-  checks.push(...checkTargets(resolvedCfg));
+  const sourceChecks = checkSources(resolvedCfg);
+  const targetChecks = checkTargets(resolvedCfg);
+
+  // Await concurrent async checks and assemble in the exact original order
+  const [runtimeGitCheck, apiEndpointCheck, memoryRepoCheck] = await Promise.all([
+    runtimeGitPromise,
+    apiEndpointPromise,
+    memoryRepoPromise,
+  ]);
+
+  const checks = [
+    runtimeSqliteCheck,
+    runtimeGitCheck,
+    configFileCheck,
+    configWarningsCheck,
+    apiCredentialsCheck,
+    ...(apiEndpointCheck ? [apiEndpointCheck] : []),
+    dataDirCheck,
+    archiveDbCheck,
+    memoryRepoCheck,
+    ...lockChecks,
+    ...sourceChecks,
+    ...targetChecks,
+  ];
 
   return summarizeChecks(checks);
 }
