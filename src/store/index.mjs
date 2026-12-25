@@ -276,6 +276,59 @@ function listSessions(ctx, opts = {}) {
   return listSessionsWithProviders(ctx, opts, syncReadProviders);
 }
 
+const RRF_K = 60;
+const RRF_EXPLICIT_WEIGHT = 1.02;
+const RRF_ARCHIVE_WEIGHT = 1;
+
+function fuseFederatedSearchHits({ explicitHits, localHits, obHits, hasQuery, limit }) {
+  const localSessionKeys = new Set();
+  for (const hit of localHits) {
+    const key = canonicalSessionKey(hit.session_id);
+    if (key) localSessionKeys.add(key);
+  }
+  const dedupedObHits = obHits.filter((hit) => {
+    const key = canonicalSessionKey(hit.session_id);
+    return !key || !localSessionKeys.has(key);
+  });
+
+  const entries = [];
+  const pushProviderHits = (hits, providerOrder, weight) => {
+    for (let providerRank = 0; providerRank < hits.length; providerRank += 1) {
+      const hit = hits[providerRank];
+      entries.push({
+        hit: { ...hit, provider_rank: providerRank },
+        providerOrder,
+        providerRank,
+        rrfScore: weight / (RRF_K + providerRank),
+        createdAtMs: Number(hit.created_at_ms) || 0,
+      });
+    }
+  };
+
+  pushProviderHits(explicitHits, 0, RRF_EXPLICIT_WEIGHT);
+  pushProviderHits(localHits, 1, RRF_ARCHIVE_WEIGHT);
+  pushProviderHits(dedupedObHits, 2, RRF_ARCHIVE_WEIGHT);
+
+  if (hasQuery) {
+    entries.sort(
+      (a, b) =>
+        b.rrfScore - a.rrfScore ||
+        b.createdAtMs - a.createdAtMs ||
+        a.providerOrder - b.providerOrder ||
+        a.providerRank - b.providerRank,
+    );
+  } else {
+    entries.sort(
+      (a, b) =>
+        b.createdAtMs - a.createdAtMs ||
+        a.providerOrder - b.providerOrder ||
+        a.providerRank - b.providerRank,
+    );
+  }
+
+  return entries.slice(0, limit).map((entry) => entry.hit);
+}
+
 export function searchArchiveWithProviders(
   { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags, onWarning: ctxOnWarning = null },
   {
@@ -292,6 +345,8 @@ export function searchArchiveWithProviders(
   } = {},
   providers = syncReadProviders,
 ) {
+  const safeLimit = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 15)));
+  const hasQuery = rawFts ? Boolean(String(query || "").trim()) : Boolean(sanitizeSingleLine(query));
   const filter = resolveSourceFilter(source);
   const queryArchive = filter.queryExplicit || filter.queryLocal;
   const { explicitHits, localHits } = queryArchive
@@ -306,7 +361,7 @@ export function searchArchiveWithProviders(
                 source: filter.raw,
                 project,
                 allowAncestor,
-                limit,
+                limit: safeLimit,
                 rawFts,
                 excludedProjects,
               })
@@ -319,7 +374,7 @@ export function searchArchiveWithProviders(
                 source: filter.localSource,
                 project,
                 allowAncestor,
-                limit,
+                limit: safeLimit,
                 rawFts,
                 excludedProjects,
               })
@@ -341,7 +396,7 @@ export function searchArchiveWithProviders(
               source: filter.raw,
               project,
               allowAncestor,
-              limit,
+              limit: safeLimit,
               rawFts,
               excludedProjects,
               stripPrivateTags,
@@ -349,7 +404,15 @@ export function searchArchiveWithProviders(
           { fallback: [], onWarning: warningHandler },
         )
       : [];
-  return [...explicitHits, ...localHits, ...obHits].filter((hit) => !isExcludedProject(hit.project));
+  const filterExcluded = (hits) =>
+    typeof isExcludedProject === "function" ? hits.filter((hit) => !isExcludedProject(hit.project)) : hits;
+  return fuseFederatedSearchHits({
+    explicitHits: filterExcluded(explicitHits),
+    localHits: filterExcluded(localHits),
+    obHits: filterExcluded(obHits),
+    hasQuery,
+    limit: safeLimit,
+  });
 }
 
 function searchArchive(ctx, opts = {}) {

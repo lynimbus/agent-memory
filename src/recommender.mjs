@@ -118,9 +118,11 @@ export function scoreHeuristic(
     if (titleHit) score += HEURISTIC_TITLE_HIT_BONUS;
     if (projectMatch) score += HEURISTIC_PROJECT_MATCH_BONUS;
     if (h.source === "explicit" || h.explicit) score += 0.08;
+    const rankPos =
+      Number.isInteger(h.provider_rank) && h.provider_rank >= 0 ? h.provider_rank : i;
     score += Math.max(
       HEURISTIC_RANK_DECAY_FLOOR,
-      HEURISTIC_RANK_DECAY_BASE / (1 + i * HEURISTIC_RANK_DECAY_SLOPE),
+      HEURISTIC_RANK_DECAY_BASE / (1 + rankPos * HEURISTIC_RANK_DECAY_SLOPE),
     );
     const ageDays = Math.max(0, (nowMs - Number(h.created_at_ms || 0)) / MS_PER_DAY);
     score += HEURISTIC_RECENCY_WEIGHT / (1 + ageDays / HEURISTIC_RECENCY_HALF_LIFE_DAYS);
