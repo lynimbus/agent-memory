@@ -10,7 +10,15 @@ stdenvNoCC.mkDerivation {
   pname = "agent-memory";
   version = "0.1.0";
 
-  src = ./.;
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./bin
+      ./src
+      ./extensions
+      ./test
+    ];
+  };
 
   nativeBuildInputs = [ makeWrapper ];
 
@@ -42,7 +50,7 @@ stdenvNoCC.mkDerivation {
   ];
   installCheckPhase = ''
     runHook preInstallCheck
-    node --test test/agent-memory.test.mjs
+    node --disable-warning=ExperimentalWarning --test test/*.test.mjs
     runHook postInstallCheck
   '';
 

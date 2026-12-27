@@ -1,0 +1,21 @@
+{
+  "name": "agent-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs",
+    "test:backup": "node --disable-warning=ExperimentalWarning --test test/backup.test.mjs",
+    "test:cli": "node --disable-warning=ExperimentalWarning --test test/cli.test.mjs",
+    "test:collectors": "node --disable-warning=ExperimentalWarning --test test/collectors.test.mjs",
+    "test:config": "node --disable-warning=ExperimentalWarning --test test/config-utils.test.mjs",
+    "test:doctor": "node --disable-warning=ExperimentalWarning --test test/doctor.test.mjs",
+    "test:dreaming": "node --disable-warning=ExperimentalWarning --test test/dreaming.test.mjs",
+    "test:explicit": "node --disable-warning=ExperimentalWarning --test test/explicit.test.mjs",
+    "test:mcp": "node --disable-warning=ExperimentalWarning --test test/mcp.test.mjs",
+    "test:packaging": "node --disable-warning=ExperimentalWarning --test test/packaging.test.mjs",
+    "test:recommender": "node --disable-warning=ExperimentalWarning --test test/recommender.test.mjs",
+    "test:store": "node --disable-warning=ExperimentalWarning --test test/store.test.mjs",
+    "test:targets": "node --disable-warning=ExperimentalWarning --test test/targets.test.mjs"
+  }
+}
