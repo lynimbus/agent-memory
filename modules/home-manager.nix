@@ -10,6 +10,10 @@ let
   cfg = config.programs.agent-memory;
   pkg = cfg.package;
   targetEnableType = lib.types.either lib.types.bool (lib.types.enum [ "auto" ]);
+  targetProfileType = lib.types.enum [
+    "full"
+    "compact"
+  ];
 
   configJson = builtins.toJSON {
     dataDir = cfg.dataDir;
@@ -81,17 +85,23 @@ let
         apiUrl = cfg.targets.alma.apiUrl;
         autoRetrieve = cfg.targets.alma.autoRetrieve;
         maxRetrievedMemories = cfg.targets.alma.maxRetrievedMemories;
+        profile = cfg.targets.alma.profile;
+        maxBytes = cfg.targets.alma.maxBytes;
       };
       pi = {
         enable = cfg.targets.pi.enable;
         dir = cfg.targets.pi.dir;
         agentsFile = cfg.targets.pi.agentsFile;
+        profile = cfg.targets.pi.profile;
+        maxBytes = cfg.targets.pi.maxBytes;
       };
       antigravity = {
         enable = cfg.targets.antigravity.enable;
         geminiFile = cfg.targets.antigravity.geminiFile;
         mcpConfigPath = cfg.targets.antigravity.mcpConfigPath;
         mcpServerName = cfg.targets.antigravity.mcpServerName;
+        profile = cfg.targets.antigravity.profile;
+        maxBytes = cfg.targets.antigravity.maxBytes;
       };
       claude = {
         enable = cfg.targets.claude.enable;
@@ -100,6 +110,8 @@ let
         mcpConfigPath = cfg.targets.claude.mcpConfigPath;
         mcpServerName = cfg.targets.claude.mcpServerName;
         injectPrompt = cfg.targets.claude.injectPrompt;
+        profile = cfg.targets.claude.profile;
+        maxBytes = cfg.targets.claude.maxBytes;
       };
       codex = {
         enable = cfg.targets.codex.enable;
@@ -108,6 +120,8 @@ let
         configPath = cfg.targets.codex.configPath;
         mcpServerName = cfg.targets.codex.mcpServerName;
         injectPrompt = cfg.targets.codex.injectPrompt;
+        profile = cfg.targets.codex.profile;
+        maxBytes = cfg.targets.codex.maxBytes;
       };
       cursor = {
         enable = cfg.targets.cursor.enable;
@@ -116,6 +130,8 @@ let
         mcpConfigPath = cfg.targets.cursor.mcpConfigPath;
         mcpServerName = cfg.targets.cursor.mcpServerName;
         injectPrompt = cfg.targets.cursor.injectPrompt;
+        profile = cfg.targets.cursor.profile;
+        maxBytes = cfg.targets.cursor.maxBytes;
       };
     };
   };
@@ -218,7 +234,7 @@ in
       };
       maxMemoryChars = lib.mkOption {
         type = lib.types.int;
-        default = 2600;
+        default = 2000;
       };
       maxIndexChars = lib.mkOption {
         type = lib.types.int;
@@ -230,7 +246,7 @@ in
       enabled = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Inject recent user-only conversation excerpts (ChatGPT Dreaming V3 style) into shared prompt memory.";
+        description = "Inject recent user-only conversation excerpts (ChatGPT Dreaming V3 style) into full-profile prompt memory and keep RECENT.md updated for L2 lookup.";
       };
       maxSessions = lib.mkOption {
         type = lib.types.int;
@@ -242,11 +258,11 @@ in
       };
       maxMsgsPerSession = lib.mkOption {
         type = lib.types.int;
-        default = 8;
+        default = 5;
       };
       maxTotalChars = lib.mkOption {
         type = lib.types.int;
-        default = 10000;
+        default = 4500;
       };
       filterNoise = lib.mkOption {
         type = lib.types.bool;
@@ -411,6 +427,16 @@ in
           type = lib.types.int;
           default = 5;
         };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "full";
+          description = ''Prompt injection profile: "full" (explicit + L0 + L1 Index + Recent Conversations) or "compact" (explicit + L0 + L1 Index pointer only).'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 12288;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Alma MEMORY.md.";
+        };
       };
       pi = {
         enable = lib.mkOption {
@@ -425,6 +451,16 @@ in
         agentsFile = lib.mkOption {
           type = lib.types.str;
           default = "~/.pi/agent/AGENTS.md";
+        };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Pi AGENTS.md.";
         };
       };
       antigravity = {
@@ -444,6 +480,16 @@ in
         mcpServerName = lib.mkOption {
           type = lib.types.str;
           default = "agent-memory";
+        };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Antigravity GEMINI.md (safely below the ~23.7 KB host truncation wall).";
         };
       };
       claude = {
@@ -472,6 +518,16 @@ in
           type = lib.types.bool;
           default = true;
         };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Claude CLAUDE.md.";
+        };
       };
       codex = {
         enable = lib.mkOption {
@@ -499,6 +555,16 @@ in
           type = lib.types.bool;
           default = true;
         };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Codex AGENTS.md.";
+        };
       };
       cursor = {
         enable = lib.mkOption {
@@ -525,6 +591,16 @@ in
         injectPrompt = lib.mkOption {
           type = lib.types.bool;
           default = true;
+        };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Cursor rules.";
         };
       };
     };

@@ -15,6 +15,7 @@ import { DEFAULT_LANGUAGE, formatOmittedTurnsMarker } from "./i18n.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
+  isDispatchTemplateMessage,
   isLowInformationQuery,
   isNoiseSession,
   isSyntheticUserMessage,
@@ -58,7 +59,7 @@ function cleanUserMessages(rawMessages, { filterNoise }) {
   for (const m of rawMessages) {
     const line = sanitizeSingleLine(m.content).replace(/\s*\|{4,}\s*/g, " | ").trim();
     if (!line) continue;
-    if (filterNoise && isSyntheticUserMessage(line)) continue;
+    if (filterNoise && (isSyntheticUserMessage(line) || isDispatchTemplateMessage(line))) continue;
     if (isLowInformationQuery(line)) continue;
     // Drop consecutive exact duplicates (e.g. retried identical prompts).
     if (cleaned.length > 0 && cleaned[cleaned.length - 1] === line) continue;
@@ -98,8 +99,8 @@ export function buildRecentConversations(
   {
     maxSessions = cfg.recentConversations?.maxSessions ?? 40,
     maxMsgChars = cfg.recentConversations?.maxMsgChars ?? 220,
-    maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 8,
-    maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 10_000,
+    maxMsgsPerSession = cfg.recentConversations?.maxMsgsPerSession ?? 5,
+    maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 4500,
     filterNoise = cfg.recentConversations?.filterNoise ?? true,
     language = cfg?.language ?? DEFAULT_LANGUAGE,
     store = createStoreApi(cfg),

@@ -226,10 +226,26 @@
                 .dataDir == "/home/tester/.local/state/agent-memory"
                 and .language == "en"
                 and .privacy.stripPrivateTags == true
+                and .dreaming.maxMemoryChars == 2000
+                and .dreaming.maxIndexChars == 1600
+                and .recentConversations.maxMsgsPerSession == 5
+                and .recentConversations.maxTotalChars == 4500
                 and .targets.alma.enable == "auto"
+                and .targets.alma.profile == "full"
+                and .targets.alma.maxBytes == 12288
+                and .targets.pi.profile == "compact"
+                and .targets.pi.maxBytes == 10240
+                and .targets.antigravity.profile == "compact"
+                and .targets.antigravity.maxBytes == 10240
                 and .targets.claude.enable == false
+                and .targets.claude.profile == "compact"
+                and .targets.claude.maxBytes == 10240
                 and .targets.codex.enable == false
+                and .targets.codex.profile == "compact"
+                and .targets.codex.maxBytes == 10240
                 and .targets.cursor.enable == false
+                and .targets.cursor.profile == "compact"
+                and .targets.cursor.maxBytes == 10240
                 and (has("apiKey") | not)
               ' > /dev/null
               touch $out

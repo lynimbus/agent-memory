@@ -383,6 +383,7 @@ export function makeTempDir(prefix = "agent-memory-") {
 
 export {
   canonicalSessionKey,
+  isDispatchTemplateMessage,
   isNoiseSession,
   isSyntheticUserMessage,
   sanitizeSingleLine,

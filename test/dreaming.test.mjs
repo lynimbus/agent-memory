@@ -18,6 +18,7 @@ import { loadConfig } from "../src/config.mjs";
 import {
   callDreamingLlm,
   commitDreaming,
+  enforceMarkdownCharCap,
   ensureMemoryRepo,
   formatTranscriptForDreaming,
   getHeadCommit,
@@ -32,7 +33,7 @@ import {
   forgetExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
-import { buildDreamingUserPrompt } from "../src/i18n.mjs";
+import { buildDreamingUserPrompt, getDreamingSystemPrompt } from "../src/i18n.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { buildRecentConversations, refreshRecentConversations } from "../src/recent.mjs";
 import {
@@ -54,6 +55,7 @@ import {
   MARKER_BEGIN,
   MARKER_END,
   atomicWriteText,
+  isDispatchTemplateMessage,
   stripPrivateTags,
   withLock,
 } from "../src/utils.mjs";
@@ -307,9 +309,11 @@ test("Recent Conversations keeps user-only messages in reverse chronological ord
 
     const inj = injectTargets(cfg);
     assert.equal(inj.skipped, false);
-    const geminiMd = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
-    assert.match(geminiMd, /Recent Conversations/);
-    assert.match(geminiMd, /Skoda Slavia/);
+    const almaMd = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
+    assert.match(almaMd, /Recent Conversations/);
+    assert.match(almaMd, /Skoda Slavia/);
+    // Antigravity defaults to compact profile and omits Recent Conversations body
+    assert.equal(fs.existsSync(path.join(agyDir, "GEMINI.md")), false);
 
     const mcpRead = await handleMcpMessage(
       { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: {} } },
@@ -984,6 +988,9 @@ test("callDreamingLlm and recommendContext preserve error prefixes, llm strict m
 
 test("end-to-end archive, inject, refresh, dreaming, and rollback prevent marker breakout in AGENTS.md and GEMINI.md", async () => {
   const { root, cfg, piDir, agyDir } = makeFixture();
+  // Opt pi & antigravity into profile: "full" so RECENT.md breakout vectors are exercised in both files.
+  cfg.targets.pi.profile = "full";
+  cfg.targets.antigravity.profile = "full";
   try {
     const userAbove = "<!-- magpie:begin -->\n- This host runs NixOS.\n<!-- magpie:end -->";
     const userBelow = "## Local User Notes\n- Never overwrite this section.";
@@ -1476,14 +1483,14 @@ test("runSyncCommand degrades gracefully on dreaming errors and still injects RE
     assert.equal(fs.existsSync(cfg.dreamLockPath), false);
     assert.equal(fs.existsSync(cfg.lockPath), false);
 
-    // Verify refreshed RECENT.md was injected into Alma, Pi, and Antigravity
+    // Verify refreshed RECENT.md was injected into full-profile Alma, and omitted on compact Pi/Antigravity
     const almaMem = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
     const piAgents = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
     const agyGemini = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
-    for (const content of [almaMem, piAgents, agyGemini]) {
-      assert.match(content, /Recent Conversations/);
-      assert.match(content, /valgrind/);
-    }
+    assert.match(almaMem, /Recent Conversations/);
+    assert.match(almaMem, /valgrind/);
+    assert.doesNotMatch(piAgents, /Recent Conversations/);
+    assert.doesNotMatch(agyGemini, /Recent Conversations/);
 
     // 2. Explicit runDreamCommand still fails loudly
     await assert.rejects(
@@ -1562,7 +1569,7 @@ test("collectAll isolates collector exceptions so healthy collectors, RECENT.md,
     assert.equal(archiveRes.recent.skipped, false);
     assert.equal(archiveRes.recent.sessionCount, 1);
     assert.equal(archiveRes.inject.skipped, false);
-    assert.match(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /Magpie/);
+    assert.match(fs.readFileSync(cfg.targets.alma.memoryFile, "utf8"), /Magpie/);
 
     // Also verify runSyncCommand isolates Alma errors and continues
     const syncRes = await runSyncCommand(cfg, { archiveOnly: true });
@@ -2738,6 +2745,161 @@ test("commitDreaming treats unchanged memory_md and index_md as no-op regardless
     assert.equal(dryRunNoOp.summary, "No updates needed");
     assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
     assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildRecentConversations filters Alma dispatch template prompts when filterNoise is enabled and keeps real user messages", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:dispatch-only",
+            source: "alma",
+            title: "后台调研",
+            created_at: "2026-12-27T07:00:00Z",
+            updated_at: "2026-12-27T07:05:00Z",
+            last_user_at: "2026-12-27T07:05:00Z",
+          },
+          {
+            id: "alma:mixed-dispatch",
+            source: "alma",
+            title: "混合会话",
+            created_at: "2026-12-27T07:10:00Z",
+            updated_at: "2026-12-27T07:15:00Z",
+            last_user_at: "2026-12-27T07:15:00Z",
+          },
+          {
+            id: "agy:task-dispatch",
+            source: "antigravity",
+            title: "清理PR",
+            created_at: "2026-12-27T07:20:00Z",
+            updated_at: "2026-12-27T07:25:00Z",
+            last_user_at: "2026-12-27T07:25:00Z",
+          },
+        ],
+        messages: [
+          {
+            id: "d1",
+            session_id: "alma:dispatch-only",
+            source: "alma",
+            role: "user",
+            content: "严格只读调研 ~/workspace/agent-memory 的注入策略并对比方案",
+            created_at: "2026-12-27T07:01:00Z",
+          },
+          {
+            id: "d2",
+            session_id: "alma:dispatch-only",
+            source: "alma",
+            role: "user",
+            content: "用户希望彻底清理昨天的临时文件并汇报结果",
+            created_at: "2026-12-27T07:02:00Z",
+          },
+          {
+            id: "m1",
+            session_id: "alma:mixed-dispatch",
+            source: "alma",
+            role: "user",
+            content: "全盘清理 lynimbus/dotfiles 当前积压的全部 open PR",
+            created_at: "2026-12-27T07:11:00Z",
+          },
+          {
+            id: "m2",
+            session_id: "alma:mixed-dispatch",
+            source: "alma",
+            role: "user",
+            content: "帮我看下额度刷新后还剩什么没做完",
+            created_at: "2026-12-27T07:12:00Z",
+          },
+          {
+            id: "t1",
+            session_id: "agy:task-dispatch",
+            source: "antigravity",
+            role: "user",
+            content: "任务：解决 just switch 时某个包构建失败的问题",
+            created_at: "2026-12-27T07:21:00Z",
+          },
+        ],
+      });
+    });
+
+    assert.equal(isDispatchTemplateMessage("用户希望彻底清理昨天的数据"), true);
+    assert.equal(isDispatchTemplateMessage("严格只读调研 agent-memory"), true);
+    assert.equal(isDispatchTemplateMessage("全盘清理 open PR"), true);
+    assert.equal(isDispatchTemplateMessage("任务：修一下构建"), true);
+    assert.equal(isDispatchTemplateMessage("帮我看下额度刷新后还剩什么没做完"), false);
+    assert.equal(isDispatchTemplateMessage("那先来调研 agent-memory 的注入策略"), false);
+
+    const filtered = buildRecentConversations(cfg, { filterNoise: true });
+    assert.equal(filtered.sessionCount, 1);
+    assert.match(filtered.markdown, /帮我看下额度刷新后还剩什么没做完/);
+    assert.doesNotMatch(filtered.markdown, /严格只读调研|用户希望|全盘清理|任务：/);
+
+    const unfiltered = buildRecentConversations(cfg, { filterNoise: false });
+    assert.equal(unfiltered.sessionCount, 3);
+    assert.match(unfiltered.markdown, /严格只读调研/);
+    assert.match(unfiltered.markdown, /任务：/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("enforceMarkdownCharCap and commitDreaming enforce hard caps on L0/L1 and dreaming prompts prohibit restating pinned rules", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. Prompt checks (zh & en)
+    const zhPrompt = getDreamingSystemPrompt("zh");
+    assert.match(zhPrompt, /严禁在.*memory_md.*中复述置顶记忆/);
+    assert.match(zhPrompt, /避免与.*近 72 小时动态.*简单重复/);
+    const enPrompt = getDreamingSystemPrompt("en");
+    assert.match(enPrompt, /do NOT repeat or paraphrase those rules/i);
+    assert.match(enPrompt, /avoid repeating.*Recent 72h Activity/i);
+
+    // 2. Hard line-boundary truncation drops orphaned trailing headings
+    const bigL0 = [
+      "## Profile",
+      "- Short fact A",
+      "- Short fact B",
+      "## Active Projects",
+      "- Project line 1 with lots of detail padding here",
+      "- Project line 2 with lots of detail padding here",
+      "## Empty Tail Heading",
+      "- Tail line that will definitely be trimmed away for budget",
+    ].join("\n");
+    const capped = enforceMarkdownCharCap(bigL0, 120, { language: "en" });
+    assert.equal(capped.truncated, true);
+    assert.ok(capped.text.length <= 120, `expected <= 120 chars, got ${capped.text.length}`);
+    assert.doesNotMatch(capped.text, /## Empty Tail Heading/);
+
+    // 3. commitDreaming enforces cfg.dreaming.maxMemoryChars / maxIndexChars and reports flags
+    const tightCfg = {
+      ...cfg,
+      language: "en",
+      dreaming: { ...cfg.dreaming, maxMemoryChars: 140, maxIndexChars: 110 },
+    };
+    const prepared = {
+      messageCount: 1,
+      includedSessionCount: 1,
+      omittedSessionCount: 0,
+      truncated: false,
+      baseHead: null,
+      memoryMd: "",
+      indexMd: "",
+    };
+    const committed = commitDreaming(tightCfg, prepared, {
+      memory_md: "## A\n" + Array.from({ length: 12 }, (_, i) => `- memory bullet ${i} details`).join("\n"),
+      index_md: Array.from({ length: 10 }, (_, i) => `- [2026-12-27 | alma | s${i}] index entry ${i}`).join("\n"),
+      summary: "oversized synthesis",
+    });
+    assert.equal(committed.memoryTruncated, true);
+    assert.equal(committed.indexTruncated, true);
+    const savedMem = fs.readFileSync(tightCfg.memoryMdPath, "utf8").trim();
+    const savedIdx = fs.readFileSync(tightCfg.indexMdPath, "utf8").trim();
+    assert.ok(savedMem.length <= 140, `saved MEMORY.md ${savedMem.length} > 140`);
+    assert.ok(savedIdx.length <= 110, `saved INDEX.md ${savedIdx.length} > 110`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

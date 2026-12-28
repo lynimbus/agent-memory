@@ -13,8 +13,8 @@ import path from "node:path";
 
 import { getTargetMode, isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
-import { readExplicitMemoriesMarkdown } from "./explicit.mjs";
-import { getTargetMemoryTemplates } from "./i18n.mjs";
+import { readExplicitMemoriesWithMeta } from "./explicit.mjs";
+import { formatMarkdownTruncationFooter, getTargetMemoryTemplates } from "./i18n.mjs";
 import { readRecentConversations } from "./recent.mjs";
 import {
   dirExists,
@@ -25,7 +25,13 @@ import {
   KNOWN_TARGETS,
 } from "./target-readiness.mjs";
 import { renderStandalonePromptFilter } from "./text-search.mjs";
-import { atomicWriteText, inspectMarkerBlock, upsertMarkerBlock } from "./utils.mjs";
+import {
+  atomicWriteText,
+  inspectMarkerBlock,
+  MARKER_BEGIN,
+  MARKER_END,
+  upsertMarkerBlock,
+} from "./utils.mjs";
 
 export {
   formatTargetReadinessLabel,
@@ -35,23 +41,296 @@ export {
   KNOWN_TARGETS,
 };
 
-export function buildSharedMemoryBlock(cfg, { memoryOverride = null, language = cfg?.language } = {}) {
-  const explicitMd = isEnabled(cfg.explicitMemories, true) ? readExplicitMemoriesMarkdown(cfg) : "";
+export const DEFAULT_TARGET_PROFILES = Object.freeze({
+  alma: "full",
+  pi: "compact",
+  antigravity: "compact",
+  claude: "compact",
+  codex: "compact",
+  cursor: "compact",
+});
+
+export const DEFAULT_TARGET_MAX_BYTES = Object.freeze({
+  alma: 12_288,
+  pi: 10_240,
+  antigravity: 10_240,
+  claude: 10_240,
+  codex: 10_240,
+  cursor: 10_240,
+});
+
+// Known host-level hard truncation limits (UTF-8 bytes for the full target file).
+export const TARGET_HOST_SAFETY_BYTES = Object.freeze({
+  antigravity: 23_500,
+});
+
+const MARKER_WRAPPER_OVERHEAD_BYTES = Buffer.byteLength(`${MARKER_BEGIN}\n\n${MARKER_END}`, "utf8");
+
+export function resolveTargetProfile(targetName, targetCfg = null) {
+  const raw = typeof targetCfg?.profile === "string" ? targetCfg.profile.trim().toLowerCase() : "";
+  if (raw === "full" || raw === "compact") return raw;
+  return DEFAULT_TARGET_PROFILES[targetName] ?? "compact";
+}
+
+export function resolveTargetMaxBytes(targetName, targetCfg = null) {
+  if (targetCfg && Object.hasOwn(targetCfg, "maxBytes")) {
+    const val = targetCfg.maxBytes;
+    if (val === null || val === undefined || val === false) return null;
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) return Math.floor(num);
+    return null;
+  }
+  return DEFAULT_TARGET_MAX_BYTES[targetName] ?? null;
+}
+
+function utf8Bytes(text) {
+  return Buffer.byteLength(String(text ?? ""), "utf8");
+}
+
+/**
+ * Lightweight CJK-aware token estimate for observability.
+ * ASCII/Latin averages ~4 chars/token; CJK/non-ASCII averages ~1.5 chars/token.
+ */
+export function estimateTokens(text) {
+  const s = String(text ?? "");
+  if (!s) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const ch of s) {
+    if (ch.codePointAt(0) <= 0x7f) ascii += 1;
+    else nonAscii += 1;
+  }
+  return Math.ceil(ascii / 4 + nonAscii / 1.5);
+}
+
+function sliceToUtf8Bytes(text, maxBytes) {
+  if (maxBytes <= 0) return "";
+  let out = "";
+  let used = 0;
+  for (const ch of String(text ?? "")) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (used + b > maxBytes) break;
+    out += ch;
+    used += b;
+  }
+  return out;
+}
+
+function truncateSectionBodyByBytes(body, maxBodyBytes, { language, kind }) {
+  const src = String(body ?? "").trim();
+  if (!src) return { text: "", truncated: false };
+  if (utf8Bytes(src) <= maxBodyBytes) return { text: src, truncated: false };
+  if (maxBodyBytes <= 0) return { text: "", truncated: true };
+
+  const footer = formatMarkdownTruncationFooter(language, kind);
+  const footerBytes = utf8Bytes(footer);
+  const lines = src.split("\n");
+  const kept = [];
+  let used = 0;
+
+  for (const line of lines) {
+    const addBytes = (kept.length > 0 ? 1 : 0) + utf8Bytes(line);
+    if (used + addBytes > maxBodyBytes) break;
+    kept.push(line);
+    used += addBytes;
+  }
+
+  while (kept.length > 0 && used + 1 + footerBytes > maxBodyBytes) {
+    const removed = kept.pop();
+    used -= utf8Bytes(removed) + (kept.length > 0 ? 1 : 0);
+  }
+  // Avoid leaving an orphaned trailing markdown heading with no body items underneath.
+  while (kept.length > 1 && /^#{1,6}\s/.test(kept[kept.length - 1].trim())) {
+    const removed = kept.pop();
+    used -= utf8Bytes(removed) + (kept.length > 0 ? 1 : 0);
+  }
+
+  if (kept.length > 0) {
+    if (used + 1 + footerBytes <= maxBodyBytes) {
+      kept.push(footer);
+    }
+    return { text: kept.join("\n").trimEnd(), truncated: true };
+  }
+
+  // Single-line fallback when the very first line exceeds maxBodyBytes.
+  if (maxBodyBytes > footerBytes + 17) {
+    const sliced = sliceToUtf8Bytes(src, maxBodyBytes - footerBytes - 1).trimEnd();
+    if (sliced) {
+      return { text: `${sliced}\n${footer}`, truncated: true };
+    }
+  }
+  if (maxBodyBytes >= footerBytes) {
+    return { text: footer, truncated: true };
+  }
+  return { text: "", truncated: true };
+}
+
+function joinSections(sections) {
+  const parts = [sections.header];
+  if (sections.explicit) parts.push(`${sections.explicitHeading}\n\n${sections.explicit}`);
+  if (sections.l0) parts.push(sections.l0);
+  if (sections.l1) parts.push(`${sections.indexHeading}\n\n${sections.l1}`);
+  if (sections.recent) parts.push(`${sections.recentHeading}\n\n${sections.recent}`);
+  return parts.filter(Boolean).join("\n\n");
+}
+
+function fitSectionsToMaxBytes(sections, maxBytes, { language }) {
+  const limit = Number(maxBytes);
+  const innerLimit =
+    Number.isFinite(limit) && limit > 0
+      ? Math.max(0, Math.floor(limit) - MARKER_WRAPPER_OVERHEAD_BYTES)
+      : null;
+
+  let trimmedSections = [];
+  let droppedSections = [];
+  const next = { ...sections };
+  let rendered = joinSections(next);
+  if (innerLimit === null || utf8Bytes(rendered) <= innerLimit) {
+    return {
+      text: rendered,
+      trimmed: false,
+      trimmedSections,
+      droppedSections,
+      bytes: utf8Bytes(rendered),
+      wrappedBytes: rendered ? utf8Bytes(rendered) + MARKER_WRAPPER_OVERHEAD_BYTES : 0,
+    };
+  }
+
+  // Priority trimming order (lowest priority trimmed/dropped first):
+  //   recent -> l0 (MEMORY.md) -> l1 (INDEX.md) -> explicit (last resort).
+  const trimPlan = [
+    { key: "recent", headingKey: "recentHeading", label: "recent", kind: "recent" },
+    { key: "l0", headingKey: null, label: "l0", kind: "budget" },
+    { key: "l1", headingKey: "indexHeading", label: "l1", kind: "index" },
+    { key: "explicit", headingKey: "explicitHeading", label: "explicit", kind: "budget" },
+  ];
+
+  for (const step of trimPlan) {
+    if (utf8Bytes(rendered) <= innerLimit) break;
+    if (!next[step.key]) continue;
+
+    const currentBody = next[step.key];
+    next[step.key] = "";
+    const baseWithout = joinSections(next);
+    const baseBytes = utf8Bytes(baseWithout);
+    const headingOverhead = step.headingKey ? utf8Bytes(next[step.headingKey]) + 2 : 0;
+    const sepOverhead = baseWithout ? 2 : 0;
+    const availableForBody = innerLimit - baseBytes - sepOverhead - headingOverhead;
+
+    if (availableForBody <= 0) {
+      droppedSections.push(step.label);
+      rendered = baseWithout;
+      continue;
+    }
+
+    const fit = truncateSectionBodyByBytes(currentBody, availableForBody, {
+      language,
+      kind: step.kind,
+    });
+    if (!fit.text) {
+      droppedSections.push(step.label);
+      rendered = baseWithout;
+      continue;
+    }
+
+    next[step.key] = fit.text;
+    if (fit.truncated) {
+      trimmedSections.push(step.label);
+    }
+    rendered = joinSections(next);
+  }
+
+  if (utf8Bytes(rendered) > innerLimit) {
+    rendered = sliceToUtf8Bytes(rendered, innerLimit).trimEnd();
+    if (!trimmedSections.includes("header")) trimmedSections.push("header");
+  }
+
+  return {
+    text: rendered,
+    trimmed: trimmedSections.length > 0 || droppedSections.length > 0,
+    trimmedSections,
+    droppedSections,
+    bytes: utf8Bytes(rendered),
+    wrappedBytes: rendered ? utf8Bytes(rendered) + MARKER_WRAPPER_OVERHEAD_BYTES : 0,
+  };
+}
+
+export function buildSharedMemoryBlockWithMeta(
+  cfg,
+  {
+    profile = "full",
+    maxBytes = null,
+    memoryOverride = null,
+    explicitMetaOverride = null,
+    recentOverride = null,
+    language = cfg?.language,
+  } = {},
+) {
+  const resolvedProfile = String(profile ?? "full").toLowerCase() === "compact" ? "compact" : "full";
+  const explicitMeta = isEnabled(cfg.explicitMemories, true)
+    ? (explicitMetaOverride ?? readExplicitMemoriesWithMeta(cfg))
+    : { enabled: false, markdown: "", totalCount: 0, shownCount: 0, omittedCount: 0, truncated: false };
+  const explicitMd = explicitMeta.markdown || "";
   const { memoryMd, indexMd } = memoryOverride ?? readCurrentMemory(cfg);
-  const recentMd = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
-  if (!explicitMd && !memoryMd && !recentMd && !indexMd) return "";
+  const recentMd =
+    resolvedProfile === "full" && isEnabled(cfg.recentConversations)
+      ? (recentOverride ?? readRecentConversations(cfg))
+      : "";
+
+  if (!explicitMd && !memoryMd && !recentMd && !indexMd) {
+    return {
+      text: "",
+      profile: resolvedProfile,
+      maxBytes: maxBytes ?? null,
+      bytes: 0,
+      wrappedBytes: 0,
+      chars: 0,
+      estimatedTokens: 0,
+      trimmed: false,
+      trimmedSections: [],
+      droppedSections: [],
+      explicitMeta,
+    };
+  }
 
   const t = getTargetMemoryTemplates(language);
-  const parts = [t.title, t.usageNote];
-  if (explicitMd) {
-    parts.push(`${t.explicitHeading}\n\n${explicitMd}`);
-  }
-  if (memoryMd) parts.push(memoryMd);
-  if (recentMd) {
-    parts.push(`${t.recentHeading}\n\n${recentMd}`);
-  }
-  if (indexMd) parts.push(`${t.indexHeading}\n\n${indexMd}`);
-  return parts.join("\n\n");
+  const usageNote = resolvedProfile === "compact" ? t.compactUsageNote : t.usageNote;
+  const header = `${t.title}\n\n${usageNote}`;
+
+  // Display order: Header -> Pinned Explicit -> L0 -> L1 Index -> Recent Conversations (full only).
+  // L1 Index intentionally precedes Recent Conversations so high-value pointers survive tail truncation.
+  const fitted = fitSectionsToMaxBytes(
+    {
+      header,
+      explicitHeading: t.explicitHeading,
+      explicit: explicitMd,
+      l0: memoryMd,
+      indexHeading: t.indexHeading,
+      l1: indexMd,
+      recentHeading: t.recentHeading,
+      recent: recentMd,
+    },
+    maxBytes,
+    { language },
+  );
+
+  return {
+    text: fitted.text,
+    profile: resolvedProfile,
+    maxBytes: maxBytes ?? null,
+    bytes: fitted.bytes,
+    wrappedBytes: fitted.wrappedBytes,
+    chars: fitted.text.length,
+    estimatedTokens: estimateTokens(fitted.text),
+    trimmed: fitted.trimmed,
+    trimmedSections: fitted.trimmedSections,
+    droppedSections: fitted.droppedSections,
+    explicitMeta,
+  };
+}
+
+export function buildSharedMemoryBlock(cfg, options = {}) {
+  return buildSharedMemoryBlockWithMeta(cfg, options).text;
 }
 
 function existingFileMode(filePath) {
@@ -236,7 +515,21 @@ export function injectTargets(
     detect = false,
   } = {},
 ) {
-  const shared = buildSharedMemoryBlock(cfg, { memoryOverride });
+  const explicitMeta = isEnabled(cfg.explicitMemories, true)
+    ? readExplicitMemoriesWithMeta(cfg)
+    : { enabled: false, markdown: "", totalCount: 0, shownCount: 0, omittedCount: 0, truncated: false };
+  const resolvedMemory = memoryOverride ?? readCurrentMemory(cfg);
+  const hasAnyRecent = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
+  const hasAnySource = Boolean(
+    explicitMeta.markdown || resolvedMemory.memoryMd || resolvedMemory.indexMd || hasAnyRecent,
+  );
+  const warnings = [];
+  if (explicitMeta.omittedCount > 0) {
+    warnings.push(
+      `Pinned explicit memories exceeded explicitMemories.maxTotalChars (${explicitMeta.maxTotalChars}); ${explicitMeta.omittedCount} entr${explicitMeta.omittedCount === 1 ? "y was" : "ies were"} omitted.`,
+    );
+  }
+
   const results = {};
   const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect });
   const runnableTargets = [];
@@ -270,12 +563,13 @@ export function injectTargets(
     runnableTargets.push([name, targetPath, targetCfg]);
   }
 
-  if (!shared) {
+  if (!hasAnySource) {
     if (!clearIfEmpty) {
       return {
         skipped: true,
         reason: "no explicit memories, MEMORY.md, RECENT.md, or INDEX.md yet",
         ...(dryRun ? { dryRun: true } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
         results,
       };
     }
@@ -288,6 +582,7 @@ export function injectTargets(
       skipped: false,
       cleared: true,
       ...(dryRun ? { dryRun: true } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       results,
     };
   }
@@ -300,12 +595,43 @@ export function injectTargets(
         continue;
       }
     }
-    results[name] = runTargetStep(targetPath, () => syncMarkerFile(targetPath, shared, { dryRun }));
+    const profile = resolveTargetProfile(name, targetCfg);
+    const maxBytes = resolveTargetMaxBytes(name, targetCfg);
+    const built = buildSharedMemoryBlockWithMeta(cfg, {
+      profile,
+      maxBytes,
+      memoryOverride: resolvedMemory,
+      explicitMetaOverride: explicitMeta,
+      recentOverride: profile === "full" ? hasAnyRecent : "",
+    });
+    if (built.trimmed) {
+      const affected = [...built.trimmedSections, ...built.droppedSections].join(", ");
+      warnings.push(
+        `Target "${name}" [${profile}] trimmed (${affected}) to fit maxBytes=${maxBytes} (${built.wrappedBytes} B).`,
+      );
+    }
+    const stepRes = runTargetStep(targetPath, () => syncMarkerFile(targetPath, built.text, { dryRun }));
+    results[name] = {
+      ...stepRes,
+      profile,
+      bytes: built.wrappedBytes,
+      chars: built.chars,
+      estimatedTokens: built.estimatedTokens,
+      ...(maxBytes !== null ? { maxBytes } : {}),
+      ...(built.trimmed
+        ? {
+            trimmed: true,
+            trimmedSections: built.trimmedSections,
+            droppedSections: built.droppedSections,
+          }
+        : {}),
+    };
   }
 
   return {
     skipped: false,
     ...(dryRun ? { dryRun: true } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     results,
   };
 }

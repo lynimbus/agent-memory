@@ -20,6 +20,16 @@ const SYNTHETIC_USER_MESSAGE_PATTERNS = [
   /^<context_from_earlier_conversation>/i,
 ];
 
+const DISPATCH_TEMPLATE_MESSAGE_PATTERNS = [
+  /^任务[：:]/,
+  /^严格只读调研/,
+  /^只读拉取并整理用户/,
+  /^全盘清理/,
+  /^用户(?:希望|刚刚|刚才|已确认|确认[『「"'“]|已经|看到|想了解|想找|反馈|继续|正在)/,
+  /^请(?:先|按|利用|严格).{0,40}(?:严格要求|安全边界|严格防限流|严格只读)[：:]/,
+  /^修改\s+~\/.*：\s*在/,
+];
+
 export function sanitizeSingleLine(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
@@ -45,6 +55,20 @@ export function isSyntheticUserMessage(text) {
   const clean = sanitizeSingleLine(text);
   if (!clean) return true;
   for (const re of SYNTHETIC_USER_MESSAGE_PATTERNS) {
+    if (re.test(clean)) return true;
+  }
+  return false;
+}
+
+/**
+ * Detect background-dispatched / sub-agent task template prompts (e.g. Alma
+ * delegating instructions starting with "用户希望", "严格只读调研", "全盘清理",
+ * "任务：") so Recent Conversations preserves genuine user utterances.
+ */
+export function isDispatchTemplateMessage(text) {
+  const clean = sanitizeSingleLine(text);
+  if (!clean) return false;
+  for (const re of DISPATCH_TEMPLATE_MESSAGE_PATTERNS) {
     if (re.test(clean)) return true;
   }
   return false;

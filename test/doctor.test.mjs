@@ -1394,3 +1394,65 @@ test("config preserves target mode in JSON and TTY while status reports all six 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runDoctor reports target profile, bytes/chars/tokens, maxBytes overflow, Antigravity host safety threshold, and explicit memory budget overflow", async () => {
+  const { root, cfg, almaDir, agyDir, piDir } = makeFixture();
+  try {
+    // 1. Seed marker files: Alma within budget, Pi over maxBytes, Antigravity over host safety wall (23500 B)
+    const almaMem = path.join(almaDir, "MEMORY.md");
+    const piAgents = path.join(piDir, "AGENTS.md");
+    const agyGemini = path.join(agyDir, "GEMINI.md");
+    fs.writeFileSync(almaMem, `${MARKER_BEGIN}\n## Ok\n- 简洁记忆\n${MARKER_END}\n`, "utf8");
+    fs.writeFileSync(piAgents, `${MARKER_BEGIN}\n${"a".repeat(250)}\n${MARKER_END}\n`, "utf8");
+    fs.writeFileSync(agyGemini, `${MARKER_BEGIN}\n${"b".repeat(24_000)}\n${MARKER_END}\n`, "utf8");
+
+    // 2. Seed explicit memories overflowing explicitMemories.maxTotalChars
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      saveExplicitMemory(db, { content: "Rule one " + "x".repeat(90), category: "preference" });
+      saveExplicitMemory(db, { content: "Rule two " + "y".repeat(90), category: "preference" });
+    });
+
+    const testCfg = {
+      ...cfg,
+      explicitMemories: { ...cfg.explicitMemories, maxTotalChars: 160, maxEntryChars: 120 },
+      targets: {
+        ...cfg.targets,
+        alma: { ...cfg.targets.alma, profile: "full", maxBytes: 12_288 },
+        pi: { ...cfg.targets.pi, profile: "compact", maxBytes: 150 },
+        antigravity: { ...cfg.targets.antigravity, profile: "compact", maxBytes: 10_240 },
+      },
+    };
+
+    const report = await runDoctor({ cfg: testCfg });
+
+    const almaBudget = report.checks.find((c) => c.id === "target.alma.budget");
+    assert.equal(almaBudget?.status, "pass");
+    assert.equal(almaBudget?.profile, "full");
+    assert.equal(almaBudget?.maxBytes, 12_288);
+    assert.ok(almaBudget?.bytes > 0 && almaBudget?.chars > 0 && almaBudget?.estimatedTokens > 0);
+    assert.match(almaBudget?.message || "", /\[full\].*tok.*within budget/);
+
+    const piBudget = report.checks.find((c) => c.id === "target.pi.budget");
+    assert.equal(piBudget?.status, "warn");
+    assert.equal(piBudget?.profile, "compact");
+    assert.match(piBudget?.message || "", /exceeds maxBytes budget 150 B/);
+
+    const agyBudget = report.checks.find((c) => c.id === "target.antigravity.budget");
+    assert.equal(agyBudget?.status, "warn");
+    assert.equal(agyBudget?.hostSafetyMaxBytes, 23_500);
+    assert.match(agyBudget?.message || "", /exceeds host safety threshold 23500 B/);
+
+    const explicitBudget = report.checks.find((c) => c.id === "explicit.budget");
+    assert.equal(explicitBudget?.status, "warn");
+    assert.equal(explicitBudget?.omittedCount, 1);
+    assert.match(explicitBudget?.message || "", /overflowed explicitMemories\.maxTotalChars/);
+
+    const tty = formatDoctorTty(report);
+    assert.match(tty, /\[PASS\] target\.alma\.budget:/);
+    assert.match(tty, /\[WARN\] target\.pi\.budget:/);
+    assert.match(tty, /\[WARN\] target\.antigravity\.budget:/);
+    assert.match(tty, /\[WARN\] explicit\.budget:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

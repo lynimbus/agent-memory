@@ -163,7 +163,11 @@ export function formatConfigTty(data) {
         tgt?.configPath ??
         tgt?.dir ??
         "unset";
-      return `  ${label} ${formatConfigTargetMode(tgt)} (${loc})`;
+      const metaParts = [];
+      if (tgt?.profile) metaParts.push(tgt.profile);
+      if (typeof tgt?.maxBytes === "number" && tgt.maxBytes > 0) metaParts.push(`max ${tgt.maxBytes} B`);
+      const meta = metaParts.length > 0 ? ` [${metaParts.join(", ")}]` : "";
+      return `  ${label} ${formatConfigTargetMode(tgt)}${meta} (${loc})`;
     }),
   ];
 

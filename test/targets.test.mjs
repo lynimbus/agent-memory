@@ -17,7 +17,12 @@ import {
 } from "../src/config.mjs";
 import { createStoreApi } from "../src/store.mjs";
 import {
+  DEFAULT_TARGET_MAX_BYTES,
+  DEFAULT_TARGET_PROFILES,
   KNOWN_TARGETS,
+  TARGET_HOST_SAFETY_BYTES,
+  buildSharedMemoryBlock,
+  buildSharedMemoryBlockWithMeta,
   formatTargetReadinessLabel,
   injectTargets,
   inspectTarget,
@@ -2475,6 +2480,114 @@ test("inspectTargets reports unified read-only readiness for all six targets wit
     assert.equal(fs.existsSync(claudeDir), false);
     assert.equal(fs.existsSync(cursorDir), false);
     assert.equal(fs.existsSync(antigravityMcp), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tiered target profiles place L1 Index before Recent Conversations, omit Recent on compact, and enforce priority-safe maxBytes trimming", () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    // 1. Default profile & safety budget invariants
+    assert.equal(DEFAULT_TARGET_PROFILES.alma, "full");
+    assert.equal(DEFAULT_TARGET_PROFILES.antigravity, "compact");
+    assert.equal(DEFAULT_TARGET_PROFILES.pi, "compact");
+    assert.equal(DEFAULT_TARGET_PROFILES.claude, "compact");
+    assert.equal(DEFAULT_TARGET_PROFILES.codex, "compact");
+    assert.equal(DEFAULT_TARGET_PROFILES.cursor, "compact");
+    assert.ok(DEFAULT_TARGET_MAX_BYTES.antigravity < TARGET_HOST_SAFETY_BYTES.antigravity);
+    assert.equal(cfg.targets.alma.profile, "full");
+    assert.equal(cfg.targets.antigravity.profile, "compact");
+    assert.equal(cfg.recentConversations.maxMsgsPerSession, 5);
+    assert.equal(cfg.recentConversations.maxTotalChars, 4500);
+    assert.equal(cfg.dreaming.maxMemoryChars, 2000);
+
+    // Seed explicit memories, L0, L1, and large multi-byte Recent Conversations
+    fs.mkdirSync(cfg.repoDir, { recursive: true });
+    fs.writeFileSync(
+      cfg.memoryMdPath,
+      [
+        "## 活跃项目",
+        ...Array.from({ length: 18 }, (_, i) => `- 项目状态第 ${i} 行：持续推进 NixOS 和 agent-memory 架构瘦身与优化`),
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      cfg.indexMdPath,
+      [
+        "- [2026-12-20 | alma | alma:keep-1] 关键历史索引指针 KEEP_L1_ONE",
+        "- [2026-12-21 | agy | agy:keep-2] 关键历史索引指针 KEEP_L1_TWO",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      cfg.recentMdPath,
+      Array.from({ length: 30 }, (_, i) => `- [2026-12-27 0${i % 10}:00 UTC | alma] 近期会话第 ${i} 条：验证中文多字节裁剪安全性`).join("\n"),
+      "utf8",
+    );
+    const store = createStoreApi(cfg);
+    store.saveExplicit({ content: "PINNED_HARD_RULE_ALWAYS_KEEP 必须优先保留置顶规则", category: "preference" });
+
+    // 2. Full profile places L1 Index BEFORE Recent Conversations
+    const fullBlock = buildSharedMemoryBlock(cfg, { profile: "full" });
+    const l1Pos = fullBlock.indexOf("## 近期历史目录 (L1 Index)");
+    const recentPos = fullBlock.indexOf("## 近期会话原文");
+    assert.ok(l1Pos > 0 && recentPos > l1Pos, "L1 Index must precede Recent Conversations");
+
+    // 3. Compact profile omits Recent Conversations and guides on-demand lookup
+    const compactMeta = buildSharedMemoryBlockWithMeta(cfg, { profile: "compact" });
+    assert.doesNotMatch(compactMeta.text, /近期会话原文/);
+    assert.match(compactMeta.text, /memory_read/);
+    assert.match(compactMeta.text, /KEEP_L1_ONE/);
+    assert.match(compactMeta.text, /PINNED_HARD_RULE_ALWAYS_KEEP/);
+
+    // 4. Priority-safe maxBytes trimming drops/trims Recent first while preserving explicit & L1 Index
+    const tightCfg = {
+      ...cfg,
+      targets: {
+        ...cfg.targets,
+        alma: { ...cfg.targets.alma, profile: "full", maxBytes: 1800 },
+        antigravity: { ...cfg.targets.antigravity, profile: "compact", maxBytes: 1800 },
+        pi: { ...cfg.targets.pi, profile: "compact", maxBytes: 1800 },
+      },
+    };
+    const inj = injectTargets(tightCfg);
+    assert.equal(inj.skipped, false);
+    assert.ok(Array.isArray(inj.warnings) && inj.warnings.length > 0);
+    assert.equal(inj.results.alma.trimmed, true);
+    assert.ok(inj.results.alma.trimmedSections.includes("recent") || inj.results.alma.droppedSections.includes("recent"));
+
+    const almaText = fs.readFileSync(path.join(almaDir, "MEMORY.md"), "utf8");
+    const agyText = fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8");
+    const piText = fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8");
+    const almaInsp = utils.inspectMarkerBlock(almaText);
+    const agyInsp = utils.inspectMarkerBlock(agyText);
+    assert.equal(almaInsp.status, "valid");
+    assert.equal(agyInsp.status, "valid");
+    const almaBlockBytes = Buffer.byteLength(almaText.slice(almaInsp.beginIndex, almaInsp.endEnd), "utf8");
+    const agyBlockBytes = Buffer.byteLength(agyText.slice(agyInsp.beginIndex, agyInsp.endEnd), "utf8");
+    assert.ok(almaBlockBytes <= 1800, `alma block bytes ${almaBlockBytes} exceeded 1800`);
+    assert.ok(agyBlockBytes <= 1800, `antigravity block bytes ${agyBlockBytes} exceeded 1800`);
+    assert.ok(inj.results.alma.bytes <= 1800);
+    assert.ok(inj.results.antigravity.bytes <= 1800);
+    assert.match(agyText, /PINNED_HARD_RULE_ALWAYS_KEEP/);
+    assert.match(agyText, /KEEP_L1_ONE/);
+    assert.doesNotMatch(agyText, /近期会话原文/);
+    assert.match(piText, /PINNED_HARD_RULE_ALWAYS_KEEP/);
+    assert.doesNotMatch(piText, /近期会话原文/);
+
+    // 5. Explicit memory overflow warning surfaced via injectTargets
+    const overflowCfg = {
+      ...cfg,
+      explicitMemories: { ...cfg.explicitMemories, maxTotalChars: 100, maxEntryChars: 80 },
+    };
+    store.saveExplicit({ content: "SECOND_PINNED_ENTRY " + "x".repeat(60), category: "rule" });
+    store.saveExplicit({ content: "THIRD_PINNED_ENTRY " + "y".repeat(60), category: "rule" });
+    const overflowInj = injectTargets(overflowCfg);
+    assert.ok(
+      overflowInj.warnings?.some((w) => /explicitMemories\.maxTotalChars/.test(w)),
+      `expected explicit overflow warning, got: ${JSON.stringify(overflowInj.warnings)}`,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

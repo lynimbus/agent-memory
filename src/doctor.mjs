@@ -16,14 +16,19 @@ import { promisify } from "node:util";
 
 import { discoverCursorDbPaths } from "./collectors.mjs";
 import { buildConfigOverrides, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
+import { inspectExplicitMemoriesBudget } from "./explicit.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
 import { rebuildArchiveFts, withReadonlyDb } from "./store.mjs";
 import {
+  estimateTokens,
   inspectCodexMcpToml,
   inspectTargets,
   installTargetIntegrations,
   isTargetConfigDirDetected,
+  resolveTargetMaxBytes,
+  resolveTargetProfile,
   shouldSkipMissingTarget,
+  TARGET_HOST_SAFETY_BYTES,
 } from "./targets.mjs";
 import { inspectLockFile, inspectMarkerBlock, MARKER_BEGIN, MARKER_END, redactSecret, safeChmodSync } from "./utils.mjs";
 import { formatConfigView as formatConfigViewBase } from "./doctor-format.mjs";
@@ -1522,6 +1527,120 @@ function toUnmanagedTargetCheck(check, targetName, configPath) {
   );
 }
 
+function checkTargetBudget(id, targetLabel, targetName, targetCfg, filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  const marker = inspectMarkerBlock(content);
+  if (marker.status !== "valid") return null;
+
+  const block = content.slice(marker.beginIndex, marker.endEnd);
+  const bytes = Buffer.byteLength(block, "utf8");
+  const fileBytes = Buffer.byteLength(content, "utf8");
+  const chars = block.length;
+  const estimatedTokens = estimateTokens(block);
+  const profile = resolveTargetProfile(targetName, targetCfg);
+  const maxBytes = resolveTargetMaxBytes(targetName, targetCfg);
+  const hostSafetyMaxBytes = TARGET_HOST_SAFETY_BYTES[targetName] ?? null;
+
+  const details = {
+    path: filePath,
+    profile,
+    bytes,
+    fileBytes,
+    chars,
+    estimatedTokens,
+    maxBytes,
+    hostSafetyMaxBytes,
+  };
+
+  if (hostSafetyMaxBytes !== null && (fileBytes > hostSafetyMaxBytes || bytes > hostSafetyMaxBytes)) {
+    return makeCheck(
+      id,
+      "targets",
+      "warn",
+      `${targetLabel} [${profile}] ${bytes} B block / ${fileBytes} B file / ${chars} chars (~${estimatedTokens} tok) exceeds host safety threshold ${hostSafetyMaxBytes} B${maxBytes !== null ? ` (maxBytes: ${maxBytes} B)` : ""}`,
+      {
+        ...details,
+        remediation: `Lower targets.${targetName}.maxBytes below ${hostSafetyMaxBytes} (or use profile: "compact") and run \`agent-memory inject\`.`,
+      },
+    );
+  }
+  if (maxBytes !== null && bytes > maxBytes) {
+    return makeCheck(
+      id,
+      "targets",
+      "warn",
+      `${targetLabel} [${profile}] ${bytes} B / ${chars} chars (~${estimatedTokens} tok) exceeds maxBytes budget ${maxBytes} B`,
+      {
+        ...details,
+        remediation: "agent-memory inject",
+      },
+    );
+  }
+  const budgetNote = maxBytes !== null ? `${bytes}/${maxBytes} B` : `${bytes} B`;
+  const safetyNote = hostSafetyMaxBytes !== null ? `, host limit ${hostSafetyMaxBytes} B` : "";
+  return makeCheck(
+    id,
+    "targets",
+    "pass",
+    `${targetLabel} [${profile}] ${chars} chars (~${estimatedTokens} tok) within budget (${budgetNote}${safetyNote})`,
+    details,
+  );
+}
+
+function checkExplicitMemoriesBudget(cfg) {
+  if (!isEnabled(cfg?.explicitMemories, true)) return null;
+  if (!cfg?.archiveDbPath || !fs.existsSync(cfg.archiveDbPath)) return null;
+  try {
+    const active = probeSqliteReadonly(cfg.archiveDbPath, (db) => {
+      const table = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'explicit_memories'")
+        .get();
+      if (!table) return [];
+      return db
+        .prepare(
+          "SELECT id, content, category, project, created_at, updated_at FROM explicit_memories WHERE status = 'active' ORDER BY updated_at_ms DESC, id DESC LIMIT 200",
+        )
+        .all();
+    });
+    const budget = inspectExplicitMemoriesBudget(cfg, active);
+    if (budget.totalCount === 0) return null;
+    const details = {
+      totalCount: budget.totalCount,
+      shownCount: budget.shownCount,
+      omittedCount: budget.omittedCount,
+      usedChars: budget.usedChars,
+      maxTotalChars: budget.maxTotalChars,
+    };
+    if (budget.omittedCount > 0) {
+      return makeCheck(
+        "explicit.budget",
+        "storage",
+        "warn",
+        `Pinned explicit memories overflowed explicitMemories.maxTotalChars (${budget.maxTotalChars}): ${budget.shownCount}/${budget.totalCount} shown, ${budget.omittedCount} omitted`,
+        {
+          ...details,
+          remediation: "Increase explicitMemories.maxTotalChars or consolidate/forget stale pinned memories with `agent-memory forget`.",
+        },
+      );
+    }
+    return makeCheck(
+      "explicit.budget",
+      "storage",
+      "pass",
+      `Pinned explicit memories fit within budget (${budget.usedChars}/${budget.maxTotalChars} chars, ${budget.totalCount} active)`,
+      details,
+    );
+  } catch {
+    return null;
+  }
+}
+
 function checkTargets(cfg) {
   const checks = [];
 
@@ -1535,6 +1654,8 @@ function checkTargets(cfg) {
       checks.push(checkMcpConfig("target.alma.mcp", "Alma", mcpPath, serverName));
       if (markerPath) {
         checks.push(checkMarkerFile("target.alma.markers", "Alma", markerPath));
+        const budgetCheck = checkTargetBudget("target.alma.budget", "Alma", "alma", cfg.targets.alma, markerPath);
+        if (budgetCheck) checks.push(budgetCheck);
       }
     } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
@@ -1568,6 +1689,14 @@ function checkTargets(cfg) {
       checks.push(checkMcpConfig("target.antigravity.mcp", "Antigravity", mcpPath, serverName));
       if (markerPath) {
         checks.push(checkMarkerFile("target.antigravity.markers", "Antigravity", markerPath));
+        const budgetCheck = checkTargetBudget(
+          "target.antigravity.budget",
+          "Antigravity",
+          "antigravity",
+          cfg.targets.antigravity,
+          markerPath,
+        );
+        if (budgetCheck) checks.push(budgetCheck);
       }
     } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
@@ -1602,6 +1731,8 @@ function checkTargets(cfg) {
       checks.push(checkPiExtension(extPath));
       if (markerPath) {
         checks.push(checkMarkerFile("target.pi.markers", "Pi", markerPath));
+        const budgetCheck = checkTargetBudget("target.pi.budget", "Pi", "pi", cfg.targets.pi, markerPath);
+        if (budgetCheck) checks.push(budgetCheck);
       }
     } else if (skip.disabled) {
       if (extPath && fs.existsSync(extPath)) {
@@ -1629,6 +1760,14 @@ function checkTargets(cfg) {
       checks.push(checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName));
       if (cfg.targets.claude.injectPrompt !== false && markerPath) {
         checks.push(checkMarkerFile("target.claude.markers", "Claude", markerPath));
+        const budgetCheck = checkTargetBudget(
+          "target.claude.budget",
+          "Claude",
+          "claude",
+          cfg.targets.claude,
+          markerPath,
+        );
+        if (budgetCheck) checks.push(budgetCheck);
       }
     } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
@@ -1662,6 +1801,14 @@ function checkTargets(cfg) {
       checks.push(checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName));
       if (cfg.targets.codex.injectPrompt !== false && markerPath) {
         checks.push(checkMarkerFile("target.codex.markers", "Codex", markerPath));
+        const budgetCheck = checkTargetBudget(
+          "target.codex.budget",
+          "Codex",
+          "codex",
+          cfg.targets.codex,
+          markerPath,
+        );
+        if (budgetCheck) checks.push(budgetCheck);
       }
     } else if (skip.disabled) {
       if (hasCodexTomlServerEntry(tomlPath, serverName)) {
@@ -1694,6 +1841,14 @@ function checkTargets(cfg) {
       checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
       if (cfg.targets.cursor.injectPrompt !== false && cfg.targets.cursor.rulesFile) {
         checks.push(checkMarkerFile("target.cursor.markers", "Cursor", cfg.targets.cursor.rulesFile));
+        const budgetCheck = checkTargetBudget(
+          "target.cursor.budget",
+          "Cursor",
+          "cursor",
+          cfg.targets.cursor,
+          cfg.targets.cursor.rulesFile,
+        );
+        if (budgetCheck) checks.push(budgetCheck);
       }
     } else if (skip.disabled) {
       if (hasMcpJsonServerEntry(mcpPath, serverName)) {
@@ -2116,6 +2271,7 @@ export async function runDoctor({
   const lockChecks = checkLocks(resolvedCfg, { killFn });
 
   // 5. Enabled sources & targets
+  const explicitBudgetCheck = checkExplicitMemoriesBudget(resolvedCfg);
   const sourceChecks = checkSources(resolvedCfg);
   const targetChecks = checkTargets(resolvedCfg);
 
@@ -2135,6 +2291,7 @@ export async function runDoctor({
     ...(apiEndpointCheck ? [apiEndpointCheck] : []),
     dataDirCheck,
     archiveDbCheck,
+    ...(explicitBudgetCheck ? [explicitBudgetCheck] : []),
     memoryRepoCheck,
     ...lockChecks,
     ...sourceChecks,

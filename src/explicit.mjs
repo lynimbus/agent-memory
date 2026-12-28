@@ -13,7 +13,7 @@ import { sanitizeSingleLine, stripMemoryMarkers, truncateText, withLock } from "
 const DEFAULT_MAX_TOTAL_CHARS = 3000;
 const DEFAULT_MAX_ENTRY_CHARS = 500;
 
-export function renderExplicitMemoriesMarkdown(
+export function renderExplicitMemoriesWithMeta(
   memories,
   {
     maxTotalChars = DEFAULT_MAX_TOTAL_CHARS,
@@ -21,20 +21,45 @@ export function renderExplicitMemoriesMarkdown(
     language = DEFAULT_LANGUAGE,
   } = {},
 ) {
-  if (!Array.isArray(memories) || memories.length === 0) return "";
-
   const totalCap = Math.max(80, Math.floor(Number(maxTotalChars) || DEFAULT_MAX_TOTAL_CHARS));
   const entryCap = Math.max(32, Math.floor(Number(maxEntryChars) || DEFAULT_MAX_ENTRY_CHARS));
+
+  if (!Array.isArray(memories) || memories.length === 0) {
+    return {
+      markdown: "",
+      totalCount: 0,
+      shownCount: 0,
+      omittedCount: 0,
+      usedChars: 0,
+      maxTotalChars: totalCap,
+      truncated: false,
+    };
+  }
+
+  const validMemories = [];
+  for (const m of memories) {
+    const cleanBody = sanitizeSingleLine(stripMemoryMarkers(m.content || ""));
+    if (cleanBody) validMemories.push({ m, cleanBody });
+  }
+  const totalCount = validMemories.length;
+  if (totalCount === 0) {
+    return {
+      markdown: "",
+      totalCount: 0,
+      shownCount: 0,
+      omittedCount: 0,
+      usedChars: 0,
+      maxTotalChars: totalCap,
+      truncated: false,
+    };
+  }
 
   const lines = [];
   let usedChars = 0;
   let omitted = 0;
 
-  for (let i = 0; i < memories.length; i += 1) {
-    const m = memories[i];
-    const cleanBody = sanitizeSingleLine(stripMemoryMarkers(m.content || ""));
-    if (!cleanBody) continue;
-
+  for (let i = 0; i < totalCount; i += 1) {
+    const { m, cleanBody } = validMemories[i];
     const tags = [m.id];
     if (m.category) tags.push(sanitizeSingleLine(m.category));
     if (m.project) tags.push(`project:${sanitizeSingleLine(m.project)}`);
@@ -44,7 +69,7 @@ export function renderExplicitMemoriesMarkdown(
 
     const sep = lines.length > 0 ? 1 : 0;
     if (usedChars + sep + line.length > totalCap) {
-      omitted = memories.length - i;
+      omitted = totalCount - i;
       break;
     }
     lines.push(line);
@@ -65,7 +90,41 @@ export function renderExplicitMemoriesMarkdown(
     }
   }
 
-  return lines.join("\n").slice(0, totalCap).trimEnd();
+  const markdown = lines.join("\n").slice(0, totalCap).trimEnd();
+  return {
+    markdown,
+    totalCount,
+    shownCount: totalCount - omitted,
+    omittedCount: omitted,
+    usedChars: markdown.length,
+    maxTotalChars: totalCap,
+    truncated: omitted > 0,
+  };
+}
+
+export function renderExplicitMemoriesMarkdown(memories, opts = {}) {
+  return renderExplicitMemoriesWithMeta(memories, opts).markdown;
+}
+
+export function inspectExplicitMemoriesBudget(cfg, memories) {
+  if (!isEnabled(cfg?.explicitMemories, true)) {
+    return {
+      enabled: false,
+      markdown: "",
+      totalCount: 0,
+      shownCount: 0,
+      omittedCount: 0,
+      usedChars: 0,
+      maxTotalChars: cfg?.explicitMemories?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
+      truncated: false,
+    };
+  }
+  const meta = renderExplicitMemoriesWithMeta(memories, {
+    maxTotalChars: cfg?.explicitMemories?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
+    maxEntryChars: cfg?.explicitMemories?.maxEntryChars ?? DEFAULT_MAX_ENTRY_CHARS,
+    language: cfg?.language ?? DEFAULT_LANGUAGE,
+  });
+  return { enabled: true, ...meta };
 }
 
 export function formatExplicitMemoriesMarkdown(cfg, memories) {
@@ -77,11 +136,26 @@ export function formatExplicitMemoriesMarkdown(cfg, memories) {
   });
 }
 
-export function readExplicitMemoriesMarkdown(cfg) {
-  if (!isEnabled(cfg?.explicitMemories, true)) return "";
+export function readExplicitMemoriesWithMeta(cfg) {
+  if (!isEnabled(cfg?.explicitMemories, true)) {
+    return {
+      enabled: false,
+      markdown: "",
+      totalCount: 0,
+      shownCount: 0,
+      omittedCount: 0,
+      usedChars: 0,
+      maxTotalChars: cfg?.explicitMemories?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
+      truncated: false,
+    };
+  }
   const store = createStoreApi(cfg);
   const active = store.listExplicit({ status: "active", limit: 200 });
-  return formatExplicitMemoriesMarkdown(cfg, active);
+  return inspectExplicitMemoriesBudget(cfg, active);
+}
+
+export function readExplicitMemoriesMarkdown(cfg) {
+  return readExplicitMemoriesWithMeta(cfg).markdown;
 }
 
 export async function readExplicitMemoriesMarkdownAsync(cfg, { store = null } = {}) {

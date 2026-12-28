@@ -11,7 +11,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { buildDreamingUserPrompt, DEFAULT_LANGUAGE, getDreamingSystemPrompt } from "./i18n.mjs";
+import {
+  buildDreamingUserPrompt,
+  DEFAULT_LANGUAGE,
+  formatMarkdownTruncationFooter,
+  getDreamingSystemPrompt,
+} from "./i18n.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
@@ -440,29 +445,94 @@ function formatExplicitConstraints(items, { includeForgottenAt = false } = {}) {
     .join("\n");
 }
 
-function validateDreamingOutput(result, { prevMemoryMd = "", prevIndexMd = "" } = {}) {
+/**
+ * Hard character-budget cap for L0 (MEMORY.md) and L1 (INDEX.md).
+ * Cuts cleanly at line boundaries from the end so Markdown structure remains intact.
+ */
+export function enforceMarkdownCharCap(text, maxChars, { language = DEFAULT_LANGUAGE } = {}) {
+  const src = String(text ?? "").trim();
+  const limit = Number(maxChars);
+  if (!src || !Number.isFinite(limit) || limit <= 0) {
+    return { text: src, truncated: false, originalChars: src.length };
+  }
+  const cap = Math.floor(limit);
+  if (src.length <= cap) {
+    return { text: src, truncated: false, originalChars: src.length };
+  }
+
+  const footer = formatMarkdownTruncationFooter(language, "budget");
+  const lines = src.split("\n");
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    const nextUsed = used + (kept.length > 0 ? 1 : 0) + line.length;
+    if (nextUsed > cap) break;
+    kept.push(line);
+    used = nextUsed;
+  }
+
+  if (kept.length === 0) {
+    const bodyBudget = cap - (footer.length + 1);
+    if (bodyBudget > 16) {
+      const sliced = `${src.slice(0, bodyBudget).trimEnd()}\n${footer}`;
+      return { text: sliced.slice(0, cap).trimEnd(), truncated: true, originalChars: src.length };
+    }
+    return { text: src.slice(0, cap).trimEnd(), truncated: true, originalChars: src.length };
+  }
+
+  // Reserve space for truncation footer by trimming trailing lines if needed.
+  while (kept.length > 0 && used + 1 + footer.length > cap) {
+    const removed = kept.pop();
+    used -= removed.length + (kept.length > 0 ? 1 : 0);
+  }
+  // Drop orphaned trailing heading left behind after cutting its items.
+  while (kept.length > 1 && /^#{1,6}\s/.test(kept[kept.length - 1].trim())) {
+    const removed = kept.pop();
+    used -= removed.length + (kept.length > 0 ? 1 : 0);
+  }
+  if (kept.length > 0 && used + 1 + footer.length <= cap) {
+    kept.push(footer);
+    return { text: kept.join("\n").slice(0, cap).trimEnd(), truncated: true, originalChars: src.length };
+  }
+  if (kept.length === 0) {
+    const bodyBudget = Math.max(0, cap - (footer.length + 1));
+    const fallback = bodyBudget > 16 ? `${src.slice(0, bodyBudget).trimEnd()}\n${footer}` : src.slice(0, cap);
+    return { text: fallback.slice(0, cap).trimEnd(), truncated: true, originalChars: src.length };
+  }
+  return { text: kept.join("\n").slice(0, cap).trimEnd(), truncated: true, originalChars: src.length };
+}
+
+function validateDreamingOutput(
+  result,
+  { prevMemoryMd = "", prevIndexMd = "", maxMemoryChars = null, maxIndexChars = null, language = DEFAULT_LANGUAGE } = {},
+) {
   if (typeof result?.memory_md !== "string" || typeof result?.index_md !== "string") {
     throw new Error("Dreaming response must contain string fields memory_md and index_md");
   }
-  const memory_md = result.memory_md.trim();
-  const index_md = result.index_md.trim();
+  const rawMemoryMd = result.memory_md.trim();
+  const rawIndexMd = result.index_md.trim();
   const existingMemory = String(prevMemoryMd ?? "").trim();
   const existingIndex = String(prevIndexMd ?? "").trim();
 
-  if (existingMemory && !memory_md) {
+  if (existingMemory && !rawMemoryMd) {
     throw new Error(
       "Refusing to overwrite non-empty MEMORY.md with empty dreaming output. Check your dreaming model/prompt or run `agent-memory dream --dry-run`.",
     );
   }
-  if (existingIndex && !index_md) {
+  if (existingIndex && !rawIndexMd) {
     throw new Error(
       "Refusing to overwrite non-empty INDEX.md with empty dreaming output. Check your dreaming model/prompt or run `agent-memory dream --dry-run`.",
     );
   }
 
+  const cappedMemory = enforceMarkdownCharCap(rawMemoryMd, maxMemoryChars, { language });
+  const cappedIndex = enforceMarkdownCharCap(rawIndexMd, maxIndexChars, { language });
+
   return {
-    memory_md,
-    index_md,
+    memory_md: cappedMemory.text,
+    index_md: cappedIndex.text,
+    memoryTruncated: cappedMemory.truncated,
+    indexTruncated: cappedIndex.truncated,
     summary: sanitizeSingleLine(result.summary || "dreaming synthesis"),
   };
 }
@@ -513,7 +583,13 @@ export async function callDreamingLlm(
     ],
   });
 
-  return validateDreamingOutput(obj, { prevMemoryMd: memoryMd, prevIndexMd: indexMd });
+  return validateDreamingOutput(obj, {
+    prevMemoryMd: memoryMd,
+    prevIndexMd: indexMd,
+    maxMemoryChars,
+    maxIndexChars,
+    language,
+  });
 }
 
 function hasExplicitChangesSinceCommit(explicitMemories, forgottenMemories, latestCommitMs) {
@@ -620,7 +696,13 @@ export async function synthesizeDreaming(
 export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   const prevMemoryMd = String(prepared?.memoryMd ?? "").trim();
   const prevIndexMd = String(prepared?.indexMd ?? "").trim();
-  const validated = validateDreamingOutput(result, { prevMemoryMd, prevIndexMd });
+  const validated = validateDreamingOutput(result, {
+    prevMemoryMd,
+    prevIndexMd,
+    maxMemoryChars: cfg.dreaming?.maxMemoryChars ?? null,
+    maxIndexChars: cfg.dreaming?.maxIndexChars ?? null,
+    language: cfg.language ?? DEFAULT_LANGUAGE,
+  });
   const unchangedNoOp =
     validated.memory_md === prevMemoryMd &&
     validated.index_md === prevIndexMd;
@@ -628,6 +710,8 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
     includedSessionCount: Number(prepared?.includedSessionCount) || 0,
     omittedSessionCount: Number(prepared?.omittedSessionCount) || 0,
     truncated: Boolean(prepared?.truncated),
+    ...(validated.memoryTruncated ? { memoryTruncated: true } : {}),
+    ...(validated.indexTruncated ? { indexTruncated: true } : {}),
   };
 
   if (dryRun) {

@@ -1184,12 +1184,12 @@ test("CLI status and config unify six-target readiness reporting in TTY and JSON
     const configTty = formatOutput("config", configJson, { isTTY: true, json: false });
     assert.equal(configTty, formatConfigTty(configJson));
     assert.ok(!configTty.includes(secretKey), "config TTY must not leak API key");
-    assert.match(configTty, /alma:\s+auto \(detected\)/);
-    assert.match(configTty, /pi:\s+auto \(not detected\)/);
-    assert.match(configTty, /antigravity:\s+auto \(detected\)/);
-    assert.match(configTty, /claude:\s+enabled \(/);
-    assert.match(configTty, /codex:\s+disabled \(/);
-    assert.match(configTty, /cursor:\s+disabled \(/);
+    assert.match(configTty, /alma:\s+auto \(detected\) \[full, max 12288 B\]/);
+    assert.match(configTty, /pi:\s+auto \(not detected\) \[compact, max 10240 B\]/);
+    assert.match(configTty, /antigravity:\s+auto \(detected\) \[compact, max 10240 B\]/);
+    assert.match(configTty, /claude:\s+enabled \[compact, max 10240 B\] \(/);
+    assert.match(configTty, /codex:\s+disabled \[compact, max 10240 B\] \(/);
+    assert.match(configTty, /cursor:\s+disabled \[compact, max 10240 B\] \(/);
 
     // Also verify direct formatConfigView(cfg) from src/doctor.mjs matches CLI output
     const directView = formatConfigView(loadConfig({ configPath: cfgPath }));

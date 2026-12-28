@@ -67,20 +67,20 @@ const DREAMING_SYSTEM_PROMPTS = Object.freeze({
 
 1. \`memory_md\`（L0 常驻画像，总字数严格不超过要求上限）：
    包含 4 个精简二级标题：
-   - \`## 画像与技术栈\`：长期稳定的身份、环境、主力工具与核心仓库
-   - \`## 稳定偏好\`：沟通风格、工程原则、常用习惯（新偏好直接替代旧偏好）
-   - \`## 当前活跃项目与决策\`：仍在推进的项目、架构方案与有效约束（已完结或被推翻的直接删改，绝不堆叠矛盾）
-   - \`## 近 72 小时动态\`：当前主线、关键变更与卡点（过时事项自动转为已完成或移除；注意核对当前日期更新时态）
+   - \`## 画像与技术栈\`：长期稳定的身份、环境、主力工具与核心仓库（跳过已在「置顶显式记忆」写明的细节）
+   - \`## 稳定偏好\`：沟通风格、工程原则、常用习惯（新偏好直接替代旧偏好；禁止复述置顶显式记忆中的条文）
+   - \`## 当前活跃项目与决策\`：极简活跃项目状态、架构方案与有效约束（已完结或被推翻的直接删改，绝不堆叠矛盾）
+   - \`## 近 72 小时动态\`：当前主线、关键变更锚点与卡点（过时事项自动转为已完成或移除；注意核对当前日期更新时态）
 
 2. \`index_md\`（L1 原始记忆目录，总字数严格不超过要求上限）：
-   充当 L2 原始日志的「跨周期目录」（重点沉淀可能滑出近期 40 会话窗口、仍值得回溯的重要主题与踩坑），每条一行：
+   充当 L2 原始日志的「跨周期主题目录」（重点沉淀跨周期、可能滑出近 72 小时或近期会话窗口、仍值得回溯的重要主题与踩坑，避免与 \`## 近 72 小时动态\` 简单重复），每条一行：
    \`- [YYYY-MM-DD | source | session_id] 主题与关键结论/可查细节（如某命令、某报错、某设计取舍）\`
    让 Agent 一眼知道「历史上有过什么、去哪条 session 查原文」。
 
 规则：
 - 严格忠实于现有记忆与对话事实，严禁编造或替截断片段补全数字/细节。
 - 主动消解矛盾、合并重复、修正过时时态（例如过去计划的日期已过则改为已完成或移除）。
-- 若提供了「置顶显式记忆（最高优先级约束）」，必须将其视为用户明确指定的权威规则：保留并遵循其中的偏好与约束，不得用历史对话覆盖或推翻它们。
+- 若提供了「置顶显式记忆（最高优先级约束）」，它们会被系统单独高优先级常驻注入：请遵循其中的约束，**但严禁在 \`memory_md\` 中复述置顶记忆已写明的规则、硬件参数或环境细节**，避免双倍占位；L0 只写补充的活跃项目状态与近 72h 锚点。
 - 若提供了「近期已遗忘条目（禁止重新引入）」，这些是用户明确要求遗忘或撤销的事实：请从 MEMORY.md 与 INDEX.md 中清理对应过时陈述，严禁依据旧对话重新引入。
 - 如果新增对话完全没有值得更新的信息，保持现有内容不变即可。
 - 必须输出严格合法的 JSON（不要输出 JSON 以外的文字）：
@@ -96,20 +96,20 @@ Your job is not to keep a chronological log, but to consolidate the "existing me
 
 1. \`memory_md\` (L0 persistent profile, strictly within the requested character budget):
    Include 4 concise level-2 headings:
-   - \`## Profile & Tech Stack\`: stable identity, environment, primary tools, and core repositories
-   - \`## Stable Preferences\`: communication style, engineering principles, recurring habits (replace old preferences with newer ones)
-   - \`## Active Projects & Decisions\`: ongoing projects, architecture choices, and active constraints (remove or update finished/superseded items; never accumulate contradictions)
-   - \`## Recent 72h Activity\`: current focus, key changes, and blockers (mark past items done or remove stale ones; check the current date to keep tenses accurate)
+   - \`## Profile & Tech Stack\`: stable identity, environment, primary tools, and core repositories (omit details already stated in Pinned Explicit Memories)
+   - \`## Stable Preferences\`: communication style, engineering principles, recurring habits (replace old preferences with newer ones; do NOT restate pinned explicit rules)
+   - \`## Active Projects & Decisions\`: ultra-concise active project state, architecture choices, and active constraints (remove or update finished/superseded items; never accumulate contradictions)
+   - \`## Recent 72h Activity\`: current focus, key change anchors, and blockers (mark past items done or remove stale ones; check the current date to keep tenses accurate)
 
 2. \`index_md\` (L1 topic directory, strictly within the requested character budget):
-   Serves as a cross-cycle index into L2 raw logs (highlighting important topics and pitfalls worth revisiting after they age out of the 40-session window), one entry per line:
+   Serves as a cross-cycle index into L2 raw logs (highlighting important cross-cycle topics and pitfalls worth revisiting after they age out of the 72h/recent window; avoid repeating \`## Recent 72h Activity\` verbatim), one entry per line:
    \`- [YYYY-MM-DD | source | session_id] Topic and key conclusion/lookup detail (e.g., exact command, error, or design trade-off)\`
    So an agent can immediately see what happened historically and which session to inspect for full transcripts.
 
 Rules:
 - Stay strictly faithful to existing memory and conversation facts; never fabricate or extrapolate numbers/details past truncated snippets.
 - Actively resolve contradictions, merge duplicates, and update outdated tenses (e.g. if a planned date has passed, mark it completed or remove it).
-- If "Pinned Explicit Memories (Highest-Priority Constraints)" are provided, treat them as authoritative user-specified rules: preserve and follow their preferences and constraints, and never override them with older conversations.
+- If "Pinned Explicit Memories (Highest-Priority Constraints)" are provided, they are already injected separately at higher priority: follow their constraints, **and do NOT repeat or paraphrase those rules, hardware specs, or environment details inside \`memory_md\`**. Keep L0 focused on active project state and recent 72h anchors.
 - If "Recently Forgotten Entries (Do Not Reintroduce)" are provided, these are facts the user explicitly asked to forget or revoke: remove corresponding outdated statements from MEMORY.md and INDEX.md, and never reintroduce them from old conversations.
 - If the new conversations contain nothing worth updating, keep the existing content unchanged.
 - Output strictly valid JSON only (no text outside the JSON object):
@@ -279,6 +279,8 @@ const TARGET_MEMORY_TEMPLATES = Object.freeze({
     title: "# Agent Memory (Unified L0/L1)",
     usageNote:
       "> 跨 Agent 统一记忆（自动合成）：仅在与当前任务直接相关时自然融入，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。`Recent Conversations` 仅含近期用户原话且长消息以 `…` 截断，切勿替截断处补全或猜测精确数字/细节；需要完整原文、命令或报错时，请调用 L2 工具（`memory_search` / `memory_turns` / `memory_sql`）。",
+    compactUsageNote:
+      "> 跨 Agent 统一记忆（轻量常驻 compact）：仅在与当前任务直接相关时自然融入，勿生硬提及“记忆中写着”；若与用户当下说法冲突，以当前表述为准。本宿主省略 `Recent Conversations` 正文；需要近期原文、完整对话或命令报错时，请按需调用 `memory_read` / `memory_search` / `memory_turns` / `memory_sql`。",
     explicitHeading: "## 置顶显式记忆 (Pinned Explicit Memories)",
     recentHeading: "## 近期会话原文 (Recent Conversations · 仅用户消息，倒序，|||| 分隔)",
     indexHeading: "## 近期历史目录 (L1 Index)",
@@ -287,11 +289,25 @@ const TARGET_MEMORY_TEMPLATES = Object.freeze({
     title: "# Agent Memory (Unified L0/L1)",
     usageNote:
       "> Unified cross-agent memory (auto-synthesized): integrate naturally only when directly relevant to the current task without awkwardly mentioning \"according to memory\"; if anything conflicts with what the user says now, follow the user's current statement. `Recent Conversations` contains only recent user messages with long messages truncated using `…` — never extrapolate or guess exact numbers/details past truncation; when you need full transcripts, commands, or error logs, call the L2 tools (`memory_search` / `memory_turns` / `memory_sql`).",
+    compactUsageNote:
+      "> Unified cross-agent memory (compact profile): integrate naturally only when directly relevant to the current task without awkwardly mentioning \"according to memory\"; if anything conflicts with what the user says now, follow the user's current statement. `Recent Conversations` is omitted for this host; call `memory_read` / `memory_search` / `memory_turns` / `memory_sql` on demand when you need recent excerpts, full transcripts, commands, or error logs.",
     explicitHeading: "## Pinned Explicit Memories",
     recentHeading: "## Recent Conversations (User messages only, reverse chronological, separated by ||||)",
     indexHeading: "## Recent History Index (L1 Index)",
   }),
 });
+
+export function formatMarkdownTruncationFooter(language = DEFAULT_LANGUAGE, kind = "budget") {
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  if (locale.templateKey === "zh") {
+    if (kind === "recent") return "- …（因字节预算限制，更早的近期会话已省略；按需调用 `memory_read` / `memory_search`）";
+    if (kind === "index") return "- …（因预算限制，更早的历史索引已省略；按需调用 `memory_read` / `memory_search`）";
+    return "…（已按预算上限截断）";
+  }
+  if (kind === "recent") return "- … (older recent excerpts omitted due to byte budget; call `memory_read` / `memory_search`)";
+  if (kind === "index") return "- … (older index entries omitted due to budget; call `memory_read` / `memory_search`)";
+  return "… (truncated to budget)";
+}
 
 export function getTargetMemoryTemplates(language = DEFAULT_LANGUAGE) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
