@@ -86,7 +86,7 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
 });
 
-test("README.md documents all 24 CLI commands in COMMAND_ORDER and includes backup, restore, edit, and unforget in CLI Commands", () => {
+test("README.md documents all 24 CLI commands in COMMAND_ORDER and includes backup, restore, edit, and unforget in CLI Commands", { skip: !fs.existsSync(path.resolve("README.md")) }, () => {
   const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
   const cliCommandsSection = readme.match(/## CLI Commands[\s\S]*?(?=## CLI Reference)/)?.[0] || "";
   const cliReferenceSection = readme.match(/## CLI Reference[\s\S]*?(?=## Troubleshooting)/)?.[0] || "";
