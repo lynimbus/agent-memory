@@ -19,10 +19,13 @@ import {
   MCP_PROTOCOL_VERSION,
   MCP_RESOURCES,
   MCP_TOOLS,
+  READ_ONLY_TOOL_ANNOTATIONS,
   SERVER_INFO,
   handleMcpMessage,
   startMcpStdioServer,
 } from "../src/mcp.mjs";
+import { MCP_RESOURCE_READERS, MCP_TOOL_HANDLERS } from "../src/mcp/handlers.mjs";
+import { MCP_ENUMS, MCP_LIMITS, MCP_TOOL_ALLOWED_KEYS } from "../src/mcp/schemas.mjs";
 import { refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
 import {
@@ -3819,6 +3822,8 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
 
     const forbidden = [
       "/src/mcp.mjs",
+      "/src/mcp/schemas.mjs",
+      "/src/mcp/handlers.mjs",
       "/src/store.mjs",
       "/src/doctor.mjs",
       "node:sqlite",
@@ -4034,4 +4039,196 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
 
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
+});
+
+test("MCP facade exports, tool/handler/allowed-keys parity, and shared validation error contracts", async () => {
+  // 1. All 7 public exports from src/mcp.mjs remain intact
+  assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
+  assert.equal(SERVER_INFO.name, "agent-memory");
+  assert.equal(READ_ONLY_TOOL_ANNOTATIONS.readOnlyHint, true);
+  assert.equal(MCP_TOOLS.length, 10);
+  assert.equal(MCP_RESOURCES.length, 4);
+  assert.equal(typeof handleMcpMessage, "function");
+  assert.equal(typeof startMcpStdioServer, "function");
+
+  // 2. Exact 1:1 registration parity between MCP_TOOLS, MCP_TOOL_HANDLERS, and MCP_TOOL_ALLOWED_KEYS
+  const declaredToolNames = MCP_TOOLS.map((t) => t.name).sort();
+  assert.deepEqual(Object.keys(MCP_TOOL_HANDLERS).sort(), declaredToolNames);
+  assert.deepEqual(Object.keys(MCP_TOOL_ALLOWED_KEYS).sort(), declaredToolNames);
+  for (const tool of MCP_TOOLS) {
+    const schemaKeys = Object.keys(tool.inputSchema?.properties ?? {}).sort();
+    assert.deepEqual(
+      [...MCP_TOOL_ALLOWED_KEYS[tool.name]].sort(),
+      schemaKeys,
+      `Allowed keys for ${tool.name} must match inputSchema.properties`,
+    );
+  }
+  assert.deepEqual(
+    Object.keys(MCP_RESOURCE_READERS).sort(),
+    MCP_RESOURCES.map((r) => r.uri).sort(),
+  );
+  assert.ok(Object.isFrozen(MCP_LIMITS));
+  assert.ok(Object.isFrozen(MCP_ENUMS));
+  assert.ok(Object.isFrozen(MCP_TOOL_ALLOWED_KEYS));
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-contracts-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "data") });
+
+    // 3. Unknown parameters rejected consistently across tools using derived MCP_TOOL_ALLOWED_KEYS
+    for (const [toolName, baseArgs] of [
+      ["memory_search", { query: "test" }],
+      ["memory_sessions", {}],
+      ["memory_turns", { session_id: "s1" }],
+      ["memory_sql", { sql: "SELECT 1" }],
+      ["memory_read", {}],
+      ["memory_save", { content: "hello" }],
+      ["memory_edit", { id: "m1", content: "updated" }],
+      ["memory_forget", { id: "m1" }],
+      ["memory_restore", { id: "m1" }],
+      ["memory_list", {}],
+    ]) {
+      const res = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `unk-${toolName}`,
+          method: "tools/call",
+          params: { name: toolName, arguments: { ...baseArgs, bogus_extra_key: 1 } },
+        },
+        { cfg },
+      );
+      assert.equal(res.result.isError, true, `${toolName} should reject unknown parameter`);
+      assert.equal(res.result.content[0].text, "Error: Unknown parameter 'bogus_extra_key'");
+    }
+
+    // 4. Over-length field errors match MCP_LIMITS
+    const overContent = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "len-content",
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: { content: "x".repeat(MCP_LIMITS.explicitContentMaxLength + 1) },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(overContent.result.isError, true);
+    assert.equal(
+      overContent.result.content[0].text,
+      `Error: Invalid parameter 'content': exceeds maximum length of ${MCP_LIMITS.explicitContentMaxLength}`,
+    );
+
+    const overProject = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "len-project",
+        method: "tools/call",
+        params: {
+          name: "memory_sessions",
+          arguments: { project: "p".repeat(MCP_LIMITS.projectFilterMaxLength + 1) },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(overProject.result.isError, true);
+    assert.equal(
+      overProject.result.content[0].text,
+      `Error: Invalid parameter 'project': exceeds maximum length of ${MCP_LIMITS.projectFilterMaxLength}`,
+    );
+
+    // 5. memory_edit three-state handling (undefined preserves, null clears, string updates) & errors
+    const saved = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "save-1",
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: { content: "Use tabs for Makefiles", category: "convention", project: "repo-a" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(saved.result.isError, undefined);
+    const savedId = saved.result.structuredContent.id;
+
+    // undefined category/project preserves existing values while updating content
+    const editKeep = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "edit-keep",
+        method: "tools/call",
+        params: { name: "memory_edit", arguments: { id: savedId, content: "Always use tabs in Makefiles" } },
+      },
+      { cfg },
+    );
+    assert.equal(editKeep.result.isError, undefined);
+    assert.equal(editKeep.result.structuredContent.memory.category, "convention");
+    assert.equal(editKeep.result.structuredContent.memory.project, "repo-a");
+
+    // null clears category, string updates project
+    const editClearAndSet = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "edit-clear",
+        method: "tools/call",
+        params: { name: "memory_edit", arguments: { id: savedId, category: null, project: "repo-b" } },
+      },
+      { cfg },
+    );
+    assert.equal(editClearAndSet.result.isError, undefined);
+    assert.equal(editClearAndSet.result.structuredContent.memory.category, null);
+    assert.equal(editClearAndSet.result.structuredContent.memory.project, "repo-b");
+
+    // non-string category/project fails with exact error message
+    const editBadType = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "edit-bad-type",
+        method: "tools/call",
+        params: { name: "memory_edit", arguments: { id: savedId, category: 123 } },
+      },
+      { cfg },
+    );
+    assert.equal(editBadType.result.isError, true);
+    assert.equal(editBadType.result.content[0].text, "Error: Invalid parameter 'category': expected string");
+
+    // 6. memory_forget and memory_restore shared selector validation
+    for (const toolName of ["memory_forget", "memory_restore"]) {
+      const missingSel = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `sel-missing-${toolName}`,
+          method: "tools/call",
+          params: { name: toolName, arguments: { id: "   ", query: "" } },
+        },
+        { cfg },
+      );
+      assert.equal(missingSel.result.isError, true);
+      assert.equal(missingSel.result.content[0].text, "Error: Either 'id' or 'query' is required");
+
+      const overQuery = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `sel-len-${toolName}`,
+          method: "tools/call",
+          params: {
+            name: toolName,
+            arguments: { query: "q".repeat(MCP_LIMITS.explicitQueryMaxLength + 1) },
+          },
+        },
+        { cfg },
+      );
+      assert.equal(overQuery.result.isError, true);
+      assert.equal(
+        overQuery.result.content[0].text,
+        `Error: Invalid parameter 'query': exceeds maximum length of ${MCP_LIMITS.explicitQueryMaxLength}`,
+      );
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
