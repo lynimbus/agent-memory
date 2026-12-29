@@ -16,6 +16,7 @@ import {
 import { collectAll, collectAlma } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
 import {
+  DREAMING_EXPLICIT_WATERMARK_KEY,
   callDreamingLlm,
   commitDreaming,
   enforceMarkdownCharCap,
@@ -30,6 +31,7 @@ import {
   synthesizeDreaming,
 } from "../src/dreaming.mjs";
 import {
+  editExplicitMemoryAndRefresh,
   forgetExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
@@ -44,6 +46,7 @@ import {
 } from "../src/recommender.mjs";
 import {
   createStoreApi,
+  getMeta,
   ingestBatch,
   openArchiveDb,
   withArchiveDb,
@@ -3013,3 +3016,205 @@ test("Dreaming prompts split L0 into static vs volatile KV-overwrite state with 
   assert.match(packed.transcript, /排查构建报错/);
   assert.ok(!packed.transcript.includes("SECRET_TOOL_NOISE_999"));
 });
+
+test("quiet dreaming persists a HEAD-bound reconciliation watermark after no-op and real commits and respects invalidation and safety guards", async () => {
+  const { root, cfg } = makeFixture();
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const readWatermark = () =>
+    withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, DREAMING_EXPLICIT_WATERMARK_KEY));
+
+  try {
+    collectAll(cfg);
+
+    const initialMemory = "## 画像与技术栈\n- NixOS 用户";
+    const initialIndex = "- [2026-12-23 | alma | alma:t1] baseline";
+    const r1 = await runDreaming(cfg, {
+      now: new Date("2026-12-23T12:00:00.000Z"),
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "seed baseline",
+      }),
+    });
+    assert.equal(r1.skipped, false);
+    assert.equal(r1.git.committed, true);
+    const head1 = r1.git.head;
+    assert.equal(getHistory(cfg.repoDir).length, 1);
+
+    // Move quiet clock far ahead so recent messages fall outside the 24h lookback window
+    const quietNow = new Date(Date.now() + 10 * 86_400_000);
+
+    // 1. Save an explicit memory after head1 -> quiet reconciliation runs once; no-op persists watermark
+    await sleepMs(10);
+    const saved1 = await saveExplicitMemoryAndRefresh(cfg, {
+      content: "Prefer Bun for local verification scripts",
+      category: "preference",
+    });
+
+    const prepared1 = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(prepared1.skipped, false);
+    assert.equal(prepared1.maxExplicitChangeMs, Math.max(saved1.memory.updated_at_ms, saved1.memory.created_at_ms));
+
+    // Dry-run and failed synthesis must NOT write or advance the watermark
+    const watermarkBeforeGuards = readWatermark();
+    const dryRes = await runDreaming(cfg, {
+      lookbackHours: 24,
+      now: quietNow,
+      dryRun: true,
+      callApi: async () => ({
+        memory_md: initialMemory,
+        index_md: initialIndex,
+        summary: "dry-run no-op",
+      }),
+    });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.skipped, true);
+    assert.deepEqual(readWatermark(), watermarkBeforeGuards);
+
+    await assert.rejects(
+      () =>
+        runDreaming(cfg, {
+          lookbackHours: 24,
+          now: quietNow,
+          callApi: async () => {
+            throw new Error("transient dreaming API outage");
+          },
+        }),
+      /transient dreaming API outage/,
+    );
+    assert.deepEqual(readWatermark(), watermarkBeforeGuards);
+
+    // Live quiet no-op reconciliation writes watermark without creating a Git commit or touching files
+    const oldTime = new Date("2025-01-01T00:00:00.000Z");
+    fs.utimesSync(cfg.memoryMdPath, oldTime, oldTime);
+    fs.utimesSync(cfg.indexMdPath, oldTime, oldTime);
+    const memMtimeBefore = fs.statSync(cfg.memoryMdPath).mtimeMs;
+    const idxMtimeBefore = fs.statSync(cfg.indexMdPath).mtimeMs;
+
+    let llmCalls = 0;
+    const liveNoOp = await runDreaming(cfg, {
+      lookbackHours: 24,
+      now: quietNow,
+      callApi: async () => {
+        llmCalls += 1;
+        return {
+          memory_md: initialMemory,
+          index_md: initialIndex,
+          summary: "already covered by MEMORY.md",
+        };
+      },
+    });
+    assert.equal(llmCalls, 1);
+    assert.equal(liveNoOp.skipped, true);
+    assert.equal(liveNoOp.reason, "no-op: memory and index unchanged");
+    assert.equal(liveNoOp.git.committed, false);
+    assert.equal(liveNoOp.git.head, head1);
+    assert.equal(getHistory(cfg.repoDir).length, 1);
+    assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
+    assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
+
+    const wmAfterNoOp = readWatermark();
+    assert.equal(wmAfterNoOp.head, head1);
+    assert.equal(wmAfterNoOp.maxExplicitMs, prepared1.maxExplicitChangeMs);
+    assert.equal(typeof wmAfterNoOp.reconciledAtIso, "string");
+
+    // Second quiet run skips with zero LLM calls
+    const secondPrepared = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(secondPrepared.skipped, true);
+    const secondRun = await runDreaming(cfg, {
+      lookbackHours: 24,
+      now: quietNow,
+      callApi: async () => {
+        llmCalls += 1;
+        return { memory_md: initialMemory, index_md: initialIndex, summary: "should not be called" };
+      },
+    });
+    assert.equal(secondRun.skipped, true);
+    assert.equal(llmCalls, 1);
+
+    // 2. Editing an explicit memory after no-op triggers reconciliation again
+    await sleepMs(10);
+    await editExplicitMemoryAndRefresh(cfg, {
+      id: saved1.memory.id,
+      content: "Prefer Bun or bash for local verification scripts",
+    });
+    const preparedAfterEdit = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(preparedAfterEdit.skipped, false);
+    assert.ok(preparedAfterEdit.maxExplicitChangeMs > wmAfterNoOp.maxExplicitMs);
+
+    // 3. Explicit memory written between prepareDreaming and commitDreaming is NOT suppressed
+    await sleepMs(10);
+    const duringRunSaved = await saveExplicitMemoryAndRefresh(cfg, {
+      content: "Never commit .env secrets",
+      category: "constraint",
+    });
+    assert.ok(duringRunSaved.memory.updated_at_ms > preparedAfterEdit.maxExplicitChangeMs);
+
+    const noOpCommitDuringEdit = commitDreaming(cfg, preparedAfterEdit, {
+      memory_md: initialMemory,
+      index_md: initialIndex,
+      summary: "no-op while newer explicit memory arrived",
+    });
+    assert.equal(noOpCommitDuringEdit.skipped, true);
+    assert.equal(readWatermark().maxExplicitMs, preparedAfterEdit.maxExplicitChangeMs);
+
+    const preparedAfterConcurrentWrite = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(preparedAfterConcurrentWrite.skipped, false);
+    assert.equal(
+      preparedAfterConcurrentWrite.maxExplicitChangeMs,
+      Math.max(duringRunSaved.memory.updated_at_ms, duringRunSaved.memory.created_at_ms),
+    );
+
+    // 4. Forgetting an explicit memory after a no-op also triggers reconciliation
+    const noOpCatchup = commitDreaming(cfg, preparedAfterConcurrentWrite, {
+      memory_md: initialMemory,
+      index_md: initialIndex,
+      summary: "catchup no-op",
+    });
+    assert.equal(noOpCatchup.skipped, true);
+    assert.equal(prepareDreaming(cfg, { lookbackHours: 24, now: quietNow }).skipped, true);
+
+    await sleepMs(10);
+    await forgetExplicitMemoryAndRefresh(cfg, { id: duringRunSaved.memory.id });
+    const preparedAfterForget = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(preparedAfterForget.skipped, false);
+
+    // 5. Real Git commit updates watermark to new HEAD + prepared.maxExplicitChangeMs (no same-second skew)
+    const updatedMemory = "## 画像与技术栈\n- NixOS 用户\n- 本地验证使用 Bun";
+    const realCommitRes = commitDreaming(cfg, preparedAfterForget, {
+      memory_md: updatedMemory,
+      index_md: initialIndex,
+      summary: "record Bun preference",
+    });
+    assert.equal(realCommitRes.skipped, false);
+    assert.equal(realCommitRes.git.committed, true);
+    const head2 = realCommitRes.git.head;
+    assert.notEqual(head2, head1);
+    const wmAfterCommit = readWatermark();
+    assert.equal(wmAfterCommit.head, head2);
+    assert.equal(wmAfterCommit.maxExplicitMs, preparedAfterForget.maxExplicitChangeMs);
+
+    // Immediately after commit (even within the same second), quiet prepareDreaming skips
+    assert.equal(prepareDreaming(cfg, { lookbackHours: 24, now: quietNow }).skipped, true);
+
+    // 6. HEAD conflict in commitDreaming does not advance watermark
+    const stalePrepared = { ...preparedAfterForget, baseHead: head1 };
+    const conflictRes = commitDreaming(cfg, stalePrepared, {
+      memory_md: updatedMemory,
+      index_md: initialIndex,
+      summary: "stale head conflict",
+    });
+    assert.equal(conflictRes.skipped, true);
+    assert.equal(conflictRes.conflict, true);
+    assert.deepEqual(readWatermark(), wmAfterCommit);
+
+    // 7. Changing repository HEAD invalidates the old watermark
+    execFileSync("git", ["-C", cfg.repoDir, "reset", "--hard", head1], { stdio: "ignore" });
+    assert.equal(getHeadCommit(cfg.repoDir), head1);
+    const preparedAfterReset = prepareDreaming(cfg, { lookbackHours: 24, now: quietNow });
+    assert.equal(preparedAfterReset.skipped, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

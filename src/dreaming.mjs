@@ -18,7 +18,13 @@ import {
   getDreamingSystemPrompt,
 } from "./i18n.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
-import { createStoreApi } from "./store.mjs";
+import {
+  createStoreApi,
+  getMeta,
+  setMeta,
+  withArchiveDb,
+  withReadonlyDb,
+} from "./store.mjs";
 import {
   atomicWriteText,
   isNoiseSession,
@@ -598,15 +604,62 @@ export async function callDreamingLlm(
   });
 }
 
-function hasExplicitChangesSinceCommit(explicitMemories, forgottenMemories, latestCommitMs) {
-  const isNewer = (ts) => ts > 0 && (latestCommitMs === null || ts > latestCommitMs);
-  const hasForgottenChange = forgottenMemories.some((m) =>
-    isNewer(Math.max(Number(m.forgotten_at_ms) || 0, Number(m.updated_at_ms) || 0)),
-  );
-  if (hasForgottenChange) return true;
-  return explicitMemories.some((m) =>
-    isNewer(Math.max(Number(m.updated_at_ms) || 0, Number(m.created_at_ms) || 0)),
-  );
+export const DREAMING_EXPLICIT_WATERMARK_KEY = "dreaming_explicit_reconciled_v1";
+
+function getMaxExplicitChangeMs(explicitMemories, forgottenMemories) {
+  let maxMs = 0;
+  for (const m of forgottenMemories) {
+    const ts = Math.max(Number(m.forgotten_at_ms) || 0, Number(m.updated_at_ms) || 0);
+    if (ts > maxMs) maxMs = ts;
+  }
+  for (const m of explicitMemories) {
+    const ts = Math.max(Number(m.updated_at_ms) || 0, Number(m.created_at_ms) || 0);
+    if (ts > maxMs) maxMs = ts;
+  }
+  return maxMs;
+}
+
+function readExplicitReconciliationWatermark(cfg) {
+  if (!cfg?.archiveDbPath || !fs.existsSync(cfg.archiveDbPath)) return null;
+  try {
+    return withReadonlyDb(cfg.archiveDbPath, (db) => {
+      const hasTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ingest_meta'")
+        .get();
+      if (!hasTable) return null;
+      const raw = getMeta(db, DREAMING_EXPLICIT_WATERMARK_KEY);
+      if (!raw || typeof raw !== "object") return null;
+      const head = typeof raw.head === "string" && raw.head.trim() ? raw.head.trim() : null;
+      const maxExplicitMs = Number(raw.maxExplicitMs);
+      if (!head || !Number.isFinite(maxExplicitMs) || maxExplicitMs < 0) return null;
+      return {
+        head,
+        maxExplicitMs,
+        reconciledAtIso: typeof raw.reconciledAtIso === "string" ? raw.reconciledAtIso : null,
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+function writeExplicitReconciliationWatermark(cfg, { head, maxExplicitMs }) {
+  if (!cfg?.archiveDbPath || !fs.existsSync(cfg.archiveDbPath)) return false;
+  if (!head || typeof head !== "string") return false;
+  const safeMaxMs = Number(maxExplicitMs);
+  if (!Number.isFinite(safeMaxMs) || safeMaxMs < 0) return false;
+  withArchiveDb(cfg.archiveDbPath, (db) => {
+    setMeta(db, DREAMING_EXPLICIT_WATERMARK_KEY, {
+      head,
+      maxExplicitMs: safeMaxMs,
+      reconciledAtIso: new Date().toISOString(),
+    });
+  });
+  return true;
+}
+
+function hasExplicitChangesSinceBaseline(maxExplicitChangeMs, baselineMs) {
+  return maxExplicitChangeMs > 0 && (baselineMs === null || maxExplicitChangeMs > baselineMs);
 }
 
 export function prepareDreaming(
@@ -636,11 +689,19 @@ export function prepareDreaming(
     sinceMs: now.getTime() - forgottenDays * 86_400_000,
     limit: forgottenLimit,
   });
+  const maxExplicitChangeMs = getMaxExplicitChangeMs(explicitMemories, forgottenMemories);
 
   if (!formatted.transcript) {
     const hasExistingMemory = Boolean(current.memoryMd || current.indexMd);
+    const watermark = readExplicitReconciliationWatermark(cfg);
+    const effectiveBaselineMs =
+      baseHead && watermark && watermark.head === baseHead
+        ? latestCommitMs === null
+          ? watermark.maxExplicitMs
+          : Math.max(latestCommitMs, watermark.maxExplicitMs)
+        : latestCommitMs;
     const needsQuietReconciliation =
-      hasExistingMemory && hasExplicitChangesSinceCommit(explicitMemories, forgottenMemories, latestCommitMs);
+      hasExistingMemory && hasExplicitChangesSinceBaseline(maxExplicitChangeMs, effectiveBaselineMs);
     if (!needsQuietReconciliation) {
       return {
         skipped: true,
@@ -663,6 +724,7 @@ export function prepareDreaming(
     omittedSessionCount: formatted.omittedSessionCount,
     truncated: formatted.truncated,
     baseHead,
+    maxExplicitChangeMs,
     nowIso: now.toISOString(),
     memoryMd: current.memoryMd,
     indexMd: current.indexMd,
@@ -749,6 +811,10 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   }
 
   if (unchangedNoOp) {
+    writeExplicitReconciliationWatermark(cfg, {
+      head: currentHead,
+      maxExplicitMs: prepared?.maxExplicitChangeMs,
+    });
     return {
       skipped: true,
       reason: "no-op: memory and index unchanged",
@@ -765,6 +831,10 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   atomicWriteText(cfg.memoryMdPath, `${validated.memory_md}\n`);
   atomicWriteText(cfg.indexMdPath, `${validated.index_md}\n`);
   const git = commitMemoryRepo(cfg.repoDir, `memory(dream): ${validated.summary}`);
+  writeExplicitReconciliationWatermark(cfg, {
+    head: git.head,
+    maxExplicitMs: prepared?.maxExplicitChangeMs,
+  });
 
   return {
     skipped: false,
