@@ -433,6 +433,34 @@ test("CLI parseArgs supports --flag=value, boolean flag before subcommand, globa
     assert.deepEqual(parsedZero.positional, ["sess-1"]);
     assert.equal(parsedZero.flags.before, 0);
     assert.equal(parsedZero.flags.offset, 0);
+
+    // 9. Unit checks for --project missing/swallowed errors and edit empty-string clearing
+    assert.throws(
+      () => parseCliArgs(["search", "alpha", "--project"]),
+      /^Error: --project requires a non-empty project path or name$/,
+    );
+    assert.throws(
+      () => parseCliArgs(["search", "alpha", "--project", "--json"]),
+      /^Error: --project requires a non-empty project path or name$/,
+    );
+    const parsedEditClearProject = parseCliArgs(["edit", "mem_123", "--project="]);
+    assert.equal(parsedEditClearProject.action, "run");
+    assert.equal(parsedEditClearProject.cmd, "edit");
+    assert.equal(parsedEditClearProject.flags.project, "");
+
+    // 10. Shared flag descriptors stay frozen and keep distinct command-specific descriptions separate
+    assert.equal(Object.isFrozen(COMMAND_REGISTRY.sync.flags.full), true);
+    assert.equal(COMMAND_REGISTRY.sync.flags.full, COMMAND_REGISTRY.archive.flags.full);
+    assert.equal(COMMAND_REGISTRY.sync.flags["dry-run"], COMMAND_REGISTRY.dream.flags["dry-run"]);
+    assert.equal(COMMAND_REGISTRY.archive.flags["no-inject"], COMMAND_REGISTRY.recent.flags["no-inject"]);
+    assert.notEqual(COMMAND_REGISTRY.restore.flags["no-inject"], COMMAND_REGISTRY.archive.flags["no-inject"]);
+    assert.equal(COMMAND_REGISTRY.search.flags.project, COMMAND_REGISTRY.sessions.flags.project);
+    assert.notEqual(COMMAND_REGISTRY.recommend.flags.project, COMMAND_REGISTRY.search.flags.project);
+    assert.equal(COMMAND_REGISTRY.turns.flags.offset, COMMAND_REGISTRY.list.flags.offset);
+    assert.equal(COMMAND_REGISTRY.forget.flags.category, COMMAND_REGISTRY.unforget.flags.category);
+    assert.equal(COMMAND_REGISTRY.forget.flags.category, COMMAND_REGISTRY.list.flags.category);
+    assert.equal(COMMAND_REGISTRY.forget.flags.project, COMMAND_REGISTRY.unforget.flags.project);
+    assert.equal(COMMAND_REGISTRY.forget.flags.project, COMMAND_REGISTRY.list.flags.project);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

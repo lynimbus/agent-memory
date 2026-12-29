@@ -65,6 +65,52 @@ export const GLOBAL_FLAGS = Object.freeze({
   }),
 });
 
+const FLAG_FULL = Object.freeze({
+  type: "boolean",
+  description: "Re-ingest all source sessions from scratch",
+});
+
+const FLAG_DREAM_DRY_RUN = Object.freeze({
+  type: "boolean",
+  description: "Preview dreaming synthesis without writing files or committing",
+});
+
+const FLAG_NO_INJECT = Object.freeze({
+  type: "boolean",
+  description: "Skip injecting memory into configured agent targets",
+});
+
+const FLAG_PROJECT_PATH_OR_NAME = Object.freeze({
+  type: "string",
+  valueLabel: "<name>",
+  description: "Filter by project path or name",
+});
+
+const FLAG_OFFSET = Object.freeze({
+  type: "number",
+  valueLabel: "<n>",
+  defaultLabel: "0",
+  description: "Pagination offset",
+});
+
+const FLAG_FILTER_CATEGORY = Object.freeze({
+  type: "string",
+  valueLabel: "<name>",
+  description: "Filter by category",
+});
+
+const FLAG_FILTER_PROJECT = Object.freeze({
+  type: "string",
+  valueLabel: "<name>",
+  description: "Filter by project",
+});
+
+const MISSING_OPTION_ERRORS = Object.freeze({
+  config: "--config requires a file path",
+  language: "--language requires a non-empty language code",
+  project: "--project requires a non-empty project path or name",
+});
+
 /**
  * Declarative registry for all operational CLI subcommands.
  * Flag types: "boolean" | "string" | "number"
@@ -80,10 +126,7 @@ export const COMMAND_REGISTRY = Object.freeze({
     summary: "Run L2 archive, recent conversations, Dreaming v3 synthesis, and target injection",
     usage: "",
     flags: Object.freeze({
-      full: Object.freeze({
-        type: "boolean",
-        description: "Re-ingest all source sessions from scratch",
-      }),
+      full: FLAG_FULL,
       "archive-only": Object.freeze({
         type: "boolean",
         description: "Run archive, recent conversations, and target injection without dreaming",
@@ -94,10 +137,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "config dreaming.lookbackHours",
         description: "Dreaming lookback window in hours",
       }),
-      "dry-run": Object.freeze({
-        type: "boolean",
-        description: "Preview dreaming synthesis without writing files or committing",
-      }),
+      "dry-run": FLAG_DREAM_DRY_RUN,
     }),
     examples: Object.freeze(["agent-memory sync", "agent-memory --dry-run sync --hours=48"]),
   }),
@@ -105,18 +145,12 @@ export const COMMAND_REGISTRY = Object.freeze({
     summary: "Zero-LLM L2 ingest, Recent Conversations refresh, and target injection",
     usage: "",
     flags: Object.freeze({
-      full: Object.freeze({
-        type: "boolean",
-        description: "Re-ingest all source sessions from scratch",
-      }),
+      full: FLAG_FULL,
       "no-recent": Object.freeze({
         type: "boolean",
         description: "Skip refreshing Recent Conversations (RECENT.md)",
       }),
-      "no-inject": Object.freeze({
-        type: "boolean",
-        description: "Skip injecting memory into configured agent targets",
-      }),
+      "no-inject": FLAG_NO_INJECT,
     }),
     examples: Object.freeze(["agent-memory archive", "agent-memory archive --full --no-inject"]),
   }),
@@ -128,10 +162,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "boolean",
         description: "Preview RECENT.md refresh without writing files or injecting",
       }),
-      "no-inject": Object.freeze({
-        type: "boolean",
-        description: "Skip injecting memory into configured agent targets",
-      }),
+      "no-inject": FLAG_NO_INJECT,
       limit: Object.freeze({
         type: "number",
         valueLabel: "<n>",
@@ -167,10 +198,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "config dreaming.lookbackHours",
         description: "Lookback window in hours",
       }),
-      "dry-run": Object.freeze({
-        type: "boolean",
-        description: "Preview dreaming synthesis without writing files or committing",
-      }),
+      "dry-run": FLAG_DREAM_DRY_RUN,
     }),
     examples: Object.freeze(["agent-memory dream", "agent-memory dream --hours 24 --dry-run"]),
   }),
@@ -225,11 +253,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<name>",
         description: "Filter by source (alma, pi, antigravity, claude, codex, cursor, obelisk, explicit)",
       }),
-      project: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by project path or name",
-      }),
+      project: FLAG_PROJECT_PATH_OR_NAME,
       since: Object.freeze({
         type: "string",
         valueLabel: "<time>",
@@ -261,11 +285,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<name>",
         description: "Filter by source (alma, pi, antigravity, claude, codex, cursor, obelisk)",
       }),
-      project: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by project path or name",
-      }),
+      project: FLAG_PROJECT_PATH_OR_NAME,
       since: Object.freeze({
         type: "string",
         valueLabel: "<time>",
@@ -312,12 +332,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "30",
         description: "Maximum number of turns to return",
       }),
-      offset: Object.freeze({
-        type: "number",
-        valueLabel: "<n>",
-        defaultLabel: "0",
-        description: "Pagination offset",
-      }),
+      offset: FLAG_OFFSET,
     }),
     examples: Object.freeze([
       "agent-memory turns <session_id>",
@@ -560,16 +575,8 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<text>",
         description: "Text query matching explicit memories to forget",
       }),
-      category: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by category",
-      }),
-      project: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by project",
-      }),
+      category: FLAG_FILTER_CATEGORY,
+      project: FLAG_FILTER_PROJECT,
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Preview matching active memories without modifying the database or target files",
@@ -594,16 +601,8 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<text>",
         description: "Text query matching forgotten explicit memories to restore",
       }),
-      category: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by category",
-      }),
-      project: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by project",
-      }),
+      category: FLAG_FILTER_CATEGORY,
+      project: FLAG_FILTER_PROJECT,
     }),
     examples: Object.freeze(["agent-memory unforget mem_abc123def456", 'agent-memory unforget "stale note"']),
   }),
@@ -611,16 +610,8 @@ export const COMMAND_REGISTRY = Object.freeze({
     summary: "List saved explicit memories",
     usage: "",
     flags: Object.freeze({
-      category: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by category",
-      }),
-      project: Object.freeze({
-        type: "string",
-        valueLabel: "<name>",
-        description: "Filter by project",
-      }),
+      category: FLAG_FILTER_CATEGORY,
+      project: FLAG_FILTER_PROJECT,
       status: Object.freeze({
         type: "string",
         valueLabel: "<status>",
@@ -633,12 +624,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "100",
         description: "Maximum number of explicit memories to list",
       }),
-      offset: Object.freeze({
-        type: "number",
-        valueLabel: "<n>",
-        defaultLabel: "0",
-        description: "Pagination offset",
-      }),
+      offset: FLAG_OFFSET,
     }),
     examples: Object.freeze(["agent-memory list", "agent-memory list --category=tooling --status=all"]),
   }),
@@ -836,14 +822,9 @@ function extractMissingOptionName(err) {
 }
 
 function formatMissingOptionError(optName, cmd) {
-  if (optName === "--config") {
-    return new Error("--config requires a file path");
-  }
-  if (optName === "--language") {
-    return new Error("--language requires a non-empty language code");
-  }
-  if (optName === "--project") {
-    return new Error("--project requires a non-empty project path or name");
+  const key = String(optName).replace(/^--/, "");
+  if (Object.hasOwn(MISSING_OPTION_ERRORS, key)) {
+    return new Error(MISSING_OPTION_ERRORS[key]);
   }
   return new Error(`Option '${optName}' requires a value. Run '${CLI_NAME} help ${cmd}' for usage.`);
 }
@@ -934,14 +915,8 @@ export function parseCliArgs(argv) {
     const spec = mergedFlagSpecs[token.name];
     if (!spec || spec.type === "boolean") continue;
     if (token.inlineValue === false && typeof token.value === "string" && knownFlagTokens.has(token.value)) {
-      if (token.name === "config") {
-        throw new Error("--config requires a file path");
-      }
-      if (token.name === "language") {
-        throw new Error("--language requires a non-empty language code");
-      }
-      if (token.name === "project") {
-        throw new Error("--project requires a non-empty project path or name");
+      if (Object.hasOwn(MISSING_OPTION_ERRORS, token.name)) {
+        throw new Error(MISSING_OPTION_ERRORS[token.name]);
       }
       throw new Error(
         `Option '--${token.name}' requires a value (got '${token.value}'). Use '--${token.name}=${token.value}' to pass a literal value starting with '-'.`,
@@ -949,14 +924,12 @@ export function parseCliArgs(argv) {
     }
   }
 
-  // Validate --config is non-empty when provided
-  if (parsed.values.config !== undefined && !String(parsed.values.config).trim()) {
-    throw new Error("--config requires a file path");
-  }
-
-  // Validate --language is non-empty when provided
-  if (parsed.values.language !== undefined && !String(parsed.values.language).trim()) {
-    throw new Error("--language requires a non-empty language code");
+  // Validate --config and --language are non-empty when provided
+  // (--project is excluded because `edit --project ""` clears project metadata)
+  for (const opt of ["config", "language"]) {
+    if (parsed.values[opt] !== undefined && !String(parsed.values[opt]).trim()) {
+      throw new Error(MISSING_OPTION_ERRORS[opt]);
+    }
   }
 
   // Build validated flags object with strict numeric parsing
