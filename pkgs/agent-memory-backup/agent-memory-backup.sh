@@ -2,6 +2,14 @@
 set -euo pipefail
 umask 077
 
+# Format boundary vs. native `agent-memory backup` / `agent-memory restore` (src/backup.mjs):
+#   - This script syncs the entire `memory/` directory via `rsync`, compresses `archive.sqlite`
+#     to `archive.sqlite.zst` (removing the uncompressed DB), and does NOT generate `manifest.json`.
+#   - Native CLI snapshots copy only `memory/MEMORY.md` and `memory/INDEX.md`, store uncompressed
+#     `archive.sqlite`, and require `manifest.json` by default.
+#   - Output directories from this script cannot be passed directly to `agent-memory restore`
+#     without decompressing `archive.sqlite.zst` and using `--force`.
+
 expand_home() {
   local p="$1"
   local tilde="~"

@@ -1,3 +1,13 @@
+/**
+ * Lightweight TTY formatters for `backup` and `restore` commands (no local static imports).
+ *
+ * JSON field contract consumed here (preserved across CLI `--json` outputs):
+ *   - `backup run`:    `snapshot.snapshotId`, `snapshot.sqlite.quickCheck`, `snapshot.git.present`, `keep`
+ *   - `backup list`:   `count`, `snapshots[].id`, `snapshots[].sqliteCheck`, `snapshots[].hasGitBundle`
+ *   - `backup status`: `snapshotCount`, `configuredKeep`, `latest.id`, `latest.sqliteCheck`
+ *   - `restore`:       `snapshotId`, `sqliteCheck`, `restored.gitHistory`
+ */
+
 import path from "node:path";
 
 function formatBytes(n) {
