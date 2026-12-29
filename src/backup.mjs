@@ -416,21 +416,25 @@ function captureSnapshot(cfg, { backupDir, preRestore = false, now = new Date() 
   }
 }
 
-export function runBackup(cfg, { outDir = null, keep = null, now = new Date() } = {}) {
+export async function runBackup(cfg, { outDir = null, keep = null, now = new Date() } = {}) {
   const backupDir = resolveBackupDir(cfg, outDir);
   const effectiveKeep = keep !== null && keep !== undefined ? keep : (cfg?.backup?.keep ?? null);
   const retention = validateKeepValue(effectiveKeep);
 
-  const snapshot = captureSnapshot(cfg, { backupDir, preRestore: false, now });
-  const pruned = retention !== null ? pruneOldSnapshots(backupDir, retention) : [];
+  return await withLock(cfg.dreamLockPath, async () => {
+    return await withLock(cfg.lockPath, () => {
+      const snapshot = captureSnapshot(cfg, { backupDir, preRestore: false, now });
+      const pruned = retention !== null ? pruneOldSnapshots(backupDir, retention) : [];
 
-  return {
-    action: "run",
-    backupDir,
-    snapshot,
-    keep: retention,
-    pruned,
-  };
+      return {
+        action: "run",
+        backupDir,
+        snapshot,
+        keep: retention,
+        pruned,
+      };
+    });
+  });
 }
 
 export function listBackups(cfg, { outDir = null } = {}) {
@@ -471,7 +475,7 @@ export function getBackupStatus(cfg, { outDir = null } = {}) {
   };
 }
 
-function resolveSnapshotPath(cfg, snapshotRef) {
+function resolveSnapshotPath(cfg, snapshotRef, { outDir = null } = {}) {
   const raw = String(snapshotRef ?? "").trim();
   if (!raw) {
     throw new Error("Missing <snapshot> argument. Run `agent-memory backup list` to see available snapshots.");
@@ -483,18 +487,18 @@ function resolveSnapshotPath(cfg, snapshotRef) {
     return direct;
   }
 
-  const defaultDir = resolveBackupDir(cfg, null);
-  const byName = path.join(defaultDir, raw);
+  const backupDir = resolveBackupDir(cfg, outDir);
+  const byName = path.join(backupDir, raw);
   if (fs.existsSync(byName) && fs.statSync(byName).isDirectory()) {
     return byName;
   }
 
   if (raw === "latest") {
-    const snapshots = scanSnapshots(defaultDir).filter((s) => !s.preRestore);
+    const snapshots = scanSnapshots(backupDir).filter((s) => !s.preRestore);
     if (snapshots.length > 0) {
       return snapshots[0].path;
     }
-    throw new Error(`No snapshots found in ${defaultDir}. Run \`agent-memory backup run\` first.`);
+    throw new Error(`No snapshots found in ${backupDir}. Run \`agent-memory backup run\` first.`);
   }
 
   throw new Error(`Backup snapshot not found: ${raw} (checked ${direct} and ${byName})`);
@@ -507,8 +511,8 @@ function isSafeRelativePath(snapshotDir, relPath) {
   return resolved === root || resolved.startsWith(`${root}${path.sep}`);
 }
 
-export function validateBackupSnapshot(cfg, snapshotRef, { force = false } = {}) {
-  const snapshotDir = resolveSnapshotPath(cfg, snapshotRef);
+export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir = null } = {}) {
+  const snapshotDir = resolveSnapshotPath(cfg, snapshotRef, { outDir });
   const manifestPath = path.join(snapshotDir, MANIFEST_FILENAME);
   const warnings = [];
   let manifest = null;
@@ -725,13 +729,13 @@ function restoreMemoryDirectory(cfg, sources) {
 export async function restoreBackup(
   cfg,
   snapshotRef,
-  { dryRun = false, force = false, noInject = false, now = new Date() } = {},
+  { dryRun = false, force = false, noInject = false, outDir = null, now = new Date() } = {},
 ) {
   // Phase 1: Validate snapshot before acquiring locks or touching live files.
-  const validated = validateBackupSnapshot(cfg, snapshotRef, { force });
+  const validated = validateBackupSnapshot(cfg, snapshotRef, { force, outDir });
 
   if (dryRun) {
-    const injectPreview = noInject ? null : injectTargets(cfg, { dryRun: true, force });
+    const injectPreview = noInject ? null : injectTargets(cfg, { dryRun: true, force: false });
     return {
       dryRun: true,
       snapshotId: validated.snapshotId,
@@ -751,7 +755,7 @@ export async function restoreBackup(
       ensurePrivateDir(cfg.dataDir);
 
       // Save pre-restore safety copy before modifying any live file.
-      const preRestoreDir = resolveBackupDir(cfg, null);
+      const preRestoreDir = resolveBackupDir(cfg, outDir);
       const preRestore = captureSnapshot(cfg, {
         backupDir: preRestoreDir,
         preRestore: true,
@@ -795,7 +799,7 @@ export async function restoreBackup(
       }
 
       // Refresh configured agent targets unless --no-inject is set.
-      const inject = noInject ? null : injectTargets(cfg, { force });
+      const inject = noInject ? null : injectTargets(cfg, { force: false });
 
       return {
         dryRun: false,

@@ -696,13 +696,19 @@ export const COMMAND_REGISTRY = Object.freeze({
     summary: "Validate and atomically restore a verified backup snapshot with pre-restore safety copy",
     usage: "<snapshot>",
     flags: Object.freeze({
+      out: Object.freeze({
+        type: "string",
+        valueLabel: "<dir>",
+        defaultLabel: "<dataDir>/backups",
+        description: "Directory where local backup snapshots are resolved and pre-restore copies are stored",
+      }),
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Validate snapshot and preview planned changes without modifying disk state",
       }),
       force: Object.freeze({
         type: "boolean",
-        description: "Force target refresh and allow restoring a manifest-less backup directory",
+        description: "Allow restoring a manifest-less backup directory only",
       }),
       "no-inject": Object.freeze({
         type: "boolean",
@@ -711,6 +717,7 @@ export const COMMAND_REGISTRY = Object.freeze({
     }),
     examples: Object.freeze([
       "agent-memory restore latest --dry-run",
+      "agent-memory restore latest --out /path/to/backups",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
     ]),

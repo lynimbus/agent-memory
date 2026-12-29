@@ -1212,6 +1212,7 @@ async function handleRestore({ cfg, positional, flags }) {
   const { restoreBackup } = await import("../src/backup.mjs");
   const snapshotRef = positional[0];
   return restoreBackup(cfg, snapshotRef, {
+    outDir: optStr(flags, "out"),
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),
     noInject: optBool(flags, "no-inject"),
