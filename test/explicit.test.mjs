@@ -1343,3 +1343,87 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("searchExplicitMemoriesDb uses AND-first FTS and federated fusion prevents single-term OR explicit hits from displacing multi-term archive sessions", () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      // Weak single-term explicit memories (high frequency of "postgres", missing "deadlock")
+      saveExplicitMemory(db, {
+        id: "exp-or-1",
+        content: "Always run postgres postgres postgres migrations in a transaction",
+        category: "database",
+        now: new Date(baseMs + 10_000),
+      });
+      saveExplicitMemory(db, {
+        id: "exp-or-2",
+        content: "Configure postgres postgres connection pool size per worker",
+        category: "database",
+        now: new Date(baseMs + 20_000),
+      });
+      // Multi-term archive sessions matching BOTH "postgres" and "deadlock"
+      const sessions = [
+        { id: "s-pg-1", source: "alma", title: "Postgres Deadlock Fix 1", project: "/repo/db", created_at_ms: baseMs + 1000, updated_at_ms: baseMs + 1000 },
+        { id: "s-pg-2", source: "alma", title: "Postgres Deadlock Fix 2", project: "/repo/db", created_at_ms: baseMs + 2000, updated_at_ms: baseMs + 2000 },
+        { id: "s-pg-3", source: "alma", title: "Postgres Deadlock Fix 3", project: "/repo/db", created_at_ms: baseMs + 3000, updated_at_ms: baseMs + 3000 },
+      ];
+      const messages = [
+        { id: "m-pg-1", session_id: "s-pg-1", source: "alma", role: "assistant", content: "Resolved postgres deadlock by ordering row locks consistently", created_at_ms: baseMs + 1000 },
+        { id: "m-pg-2", session_id: "s-pg-2", source: "alma", role: "assistant", content: "Debugged postgres deadlock on concurrent upsert", created_at_ms: baseMs + 2000 },
+        { id: "m-pg-3", session_id: "s-pg-3", source: "alma", role: "assistant", content: "Logged postgres deadlock graph via log_lock_waits", created_at_ms: baseMs + 3000 },
+      ];
+      ingestBatch(db, { sessions, messages });
+
+      // 1. Before adding an AND explicit memory: OR-only explicit hits are tagged _ftsFallback
+      const orOnlyHits = searchExplicitMemoriesDb(db, { query: "postgres deadlock", limit: 5 });
+      assert.equal(orOnlyHits.length, 2);
+      assert.ok(orOnlyHits.every((h) => h._ftsFallback === true));
+    });
+
+    // 2. Federated fusion: weak single-term OR explicit hits must NOT displace 3 multi-term archive sessions
+    const store = createStoreApi(cfg);
+    const fusedWithoutAndExplicit = store.search({ query: "postgres deadlock", limit: 3 });
+    assert.equal(fusedWithoutAndExplicit.length, 3);
+    assert.ok(
+      fusedWithoutAndExplicit.every((h) => h.source === "alma"),
+      `expected 3 multi-term archive hits ahead of OR-fallback explicit hits, got ${JSON.stringify(fusedWithoutAndExplicit.map((h) => [h.id, h.source]))}`,
+    );
+    assert.ok(fusedWithoutAndExplicit.every((h) => !("_ftsFallback" in h)));
+
+    // With limit=5, OR-fallback explicit hits still backfill after archive hits, without leaking _ftsFallback
+    const fusedBackfilled = store.search({ query: "postgres deadlock", limit: 5 });
+    assert.equal(fusedBackfilled.length, 5);
+    assert.deepEqual(fusedBackfilled.slice(0, 3).map((h) => h.source), ["alma", "alma", "alma"]);
+    assert.deepEqual(fusedBackfilled.slice(3).map((h) => h.source), ["explicit", "explicit"]);
+    assert.ok(fusedBackfilled.every((h) => !("_ftsFallback" in h)));
+
+    // 3. Add a multi-term AND explicit memory: it ranks ahead of OR explicit hits AND keeps 1.02 boost in fusion
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      saveExplicitMemory(db, {
+        id: "exp-and-1",
+        content: "Prevent postgres deadlock by acquiring advisory locks in sorted key order",
+        category: "database",
+        now: new Date(baseMs + 5_000),
+      });
+
+      const directHits = searchExplicitMemoriesDb(db, { query: "postgres deadlock", limit: 5 });
+      assert.equal(directHits.length, 3);
+      assert.equal(directHits[0].id, "exp-and-1");
+      assert.equal(directHits[0]._ftsFallback, undefined);
+      assert.equal(directHits[1]._ftsFallback, true);
+      assert.equal(directHits[2]._ftsFallback, true);
+
+      // When limit=1 is satisfied by AND phase, no OR fallback rows are returned
+      const andOnly = searchExplicitMemoriesDb(db, { query: "postgres deadlock", limit: 1 });
+      assert.deepEqual(andOnly.map((h) => h.id), ["exp-and-1"]);
+    });
+
+    const fusedWithAndExplicit = store.search({ query: "postgres deadlock", limit: 4 });
+    assert.equal(fusedWithAndExplicit[0].id, "exp-and-1", "primary AND explicit hit should retain RRF_EXPLICIT_WEIGHT boost");
+    assert.deepEqual(fusedWithAndExplicit.slice(1, 4).map((h) => h.source), ["alma", "alma", "alma"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

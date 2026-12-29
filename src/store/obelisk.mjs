@@ -29,6 +29,7 @@ import {
   LITERAL_FALLBACK_SCAN_LIMIT,
   LITERAL_FTS_CANDIDATE_LIMIT,
   mergeFtsPhaseRows,
+  normalizeMaxPerSession,
   runFilteredOrLimitedQuery,
   runLiteralFallbackWithSymbols,
   withReadonlyDb,
@@ -95,8 +96,30 @@ function normalizeObeliskMessage(row, { stripPrivateTags = true } = {}) {
   };
 }
 
-export function buildObeliskFtsSearchSql(whereClauses = []) {
+export function buildObeliskFtsSearchSql(whereClauses = [], { maxPerSession = null } = {}) {
   const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  if (normalizeMaxPerSession(maxPerSession) !== null) {
+    return `WITH hits AS (
+             SELECT rowid, bm25(messages_fts) AS rank
+             FROM messages_fts
+             WHERE messages_fts MATCH ?
+             ORDER BY rank
+             LIMIT ?
+           ),
+           ranked AS (
+             SELECT ${OBELISK_SEARCH_COLS}, hits.rank,
+                    ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY hits.rank ASC, m.timestamp DESC) AS session_rn
+             FROM hits
+             JOIN messages m ON m.rowid = hits.rowid
+             LEFT JOIN sessions s ON s.id = m.session_id
+             ${whereSql}
+           )
+           SELECT id, session_id, role, content, created_at, session_title, project, ob_source, rank
+           FROM ranked
+           WHERE session_rn <= ?
+           ORDER BY rank ASC, created_at DESC
+           LIMIT ?`;
+  }
   return `WITH hits AS (
            SELECT rowid, bm25(messages_fts) AS rank
            FROM messages_fts
@@ -291,24 +314,47 @@ function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTag
 function runObeliskFtsPhase(
   db,
   ftsExpr,
-  { where, params, safeLimit, candidateLimit, stripPrivateTags = true, skipCtePass = false },
+  { where, params, safeLimit, candidateLimit, maxPerSession = null, stripPrivateTags = true, skipCtePass = false },
 ) {
+  const safeMaxPerSession = normalizeMaxPerSession(maxPerSession);
   const fallbackLimit = Math.min(Math.max(safeLimit * 4, safeLimit + 16), 400);
   if (!skipCtePass) {
     const fetchLimit = Math.min(Math.max(safeLimit * 2, safeLimit + 8), candidateLimit);
-    const rawRows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, fetchLimit);
+    const sql = buildObeliskFtsSearchSql(where, { maxPerSession: safeMaxPerSession });
+    const rawRows = safeMaxPerSession !== null
+      ? db.prepare(sql).all(ftsExpr, candidateLimit, ...params, safeMaxPerSession, fetchLimit)
+      : db.prepare(sql).all(ftsExpr, candidateLimit, ...params, fetchLimit);
     const rows = normalizeAndFilterObeliskSearchRows(rawRows, { isExcluded: null, stripPrivateTags, safeLimit });
     if (rows.length >= safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
       return rows;
     }
   }
-  const rawFallbackRows = db
-    .prepare(
-      `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
-       FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
-       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
-    )
-    .all(ftsExpr, ...params, fallbackLimit);
+  const rawFallbackRows = safeMaxPerSession !== null
+    ? db
+        .prepare(
+          `WITH matched AS (
+             SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
+             FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
+             WHERE messages_fts MATCH ? AND ${where.join(" AND ")}
+           ),
+           ranked AS (
+             SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY rank ASC, created_at DESC) AS session_rn
+             FROM matched
+           )
+           SELECT id, session_id, role, content, created_at, session_title, project, ob_source, rank
+           FROM ranked
+           WHERE session_rn <= ?
+           ORDER BY rank ASC, created_at DESC
+           LIMIT ?`,
+        )
+        .all(ftsExpr, ...params, safeMaxPerSession, fallbackLimit)
+    : db
+        .prepare(
+          `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
+           FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
+        )
+        .all(ftsExpr, ...params, fallbackLimit);
   return normalizeAndFilterObeliskSearchRows(rawFallbackRows, {
     isExcluded: null,
     stripPrivateTags,
@@ -519,6 +565,7 @@ export function searchObeliskWithDb(
     project = null,
     allowAncestor = false,
     limit = 15,
+    maxPerSession = null,
     rawFts = false,
     excludedProjects = [],
     stripPrivateTags = true,
@@ -528,9 +575,11 @@ export function searchObeliskWithDb(
   if (!filter.queryObelisk) return [];
   const subSource = filter.obeliskSubSource;
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const safeMaxPerSession = normalizeMaxPerSession(maxPerSession);
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const hasUserFilters = Boolean(since || until || subSource || isExcluded || normalizeProjectPath(project));
-  const candidateLimit = hasUserFilters ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
+  const candidateLimit =
+    hasUserFilters || safeMaxPerSession !== null ? Math.min(safeLimit * 10, 1000) : Math.min(safeLimit * 4, 400);
 
   let andExpr = "";
   let orExpr = "";
@@ -579,19 +628,19 @@ export function searchObeliskWithDb(
   }
   if (andExpr) {
     const andRows = runObeliskFtsPhase(db, andExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
+      where, params, safeLimit, candidateLimit, maxPerSession: safeMaxPerSession, stripPrivateTags, skipCtePass,
     });
     if (andRows.length >= safeLimit || !orExpr) {
       return andRows;
     }
     const orRows = runObeliskFtsPhase(db, orExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
+      where, params, safeLimit, candidateLimit, maxPerSession: safeMaxPerSession, stripPrivateTags, skipCtePass,
     });
-    return mergeFtsPhaseRows(andRows, orRows, safeLimit);
+    return mergeFtsPhaseRows(andRows, orRows, safeLimit, { maxPerSession: safeMaxPerSession });
   }
   if (orExpr) {
     return runObeliskFtsPhase(db, orExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
+      where, params, safeLimit, candidateLimit, maxPerSession: safeMaxPerSession, stripPrivateTags, skipCtePass,
     });
   }
   const stmt = db.prepare(

@@ -476,6 +476,7 @@ async function retrieveCandidates(
     ...(since ? { since } : {}),
     ...(until ? { until } : {}),
     ...(source ? { source } : {}),
+    maxPerSession: rawMode ? null : 1,
   };
   if (cleanProject) {
     return await searchFn({

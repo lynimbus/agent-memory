@@ -41,6 +41,7 @@ import {
   LITERAL_FTS_CANDIDATE_LIMIT,
   buildLiteralMatchClause,
   buildLocalLiteralFtsPrefilterSql,
+  mergeFtsPhaseRows,
   queryLocalUserMessagesForSessions,
   saveExplicitMemory,
   searchLocalDb,
@@ -3427,3 +3428,173 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("maxPerSession caps chatty sessions in local and Obelisk FTS (including CTE-cap fallback, filters, sparse fast path, and AND/OR merge)", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-max-per-session-"));
+  try {
+    const cfg = loadConfig({ dataDir: path.join(root, "state") });
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    // 1. SQL builders emit ROW_NUMBER partitioning only when maxPerSession is set
+    assert.doesNotMatch(buildLocalFtsSearchSql(), /ROW_NUMBER\(\)/i);
+    assert.match(buildLocalFtsSearchSql([], { maxPerSession: 1 }), /ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION\s+BY\s+m\.session_id/i);
+    assert.doesNotMatch(buildObeliskFtsSearchSql(), /ROW_NUMBER\(\)/i);
+    assert.match(buildObeliskFtsSearchSql([], { maxPerSession: 1 }), /ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION\s+BY\s+m\.session_id/i);
+
+    // 2. mergeFtsPhaseRows tracks per-session counts so OR rows never exceed maxPerSession
+    const mergedCapped = mergeFtsPhaseRows(
+      [{ id: "m-and-1", session_id: "s-chatty" }],
+      [
+        { id: "m-or-chatty-2", session_id: "s-chatty" },
+        { id: "m-or-other-1", session_id: "s-other-1" },
+        { id: "m-or-other-2", session_id: "s-other-2" },
+      ],
+      3,
+      { maxPerSession: 1 },
+    );
+    assert.deepEqual(
+      mergedCapped.map((r) => [r.id, r.session_id]),
+      [
+        ["m-and-1", "s-chatty"],
+        ["m-or-other-1", "s-other-1"],
+        ["m-or-other-2", "s-other-2"],
+      ],
+    );
+
+    // 3. Local SQLite archive: 35 chatty turns (> safeLimit * 10 for limit=3) + 2 fix sessions + 1 sparse-project session
+    const sessions = [
+      { id: "s-chatty", source: "alma", title: "Chatty Debug Loop", project: "/repo/app", created_at_ms: baseMs, updated_at_ms: baseMs + 40_000 },
+      { id: "s-fix-1", source: "alma", title: "Fix Session One", project: "/repo/app", created_at_ms: baseMs + 50_000, updated_at_ms: baseMs + 50_000 },
+      { id: "s-fix-2", source: "antigravity", title: "Fix Session Two", project: "/repo/other", created_at_ms: baseMs + 60_000, updated_at_ms: baseMs + 60_000 },
+      { id: "s-sparse", source: "alma", title: "Sparse Project Session", project: "/repo/sparse-only", created_at_ms: baseMs + 70_000, updated_at_ms: baseMs + 70_000 },
+    ];
+    const messages = [];
+    for (let i = 0; i < 35; i += 1) {
+      messages.push({
+        id: `m-chatty-${i}`,
+        session_id: "s-chatty",
+        source: "alma",
+        role: "user",
+        content: `errstack errstack errstack failure turn ${i}${i === 0 ? " rootcause" : ""}`,
+        created_at_ms: baseMs + i * 1000,
+      });
+    }
+    messages.push(
+      {
+        id: "m-fix-1",
+        session_id: "s-fix-1",
+        source: "alma",
+        role: "assistant",
+        content: "Resolved errstack by resetting connection pool",
+        created_at_ms: baseMs + 50_000,
+      },
+      {
+        id: "m-fix-2",
+        session_id: "s-fix-2",
+        source: "antigravity",
+        role: "assistant",
+        content: "Patched errstack retry backoff timeout",
+        created_at_ms: baseMs + 60_000,
+      },
+      {
+        id: "m-sparse-1",
+        session_id: "s-sparse",
+        source: "alma",
+        role: "user",
+        content: "Single sparse errstack occurrence",
+        created_at_ms: baseMs + 70_000,
+      },
+    );
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+    });
+
+    // Read-only SQLite compatibility (PRAGMA query_only = ON)
+    withReadonlyDb(cfg.archiveDbPath, (roDb) => {
+      // Unfiltered query with limit=3 -> CTE cap is 30 < 35 chatty rows -> exercises fallback past CTE cap
+      const capped = searchLocalDb(roDb, { query: "errstack", limit: 3, maxPerSession: 1 });
+      assert.equal(capped.length, 3);
+      assert.equal(new Set(capped.map((r) => r.session_id)).size, 3, "maxPerSession=1 must return 3 distinct sessions");
+
+      // Multi-term AND -> OR fallback respects maxPerSession across phases (s-chatty matches AND once, OR fills others)
+      const andOrCapped = searchLocalDb(roDb, { query: "errstack rootcause", limit: 3, maxPerSession: 1 });
+      assert.equal(andOrCapped.length, 3);
+      assert.equal(andOrCapped[0].session_id, "s-chatty");
+      assert.equal(new Set(andOrCapped.map((r) => r.session_id)).size, 3);
+
+      // Omitted / null maxPerSession preserves multi-turn-per-session behavior
+      const uncapped = searchLocalDb(roDb, { query: "errstack", limit: 5 });
+      assert.equal(uncapped.length, 5);
+      assert.ok(uncapped.every((r) => r.session_id === "s-chatty"));
+
+      // Filtered queries (project, source, since/until) work with maxPerSession=1
+      const projectFiltered = searchLocalDb(roDb, { query: "errstack", project: "/repo/app", limit: 5, maxPerSession: 1 });
+      assert.deepEqual(new Set(projectFiltered.map((r) => r.session_id)), new Set(["s-chatty", "s-fix-1"]));
+
+      const sourceFiltered = searchLocalDb(roDb, { query: "errstack", source: "antigravity", limit: 5, maxPerSession: 1 });
+      assert.deepEqual(sourceFiltered.map((r) => r.session_id), ["s-fix-2"]);
+
+      const timeFiltered = searchLocalDb(roDb, {
+        query: "errstack",
+        since: new Date(baseMs + 45_000).toISOString(),
+        until: new Date(baseMs + 65_000).toISOString(),
+        limit: 5,
+        maxPerSession: 1,
+      });
+      assert.deepEqual(new Set(timeFiltered.map((r) => r.session_id)), new Set(["s-fix-1", "s-fix-2"]));
+
+      // Sparse-session fast path (1 session, 1 message) works with maxPerSession=1
+      const sparseHits = searchLocalDb(roDb, { query: "errstack", project: "/repo/sparse-only", limit: 5, maxPerSession: 1 });
+      assert.deepEqual(sparseHits.map((r) => r.id), ["m-sparse-1"]);
+    });
+
+    // 4. Obelisk DB: 35 chatty turns + 2 fix sessions under read-only handle
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obSessions = [
+      { id: "ob-chatty", source: "pi", title: "Obelisk Chatty", project_path: "/repo/app", started_at: new Date(baseMs).toISOString(), ended_at: new Date(baseMs + 40_000).toISOString(), message_count: 35 },
+      { id: "ob-fix-1", source: "pi", title: "Obelisk Fix 1", project_path: "/repo/app", started_at: new Date(baseMs + 50_000).toISOString(), ended_at: new Date(baseMs + 50_000).toISOString(), message_count: 1 },
+      { id: "ob-fix-2", source: "claude", title: "Obelisk Fix 2", project_path: "/repo/other", started_at: new Date(baseMs + 60_000).toISOString(), ended_at: new Date(baseMs + 60_000).toISOString(), message_count: 1 },
+    ];
+    const obMessages = [];
+    for (let i = 0; i < 35; i += 1) {
+      obMessages.push({
+        uuid: `ob-chatty-${i}`,
+        session_id: "ob-chatty",
+        role: "user",
+        text: `errstack errstack errstack obelisk loop ${i}`,
+        timestamp: new Date(baseMs + i * 1000).toISOString(),
+      });
+    }
+    obMessages.push(
+      {
+        uuid: "ob-fix-1-m",
+        session_id: "ob-fix-1",
+        role: "assistant",
+        text: "Fixed errstack in obelisk session one",
+        timestamp: new Date(baseMs + 50_000).toISOString(),
+      },
+      {
+        uuid: "ob-fix-2-m",
+        session_id: "ob-fix-2",
+        role: "assistant",
+        text: "Fixed errstack in obelisk session two",
+        timestamp: new Date(baseMs + 60_000).toISOString(),
+      },
+    );
+    createObeliskDb(obeliskDbPath, { sessions: obSessions, messages: obMessages });
+
+    withReadonlyDb(obeliskDbPath, (obRoDb) => {
+      const obCapped = searchObeliskWithDb(obRoDb, { query: "errstack", limit: 3, maxPerSession: 1 });
+      assert.equal(obCapped.length, 3);
+      assert.equal(new Set(obCapped.map((r) => r.session_id)).size, 3);
+
+      const obUncapped = searchObeliskWithDb(obRoDb, { query: "errstack", limit: 5 });
+      assert.equal(obUncapped.length, 5);
+      assert.ok(obUncapped.every((r) => r.session_id === "ob-chatty"));
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

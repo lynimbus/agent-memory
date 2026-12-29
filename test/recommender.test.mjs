@@ -2296,3 +2296,96 @@ test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions di
   assert.equal(customRes.protocol, "custom");
   assert.deepEqual(customRes.scores, [{ idx: 1, score: 0.77 }]);
 });
+
+test("recommendContext prevents a chatty 25-turn session from starving other sessions in heuristic and LLM modes while keeping raw mode uncapped", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const sessions = [
+      { id: "alma:chatty-loop", source: "alma", title: "Long ECONNRESET Debug", project: "/repo/net", created_at_ms: baseMs, updated_at_ms: baseMs + 30_000 },
+      { id: "alma:fix-a", source: "alma", title: "Earlier ECONNRESET Fix A", project: "/repo/net", created_at_ms: baseMs - 86_400_000, updated_at_ms: baseMs - 86_400_000 },
+      { id: "alma:fix-b", source: "alma", title: "Earlier ECONNRESET Fix B", project: "/repo/net", created_at_ms: baseMs - 172_800_000, updated_at_ms: baseMs - 172_800_000 },
+    ];
+    const messages = [];
+    for (let i = 0; i < 25; i += 1) {
+      messages.push({
+        id: `m-chatty-${i}`,
+        session_id: "alma:chatty-loop",
+        source: "alma",
+        role: "user",
+        content: `econnreset proxy econnreset proxy retry attempt ${i}`,
+        created_at_ms: baseMs + i * 1000,
+      });
+    }
+    messages.push(
+      {
+        id: "m-fix-a",
+        session_id: "alma:fix-a",
+        source: "alma",
+        role: "assistant",
+        content: "Solved econnreset proxy error by enabling HTTP keepalive pooling",
+        created_at_ms: baseMs - 86_400_000,
+      },
+      {
+        id: "m-fix-b",
+        session_id: "alma:fix-b",
+        source: "alma",
+        role: "assistant",
+        content: "Avoided econnreset proxy disconnect by raising idle socket timeout",
+        created_at_ms: baseMs - 172_800_000,
+      },
+    );
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+    });
+
+    // 1. Heuristic mode surfaces all 3 distinct sessions
+    const heurRes = await recommendContext(cfg, {
+      prompt: "econnreset proxy",
+      mode: "heuristic",
+      limit: 3,
+      explicit: true,
+    });
+    assert.equal(heurRes.mode, "heuristic");
+    assert.equal(heurRes.memories.length, 3);
+    assert.deepEqual(
+      new Set(heurRes.memories.map((m) => m.session_id)),
+      new Set(["alma:chatty-loop", "alma:fix-a", "alma:fix-b"]),
+    );
+
+    // 2. LLM manifest path receives all 3 distinct sessions in candidate manifest
+    let seenCandidates = [];
+    const llmRes = await recommendContext(cfg, {
+      prompt: "econnreset proxy",
+      mode: "llm",
+      limit: 3,
+      explicit: true,
+      decisionAdapter: async ({ candidates }) => {
+        seenCandidates = candidates;
+        return candidates.map((c, idx) => ({ idx: c.idx, score: 0.9 - idx * 0.05 }));
+      },
+    });
+    assert.equal(llmRes.mode, "llm");
+    assert.equal(seenCandidates.length, 3, `expected 3 distinct session candidates in LLM manifest, got ${seenCandidates.length}`);
+    assert.deepEqual(
+      new Set(llmRes.memories.map((m) => m.session_id)),
+      new Set(["alma:chatty-loop", "alma:fix-a", "alma:fix-b"]),
+    );
+
+    // 3. Raw mode leaves per-session capping disabled and returns multiple turns from the chatty session
+    const rawRes = await recommendContext(cfg, {
+      prompt: "econnreset proxy",
+      mode: "raw",
+      limit: 5,
+      explicit: true,
+    });
+    assert.equal(rawRes.mode, "raw");
+    assert.equal(rawRes.memories.length, 5);
+    const chattyCount = rawRes.memories.filter((m) => m.session_id === "alma:chatty-loop").length;
+    assert.ok(chattyCount >= 2, `expected raw mode to return multiple turns from chatty session, got ${chattyCount}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
