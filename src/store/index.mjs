@@ -23,7 +23,7 @@ import {
   searchObeliskWithDb,
   withObeliskDb,
 } from "./obelisk.mjs";
-import { runReadInWorker } from "./read-worker.mjs";
+import { runReadInWorker } from "./read-worker-client.mjs";
 import { resolveSourceFilter } from "./source-filter.mjs";
 import {
   SQL_LIMITS,
@@ -31,6 +31,7 @@ import {
   runSqlInWorker,
   validateReadonlySql,
 } from "./sql.mjs";
+import { resolveWarningHandler } from "./warnings.mjs";
 import {
   editExplicitMemory,
   forgetExplicitMemory,
@@ -210,20 +211,6 @@ function getOverview({ archiveDbPath, obeliskPath }) {
     local: queryLocalOverview(archiveDbPath),
     obelisk: queryObeliskOverview(obeliskPath),
   };
-}
-
-function resolveWarningHandler(ctxOnWarning, callOnWarning) {
-  const hasCtx = typeof ctxOnWarning === "function";
-  const hasCall = typeof callOnWarning === "function";
-  if (hasCtx && hasCall) {
-    return (msg) => {
-      ctxOnWarning(msg);
-      callOnWarning(msg);
-    };
-  }
-  if (hasCall) return callOnWarning;
-  if (hasCtx) return ctxOnWarning;
-  return null;
 }
 
 const syncReadProviders = {

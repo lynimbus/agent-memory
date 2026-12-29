@@ -70,6 +70,69 @@ test("store modules do not export removed conversation helpers or unused validat
   assert.equal("queryObeliskUserMessagesForSessions" in obeliskStoreMod, true);
 });
 
+test("SQL and read worker modules maintain unidirectional import boundaries, compatibility facades, and shared warning resolution", async () => {
+  const collectLocalImports = (entryRelPath) => {
+    const visited = new Set();
+    const queue = [entryRelPath];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const src = fs.readFileSync(path.resolve(cur), "utf8");
+      for (const m of src.matchAll(/\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']/g)) {
+        const resolved = path.relative(process.cwd(), path.resolve(path.dirname(path.resolve(cur)), m[1]));
+        if (!visited.has(resolved)) queue.push(resolved);
+      }
+    }
+    visited.delete(entryRelPath);
+    return [...visited].sort();
+  };
+
+  const sqlWorkerDeps = collectLocalImports("src/sql-worker.mjs");
+  assert.ok(sqlWorkerDeps.includes("src/store/sql-exec.mjs"));
+  assert.ok(sqlWorkerDeps.includes("src/store/sql-guard.mjs"));
+  assert.ok(!sqlWorkerDeps.includes("src/store/sql.mjs"));
+  assert.ok(!sqlWorkerDeps.includes("src/store/sql-client.mjs"));
+
+  const readWorkerClientDeps = collectLocalImports("src/store/read-worker-client.mjs");
+  assert.deepEqual(readWorkerClientDeps, ["src/store/warnings.mjs"]);
+  assert.ok(!readWorkerClientDeps.includes("src/store/index.mjs"));
+
+  const [sqlFacade, sqlGuard, sqlExec, sqlClient, readFacade, readClient, warningsMod] = await Promise.all([
+    import("../src/store/sql.mjs"),
+    import("../src/store/sql-guard.mjs"),
+    import("../src/store/sql-exec.mjs"),
+    import("../src/store/sql-client.mjs"),
+    import("../src/store/read-worker.mjs"),
+    import("../src/store/read-worker-client.mjs"),
+    import("../src/store/warnings.mjs"),
+  ]);
+
+  assert.equal(sqlFacade.SQL_LIMITS, sqlGuard.SQL_LIMITS);
+  assert.equal(sqlFacade.validateReadonlySql, sqlGuard.validateReadonlySql);
+  assert.equal(sqlFacade.executeReadonlySql, sqlExec.executeReadonlySql);
+  assert.equal(sqlFacade.runSqlInWorker, sqlClient.runSqlInWorker);
+  assert.equal(sqlFacade.getSqlWorkerPid, sqlClient.getSqlWorkerPid);
+  assert.equal(sqlFacade.setSqlWorkerIdleTimeoutMs, sqlClient.setSqlWorkerIdleTimeoutMs);
+  assert.equal(sqlFacade.shutdownSqlWorker, sqlClient.shutdownSqlWorker);
+
+  assert.equal(readFacade.runReadInWorker, readClient.runReadInWorker);
+  assert.equal(readFacade.getReadWorkerThreadId, readClient.getReadWorkerThreadId);
+  assert.equal(readFacade.shutdownReadWorker, readClient.shutdownReadWorker);
+  assert.equal(readFacade.terminateReadWorker, readClient.terminateReadWorker);
+
+  const { resolveWarningHandler } = warningsMod;
+  assert.equal(resolveWarningHandler(null, null), null);
+  const seen = [];
+  const fnA = (m) => seen.push(`a:${m}`);
+  const fnB = (m) => seen.push(`b:${m}`);
+  assert.equal(resolveWarningHandler(fnA, null), fnA);
+  assert.equal(resolveWarningHandler(null, fnB), fnB);
+  const combined = resolveWarningHandler(fnA, fnB);
+  combined("warn");
+  assert.deepEqual(seen, ["a:warn", "b:warn"]);
+});
+
 test("upsertMarkerBlock neutralizes embedded markers in innerBody and repairs corrupted spans without disturbing surrounding content", () => {
   const header = "<!-- magpie:begin -->\n- User rule above\n<!-- magpie:end -->";
   const footer = "## User Footer\n- Keep this rule below.";

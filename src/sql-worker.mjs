@@ -5,7 +5,7 @@
  * child process startup overhead.
  */
 
-import { executeReadonlySql } from "./store/sql.mjs";
+import { executeReadonlySql } from "./store/sql-exec.mjs";
 
 function sendSafe(msg) {
   if (!process.connected || typeof process.send !== "function") return;

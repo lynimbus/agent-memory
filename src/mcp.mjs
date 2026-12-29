@@ -22,7 +22,7 @@ import { getMcpResourceEmptyState } from "./i18n.mjs";
 import { SERVER_INFO } from "./meta.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
-import { shutdownReadWorker } from "./store/read-worker.mjs";
+import { shutdownReadWorker } from "./store/read-worker-client.mjs";
 import { parseTimeBoundMs } from "./utils.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";

@@ -1,6 +1,6 @@
 /**
  * Persistent background worker thread for bounded read-only MCP SQLite queries
- * (`memory_search`, `memory_sessions`, `memory_turns`).
+ * (`memory_search`, `memory_sessions`, `memory_turns`, `listExplicit`).
  *
  * Reuses read-only SQLite handles (`readOnly: true`, `PRAGMA query_only = ON`)
  * capped to the active `archive` and `obelisk` slots, verifies file identity
@@ -73,69 +73,84 @@ function runWithSnapshotFallback(resolved, directErr, fn) {
   }
 }
 
-function withCachedReadonlyDb(slot, dbPath, fn, { fallback = null, silentDegrade = false, onWarning = null } = {}) {
-  if (!dbPath) {
-    closeCachedHandle(slot);
-    return fallback;
-  }
-
-  let resolved;
-  let stat;
+function resolveDbFileIdentity(dbPath) {
+  if (!dbPath) return null;
   try {
-    resolved = fs.realpathSync(dbPath);
-    stat = fs.statSync(resolved);
+    const resolved = fs.realpathSync(dbPath);
+    const stat = fs.statSync(resolved);
+    return stat.isFile() ? { path: resolved, dev: stat.dev, ino: stat.ino } : null;
   } catch {
-    closeCachedHandle(slot);
-    return fallback;
+    return null;
   }
-  if (!stat.isFile()) {
-    closeCachedHandle(slot);
-    return fallback;
-  }
+}
 
-  let entry = handleCache.get(slot);
-  if (entry && (entry.path !== resolved || entry.dev !== stat.dev || entry.ino !== stat.ino)) {
-    closeCachedHandle(slot);
-    entry = null;
-  }
-
+function openCachedHandle(slot, identity) {
+  let db = null;
   try {
-    if (!entry) {
-      let db = null;
-      try {
-        db = new DatabaseSync(resolved, { readOnly: true, timeout: 5000 });
-        db.exec("PRAGMA query_only = ON;");
-        db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
-        entry = { path: resolved, dev: stat.dev, ino: stat.ino, db };
-        handleCache.set(slot, entry);
-      } catch (directErr) {
-        if (db) {
-          try {
-            db.close();
-          } catch {}
-        }
-        return runWithSnapshotFallback(resolved, directErr, fn);
-      }
-    }
-
-    try {
-      return fn(entry.db);
-    } catch (queryErr) {
-      if (isRetryableSqliteError(queryErr)) {
-        closeCachedHandle(slot);
-        return runWithSnapshotFallback(resolved, queryErr, fn);
-      }
-      throw queryErr;
-    }
+    db = new DatabaseSync(identity.path, { readOnly: true, timeout: 5000 });
+    db.exec("PRAGMA query_only = ON;");
+    db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    const entry = { ...identity, db };
+    handleCache.set(slot, entry);
+    return entry;
   } catch (err) {
-    if (silentDegrade) {
-      closeCachedHandle(slot);
-      if (typeof onWarning === "function") {
-        onWarning(`Obelisk database error (${dbPath}): ${err?.message || String(err)}`);
-      }
-      return fallback;
+    if (db) {
+      try {
+        db.close();
+      } catch {}
     }
     throw err;
+  }
+}
+
+function acquireCachedHandle(slot, identity) {
+  const existing = handleCache.get(slot);
+  if (
+    existing &&
+    existing.path === identity.path &&
+    existing.dev === identity.dev &&
+    existing.ino === identity.ino
+  ) {
+    return { entry: existing, openErr: null };
+  }
+  closeCachedHandle(slot);
+  try {
+    return { entry: openCachedHandle(slot, identity), openErr: null };
+  } catch (openErr) {
+    return { entry: null, openErr };
+  }
+}
+
+function runQueryWithFallback(slot, identity, fn) {
+  const { entry, openErr } = acquireCachedHandle(slot, identity);
+  if (openErr) {
+    return runWithSnapshotFallback(identity.path, openErr, fn);
+  }
+  try {
+    return fn(entry.db);
+  } catch (queryErr) {
+    if (!isRetryableSqliteError(queryErr)) throw queryErr;
+    closeCachedHandle(slot);
+    return runWithSnapshotFallback(identity.path, queryErr, fn);
+  }
+}
+
+function withCachedReadonlyDb(slot, dbPath, fn, { fallback = null, silentDegrade = false, onWarning = null } = {}) {
+  const identity = resolveDbFileIdentity(dbPath);
+  if (!identity) {
+    closeCachedHandle(slot);
+    return fallback;
+  }
+
+  try {
+    return runQueryWithFallback(slot, identity, fn);
+  } catch (err) {
+    if (!silentDegrade) throw err;
+    closeCachedHandle(slot);
+    if (typeof onWarning === "function") {
+      onWarning(`Obelisk database error (${dbPath}): ${err?.message || String(err)}`);
+    }
+    return fallback;
   }
 }
 
