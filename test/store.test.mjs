@@ -28,6 +28,8 @@ import {
   OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL,
   OBELISK_VISIBLE_MESSAGE_FILTER,
   buildObeliskLiteralFtsPrefilterSql,
+  buildObeliskRawRecentCteSql,
+  buildObeliskSparseFtsPrefilterSql,
   buildObeliskUserSessionMetadataBatchSql,
   queryObeliskOverview,
   queryObeliskSessions,
@@ -3423,6 +3425,217 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     }
     assert.equal(recentHits[0].session_id, "ob-nebula-unique");
     assert.equal(recentHits[1].session_id, "agy:dup-nebula-42");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Obelisk sparse FTS5 pre-filter uses INDEX 0:=M1 LIST SUBQUERY and handles 0-hit, 1-hit, multi-hit, AND+OR, and time-bounded queries", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-sparse-fts-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    obDb.exec("CREATE INDEX idx_ob_messages_session ON messages(session_id);");
+    const insertSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertFts = obDb.prepare("INSERT INTO messages_fts (rowid, text) VALUES (?, ?)");
+
+    let rowid = 1;
+    const addMsg = (uuid, sessionId, text, timestamp, { visibility = "visible", isMeta = 0 } = {}) => {
+      insertMsg.run(uuid, sessionId, "user", text, timestamp, visibility, isMeta);
+      insertFts.run(rowid, text);
+      rowid += 1;
+    };
+
+    obDb.exec("BEGIN IMMEDIATE;");
+    // 10 sessions in /repo/main so /repo/sparse (2 sessions) is a sparse project
+    for (let i = 0; i < 10; i += 1) {
+      insertSess.run(
+        `main-${i}`,
+        "pi",
+        `Main ${i}`,
+        "/repo/main",
+        "2026-12-01T00:00:00.000Z",
+        "2026-12-05T00:00:00.000Z",
+        3,
+      );
+      addMsg(`m-main-${i}-a`, `main-${i}`, "deploy error config handler main message", `2026-12-02T00:0${i}:00.000Z`);
+    }
+
+    // 2 sparse sessions in /repo/sparse
+    insertSess.run("sp-1", "pi", "Sparse 1", "/repo/sparse", "2026-12-10T00:00:00.000Z", "2026-12-15T00:00:00.000Z", 5);
+    insertSess.run("sp-2", "codex", "Sparse 2", "/repo/sparse", "2026-12-11T00:00:00.000Z", "2026-12-16T00:00:00.000Z", 5);
+
+    // 1-hit term: "handler" (visible) + a hidden match that must be excluded
+    addMsg("sp-handler-hidden", "sp-1", "handler hidden secret", "2026-12-12T00:00:00.000Z", { visibility: "hidden" });
+    addMsg("sp-handler-1", "sp-1", "handler single visible hit", "2026-12-12T10:00:00.000Z");
+
+    // 1-hit private-only term: "ghosttoken"
+    addMsg("sp-private-only", "sp-1", "<private>ghosttoken only private</private>", "2026-12-12T11:00:00.000Z");
+
+    // Multi-hit AND+OR terms: "error" and "config"
+    addMsg("sp-and-1", "sp-1", "error config conjunctive match", "2026-12-12T12:00:00.000Z");
+    addMsg("sp-or-older", "sp-2", "error standalone note", "2026-12-13T08:00:00.000Z");
+    addMsg("sp-or-newer", "sp-2", "error standalone note", "2026-12-14T08:00:00.000Z");
+    addMsg("sp-or-config", "sp-2", "config config high bm25 standalone", "2026-12-15T08:00:00.000Z");
+    obDb.exec("COMMIT;");
+
+    // 1. EXPLAIN QUERY PLAN for sparse FTS5 pre-filter uses INDEX 0:=M1 + LIST SUBQUERY
+    const prefilterSql = buildObeliskSparseFtsPrefilterSql([
+      OBELISK_VISIBLE_MESSAGE_FILTER,
+      "m.session_id IN (?, ?)",
+    ]);
+    const prefilterPlan = obDb.prepare(`EXPLAIN QUERY PLAN ${prefilterSql}`).all('"error"', "sp-1", "sp-2");
+    const prefilterDetails = prefilterPlan.map((r) => String(r.detail));
+    assert.ok(
+      prefilterDetails.some((d) => d.includes("INDEX 0:=M1")),
+      `Expected INDEX 0:=M1 in sparse pre-filter plan, got: ${JSON.stringify(prefilterDetails)}`,
+    );
+    assert.ok(
+      prefilterDetails.some((d) => d.includes("LIST SUBQUERY")),
+      `Expected LIST SUBQUERY in sparse pre-filter plan, got: ${JSON.stringify(prefilterDetails)}`,
+    );
+
+    // 2. 0-hit sparse FTS5 query short-circuits even when /repo/main has matching rows
+    const zeroHits = searchObeliskWithDb(obDb, { query: "deploy", project: "/repo/sparse", limit: 10 });
+    assert.deepEqual(zeroHits, []);
+
+    // 3. 1-hit sparse FTS5 query returns exact visible match
+    const oneHit = searchObeliskWithDb(obDb, { query: "handler", project: "/repo/sparse", limit: 10 });
+    assert.deepEqual(
+      oneHit.map((h) => h.id),
+      ["sp-handler-1"],
+    );
+
+    // 1-hit query whose only match is stripped by stripPrivateTags returns [] when enabled, and matches when disabled
+    assert.deepEqual(
+      searchObeliskWithDb(obDb, { query: "ghosttoken", project: "/repo/sparse", stripPrivateTags: true, limit: 10 }),
+      [],
+    );
+    assert.deepEqual(
+      searchObeliskWithDb(obDb, { query: "ghosttoken", project: "/repo/sparse", stripPrivateTags: false, limit: 10 }).map(
+        (h) => h.id,
+      ),
+      ["sp-private-only"],
+    );
+
+    // 4. Multi-hit (2+) single-term sparse query respects BM25 + timestamp DESC tie-breaking
+    const multiSingle = searchObeliskWithDb(obDb, { query: "error", project: "/repo/sparse", limit: 10 });
+    assert.equal(multiSingle.length, 3);
+    const newerIdx = multiSingle.findIndex((h) => h.id === "sp-or-newer");
+    const olderIdx = multiSingle.findIndex((h) => h.id === "sp-or-older");
+    assert.ok(newerIdx !== -1 && olderIdx !== -1 && newerIdx < olderIdx, "equal BM25 hits must tie-break by timestamp DESC");
+
+    // 5. Multi-term AND+OR sparse query returns AND hit first followed by deduplicated OR hits
+    const multiAndOr = searchObeliskWithDb(obDb, { query: "error config", project: "/repo/sparse", limit: 10 });
+    assert.equal(multiAndOr[0].id, "sp-and-1");
+    assert.equal(multiAndOr.length, 4);
+    assert.equal(new Set(multiAndOr.map((h) => h.id)).size, 4);
+
+    // 6. Time-bounded sparse FTS5 queries respect since/until on both 1-hit and multi-hit paths
+    const boundedOne = searchObeliskWithDb(obDb, {
+      query: "error",
+      project: "/repo/sparse",
+      since: "2026-12-14T00:00:00.000Z",
+      until: "2026-12-14T23:59:59.999Z",
+      limit: 10,
+    });
+    assert.deepEqual(
+      boundedOne.map((h) => h.id),
+      ["sp-or-newer"],
+    );
+    const boundedZero = searchObeliskWithDb(obDb, {
+      query: "handler",
+      project: "/repo/sparse",
+      since: "2026-12-15T00:00:00.000Z",
+      limit: 10,
+    });
+    assert.deepEqual(boundedZero, []);
+
+    obDb.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Obelisk empty-query raw lookup uses two-phase CO-ROUTINE top_ids CTE, respects stripPrivateTags, and falls back when over-fetch buffer is exhausted", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-obelisk-raw-cte-"));
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = createObeliskFixtureDb(obeliskDbPath);
+    obDb.exec("CREATE INDEX idx_ob_messages_session ON messages(session_id);");
+    const insertSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+
+    obDb.exec("BEGIN IMMEDIATE;");
+    insertSess.run("s-pi", "pi", "Pi Session", "/repo/app", "2026-12-01T00:00:00.000Z", "2026-12-20T00:00:00.000Z", 30);
+    insertSess.run("s-codex", "codex", "Codex Session", "/repo/other", "2026-12-01T00:00:00.000Z", "2026-12-20T00:00:00.000Z", 5);
+
+    // 3 older normal visible messages in s-pi
+    insertMsg.run("pi-normal-1", "s-pi", "user", "normal older message 1", "2026-12-10T01:00:00.000Z", "visible", 0);
+    insertMsg.run("pi-normal-2", "s-pi", "user", "normal older message 2", "2026-12-10T02:00:00.000Z", "visible", 0);
+    insertMsg.run("pi-normal-3", "s-pi", "user", "normal older message 3", "2026-12-10T03:00:00.000Z", "visible", 0);
+
+    // 25 newer visible messages in s-pi that are entirely private-tagged (exceeds rawFetchLimit = 18 for limit = 2)
+    for (let i = 0; i < 25; i += 1) {
+      const ts = `2026-12-15T00:${String(i).padStart(2, "0")}:00.000Z`;
+      insertMsg.run(`pi-priv-${i}`, "s-pi", "user", `<private>secret payload ${i}</private>`, ts, "visible", 0);
+    }
+
+    // 2 normal visible messages in s-codex
+    insertMsg.run("codex-1", "s-codex", "user", "codex visible 1", "2026-12-12T01:00:00.000Z", "visible", 0);
+    insertMsg.run("codex-2", "s-codex", "user", "codex visible 2", "2026-12-12T02:00:00.000Z", "visible", 0);
+    obDb.exec("COMMIT;");
+
+    // 1. EXPLAIN QUERY PLAN for two-phase raw CTE shows CO-ROUTINE top_ids + INTEGER PRIMARY KEY lookup
+    const cteSql = buildObeliskRawRecentCteSql([OBELISK_VISIBLE_MESSAGE_FILTER, "m.session_id IN (?)"]);
+    const ctePlan = obDb.prepare(`EXPLAIN QUERY PLAN ${cteSql}`).all("s-pi", 60);
+    const cteDetails = ctePlan.map((r) => String(r.detail));
+    assert.ok(
+      cteDetails.some((d) => d.includes("CO-ROUTINE top_ids")),
+      `Expected CO-ROUTINE top_ids in raw CTE plan, got: ${JSON.stringify(cteDetails)}`,
+    );
+    assert.ok(
+      cteDetails.some((d) => d.includes("SEARCH m USING INTEGER PRIMARY KEY (rowid=?)")),
+      `Expected SEARCH m USING INTEGER PRIMARY KEY (rowid=?) in raw CTE plan, got: ${JSON.stringify(cteDetails)}`,
+    );
+
+    // 2. Empty-query lookup with stripPrivateTags=false returns newest private-tagged rows directly via CTE
+    const rawUnstripped = searchObeliskWithDb(obDb, {
+      query: "",
+      source: "obelisk:pi",
+      stripPrivateTags: false,
+      limit: 2,
+    });
+    assert.deepEqual(
+      rawUnstripped.map((h) => h.id),
+      ["pi-priv-24", "pi-priv-23"],
+    );
+
+    // 3. Empty-query lookup with stripPrivateTags=true exhausts the 18-row CTE over-fetch buffer and falls back to unbounded scan
+    const rawStrippedFallback = searchObeliskWithDb(obDb, {
+      query: "",
+      source: "obelisk:pi",
+      stripPrivateTags: true,
+      limit: 2,
+    });
+    assert.deepEqual(
+      rawStrippedFallback.map((h) => h.id),
+      ["pi-normal-3", "pi-normal-2"],
+    );
+
+    // 4. Unfiltered empty-query lookup with stripPrivateTags=true returns newest surviving rows across all sources
+    const unfilteredStripped = searchObeliskWithDb(obDb, {
+      query: "",
+      stripPrivateTags: true,
+      limit: 3,
+    });
+    assert.deepEqual(
+      unfilteredStripped.map((h) => h.id),
+      ["codex-2", "codex-1", "pi-normal-3"],
+    );
+
+    obDb.close();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

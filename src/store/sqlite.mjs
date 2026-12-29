@@ -86,8 +86,8 @@ const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
 const MESSAGES_FTS_EXTERNAL_CONTENT_KEY = "migration:messages_fts_external_content_v1";
 const PROJECT_NORM_BACKFILL_KEY = "migration:sessions_project_norm_v1";
 const SESSION_ID_INLINE_THRESHOLD = 500;
-const SPARSE_SESSION_ROWID_SESSION_CAP = 5;
-const SPARSE_SESSION_ROWID_MSG_CAP = 200;
+export const SPARSE_SESSION_ROWID_SESSION_CAP = 5;
+export const SPARSE_SESSION_ROWID_MSG_CAP = 200;
 
 function getSegmentedTitle(title, cache) {
   if (!title) return "";

@@ -31,6 +31,8 @@ import {
   mergeFtsPhaseRows,
   runFilteredOrLimitedQuery,
   runLiteralFallbackWithSymbols,
+  SPARSE_SESSION_ROWID_MSG_CAP,
+  SPARSE_SESSION_ROWID_SESSION_CAP,
   withReadonlyDb,
 } from "./sqlite.mjs";
 
@@ -111,6 +113,30 @@ export function buildObeliskFtsSearchSql(whereClauses = []) {
          ${whereSql}
          ORDER BY hits.rank ASC, m.timestamp DESC
          LIMIT ?`;
+}
+
+export function buildObeliskSparseFtsPrefilterSql(whereClauses = []) {
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  return `SELECT rowid FROM messages_fts
+          WHERE messages_fts MATCH ? AND rowid IN (
+            SELECT m.rowid FROM messages m ${whereSql}
+          )`;
+}
+
+export function buildObeliskRawRecentCteSql(whereClauses = []) {
+  const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  return `WITH top_ids AS (
+            SELECT m.rowid, m.timestamp
+            FROM messages m
+            ${whereSql}
+            ORDER BY m.timestamp DESC
+            LIMIT ?
+          )
+          SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank
+          FROM top_ids
+          JOIN messages m ON m.rowid = top_ids.rowid
+          LEFT JOIN sessions s ON s.id = m.session_id
+          ORDER BY top_ids.timestamp DESC`;
 }
 
 export const OBELISK_OVERVIEW_MESSAGE_COUNTS_SQL = `SELECT s.source, SUM(mc.c) AS c
@@ -288,12 +314,67 @@ function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTag
   return out;
 }
 
+function isTinyObeliskSessionMessageSet(db, sessionIds) {
+  if (!Array.isArray(sessionIds) || sessionIds.length === 0 || sessionIds.length > SPARSE_SESSION_ROWID_SESSION_CAP) {
+    return false;
+  }
+  const sessSql = buildSessionIdFilterSql("m.session_id", sessionIds);
+  const count = Number(
+    db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM (SELECT 1 FROM messages m WHERE ${sessSql.clause} AND ${OBELISK_VISIBLE_MESSAGE_FILTER} LIMIT ?)`,
+      )
+      .get(...sessSql.params, SPARSE_SESSION_ROWID_MSG_CAP + 1)?.c ?? 0,
+  );
+  return count <= SPARSE_SESSION_ROWID_MSG_CAP;
+}
+
 function runObeliskFtsPhase(
   db,
   ftsExpr,
-  { where, params, safeLimit, candidateLimit, stripPrivateTags = true, skipCtePass = false },
+  { where, params, safeLimit, candidateLimit, stripPrivateTags = true, skipCtePass = false, sparseSessionIds = null },
 ) {
   const fallbackLimit = Math.min(Math.max(safeLimit * 4, safeLimit + 16), 400);
+  if (sparseSessionIds) {
+    const matchedRowids = db
+      .prepare(buildObeliskSparseFtsPrefilterSql(where))
+      .all(ftsExpr, ...params);
+    if (matchedRowids.length === 0) {
+      return [];
+    }
+    if (matchedRowids.length === 1) {
+      const rawSingle = db
+        .prepare(
+          `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank
+           FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE m.rowid = ? AND ${where.join(" AND ")} LIMIT 1`,
+        )
+        .all(matchedRowids[0].rowid, ...params);
+      return normalizeAndFilterObeliskSearchRows(rawSingle, {
+        isExcluded: null,
+        stripPrivateTags,
+        safeLimit,
+      });
+    }
+    const rowids = matchedRowids.map((r) => r.rowid);
+    const placeholders = rowids.map(() => "?").join(", ");
+    const rawSparseRows = db
+      .prepare(
+        `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
+         FROM messages_fts
+         JOIN messages m ON m.rowid = messages_fts.rowid
+         LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE messages_fts MATCH ? AND messages_fts.rowid IN (${placeholders}) AND ${where.join(" AND ")}
+         ORDER BY rank ASC, m.timestamp DESC
+         LIMIT ?`,
+      )
+      .all(ftsExpr, ...rowids, ...params, fallbackLimit);
+    return normalizeAndFilterObeliskSearchRows(rawSparseRows, {
+      isExcluded: null,
+      stripPrivateTags,
+      safeLimit,
+    });
+  }
   if (!skipCtePass) {
     const fetchLimit = Math.min(Math.max(safeLimit * 2, safeLimit + 8), candidateLimit);
     const rawRows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, fetchLimit);
@@ -564,8 +645,10 @@ export function searchObeliskWithDb(
 
   const skipCtePass =
     sessionFilter.active &&
-    (sessionFilter.ids.length <= 5 ||
+    (sessionFilter.ids.length <= SPARSE_SESSION_ROWID_SESSION_CAP ||
       (sessionFilter.totalSessions > 0 && sessionFilter.ids.length * 2 < sessionFilter.totalSessions));
+  const sparseSessionIds =
+    sessionFilter.active && isTinyObeliskSessionMessageSet(db, sessionFilter.ids) ? sessionFilter.ids : null;
   const { where, params } = buildObeliskSearchWhere({
     since,
     until,
@@ -577,22 +660,29 @@ export function searchObeliskWithDb(
       where, params, safeLimit, isExcluded: null, stripPrivateTags, subSource, project, allowAncestor,
     });
   }
+  const ftsOpts = { where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass, sparseSessionIds };
   if (andExpr) {
-    const andRows = runObeliskFtsPhase(db, andExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
-    });
+    const andRows = runObeliskFtsPhase(db, andExpr, ftsOpts);
     if (andRows.length >= safeLimit || !orExpr) {
       return andRows;
     }
-    const orRows = runObeliskFtsPhase(db, orExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
-    });
+    const orRows = runObeliskFtsPhase(db, orExpr, ftsOpts);
     return mergeFtsPhaseRows(andRows, orRows, safeLimit);
   }
   if (orExpr) {
-    return runObeliskFtsPhase(db, orExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
-    });
+    return runObeliskFtsPhase(db, orExpr, ftsOpts);
+  }
+  const rawFetchLimit = Math.min(Math.max(safeLimit * 4, safeLimit + 16), 400);
+  const rawCteRows = db
+    .prepare(buildObeliskRawRecentCteSql(where))
+    .all(...params, rawFetchLimit);
+  const cteNormalized = normalizeAndFilterObeliskSearchRows(rawCteRows, {
+    isExcluded: null,
+    stripPrivateTags,
+    safeLimit,
+  });
+  if (cteNormalized.length >= safeLimit || rawCteRows.length < rawFetchLimit) {
+    return cteNormalized;
   }
   const stmt = db.prepare(
     `SELECT ${OBELISK_SEARCH_COLS}, 0 AS rank FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
