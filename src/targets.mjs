@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { getTargetMode, isEnabled } from "./config.mjs";
+import { getTargetMode, isEnabled, persistTargetEnablement } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesWithMeta } from "./explicit.mjs";
 import { formatMarkdownTruncationFooter, getTargetMemoryTemplates } from "./i18n.mjs";
@@ -1502,6 +1502,7 @@ export async function installTargetIntegrations(
     removeLegacyAlmaMemory = false,
     targets = null,
     detect = false,
+    persistConfig = true,
   } = {},
 ) {
   const out = dryRun ? { dryRun: true } : {};
@@ -1516,6 +1517,7 @@ export async function installTargetIntegrations(
     removeLegacyAlmaMemory,
   };
   const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect });
+  const installedTargets = {};
 
   for (const descriptor of TARGET_DESCRIPTORS) {
     const targetCfg = cfg.targets?.[descriptor.name];
@@ -1532,13 +1534,27 @@ export async function installTargetIntegrations(
       continue;
     }
 
-    out[descriptor.resultKey] = runTargetStep(targetPath, () =>
+    const stepRes = runTargetStep(targetPath, () =>
       descriptor.install(targetPath, targetCfg, ctx),
     );
+    out[descriptor.resultKey] = stepRes;
+    if (!stepRes?.error && !stepRes?.skipped) {
+      installedTargets[descriptor.name] = true;
+    }
     if (descriptor.afterInstall) {
       await descriptor.afterInstall(out, targetCfg, ctx);
     }
   }
+
+  out.config = persistConfig
+    ? persistTargetEnablement(cfg.configPath, installedTargets, { dryRun })
+    : {
+        path: cfg.configPath || null,
+        changed: false,
+        skipped: true,
+        reason: "persistence disabled (--no-persist)",
+        ...(dryRun ? { dryRun: true } : {}),
+      };
 
   return out;
 }
@@ -1616,7 +1632,14 @@ function inspectDisabledTargetOrphans(cfg, selected) {
 
 export async function uninstallTargetIntegrations(
   cfg,
-  { fetchImpl = fetch, dryRun = false, targets = null, detect = false, all = false } = {},
+  {
+    fetchImpl = fetch,
+    dryRun = false,
+    targets = null,
+    detect = false,
+    all = false,
+    persistConfig = true,
+  } = {},
 ) {
   const out = {
     ...(dryRun ? { dryRun: true } : {}),
@@ -1629,6 +1652,7 @@ export async function uninstallTargetIntegrations(
     dryRun,
   };
   const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect, all });
+  const uninstalledTargets = {};
 
   for (const name of KNOWN_TARGETS) {
     if (!selected.has(name)) continue;
@@ -1654,13 +1678,28 @@ export async function uninstallTargetIntegrations(
     if (!selected.has(descriptor.name) || !targetCfg) continue;
 
     const targetPath = descriptor.resolvePath(targetCfg);
-    out[descriptor.resultKey] = runTargetStep(targetPath, () =>
+    const stepRes = runTargetStep(targetPath, () =>
       descriptor.uninstall(targetPath, targetCfg, ctx),
     );
+    out[descriptor.resultKey] = stepRes;
+    const markerRes = out.markers?.[descriptor.name];
+    if (!markerRes?.error && !stepRes?.error && !stepRes?.skipped) {
+      uninstalledTargets[descriptor.name] = false;
+    }
     if (descriptor.afterUninstall) {
       await descriptor.afterUninstall(out, targetCfg, ctx);
     }
   }
+
+  out.config = persistConfig
+    ? persistTargetEnablement(cfg.configPath, uninstalledTargets, { dryRun })
+    : {
+        path: cfg.configPath || null,
+        changed: false,
+        skipped: true,
+        reason: "persistence disabled (--no-persist)",
+        ...(dryRun ? { dryRun: true } : {}),
+      };
 
   if (!explicitlySelected) {
     const warnings = inspectDisabledTargetOrphans(cfg, selected);

@@ -892,6 +892,7 @@ test("doctor detects unmanaged disabled targets and uninstall-targets --target r
     await installTargetIntegrations(cfg, {
       targets: ["claude", "codex", "cursor"],
       mcpCommand: "/bin/mock-mcp",
+      persistConfig: false,
     });
     fs.mkdirSync(claudeDir, { recursive: true });
     fs.writeFileSync(claudeFile, "User notes\n<!-- agent-memory:begin -->\nhello\n<!-- agent-memory:end -->\n");

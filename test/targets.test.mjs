@@ -437,7 +437,7 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
     fs.writeFileSync(almaMcpPath, "{ broken json");
     const warnRun = await execFileAsync(
       process.execPath,
-      [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
+      [cliPath, "install-targets", "--target", "alma,antigravity", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
       { encoding: "utf8" },
     );
     assert.match(warnRun.stderr, /agent-memory: warning:/);
@@ -2219,13 +2219,14 @@ test("Symmetric target flags: uninstall-targets --target, --detect, --all, --dry
     fs.mkdirSync(codexDir, { recursive: true });
     fs.writeFileSync(codexToml, '[mcp_servers.user-codex]\ncommand = "z"\nargs = []\n');
 
-    // Install all 6 targets via CLI --target
+    // Install all 6 targets via CLI --target --no-persist (preserving disabled state for orphan warning tests)
     const installRes = spawnSync(
       process.execPath,
       [
         cliPath,
         "install-targets",
         "--json",
+        "--no-persist",
         "--config",
         cfgPath,
         "--target",
@@ -2267,7 +2268,7 @@ test("Symmetric target flags: uninstall-targets --target, --detect, --all, --dry
     // 2. Bare uninstall-targets cleans enabled alma and warns about disabled targets (non-fatal exit 0)
     const bareRes = spawnSync(
       process.execPath,
-      [cliPath, "uninstall-targets", "--json", "--config", cfgPath],
+      [cliPath, "uninstall-targets", "--json", "--no-persist", "--config", cfgPath],
       { encoding: "utf8" },
     );
     assert.equal(bareRes.status, 0, `bare uninstall failed: ${bareRes.stderr}`);
@@ -2282,7 +2283,7 @@ test("Symmetric target flags: uninstall-targets --target, --detect, --all, --dry
     // 3. uninstall-targets --target claude removes claude MCP entry and markers while targets.claude.enable stays false
     const claudeUninstRes = spawnSync(
       process.execPath,
-      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--target", "claude"],
+      [cliPath, "uninstall-targets", "--json", "--no-persist", "--config", cfgPath, "--target", "claude"],
       { encoding: "utf8" },
     );
     assert.equal(claudeUninstRes.status, 0, `uninstall --target claude failed: ${claudeUninstRes.stderr}`);
@@ -2323,7 +2324,7 @@ test("Symmetric target flags: uninstall-targets --target, --detect, --all, --dry
     // 6. uninstall-targets --all cleans remaining managed entries, Pi extension, and markers across all 6 targets
     const allRes = spawnSync(
       process.execPath,
-      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--all"],
+      [cliPath, "uninstall-targets", "--json", "--no-persist", "--config", cfgPath, "--all"],
       { encoding: "utf8" },
     );
     assert.equal(allRes.status, 0, `uninstall --all failed: ${allRes.stderr}`);
@@ -2345,7 +2346,7 @@ test("Symmetric target flags: uninstall-targets --target, --detect, --all, --dry
     // 7. Re-running bare uninstall-targets now reports zero orphan warnings
     const cleanBareRes = spawnSync(
       process.execPath,
-      [cliPath, "uninstall-targets", "--json", "--config", cfgPath],
+      [cliPath, "uninstall-targets", "--json", "--no-persist", "--config", cfgPath],
       { encoding: "utf8" },
     );
     assert.equal(cleanBareRes.status, 0);
@@ -2588,6 +2589,186 @@ test("tiered target profiles place L1 Index before Recent Conversations, omit Re
       overflowInj.warnings?.some((w) => /explicitMemories\.maxTotalChars/.test(w)),
       `expected explicit overflow warning, got: ${JSON.stringify(overflowInj.warnings)}`,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Cursor install-targets persists config enablement for inject, uninstall-targets cleans .mdc markers even when disabled, and --no-persist/--dry-run/read-only/symlink configs behave safely", async () => {
+  const root = makeTempDir("agent-memory-cursor-persist-");
+  try {
+    const cliPath = path.resolve(process.cwd(), "bin/agent-memory.mjs");
+    const dataDir = path.join(root, "state");
+    const cursorDir = path.join(root, ".cursor");
+    const cursorRules = path.join(cursorDir, "rules", "agent-memory.mdc");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+    const cfgPath = path.join(root, "config.json");
+
+    const initialConfig = {
+      dataDir,
+      language: "en",
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        cursor: {
+          enable: false,
+          dir: cursorDir,
+          rulesFile: cursorRules,
+          mcpConfigPath: cursorMcp,
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(initialConfig, null, 2)}\n`, { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(cfgPath, 0o644);
+    }
+
+    const loaded = loadConfig({ configPath: cfgPath });
+    fs.mkdirSync(path.dirname(loaded.memoryMdPath), { recursive: true });
+    fs.writeFileSync(loaded.memoryMdPath, "## Notes\n- Cursor persistence test memory\n");
+
+    // 1. install-targets --target cursor --dry-run previews config update without modifying config.json
+    const beforeRaw = fs.readFileSync(cfgPath, "utf8");
+    const dryInstall = spawnSync(
+      process.execPath,
+      [cliPath, "install-targets", "--json", "--config", cfgPath, "--target", "cursor", "--dry-run", "--mcp-cmd", "/bin/mock-mcp"],
+      { encoding: "utf8" },
+    );
+    assert.equal(dryInstall.status, 0, dryInstall.stderr);
+    const dryInstallOut = JSON.parse(dryInstall.stdout);
+    assert.equal(dryInstallOut.dryRun, true);
+    assert.equal(dryInstallOut.cursorMcp.changed, true);
+    assert.equal(dryInstallOut.config.changed, true);
+    assert.equal(dryInstallOut.config.dryRun, true);
+    assert.equal(dryInstallOut.config.action, "update");
+    assert.deepEqual(dryInstallOut.config.targets, { cursor: true });
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), beforeRaw);
+
+    // 2. install-targets --target cursor --no-persist writes MCP but leaves config.json untouched
+    const noPersistInstall = spawnSync(
+      process.execPath,
+      [cliPath, "install-targets", "--json", "--config", cfgPath, "--target", "cursor", "--no-persist", "--mcp-cmd", "/bin/mock-mcp"],
+      { encoding: "utf8" },
+    );
+    assert.equal(noPersistInstall.status, 0, noPersistInstall.stderr);
+    const noPersistOut = JSON.parse(noPersistInstall.stdout);
+    assert.equal(noPersistOut.cursorMcp.changed, true);
+    assert.equal(noPersistOut.config.skipped, true);
+    assert.match(noPersistOut.config.reason, /no-persist/);
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), beforeRaw);
+
+    // 3. install-targets --target cursor persists targets.cursor.enable = true while preserving user keys and mode 0o644
+    const realInstall = spawnSync(
+      process.execPath,
+      [cliPath, "install-targets", "--json", "--config", cfgPath, "--target", "cursor", "--mcp-cmd", "/bin/mock-mcp"],
+      { encoding: "utf8" },
+    );
+    assert.equal(realInstall.status, 0, realInstall.stderr);
+    const realInstallOut = JSON.parse(realInstall.stdout);
+    assert.equal(realInstallOut.config.changed, true);
+    assert.deepEqual(realInstallOut.config.targets, { cursor: true });
+    const persistedAfterInstall = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.equal(persistedAfterInstall.targets.cursor.enable, true);
+    assert.equal(persistedAfterInstall.language, "en");
+    assert.equal(persistedAfterInstall.dataDir, dataDir);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o644);
+    }
+
+    // 4. Bare inject (without --target) now automatically injects ~/.cursor/rules/agent-memory.mdc
+    const injectRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(injectRes.status, 0, injectRes.stderr);
+    const injectOut = JSON.parse(injectRes.stdout);
+    assert.equal(injectOut.results.cursor.changed, true);
+    const mdcAfterInject = fs.readFileSync(cursorRules, "utf8");
+    assert.match(mdcAfterInject, /^---\n[\s\S]*alwaysApply: true\n---/);
+    assert.match(mdcAfterInject, /agent-memory:begin/);
+    assert.match(mdcAfterInject, /Cursor persistence test memory/);
+
+    // 5. uninstall-targets --target cursor removes MCP, clears .mdc markers (keeping frontmatter), and persists enable = false
+    const uninstallRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--target", "cursor"],
+      { encoding: "utf8" },
+    );
+    assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
+    const uninstallOut = JSON.parse(uninstallRes.stdout);
+    assert.equal(uninstallOut.cursorMcp.removed, true);
+    assert.equal(uninstallOut.markers.cursor.changed, true);
+    assert.equal(uninstallOut.config.changed, true);
+    assert.deepEqual(uninstallOut.config.targets, { cursor: false });
+    const mdcAfterUninstall = fs.readFileSync(cursorRules, "utf8");
+    assert.match(mdcAfterUninstall, /^---\n[\s\S]*alwaysApply: true\n---/);
+    assert.doesNotMatch(mdcAfterUninstall, /agent-memory:begin/);
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).targets.cursor.enable, false);
+
+    // 6. uninstall-targets --target cursor STILL clears .mdc markers when cursor is disabled (and even with injectPrompt: false)
+    const disabledCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    disabledCfg.targets.cursor.enable = false;
+    disabledCfg.targets.cursor.injectPrompt = false;
+    fs.writeFileSync(cfgPath, `${JSON.stringify(disabledCfg, null, 2)}\n`);
+    fs.writeFileSync(
+      cursorRules,
+      "---\ndescription: Custom rule\nalwaysApply: true\n---\n\nUser rule\n\n<!-- agent-memory:begin -->\nstale memory\n<!-- agent-memory:end -->\n",
+    );
+    const disabledUninstall = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--config", cfgPath, "--target", "cursor"],
+      { encoding: "utf8" },
+    );
+    assert.equal(disabledUninstall.status, 0, disabledUninstall.stderr);
+    const disabledUninstallOut = JSON.parse(disabledUninstall.stdout);
+    assert.equal(disabledUninstallOut.markers.cursor.changed, true);
+    assert.equal(disabledUninstallOut.config.changed, false);
+    const mdcAfterDisabledUninstall = fs.readFileSync(cursorRules, "utf8");
+    assert.match(mdcAfterDisabledUninstall, /description: Custom rule/);
+    assert.match(mdcAfterDisabledUninstall, /User rule/);
+    assert.doesNotMatch(mdcAfterDisabledUninstall, /agent-memory:begin/);
+
+    // 7. Read-only config.json degrades to non-fatal config.skipped while MCP installation succeeds
+    if (process.platform !== "win32") {
+      fs.chmodSync(cfgPath, 0o444);
+      try {
+        const roInstall = spawnSync(
+          process.execPath,
+          [cliPath, "install-targets", "--json", "--config", cfgPath, "--target", "cursor", "--mcp-cmd", "/bin/mock-mcp"],
+          { encoding: "utf8" },
+        );
+        assert.equal(roInstall.status, 0, roInstall.stderr);
+        const roOut = JSON.parse(roInstall.stdout);
+        assert.equal(roOut.cursorMcp.changed, true);
+        assert.equal(roOut.config.skipped, true);
+        assert.equal(roOut.config.changed, false);
+        assert.match(roOut.config.reason, /not writable/i);
+        assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).targets.cursor.enable, false);
+      } finally {
+        fs.chmodSync(cfgPath, 0o644);
+      }
+    }
+
+    // 8. Symlinked (Nix/Home Manager) config.json degrades to non-fatal config.skipped without clobbering the symlink
+    const storeTarget = path.join(root, "nix-store-config.json");
+    const symlinkCfgPath = path.join(root, "symlink-config.json");
+    fs.writeFileSync(storeTarget, `${JSON.stringify(initialConfig, null, 2)}\n`);
+    fs.symlinkSync(storeTarget, symlinkCfgPath);
+
+    const symInstall = spawnSync(
+      process.execPath,
+      [cliPath, "install-targets", "--json", "--config", symlinkCfgPath, "--target", "cursor", "--mcp-cmd", "/bin/mock-mcp"],
+      { encoding: "utf8" },
+    );
+    assert.equal(symInstall.status, 0, symInstall.stderr);
+    const symOut = JSON.parse(symInstall.stdout);
+    assert.equal(symOut.config.skipped, true);
+    assert.equal(symOut.config.changed, false);
+    assert.match(symOut.config.reason, /symlink/i);
+    assert.equal(fs.lstatSync(symlinkCfgPath).isSymbolicLink(), true);
+    assert.equal(JSON.parse(fs.readFileSync(storeTarget, "utf8")).targets.cursor.enable, false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

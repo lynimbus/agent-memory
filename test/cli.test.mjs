@@ -894,6 +894,7 @@ test("Shared target flag validation and accurate help text across install-target
     assert.equal(installHelp.status, 0);
     assert.match(installHelp.stdout, /Register MCP servers and install the Pi extension/);
     assert.match(installHelp.stdout, /agent-memory inject/);
+    assert.match(installHelp.stdout, /--no-persist/);
     assert.doesNotMatch(installHelp.stdout, /Install MCP, extension, and memory markers/);
 
     // 4. inject --help and uninstall-targets --help document symmetric flags
@@ -907,6 +908,29 @@ test("Shared target flag validation and accurate help text across install-target
     assert.match(uninstallHelp.stdout, /--target/);
     assert.match(uninstallHelp.stdout, /--detect/);
     assert.match(uninstallHelp.stdout, /--all/);
+    assert.match(uninstallHelp.stdout, /--no-persist/);
+
+    // 5. formatOutput renders config persistence status cleanly in TTY mode
+    const ttyInstalled = formatOutput(
+      "install-targets",
+      {
+        cursorMcp: { path: "/tmp/.cursor/mcp.json", changed: true },
+        config: { path: "/tmp/config.json", changed: true, action: "update", targets: { cursor: true } },
+      },
+      { isTTY: true, json: false },
+    );
+    assert.match(ttyInstalled, /Config: update \[cursor=true\] \(\/tmp\/config\.json\)/);
+    assert.doesNotMatch(ttyInstalled, /- config:/);
+
+    const ttySkipped = formatOutput(
+      "uninstall-targets",
+      {
+        markers: { cursor: { path: "/tmp/.cursor/rules/agent-memory.mdc", changed: true } },
+        config: { path: "/tmp/config.json", changed: false, skipped: true, reason: "config file is a symlink" },
+      },
+      { isTTY: true, json: false },
+    );
+    assert.match(ttySkipped, /Config: skipped \(config file is a symlink\) \(\/tmp\/config\.json\)/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

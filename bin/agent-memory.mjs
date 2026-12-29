@@ -430,11 +430,31 @@ function formatTargetsCommandTty(cmd, data) {
     lines.push(...formatTargetResultsTty(data.markers));
   }
   const rest = Object.fromEntries(
-    Object.entries(data || {}).filter(([k]) => k !== "dryRun" && k !== "markers" && k !== "warnings"),
+    Object.entries(data || {}).filter(
+      ([k]) => k !== "dryRun" && k !== "markers" && k !== "warnings" && k !== "config",
+    ),
   );
   if (Object.keys(rest).length > 0) {
     lines.push("  Integrations:");
     lines.push(...formatTargetResultsTty(rest));
+  }
+  if (data?.config && typeof data.config === "object") {
+    const cfgRes = data.config;
+    const loc = cfgRes.path ? ` (${cfgRes.path})` : "";
+    if (cfgRes.skipped) {
+      lines.push(`  Config: skipped${cfgRes.reason ? ` (${cfgRes.reason})` : ""}${loc}`);
+    } else if (cfgRes.changed) {
+      const updates =
+        cfgRes.targets && typeof cfgRes.targets === "object"
+          ? Object.entries(cfgRes.targets)
+              .map(([name, val]) => `${name}=${val}`)
+              .join(", ")
+          : "";
+      const action = cfgRes.action || "updated";
+      lines.push(`  Config: ${action}${updates ? ` [${updates}]` : ""}${loc}`);
+    } else {
+      lines.push(`  Config: unchanged${loc}`);
+    }
   }
   if (Array.isArray(data?.warnings) && data.warnings.length > 0) {
     lines.push("  Warnings:");
@@ -975,6 +995,7 @@ async function handleInstallTargets({ cfg, flags }) {
     removeLegacyAlmaMemory: optBool(flags, "remove-legacy-alma-memory"),
     targets,
     detect: optBool(flags, "detect"),
+    persistConfig: !optBool(flags, "no-persist"),
   });
   warnTargetErrors(res);
   return res;
@@ -988,6 +1009,7 @@ async function handleUninstallTargets({ cfg, flags }) {
     targets,
     detect: optBool(flags, "detect"),
     all: optBool(flags, "all"),
+    persistConfig: !optBool(flags, "no-persist"),
   });
   warnTargetErrors(res);
   if (Array.isArray(res.warnings)) {

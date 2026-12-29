@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./i18n.mjs";
+import { atomicWriteText } from "./utils.mjs";
 
 export { normalizeLanguage };
 
@@ -933,5 +934,181 @@ export function loadConfig(overrides = {}) {
         mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
       },
     },
+  };
+}
+
+/**
+ * Persist `targets.<name>.enable` updates into `configPath` using `atomicWriteText`.
+ * Preserves existing user keys and file permissions, leaves auto-mode targets
+ * unchanged on enable, and degrades to a non-fatal skipped status for symlinked
+ * (e.g. Nix/Home Manager) or read-only config files.
+ */
+export function persistTargetEnablement(configPath, targetUpdates = {}, { dryRun = false } = {}) {
+  if (!configPath || typeof configPath !== "string") {
+    return {
+      path: null,
+      changed: false,
+      skipped: true,
+      reason: "no configPath configured",
+      ...(dryRun ? { dryRun: true } : {}),
+    };
+  }
+
+  const entries = Object.entries(targetUpdates || {}).filter(([, val]) => typeof val === "boolean");
+  if (entries.length === 0) {
+    return {
+      path: configPath,
+      changed: false,
+      ...(dryRun ? { dryRun: true, action: "unchanged" } : {}),
+    };
+  }
+
+  let exists = false;
+  let existingMode;
+  try {
+    const lstat = fs.lstatSync(configPath);
+    if (lstat.isSymbolicLink()) {
+      return {
+        path: configPath,
+        changed: false,
+        skipped: true,
+        reason:
+          "config file is a symlink (possibly managed by Nix/Home Manager); update targets.<name>.enable declaratively",
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+    if (!lstat.isFile()) {
+      return {
+        path: configPath,
+        changed: false,
+        skipped: true,
+        reason: "config path is not a regular file",
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+    exists = true;
+    if (process.platform !== "win32") {
+      existingMode = lstat.mode & 0o777;
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      return {
+        path: configPath,
+        changed: false,
+        skipped: true,
+        reason: `could not stat config file (${err?.code || err?.message || "stat error"})`,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+  }
+
+  let doc = {};
+  if (exists) {
+    try {
+      const raw = fs.readFileSync(configPath, "utf8");
+      const parsed = raw.trim() ? JSON.parse(raw) : {};
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {
+          path: configPath,
+          changed: false,
+          skipped: true,
+          reason: "config file is not a JSON object",
+          ...(dryRun ? { dryRun: true } : {}),
+        };
+      }
+      doc = parsed;
+    } catch (err) {
+      return {
+        path: configPath,
+        changed: false,
+        skipped: true,
+        reason: `could not read or parse config file (${err?.code || err?.message || "parse error"})`,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+  }
+
+  const prevTargets =
+    doc.targets && typeof doc.targets === "object" && !Array.isArray(doc.targets) ? doc.targets : {};
+  const nextTargets = { ...prevTargets };
+  const applied = {};
+
+  for (const [name, desiredEnable] of entries) {
+    const prevTarget =
+      nextTargets[name] && typeof nextTargets[name] === "object" && !Array.isArray(nextTargets[name])
+        ? nextTargets[name]
+        : {};
+    const defaultMode = DEFAULT_CONFIG.targets?.[name]?.enable ?? false;
+    const currentMode = getTargetMode(prevTarget, defaultMode);
+
+    if (desiredEnable === true) {
+      // Preserve explicit true and auto-mode targets (alma, pi, antigravity).
+      if (currentMode === true || currentMode === "auto") continue;
+    } else if (currentMode === false) {
+      continue;
+    }
+
+    const updatedTarget = { ...prevTarget, enable: desiredEnable };
+    if (Object.hasOwn(updatedTarget, "enabled")) {
+      delete updatedTarget.enabled;
+    }
+    nextTargets[name] = updatedTarget;
+    applied[name] = desiredEnable;
+  }
+
+  if (Object.keys(applied).length === 0) {
+    return {
+      path: configPath,
+      changed: false,
+      ...(dryRun ? { dryRun: true, action: "unchanged" } : {}),
+    };
+  }
+
+  if (exists) {
+    try {
+      fs.accessSync(configPath, fs.constants.W_OK);
+    } catch (err) {
+      return {
+        path: configPath,
+        changed: false,
+        skipped: true,
+        reason: `config file is not writable (${err?.code || err?.message || "write error"})`,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+  }
+
+  if (dryRun) {
+    return {
+      path: configPath,
+      changed: true,
+      dryRun: true,
+      action: exists ? "update" : "create",
+      targets: applied,
+    };
+  }
+
+  const nextDoc = { ...doc, targets: nextTargets };
+  const nextText = `${JSON.stringify(nextDoc, null, 2)}\n`;
+  try {
+    atomicWriteText(
+      configPath,
+      nextText,
+      existingMode !== undefined ? { mode: existingMode } : undefined,
+    );
+  } catch (err) {
+    return {
+      path: configPath,
+      changed: false,
+      skipped: true,
+      reason: `config file is not writable (${err?.code || err?.message || "write error"})`,
+    };
+  }
+
+  return {
+    path: configPath,
+    changed: true,
+    action: exists ? "update" : "create",
+    targets: applied,
   };
 }

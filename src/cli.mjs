@@ -409,6 +409,10 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "boolean",
         description: "Preview target installation without writing files",
       }),
+      "no-persist": Object.freeze({
+        type: "boolean",
+        description: "Do not persist targets.<name>.enable = true into config.json",
+      }),
       "remove-legacy-alma-memory": Object.freeze({
         type: "boolean",
         description: "Remove legacy Alma memory configuration",
@@ -441,6 +445,10 @@ export const COMMAND_REGISTRY = Object.freeze({
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Preview target removal without modifying files",
+      }),
+      "no-persist": Object.freeze({
+        type: "boolean",
+        description: "Do not persist targets.<name>.enable = false into config.json",
       }),
     }),
     examples: Object.freeze([
