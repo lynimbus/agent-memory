@@ -9,11 +9,16 @@ import { pathToFileURL } from "node:url";
 import { runRollbackCommand } from "../bin/agent-memory.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import {
+  CONFIG_SCHEMA,
   DEFAULT_CONFIG,
+  getConfigValue,
   isEnabled,
   isProjectExcluded,
   loadConfig,
   normalizeExcludedProjects,
+  setConfigValue,
+  unsetConfigValue,
+  validateConfigKeyValue,
 } from "../src/config.mjs";
 import { formatConfigView } from "../src/doctor-format.mjs";
 import { runDreaming, synthesizeDreaming } from "../src/dreaming.mjs";
@@ -1231,6 +1236,206 @@ test("dreaming and recommender share symmetric apiUrl/apiKeyFile/model overrides
     assert.equal(inheritCfg.dreaming.apiKey, "sk-top-secret-111");
     assert.equal(inheritCfg.recommender.apiUrl, null);
     assert.equal(inheritCfg.recommender.apiKey, "sk-top-secret-111");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CONFIG_SCHEMA covers every DEFAULT_CONFIG leaf key and validateConfigKeyValue validates and coerces types, enums, and bounds", () => {
+  // 1. Automated parity: every leaf key in DEFAULT_CONFIG exists in CONFIG_SCHEMA
+  const leafKeys = [];
+  function collectLeaves(obj, prefix = "") {
+    for (const [k, v] of Object.entries(obj)) {
+      const full = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        collectLeaves(v, full);
+      } else {
+        leafKeys.push(full);
+      }
+    }
+  }
+  collectLeaves(DEFAULT_CONFIG);
+  assert.deepEqual(leafKeys.sort(), Object.keys(CONFIG_SCHEMA).sort());
+
+  // 2. Booleans and targetEnable ("auto" | true | false)
+  assert.deepEqual(validateConfigKeyValue("privacy.stripPrivateTags", "false", { coerce: true }).value, false);
+  assert.deepEqual(validateConfigKeyValue("privacy.stripPrivateTags", "yes", { coerce: true }).value, true);
+  assert.equal(validateConfigKeyValue("privacy.stripPrivateTags", "maybe", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("targets.claude.enable", "auto", { coerce: true }).value, "auto");
+  assert.equal(validateConfigKeyValue("targets.claude.enable", "true", { coerce: true }).value, true);
+  assert.equal(validateConfigKeyValue("targets.claude.enable", "false", { coerce: true }).value, false);
+  assert.equal(validateConfigKeyValue("targets.claude.enable", "always", { coerce: true }).valid, false);
+
+  // 3. Enums and numeric bounds
+  assert.equal(validateConfigKeyValue("recommender.mode", "heuristic", { coerce: true }).value, "heuristic");
+  assert.equal(validateConfigKeyValue("recommender.mode", "bogus", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("targets.alma.profile", "compact", { coerce: true }).value, "compact");
+  assert.equal(validateConfigKeyValue("targets.alma.profile", "mini", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("dreaming.lookbackHours", "48", { coerce: true }).value, 48);
+  assert.equal(validateConfigKeyValue("dreaming.lookbackHours", "not-a-number", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("dreaming.lookbackHours", "0", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("recommender.minScore", "0.5", { coerce: true }).value, 0.5);
+  assert.equal(validateConfigKeyValue("recommender.minScore", "1.5", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("dreaming.timeoutMs", "12.5", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("backup.keep", "null", { coerce: true }).value, null);
+  assert.equal(validateConfigKeyValue("backup.keep", "5", { coerce: true }).value, 5);
+  assert.equal(validateConfigKeyValue("targets.pi.maxBytes", "null", { coerce: true }).value, null);
+
+  // 4. Comma-separated and JSON array coercion for privacy.excludedProjects
+  assert.deepEqual(
+    validateConfigKeyValue("privacy.excludedProjects", "/tmp/a/, /tmp/b", { coerce: true }).value,
+    ["/tmp/a", "/tmp/b"],
+  );
+  assert.deepEqual(
+    validateConfigKeyValue("privacy.excludedProjects", '["/tmp/x/", "/tmp/y"]', { coerce: true }).value,
+    ["/tmp/x", "/tmp/y"],
+  );
+  assert.deepEqual(validateConfigKeyValue("privacy.excludedProjects", "", { coerce: true }).value, []);
+
+  // 5. Rejects unknown keys, section objects, and prototype keys
+  assert.equal(validateConfigKeyValue("does.not.exist", "1", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("dreaming", "foo", { coerce: true }).valid, false);
+  assert.equal(validateConfigKeyValue("__proto__.polluted", "true", { coerce: true }).valid, false);
+});
+
+test("loadConfig validates known values with structured warnings, falls back to defaults, and tracks per-key keySources provenance", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-provenance-"));
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        apiUrl: "https://file.example.com/v1/chat/completions",
+        dreaming: {
+          model: "file-dream-model",
+          lookbackHours: "not-a-number",
+        },
+        recommender: {
+          mode: "invalid-mode",
+          minScore: 2.5,
+        },
+        targets: {
+          claude: {
+            enable: true,
+          },
+        },
+      }),
+    );
+
+    const cfg = withEnv(
+      {
+        AGENT_MEMORY_DREAM_MODEL: "env-dream-model",
+        AGENT_MEMORY_LANGUAGE: "ja",
+        AGENT_MEMORY_API_KEY: "sk-env-secret-provenance",
+      },
+      () => loadConfig({ configPath: cfgPath, dataDir: path.join(root, "override-data") }),
+    );
+
+    // Invalid file values produce structured warnings and fall back to defaults
+    const invalidWarnings = cfg.configWarnings.filter((w) => w.code === "invalid_config_value");
+    assert.deepEqual(
+      invalidWarnings.map((w) => w.path).sort(),
+      ["dreaming.lookbackHours", "recommender.minScore", "recommender.mode"],
+    );
+    assert.equal(cfg.dreaming.lookbackHours, DEFAULT_CONFIG.dreaming.lookbackHours);
+    assert.equal(cfg.recommender.mode, DEFAULT_CONFIG.recommender.mode);
+    assert.equal(cfg.recommender.minScore, DEFAULT_CONFIG.recommender.minScore);
+
+    // Per-key provenance accurately reflects default, file, env (with envVar), and override
+    assert.deepEqual(cfg.keySources.dataDir, { source: "override" });
+    assert.deepEqual(cfg.keySources.apiUrl, { source: "file" });
+    assert.deepEqual(cfg.keySources["targets.claude.enable"], { source: "file" });
+    assert.deepEqual(cfg.keySources["dreaming.model"], { source: "env", envVar: "AGENT_MEMORY_DREAM_MODEL" });
+    assert.deepEqual(cfg.keySources.language, { source: "env", envVar: "AGENT_MEMORY_LANGUAGE" });
+    assert.deepEqual(cfg.keySources.apiKey, { source: "env", envVar: "AGENT_MEMORY_API_KEY" });
+    assert.deepEqual(cfg.keySources["dreaming.lookbackHours"], { source: "default" });
+    assert.deepEqual(cfg.keySources["recommender.mode"], { source: "default" });
+
+    // formatConfigView exposes keySources without leaking secrets
+    const view = formatConfigView(cfg);
+    assert.deepEqual(view.keySources["dreaming.model"], { source: "env", envVar: "AGENT_MEMORY_DREAM_MODEL" });
+    assert.ok(!JSON.stringify(view).includes("sk-env-secret-provenance"));
+
+    // getConfigValue redacts secret keys
+    const keyGet = getConfigValue(cfg, "apiKey");
+    assert.equal(keyGet.value, null);
+    assert.equal(keyGet.redacted, true);
+    assert.equal(keyGet.configured, true);
+    assert.equal(keyGet.source, "env");
+    assert.equal(keyGet.envVar, "AGENT_MEMORY_API_KEY");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("setConfigValue and unsetConfigValue atomically persist 0600 files, preserve unknown keys, reject invalid writes, redact secrets, and warn on env overrides", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cfg-mutate-"));
+  try {
+    const missingCfgPath = path.join(root, "nested", "config.json");
+
+    // 1. Validation error does NOT create missing file
+    assert.throws(
+      () => setConfigValue("recommender.mode", "bogus", { configPath: missingCfgPath }),
+      /Invalid value for "recommender.mode"/,
+    );
+    assert.equal(fs.existsSync(missingCfgPath), false);
+
+    // 2. Valid set atomically creates missing file with 0600 mode
+    const createdRes = withEnv({}, () =>
+      setConfigValue("dreaming.model", "gpt-4o", { configPath: missingCfgPath }),
+    );
+    assert.equal(createdRes.created, true);
+    assert.equal(createdRes.value, "gpt-4o");
+    assert.equal(createdRes.effectiveValue, "gpt-4o");
+    assert.equal(createdRes.source, "file");
+    assert.equal(fs.existsSync(missingCfgPath), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(missingCfgPath).mode & 0o777, 0o600);
+    }
+
+    // 3. Unknown keys already in config.json are preserved across set and unset, while unknown target keys are rejected
+    const withUnknown = JSON.parse(fs.readFileSync(missingCfgPath, "utf8"));
+    withUnknown.customUnknownFlag = "keep-me";
+    fs.writeFileSync(missingCfgPath, `${JSON.stringify(withUnknown, null, 2)}\n`);
+    const snapshotBeforeBadWrite = fs.readFileSync(missingCfgPath, "utf8");
+
+    assert.throws(
+      () => setConfigValue("customUnknownFlag", "changed", { configPath: missingCfgPath }),
+      /Unknown config key/,
+    );
+    assert.equal(fs.readFileSync(missingCfgPath, "utf8"), snapshotBeforeBadWrite);
+
+    // 4. Secret apiKey write persists to disk but is strictly redacted in return value
+    const secretVal = "sk-must-never-echo-in-output-999";
+    const secretRes = withEnv({}, () =>
+      setConfigValue("apiKey", secretVal, { configPath: missingCfgPath }),
+    );
+    assert.equal(secretRes.value, null);
+    assert.equal(secretRes.effectiveValue, null);
+    assert.equal(secretRes.redacted, true);
+    assert.equal(secretRes.configured, true);
+    assert.ok(!JSON.stringify(secretRes).includes(secretVal));
+    assert.equal(JSON.parse(fs.readFileSync(missingCfgPath, "utf8")).apiKey, secretVal);
+
+    // 5. Env-override warning when AGENT_MEMORY_DREAM_MODEL is set
+    const envWarnRes = withEnv({ AGENT_MEMORY_DREAM_MODEL: "env-override-model" }, () =>
+      setConfigValue("dreaming.model", "gpt-4.1-mini", { configPath: missingCfgPath }),
+    );
+    assert.equal(envWarnRes.value, "gpt-4.1-mini");
+    assert.equal(envWarnRes.effectiveValue, "env-override-model");
+    assert.equal(envWarnRes.source, "env");
+    assert.equal(envWarnRes.envVar, "AGENT_MEMORY_DREAM_MODEL");
+    assert.equal(envWarnRes.warnings.length, 1);
+    assert.equal(envWarnRes.warnings[0].code, "env_override_active");
+
+    // 6. Unset removes key, prunes empty parent object, and preserves unknown keys
+    const unsetRes = withEnv({}, () => unsetConfigValue("dreaming.model", { configPath: missingCfgPath }));
+    assert.equal(unsetRes.removed, true);
+    assert.equal(unsetRes.effectiveValue, DEFAULT_CONFIG.dreaming.model);
+    assert.equal(unsetRes.source, "default");
+    const afterUnset = JSON.parse(fs.readFileSync(missingCfgPath, "utf8"));
+    assert.equal(Object.hasOwn(afterUnset, "dreaming"), false);
+    assert.equal(afterUnset.customUnknownFlag, "keep-me");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

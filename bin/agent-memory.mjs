@@ -1174,9 +1174,71 @@ async function handleStatus({ cfg }) {
   };
 }
 
-async function handleConfig({ cfg }) {
-  const { inspectTargets } = await import("../src/target-readiness.mjs");
-  return formatConfigView(cfg, { targetInspection: inspectTargets(cfg) });
+async function handleConfig({ cfg = null, positional = [], configPath = null, language = null } = {}) {
+  const action = (positional[0] || "show").trim();
+  const configMod = await import("../src/config.mjs");
+
+  if (action === "show") {
+    if (positional.length > 1) {
+      throw new Error("Usage: agent-memory config [show]");
+    }
+    const resolvedCfg = cfg ?? configMod.loadConfig(configMod.buildConfigOverrides({ configPath, language }));
+    if (!cfg) emitConfigWarnings(resolvedCfg);
+    const { inspectTargets } = await import("../src/target-readiness.mjs");
+    return formatConfigView(resolvedCfg, { targetInspection: inspectTargets(resolvedCfg) });
+  }
+
+  if (action === "path") {
+    if (positional.length > 1) {
+      throw new Error("Usage: agent-memory config path");
+    }
+    const targetPath = cfg?.configPath ?? configMod.resolveConfigPath({ configPath });
+    return {
+      action: "path",
+      configPath: targetPath,
+      exists: fs.existsSync(targetPath),
+    };
+  }
+
+  if (action === "get") {
+    if (positional.length !== 2) {
+      throw new Error("Usage: agent-memory config get <key>");
+    }
+    const resolvedCfg = cfg ?? configMod.loadConfig(configMod.buildConfigOverrides({ configPath, language }));
+    if (!cfg) emitConfigWarnings(resolvedCfg);
+    return configMod.getConfigValue(resolvedCfg, positional[1]);
+  }
+
+  if (action === "set") {
+    if (positional.length !== 3) {
+      throw new Error("Usage: agent-memory config set <key> <value>");
+    }
+    const targetPath = configPath ?? cfg?.configPath ?? null;
+    const res = configMod.setConfigValue(positional[1], positional[2], {
+      configPath: targetPath,
+      coerce: true,
+    });
+    for (const w of res.warnings || []) {
+      process.stderr.write(`agent-memory: warning: ${w.message}\n`);
+    }
+    return res;
+  }
+
+  if (action === "unset") {
+    if (positional.length !== 2) {
+      throw new Error("Usage: agent-memory config unset <key>");
+    }
+    const targetPath = configPath ?? cfg?.configPath ?? null;
+    const res = configMod.unsetConfigValue(positional[1], {
+      configPath: targetPath,
+    });
+    for (const w of res.warnings || []) {
+      process.stderr.write(`agent-memory: warning: ${w.message}\n`);
+    }
+    return res;
+  }
+
+  throw new Error(`Unknown config action: ${action}. Use: show | get | set | unset | path`);
 }
 
 async function handleDoctor({ configPath, language = null, flags }) {
@@ -1264,6 +1326,12 @@ async function main() {
     if (!report.ok) {
       process.exitCode = 1;
     }
+    return;
+  }
+
+  if (cmd === "config") {
+    const result = await handleConfig({ positional, flags, configPath, language });
+    out("config", result, flags);
     return;
   }
 

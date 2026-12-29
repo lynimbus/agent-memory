@@ -643,10 +643,18 @@ export const COMMAND_REGISTRY = Object.freeze({
     examples: Object.freeze(["agent-memory list", "agent-memory list --category=tooling --status=all"]),
   }),
   config: Object.freeze({
-    summary: "Inspect effective resolved configuration (with API keys strictly redacted)",
-    usage: "",
+    summary: "Inspect or manage configuration (show, get, set, unset, path; API keys redacted)",
+    usage: "[show|get <key>|set <key> <value>|unset <key>|path]",
     flags: Object.freeze({}),
-    examples: Object.freeze(["agent-memory config", "agent-memory config --json"]),
+    examples: Object.freeze([
+      "agent-memory config",
+      "agent-memory config --json",
+      "agent-memory config path",
+      "agent-memory config get dreaming.model",
+      "agent-memory config set dreaming.model gpt-4o",
+      "agent-memory config set targets.claude.enable true",
+      "agent-memory config unset dreaming.model",
+    ]),
   }),
   doctor: Object.freeze({
     summary: "Run read-only environment, storage, source, and target health diagnostics (with opt-in --fix)",

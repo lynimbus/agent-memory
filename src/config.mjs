@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./i18n.mjs";
+import { atomicWriteText } from "./utils.mjs";
 
 export { normalizeLanguage };
 
@@ -436,6 +437,389 @@ export const DEFAULT_CONFIG = {
   },
 };
 
+export const CONFIG_SCHEMA = Object.freeze({
+  dataDir: Object.freeze({ type: "string", nonEmpty: true }),
+  configDir: Object.freeze({ type: "string", nonEmpty: true }),
+  apiUrl: Object.freeze({ type: "string", nonEmpty: true }),
+  apiKey: Object.freeze({ type: "string", nullable: true, nonEmpty: true, secret: true }),
+  apiKeyFile: Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  language: Object.freeze({ type: "string", nonEmpty: true }),
+  "dreaming.apiUrl": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "dreaming.apiKey": Object.freeze({ type: "string", nullable: true, nonEmpty: true, secret: true }),
+  "dreaming.apiKeyFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "dreaming.model": Object.freeze({ type: "string", nonEmpty: true }),
+  "dreaming.timeoutMs": Object.freeze({ type: "integer", min: 1 }),
+  "dreaming.lookbackHours": Object.freeze({ type: "number", min: 0.01 }),
+  "dreaming.maxInputChars": Object.freeze({ type: "integer", min: 1 }),
+  "dreaming.maxMsgChars": Object.freeze({ type: "integer", min: 1 }),
+  "dreaming.maxAssistantChars": Object.freeze({ type: "integer", min: 1 }),
+  "dreaming.maxMemoryChars": Object.freeze({ type: "integer", min: 1 }),
+  "dreaming.maxIndexChars": Object.freeze({ type: "integer", min: 1 }),
+  "recentConversations.enabled": Object.freeze({ type: "boolean" }),
+  "recentConversations.maxSessions": Object.freeze({ type: "integer", min: 0 }),
+  "recentConversations.maxMsgChars": Object.freeze({ type: "integer", min: 1 }),
+  "recentConversations.maxMsgsPerSession": Object.freeze({ type: "integer", min: 1 }),
+  "recentConversations.maxTotalChars": Object.freeze({ type: "integer", min: 1 }),
+  "recentConversations.filterNoise": Object.freeze({ type: "boolean" }),
+  "explicitMemories.enabled": Object.freeze({ type: "boolean" }),
+  "explicitMemories.maxTotalChars": Object.freeze({ type: "integer", min: 1 }),
+  "explicitMemories.maxEntryChars": Object.freeze({ type: "integer", min: 1 }),
+  "explicitMemories.recentForgottenLimit": Object.freeze({ type: "integer", min: 0 }),
+  "explicitMemories.recentForgottenDays": Object.freeze({ type: "integer", min: 0 }),
+  "recommender.enabled": Object.freeze({ type: "boolean" }),
+  "recommender.mode": Object.freeze({ type: "enum", values: Object.freeze(["auto", "llm", "heuristic", "off"]) }),
+  "recommender.language": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "recommender.apiUrl": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "recommender.apiKey": Object.freeze({ type: "string", nullable: true, nonEmpty: true, secret: true }),
+  "recommender.apiKeyFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "recommender.model": Object.freeze({ type: "string", nonEmpty: true }),
+  "recommender.l1FallbackThreshold": Object.freeze({ type: "integer", min: 0 }),
+  "recommender.timeoutMs": Object.freeze({ type: "integer", min: 1 }),
+  "recommender.maxCandidates": Object.freeze({ type: "integer", min: 1 }),
+  "recommender.maxSelected": Object.freeze({ type: "integer", min: 1 }),
+  "recommender.minScore": Object.freeze({ type: "number", min: 0, max: 1 }),
+  "recommender.snippetChars": Object.freeze({ type: "integer", min: 1 }),
+  "privacy.stripPrivateTags": Object.freeze({ type: "boolean" }),
+  "privacy.excludedProjects": Object.freeze({ type: "stringArray" }),
+  "backup.dir": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "backup.keep": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+  "sources.alma.enable": Object.freeze({ type: "boolean" }),
+  "sources.alma.dbPath": Object.freeze({ type: "string", nonEmpty: true }),
+  "sources.obelisk.enable": Object.freeze({ type: "boolean" }),
+  "sources.obelisk.dbPath": Object.freeze({ type: "string", nonEmpty: true }),
+  "sources.antigravity.enable": Object.freeze({ type: "boolean" }),
+  "sources.antigravity.brainDir": Object.freeze({ type: "string", nonEmpty: true }),
+  "sources.claude.enable": Object.freeze({ type: "boolean" }),
+  "sources.claude.projectsDir": Object.freeze({ type: "string", nonEmpty: true }),
+  "sources.codex.enable": Object.freeze({ type: "boolean" }),
+  "sources.codex.sessionsDir": Object.freeze({ type: "string", nonEmpty: true }),
+  "sources.cursor.enable": Object.freeze({ type: "boolean" }),
+  "sources.cursor.storageDir": Object.freeze({ type: "string", nonEmpty: true }),
+  "targets.alma.enable": Object.freeze({ type: "targetEnable" }),
+  "targets.alma.dir": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.alma.memoryFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.alma.mcpServerName": Object.freeze({ type: "string", nonEmpty: true }),
+  "targets.alma.apiUrl": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.alma.autoRetrieve": Object.freeze({ type: "boolean" }),
+  "targets.alma.maxRetrievedMemories": Object.freeze({ type: "integer", min: 1 }),
+  "targets.alma.profile": Object.freeze({ type: "enum", values: Object.freeze(["full", "compact"]) }),
+  "targets.alma.maxBytes": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+  "targets.pi.enable": Object.freeze({ type: "targetEnable" }),
+  "targets.pi.dir": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.pi.agentsFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.pi.profile": Object.freeze({ type: "enum", values: Object.freeze(["full", "compact"]) }),
+  "targets.pi.maxBytes": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+  "targets.antigravity.enable": Object.freeze({ type: "targetEnable" }),
+  "targets.antigravity.geminiFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.antigravity.mcpConfigPath": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.antigravity.mcpServerName": Object.freeze({ type: "string", nonEmpty: true }),
+  "targets.antigravity.profile": Object.freeze({ type: "enum", values: Object.freeze(["full", "compact"]) }),
+  "targets.antigravity.maxBytes": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+  "targets.claude.enable": Object.freeze({ type: "targetEnable" }),
+  "targets.claude.dir": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.claude.claudeFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.claude.mcpConfigPath": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.claude.mcpServerName": Object.freeze({ type: "string", nonEmpty: true }),
+  "targets.claude.injectPrompt": Object.freeze({ type: "boolean" }),
+  "targets.claude.profile": Object.freeze({ type: "enum", values: Object.freeze(["full", "compact"]) }),
+  "targets.claude.maxBytes": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+  "targets.codex.enable": Object.freeze({ type: "targetEnable" }),
+  "targets.codex.dir": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.codex.agentsFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.codex.configPath": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.codex.mcpServerName": Object.freeze({ type: "string", nonEmpty: true }),
+  "targets.codex.injectPrompt": Object.freeze({ type: "boolean" }),
+  "targets.codex.profile": Object.freeze({ type: "enum", values: Object.freeze(["full", "compact"]) }),
+  "targets.codex.maxBytes": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+  "targets.cursor.enable": Object.freeze({ type: "targetEnable" }),
+  "targets.cursor.dir": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.cursor.rulesFile": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.cursor.mcpConfigPath": Object.freeze({ type: "string", nullable: true, nonEmpty: true }),
+  "targets.cursor.mcpServerName": Object.freeze({ type: "string", nonEmpty: true }),
+  "targets.cursor.injectPrompt": Object.freeze({ type: "boolean" }),
+  "targets.cursor.profile": Object.freeze({ type: "enum", values: Object.freeze(["full", "compact"]) }),
+  "targets.cursor.maxBytes": Object.freeze({ type: "integer", nullable: true, min: 1 }),
+});
+
+const UNSAFE_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isSecretConfigKey(key) {
+  return Boolean(key && Object.hasOwn(CONFIG_SCHEMA, key) && CONFIG_SCHEMA[key].secret === true);
+}
+
+export function resolveConfigPath({ configPath = null } = {}) {
+  const defaultConfigDir = getDefaultConfigDir();
+  const explicitOverrideConfigPath = typeof configPath === "string" ? configPath.trim() : "";
+  const envConfigPath =
+    typeof process.env.AGENT_MEMORY_CONFIG === "string" ? process.env.AGENT_MEMORY_CONFIG.trim() : "";
+  return expandHome(
+    explicitOverrideConfigPath || envConfigPath || path.join(defaultConfigDir, "config.json"),
+  );
+}
+
+function getNestedValue(obj, keyPath) {
+  let cur = obj;
+  for (const seg of keyPath.split(".")) {
+    if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, seg)) return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+function setNestedValue(obj, keyPath, value) {
+  const segs = keyPath.split(".");
+  let cur = obj;
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    const seg = segs[i];
+    if (!cur[seg] || typeof cur[seg] !== "object" || Array.isArray(cur[seg])) {
+      cur[seg] = {};
+    }
+    cur = cur[seg];
+  }
+  cur[segs[segs.length - 1]] = value;
+}
+
+function deleteNestedValue(obj, keyPath, { pruneEmptyParents = true } = {}) {
+  const segs = keyPath.split(".");
+  const parents = [];
+  let cur = obj;
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    const seg = segs[i];
+    if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, seg)) return false;
+    parents.push({ parent: cur, key: seg });
+    cur = cur[seg];
+  }
+  const leaf = segs[segs.length - 1];
+  if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, leaf)) return false;
+  delete cur[leaf];
+  if (pruneEmptyParents) {
+    for (let i = parents.length - 1; i >= 0; i -= 1) {
+      const { parent, key } = parents[i];
+      const child = parent[key];
+      if (child && typeof child === "object" && !Array.isArray(child) && Object.keys(child).length === 0) {
+        delete parent[key];
+      } else {
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+function getToggleSiblingKey(keyPath) {
+  if (keyPath.endsWith(".enable")) {
+    return `${keyPath.slice(0, -".enable".length)}.enabled`;
+  }
+  if (keyPath.endsWith(".enabled")) {
+    return `${keyPath.slice(0, -".enabled".length)}.enable`;
+  }
+  return null;
+}
+
+function resolveCanonicalSchemaKey(keyPath) {
+  if (Object.hasOwn(CONFIG_SCHEMA, keyPath)) return keyPath;
+  const sibling = getToggleSiblingKey(keyPath);
+  if (sibling && Object.hasOwn(CONFIG_SCHEMA, sibling)) return sibling;
+  return null;
+}
+
+function describeExpectedType(spec) {
+  const nullSuffix = spec.nullable ? " or null" : "";
+  switch (spec.type) {
+    case "boolean":
+      return `boolean (true/false)${nullSuffix}`;
+    case "targetEnable":
+      return `boolean (true/false) or "auto"`;
+    case "enum":
+      return `one of ${spec.values.map((v) => `"${v}"`).join(", ")}`;
+    case "integer": {
+      const bounds = [];
+      if (spec.min !== undefined) bounds.push(`>= ${spec.min}`);
+      if (spec.max !== undefined) bounds.push(`<= ${spec.max}`);
+      const boundStr = bounds.length > 0 ? ` (${bounds.join(", ")})` : "";
+      return `integer${boundStr}${nullSuffix}`;
+    }
+    case "number": {
+      const bounds = [];
+      if (spec.min !== undefined) bounds.push(`>= ${spec.min}`);
+      if (spec.max !== undefined) bounds.push(`<= ${spec.max}`);
+      const boundStr = bounds.length > 0 ? ` (${bounds.join(", ")})` : "";
+      return `number${boundStr}${nullSuffix}`;
+    }
+    case "stringArray":
+      return "array of strings (or comma-separated string)";
+    case "string":
+    default:
+      return `${spec.nonEmpty ? "non-empty string" : "string"}${nullSuffix}`;
+  }
+}
+
+export function validateConfigKeyValue(key, rawValue, { coerce = false } = {}) {
+  if (typeof key !== "string" || !key.trim()) {
+    return { valid: false, key: String(key ?? ""), error: "Config key must be a non-empty string" };
+  }
+  const normalizedKey = key.trim();
+  const segments = normalizedKey.split(".");
+  if (segments.some((s) => !s || UNSAFE_PATH_SEGMENTS.has(s))) {
+    return { valid: false, key: normalizedKey, error: `Invalid config key "${normalizedKey}"` };
+  }
+  if (!Object.hasOwn(CONFIG_SCHEMA, normalizedKey)) {
+    const existingSection = getNestedValue(DEFAULT_CONFIG, normalizedKey);
+    if (existingSection && typeof existingSection === "object" && !Array.isArray(existingSection)) {
+      return {
+        valid: false,
+        key: normalizedKey,
+        error: `Config key "${normalizedKey}" is a section object; specify a leaf key (e.g. "${normalizedKey}.${Object.keys(existingSection)[0]}")`,
+      };
+    }
+    return { valid: false, key: normalizedKey, error: `Unknown config key "${normalizedKey}"` };
+  }
+
+  const spec = CONFIG_SCHEMA[normalizedKey];
+  let value = rawValue;
+
+  if (coerce && typeof value === "string") {
+    const trimmed = value.trim();
+    const lower = trimmed.toLowerCase();
+    if (spec.nullable && (lower === "null" || (spec.type === "string" && trimmed === ""))) {
+      return { valid: true, key: normalizedKey, value: null, spec };
+    }
+    if (spec.type === "boolean") {
+      if (lower === "true" || lower === "1" || lower === "yes") value = true;
+      else if (lower === "false" || lower === "0" || lower === "no") value = false;
+    } else if (spec.type === "targetEnable") {
+      if (lower === "true") value = true;
+      else if (lower === "false") value = false;
+      else if (lower === "auto") value = "auto";
+    } else if (spec.type === "integer" || spec.type === "number") {
+      if (trimmed !== "") {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) value = parsed;
+      }
+    } else if (spec.type === "enum") {
+      value = lower;
+    } else if (spec.type === "stringArray") {
+      if (trimmed === "") {
+        value = [];
+      } else if (trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+            value = normalizeExcludedProjects(parsed);
+          }
+        } catch {
+          // Leave as string so validation rejects malformed JSON array cleanly
+        }
+      } else {
+        value = normalizeExcludedProjects(trimmed);
+      }
+    } else if (spec.type === "string") {
+      value = trimmed;
+    }
+  }
+
+  if (value === null) {
+    if (spec.nullable) {
+      return { valid: true, key: normalizedKey, value: null, spec };
+    }
+    return {
+      valid: false,
+      key: normalizedKey,
+      error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}, got null`,
+    };
+  }
+
+  switch (spec.type) {
+    case "boolean":
+      if (typeof value !== "boolean") {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      return { valid: true, key: normalizedKey, value, spec };
+
+    case "targetEnable":
+      if (typeof value !== "boolean" && value !== "auto") {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      return { valid: true, key: normalizedKey, value, spec };
+
+    case "enum":
+      if (typeof value !== "string" || !spec.values.includes(value)) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      return { valid: true, key: normalizedKey, value, spec };
+
+    case "integer":
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      if (spec.type === "integer" && !Number.isInteger(value)) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      if (spec.min !== undefined && value < spec.min) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}, got ${value}`,
+        };
+      }
+      if (spec.max !== undefined && value > spec.max) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}, got ${value}`,
+        };
+      }
+      return { valid: true, key: normalizedKey, value, spec };
+
+    case "stringArray":
+      if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      return {
+        valid: true,
+        key: normalizedKey,
+        value: normalizedKey === "privacy.excludedProjects" ? normalizeExcludedProjects(value) : value,
+        spec,
+      };
+
+    case "string":
+    default:
+      if (typeof value !== "string" || (spec.nonEmpty && !value.trim())) {
+        return {
+          valid: false,
+          key: normalizedKey,
+          error: `Invalid value for "${normalizedKey}": expected ${describeExpectedType(spec)}`,
+        };
+      }
+      return { valid: true, key: normalizedKey, value, spec };
+  }
+}
+
 export function resolveXdgBaseDir(envValue, fallbackRelParts) {
   if (typeof envValue === "string" && envValue.trim()) {
     const expanded = expandHome(envValue.trim());
@@ -495,6 +879,70 @@ function collectUnknownConfigKeys(obj, schema, prefix, warnings, configPath) {
       collectUnknownConfigKeys(v, schemaVal, fullKey, warnings, configPath);
     }
   }
+}
+
+function sanitizeAndValidateFileConfig(obj, prefix, warnings, configPath) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const sanitized = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const fullKey = prefix ? `${prefix}.${k}` : k;
+    const canonicalKey = resolveCanonicalSchemaKey(fullKey);
+    if (canonicalKey) {
+      const check = validateConfigKeyValue(canonicalKey, v, { coerce: false });
+      if (!check.valid) {
+        warnings.push({
+          code: "invalid_config_value",
+          path: fullKey,
+          message: `Invalid config value for "${fullKey}" in ${configPath}: ${check.error}`,
+        });
+        continue;
+      }
+      sanitized[k] = v;
+      continue;
+    }
+    const defaultVal = getNestedValue(DEFAULT_CONFIG, fullKey);
+    if (defaultVal && typeof defaultVal === "object" && !Array.isArray(defaultVal)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        warnings.push({
+          code: "invalid_config_value",
+          path: fullKey,
+          message: `Invalid config value for "${fullKey}" in ${configPath}: expected an object`,
+        });
+        continue;
+      }
+      sanitized[k] = sanitizeAndValidateFileConfig(v, fullKey, warnings, configPath);
+      continue;
+    }
+    // Preserve unknown keys for backward compatibility (already warned by collectUnknownConfigKeys)
+    sanitized[k] = v;
+  }
+  return sanitized;
+}
+
+function recordLeafSources(obj, sourceEntry, keySources, prefix = "") {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    const fullKey = prefix ? `${prefix}.${k}` : k;
+    const canonicalKey = resolveCanonicalSchemaKey(fullKey);
+    if (canonicalKey) {
+      keySources[canonicalKey] = sourceEntry;
+      continue;
+    }
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      recordLeafSources(v, sourceEntry, keySources, fullKey);
+    }
+  }
+}
+
+function sourceEntryFromApiKeySource(apiKeySource) {
+  if (!apiKeySource) return { source: "default" };
+  if (apiKeySource.startsWith("override")) return { source: "override" };
+  if (apiKeySource.startsWith("env:")) {
+    return { source: "env", envVar: apiKeySource.slice("env:".length) };
+  }
+  if (apiKeySource.startsWith("config:")) return { source: "file" };
+  return { source: "default" };
 }
 
 function readApiKeyFileDetailed(filePath) {
@@ -632,11 +1080,7 @@ export function loadConfig(overrides = {}) {
   const envConfigPath =
     typeof process.env.AGENT_MEMORY_CONFIG === "string" ? process.env.AGENT_MEMORY_CONFIG.trim() : "";
 
-  const configPath = expandHome(
-    explicitOverrideConfigPath ||
-      envConfigPath ||
-      path.join(defaultConfigDir, "config.json"),
-  );
+  const configPath = resolveConfigPath({ configPath: explicitOverrideConfigPath || null });
 
   const requireConfigFile = Boolean(strictConfig || (!explicitOverrideConfigPath && envConfigPath));
 
@@ -660,12 +1104,16 @@ export function loadConfig(overrides = {}) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`Invalid config file ${configPath}: expected a JSON object`);
     }
-    fileCfg = parsed;
     configLoaded = true;
-    collectUnknownConfigKeys(fileCfg, DEFAULT_CONFIG, "", configWarnings, configPath);
+    collectUnknownConfigKeys(parsed, DEFAULT_CONFIG, "", configWarnings, configPath);
+    fileCfg = sanitizeAndValidateFileConfig(parsed, "", configWarnings, configPath);
   } else if (requireConfigFile) {
     throw new Error(`Config file not found: ${configPath}`);
   }
+
+  const keySources = Object.fromEntries(
+    Object.keys(CONFIG_SCHEMA).map((k) => [k, { source: "default" }]),
+  );
 
   const baseDefaults = {
     ...DEFAULT_CONFIG,
@@ -680,34 +1128,45 @@ export function loadConfig(overrides = {}) {
     },
   };
   let cfg = deepMerge(baseDefaults, fileCfg);
+  recordLeafSources(fileCfg, { source: "file" }, keySources);
 
   const envOverrides = {};
-  if (process.env.AGENT_MEMORY_DATA_DIR) envOverrides.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
+  if (process.env.AGENT_MEMORY_DATA_DIR) {
+    envOverrides.dataDir = process.env.AGENT_MEMORY_DATA_DIR;
+    keySources.dataDir = { source: "env", envVar: "AGENT_MEMORY_DATA_DIR" };
+  }
   const envLanguage = hasExplicitLanguage(process.env.AGENT_MEMORY_LANGUAGE)
     ? process.env.AGENT_MEMORY_LANGUAGE.trim()
     : null;
   if (envLanguage) {
     envOverrides.language = envLanguage;
+    keySources.language = { source: "env", envVar: "AGENT_MEMORY_LANGUAGE" };
   }
   if (process.env.AGENT_MEMORY_API_URL) {
     envOverrides.apiUrl = process.env.AGENT_MEMORY_API_URL;
+    keySources.apiUrl = { source: "env", envVar: "AGENT_MEMORY_API_URL" };
   } else if (!fileCfg.apiUrl && process.env.OPENAI_BASE_URL) {
     envOverrides.apiUrl = `${process.env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
+    keySources.apiUrl = { source: "env", envVar: "OPENAI_BASE_URL" };
   }
   if (process.env.AGENT_MEMORY_DREAM_MODEL) {
     envOverrides.dreaming = { model: process.env.AGENT_MEMORY_DREAM_MODEL };
+    keySources["dreaming.model"] = { source: "env", envVar: "AGENT_MEMORY_DREAM_MODEL" };
   }
   if (process.env.AGENT_MEMORY_REC_MODEL) {
     envOverrides.recommender = { ...envOverrides.recommender, model: process.env.AGENT_MEMORY_REC_MODEL };
+    keySources["recommender.model"] = { source: "env", envVar: "AGENT_MEMORY_REC_MODEL" };
   }
   if (process.env.AGENT_MEMORY_EXCLUDED_PROJECTS !== undefined && process.env.AGENT_MEMORY_EXCLUDED_PROJECTS.trim()) {
     envOverrides.privacy = {
       excludedProjects: normalizeExcludedProjects(process.env.AGENT_MEMORY_EXCLUDED_PROJECTS),
     };
+    keySources["privacy.excludedProjects"] = { source: "env", envVar: "AGENT_MEMORY_EXCLUDED_PROJECTS" };
   }
 
   cfg = deepMerge(cfg, envOverrides);
   cfg = deepMerge(cfg, restOverrides);
+  recordLeafSources(restOverrides, { source: "override" }, keySources);
 
   const rawApiKeyFile =
     restOverrides.apiKeyFile ||
@@ -716,6 +1175,13 @@ export function loadConfig(overrides = {}) {
     null;
   const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
   cfg.apiKeyFile = apiKeyFile;
+  if (restOverrides.apiKeyFile) {
+    keySources.apiKeyFile = { source: "override" };
+  } else if (process.env.AGENT_MEMORY_API_KEY_FILE) {
+    keySources.apiKeyFile = { source: "env", envVar: "AGENT_MEMORY_API_KEY_FILE" };
+  } else if (Object.hasOwn(fileCfg, "apiKeyFile")) {
+    keySources.apiKeyFile = { source: "file" };
+  }
 
   let apiKeySource = null;
 
@@ -823,6 +1289,21 @@ export function loadConfig(overrides = {}) {
           ? fileCfg.recommender.language
           : resolvedLanguage;
   const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, resolvedLanguage);
+  if (hasExplicitLanguage(restOverrides.recommender?.language)) {
+    keySources["recommender.language"] = { source: "override" };
+  } else if (hasExplicitLanguage(restOverrides.language)) {
+    keySources["recommender.language"] = { source: "override" };
+  } else if (envLanguage) {
+    keySources["recommender.language"] = { source: "env", envVar: "AGENT_MEMORY_LANGUAGE" };
+  } else if (hasExplicitLanguage(fileCfg.recommender?.language)) {
+    keySources["recommender.language"] = { source: "file" };
+  } else {
+    keySources["recommender.language"] = keySources.language;
+  }
+
+  keySources.apiKey = sourceEntryFromApiKeySource(apiKeySource);
+  keySources["dreaming.apiKey"] = sourceEntryFromApiKeySource(dreamingAuth.apiKeySource);
+  keySources["recommender.apiKey"] = sourceEntryFromApiKeySource(recommenderAuth.apiKeySource);
 
   const cursorDirExpanded = expandHome(cfg.targets.cursor.dir);
   const hasExplicitCursorRulesFile =
@@ -840,6 +1321,7 @@ export function loadConfig(overrides = {}) {
     configPath,
     configLoaded,
     configWarnings,
+    keySources,
     apiKeySource,
     configDir,
     dataDir,
@@ -933,5 +1415,153 @@ export function loadConfig(overrides = {}) {
         mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
       },
     },
+  };
+}
+
+function readExistingConfigObject(targetPath) {
+  if (!fs.existsSync(targetPath)) {
+    return { exists: false, data: {} };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(targetPath, "utf8");
+  } catch (err) {
+    throw new Error(`Failed to read config file ${targetPath}: ${err?.message || err}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in config file ${targetPath}: ${err?.message || err}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid config file ${targetPath}: expected a JSON object`);
+  }
+  return { exists: true, data: parsed };
+}
+
+function formatKeySourceEntry(entry) {
+  if (!entry || typeof entry !== "object") return { source: "default" };
+  return entry.envVar ? { source: entry.source || "default", envVar: entry.envVar } : { source: entry.source || "default" };
+}
+
+export function getConfigValue(cfg, key) {
+  const normalizedKey = typeof key === "string" ? key.trim() : "";
+  if (!normalizedKey || !Object.hasOwn(CONFIG_SCHEMA, normalizedKey)) {
+    const check = validateConfigKeyValue(normalizedKey, null, { coerce: false });
+    throw new Error(check.error || `Unknown config key "${normalizedKey}"`);
+  }
+  const rawValue = getNestedValue(cfg, normalizedKey);
+  const sourceEntry = formatKeySourceEntry(cfg?.keySources?.[normalizedKey]);
+  const isSecret = isSecretConfigKey(normalizedKey);
+  return {
+    action: "get",
+    key: normalizedKey,
+    value: isSecret ? null : rawValue,
+    ...(isSecret ? { redacted: true, configured: Boolean(rawValue) } : {}),
+    source: sourceEntry.source,
+    ...(sourceEntry.envVar ? { envVar: sourceEntry.envVar } : {}),
+    configPath: cfg?.configPath ?? resolveConfigPath(),
+  };
+}
+
+export function setConfigValue(key, rawValue, { configPath = null, coerce = true } = {}) {
+  const check = validateConfigKeyValue(key, rawValue, { coerce });
+  if (!check.valid) {
+    throw new Error(check.error);
+  }
+  const targetPath = resolveConfigPath({ configPath });
+  const { exists, data } = readExistingConfigObject(targetPath);
+
+  const nextData = structuredClone(data);
+  const siblingKey = getToggleSiblingKey(check.key);
+  if (siblingKey) {
+    deleteNestedValue(nextData, siblingKey, { pruneEmptyParents: false });
+  }
+  setNestedValue(nextData, check.key, check.value);
+
+  atomicWriteText(targetPath, `${JSON.stringify(nextData, null, 2)}\n`, {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
+
+  const effectiveCfg = loadConfig({ configPath: targetPath });
+  const effectiveRaw = getNestedValue(effectiveCfg, check.key);
+  const effectiveSource = formatKeySourceEntry(effectiveCfg.keySources?.[check.key]);
+  const isSecret = isSecretConfigKey(check.key);
+  const warnings = [];
+  if (effectiveSource.source === "env" && effectiveSource.envVar) {
+    warnings.push({
+      code: "env_override_active",
+      path: check.key,
+      envVar: effectiveSource.envVar,
+      message: `Environment variable ${effectiveSource.envVar} overrides "${check.key}" in ${targetPath}`,
+    });
+  }
+
+  return {
+    action: "set",
+    key: check.key,
+    value: isSecret ? null : check.value,
+    effectiveValue: isSecret ? null : effectiveRaw,
+    ...(isSecret ? { redacted: true, configured: Boolean(effectiveRaw) } : {}),
+    source: effectiveSource.source,
+    ...(effectiveSource.envVar ? { envVar: effectiveSource.envVar } : {}),
+    configPath: targetPath,
+    created: !exists,
+    warnings,
+  };
+}
+
+export function unsetConfigValue(key, { configPath = null } = {}) {
+  const normalizedKey = typeof key === "string" ? key.trim() : "";
+  if (!normalizedKey || !Object.hasOwn(CONFIG_SCHEMA, normalizedKey)) {
+    const check = validateConfigKeyValue(normalizedKey, null, { coerce: false });
+    throw new Error(check.error || `Unknown config key "${normalizedKey}"`);
+  }
+  const targetPath = resolveConfigPath({ configPath });
+  const { exists, data } = readExistingConfigObject(targetPath);
+
+  let removed = false;
+  if (exists) {
+    const nextData = structuredClone(data);
+    const removedMain = deleteNestedValue(nextData, normalizedKey, { pruneEmptyParents: true });
+    const siblingKey = getToggleSiblingKey(normalizedKey);
+    const removedSibling = siblingKey
+      ? deleteNestedValue(nextData, siblingKey, { pruneEmptyParents: true })
+      : false;
+    removed = removedMain || removedSibling;
+    if (removed) {
+      atomicWriteText(targetPath, `${JSON.stringify(nextData, null, 2)}\n`, {
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+    }
+  }
+
+  const effectiveCfg = loadConfig({ configPath: targetPath });
+  const effectiveRaw = getNestedValue(effectiveCfg, normalizedKey);
+  const effectiveSource = formatKeySourceEntry(effectiveCfg.keySources?.[normalizedKey]);
+  const isSecret = isSecretConfigKey(normalizedKey);
+  const warnings = [];
+  if (effectiveSource.source === "env" && effectiveSource.envVar) {
+    warnings.push({
+      code: "env_override_active",
+      path: normalizedKey,
+      envVar: effectiveSource.envVar,
+      message: `Environment variable ${effectiveSource.envVar} is still overriding "${normalizedKey}"`,
+    });
+  }
+
+  return {
+    action: "unset",
+    key: normalizedKey,
+    removed,
+    effectiveValue: isSecret ? null : effectiveRaw,
+    ...(isSecret ? { redacted: true, configured: Boolean(effectiveRaw) } : {}),
+    source: effectiveSource.source,
+    ...(effectiveSource.envVar ? { envVar: effectiveSource.envVar } : {}),
+    configPath: targetPath,
+    warnings,
   };
 }

@@ -130,24 +130,99 @@ export function formatConfigView(cfg, { targetInspection = null } = {}) {
         ];
       }),
     ),
+    keySources: rest.keySources && typeof rest.keySources === "object" ? { ...rest.keySources } : {},
     warnings: Array.isArray(configWarnings) ? configWarnings : [],
   };
 }
 
+function formatSourceTag(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  if (entry.source === "env" && entry.envVar) return ` [env:${entry.envVar}]`;
+  if (entry.source === "file" || entry.source === "default" || entry.source === "override" || entry.source === "env") {
+    return ` [${entry.source}]`;
+  }
+  return "";
+}
+
+function formatConfigScalarValue(value, { redacted = false, configured = false } = {}) {
+  if (redacted) {
+    return configured ? "(configured, redacted)" : "(not configured)";
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.join(", ") : "(none)";
+  }
+  if (value === null || value === undefined) return "null";
+  return String(value);
+}
+
 export function formatConfigTty(data) {
+  if (data?.action === "path") {
+    return `${data.configPath} (${data.exists ? "exists" : "not found"})\n`;
+  }
+
+  if (data?.action === "get") {
+    const valStr = formatConfigScalarValue(data.value, {
+      redacted: Boolean(data.redacted),
+      configured: Boolean(data.configured),
+    });
+    const tag = formatSourceTag({ source: data.source, envVar: data.envVar });
+    return `${data.key} = ${valStr}${tag}\n`;
+  }
+
+  if (data?.action === "set") {
+    const valStr = formatConfigScalarValue(data.value, {
+      redacted: Boolean(data.redacted),
+      configured: Boolean(data.configured),
+    });
+    const verb = data.created ? "Created" : "Updated";
+    const lines = [`${verb} ${data.key} = ${valStr} in ${data.configPath}`];
+    if (data.source === "env" && data.envVar) {
+      const effStr = formatConfigScalarValue(data.effectiveValue, {
+        redacted: Boolean(data.redacted),
+        configured: Boolean(data.configured),
+      });
+      lines.push(`  Effective: ${effStr} [env:${data.envVar}]`);
+    }
+    if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+      for (const w of data.warnings) {
+        lines.push(`  Warning: ${w.message}`);
+      }
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  if (data?.action === "unset") {
+    const effStr = formatConfigScalarValue(data.effectiveValue, {
+      redacted: Boolean(data.redacted),
+      configured: Boolean(data.configured),
+    });
+    const tag = formatSourceTag({ source: data.source, envVar: data.envVar });
+    const header = data.removed
+      ? `Unset ${data.key} in ${data.configPath} (effective: ${effStr}${tag})`
+      : `${data.key} was not set in ${data.configPath} (effective: ${effStr}${tag})`;
+    const lines = [header];
+    if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+      for (const w of data.warnings) {
+        lines.push(`  Warning: ${w.message}`);
+      }
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  const ks = data.keySources && typeof data.keySources === "object" ? data.keySources : {};
   const lines = [
     "Agent Memory Effective Configuration",
     `  Config file: ${data.configPath} (${data.configLoaded ? "loaded" : "not found, using defaults"})`,
-    `  Config dir:  ${data.configDir}`,
-    `  Data dir:    ${data.dataDir}`,
-    ...(data.language ? [`  Language:    ${data.language}`] : []),
+    `  Config dir:  ${data.configDir}${formatSourceTag(ks.configDir)}`,
+    `  Data dir:    ${data.dataDir}${formatSourceTag(ks.dataDir)}`,
+    ...(data.language ? [`  Language:    ${data.language}${formatSourceTag(ks.language)}`] : []),
     "",
     "API & Models:",
-    `  Endpoint:          ${data.apiUrl}`,
+    `  Endpoint:          ${data.apiUrl}${formatSourceTag(ks.apiUrl)}`,
     `  API key:           ${data.apiKeyConfigured ? `configured (${data.apiKeySource})` : "not configured (none)"}`,
-    ...(data.apiKeyFile ? [`  API key file:      ${data.apiKeyFile}`] : []),
-    `  Dreaming model:    ${data.dreaming?.model ?? "unset"} (lookback: ${data.dreaming?.lookbackHours ?? "?"}h)`,
-    `  Recommender model: ${data.recommender?.model ?? "unset"} (mode: ${data.recommender?.mode ?? "?"}, language: ${data.recommender?.language ?? "en"})`,
+    ...(data.apiKeyFile ? [`  API key file:      ${data.apiKeyFile}${formatSourceTag(ks.apiKeyFile)}`] : []),
+    `  Dreaming model:    ${data.dreaming?.model ?? "unset"} (lookback: ${data.dreaming?.lookbackHours ?? "?"}h)${formatSourceTag(ks["dreaming.model"])}`,
+    `  Recommender model: ${data.recommender?.model ?? "unset"} (mode: ${data.recommender?.mode ?? "?"}, language: ${data.recommender?.language ?? "en"})${formatSourceTag(ks["recommender.model"])}`,
     "",
     "Sources:",
     ...Object.entries(data.sources || {}).map(([name, src]) => {
@@ -159,7 +234,7 @@ export function formatConfigTty(data) {
         src?.sessionsDir ??
         src?.storageDir ??
         "unset";
-      return `  ${label} ${src?.enabled ? "enabled" : "disabled"} (${loc})`;
+      return `  ${label} ${src?.enabled ? "enabled" : "disabled"} (${loc})${formatSourceTag(ks[`sources.${name}.enable`])}`;
     }),
     "",
     "Targets:",
@@ -179,7 +254,7 @@ export function formatConfigTty(data) {
       if (tgt?.profile) metaParts.push(tgt.profile);
       if (typeof tgt?.maxBytes === "number" && tgt.maxBytes > 0) metaParts.push(`max ${tgt.maxBytes} B`);
       const meta = metaParts.length > 0 ? ` [${metaParts.join(", ")}]` : "";
-      return `  ${label} ${formatConfigTargetMode(tgt)}${meta} (${loc})`;
+      return `  ${label} ${formatConfigTargetMode(tgt)}${meta} (${loc})${formatSourceTag(ks[`targets.${name}.enable`])}`;
     }),
   ];
 
@@ -187,8 +262,8 @@ export function formatConfigTty(data) {
   lines.push(
     "",
     "Privacy:",
-    `  stripPrivateTags: ${data.privacy?.stripPrivateTags !== false ? "true" : "false"}`,
-    `  excludedProjects: ${excluded.length > 0 ? excluded.join(", ") : "(none)"}`,
+    `  stripPrivateTags: ${data.privacy?.stripPrivateTags !== false ? "true" : "false"}${formatSourceTag(ks["privacy.stripPrivateTags"])}`,
+    `  excludedProjects: ${excluded.length > 0 ? excluded.join(", ") : "(none)"}${formatSourceTag(ks["privacy.excludedProjects"])}`,
   );
 
   if (Array.isArray(data.warnings) && data.warnings.length > 0) {

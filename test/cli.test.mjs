@@ -1541,3 +1541,173 @@ test("runSyncCommand dry-run skips archive ingestion, leaves archive.sqlite unto
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("CLI config subcommands (path, set, get, unset, show) validate writes, preserve unknown keys, redact secrets, warn on env overrides, and format TTY provenance", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-cli-config-subcmds-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cleanEnv = {
+    ...process.env,
+    HOME: root,
+    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+    XDG_STATE_HOME: path.join(root, "xdg-state"),
+  };
+  for (const k of [
+    "AGENT_MEMORY_CONFIG",
+    "AGENT_MEMORY_DATA_DIR",
+    "AGENT_MEMORY_LANGUAGE",
+    "AGENT_MEMORY_API_URL",
+    "AGENT_MEMORY_API_KEY",
+    "AGENT_MEMORY_API_KEY_FILE",
+    "AGENT_MEMORY_DREAM_MODEL",
+    "AGENT_MEMORY_REC_MODEL",
+    "AGENT_MEMORY_EXCLUDED_PROJECTS",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+  ]) {
+    delete cleanEnv[k];
+  }
+
+  try {
+    const cfgPath = path.join(root, "custom", "config.json");
+
+    // 1. config --help documents show, get, set, unset, path
+    const helpRes = spawnSync(process.execPath, [cliPath, "config", "--help"], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /show\|get <key>\|set <key> <value>\|unset <key>\|path/);
+
+    // 2. config path works before config.json exists
+    const pathBeforeRes = spawnSync(process.execPath, [cliPath, "config", "path", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(pathBeforeRes.status, 0, pathBeforeRes.stderr);
+    const pathBefore = JSON.parse(pathBeforeRes.stdout);
+    assert.deepEqual(pathBefore, { action: "path", configPath: cfgPath, exists: false });
+    assert.equal(formatConfigTty(pathBefore), `${cfgPath} (not found)\n`);
+
+    // 3. Invalid config set rejects without creating file
+    const badSetRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "set", "recommender.mode", "invalid-mode", "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(badSetRes.status, 1);
+    assert.match(badSetRes.stderr, /Invalid value for "recommender\.mode"/);
+    assert.equal(fs.existsSync(cfgPath), false);
+
+    // 4. Valid config set creates missing file atomically with 0600 permissions and coerces CLI types
+    const setTargetRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "set", "targets.claude.enable", "auto", "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(setTargetRes.status, 0, setTargetRes.stderr);
+    const setTargetJson = JSON.parse(setTargetRes.stdout);
+    assert.equal(setTargetJson.action, "set");
+    assert.equal(setTargetJson.created, true);
+    assert.equal(setTargetJson.value, "auto");
+    assert.equal(setTargetJson.source, "file");
+    assert.equal(fs.existsSync(cfgPath), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
+    }
+
+    const setExcludedRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "set", "privacy.excludedProjects", "/tmp/secret-a/,/tmp/secret-b", "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(setExcludedRes.status, 0, setExcludedRes.stderr);
+    assert.deepEqual(JSON.parse(setExcludedRes.stdout).value, ["/tmp/secret-a", "/tmp/secret-b"]);
+
+    // 5. Secret apiKey set and get are strictly redacted across JSON, TTY, and stderr
+    const secretKey = "sk-cli-config-secret-never-print-777";
+    const setKeyRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "set", "apiKey", secretKey, "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(setKeyRes.status, 0, setKeyRes.stderr);
+    assert.ok(!setKeyRes.stdout.includes(secretKey));
+    assert.ok(!setKeyRes.stderr.includes(secretKey));
+    const setKeyJson = JSON.parse(setKeyRes.stdout);
+    assert.equal(setKeyJson.redacted, true);
+    assert.equal(setKeyJson.configured, true);
+    assert.equal(setKeyJson.value, null);
+    const setKeyTty = formatConfigTty(setKeyJson);
+    assert.ok(!setKeyTty.includes(secretKey));
+    assert.match(setKeyTty, /redacted/);
+
+    const getKeyRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "get", "apiKey", "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(getKeyRes.status, 0, getKeyRes.stderr);
+    assert.ok(!getKeyRes.stdout.includes(secretKey));
+    const getKeyJson = JSON.parse(getKeyRes.stdout);
+    assert.equal(getKeyJson.redacted, true);
+    assert.equal(getKeyJson.configured, true);
+    assert.equal(getKeyJson.source, "file");
+    assert.match(formatConfigTty(getKeyJson), /apiKey = \(configured, redacted\) \[file\]/);
+
+    // 6. Env-override warning on config set when AGENT_MEMORY_DREAM_MODEL is active
+    const envSetRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "set", "dreaming.model", "gpt-4o", "--config", cfgPath],
+      {
+        encoding: "utf8",
+        env: { ...cleanEnv, AGENT_MEMORY_DREAM_MODEL: "env-dream-override" },
+      },
+    );
+    assert.equal(envSetRes.status, 0);
+    assert.match(envSetRes.stderr, /AGENT_MEMORY_DREAM_MODEL/);
+    const envSetJson = JSON.parse(envSetRes.stdout);
+    assert.equal(envSetJson.value, "gpt-4o");
+    assert.equal(envSetJson.effectiveValue, "env-dream-override");
+    assert.equal(envSetJson.source, "env");
+    assert.equal(envSetJson.envVar, "AGENT_MEMORY_DREAM_MODEL");
+    assert.match(formatConfigTty(envSetJson), /Effective: env-dream-override \[env:AGENT_MEMORY_DREAM_MODEL\]/);
+
+    // 7. config --json and config show include keySources while keeping all existing JSON keys intact
+    const showRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "show", "--json", "--config", cfgPath],
+      {
+        encoding: "utf8",
+        env: { ...cleanEnv, AGENT_MEMORY_DREAM_MODEL: "env-dream-override" },
+      },
+    );
+    assert.equal(showRes.status, 0, showRes.stderr);
+    assert.ok(!showRes.stdout.includes(secretKey));
+    const showJson = JSON.parse(showRes.stdout);
+    assert.equal(showJson.apiKey, undefined);
+    assert.equal(showJson.apiKeyConfigured, true);
+    assert.deepEqual(showJson.keySources["targets.claude.enable"], { source: "file" });
+    assert.deepEqual(showJson.keySources["dreaming.model"], { source: "env", envVar: "AGENT_MEMORY_DREAM_MODEL" });
+    assert.deepEqual(showJson.keySources["recommender.mode"], { source: "default" });
+
+    const showTty = formatConfigTty(showJson);
+    assert.match(showTty, /\[env:AGENT_MEMORY_DREAM_MODEL\]/);
+    assert.match(showTty, /\[file\]/);
+    assert.match(showTty, /\[default\]/);
+
+    // 8. config unset removes key and reports effective default
+    const unsetRes = spawnSync(
+      process.execPath,
+      [cliPath, "config", "unset", "dreaming.model", "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(unsetRes.status, 0, unsetRes.stderr);
+    const unsetJson = JSON.parse(unsetRes.stdout);
+    assert.equal(unsetJson.action, "unset");
+    assert.equal(unsetJson.removed, true);
+    assert.equal(unsetJson.source, "default");
+    assert.match(formatConfigTty(unsetJson), /^Unset dreaming\.model in .* \[default\]\)\n$/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
