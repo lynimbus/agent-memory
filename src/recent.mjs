@@ -106,137 +106,142 @@ export function buildRecentConversations(
     store = createStoreApi(cfg),
   } = {},
 ) {
-  const allMetas = store.recentUserSessionMetadata({
-    limit: Math.max(maxSessions * 4, 120),
-  });
-  const metas = filterNoise
-    ? allMetas.filter((meta) => !isNoiseSession({ title: meta.title, firstUserMessage: "" }))
-    : allMetas;
-  const edgeTurnLimit = Math.max(1, maxMsgsPerSession * 2);
+  const runInSession =
+    typeof store?.withReadSession === "function" ? (fn) => store.withReadSession(fn) : (fn) => fn();
 
-  const entries = [];
-  const lines = [];
-  let totalChars = 0;
-  let reachedLimit = false;
+  return runInSession(() => {
+    const allMetas = store.recentUserSessionMetadata({
+      limit: Math.max(maxSessions * 4, 120),
+    });
+    const metas = filterNoise
+      ? allMetas.filter((meta) => !isNoiseSession({ title: meta.title, firstUserMessage: "" }))
+      : allMetas;
+    const edgeTurnLimit = Math.max(1, maxMsgsPerSession * 2);
 
-  for (
-    let offset = 0;
-    offset < metas.length && !reachedLimit && entries.length < maxSessions;
-    offset += SESSION_BATCH_SIZE
-  ) {
-    const batch = metas.slice(offset, offset + SESSION_BATCH_SIZE);
-    const loadedBatch = store.loadUserMessagesForSessions(batch, { edgeTurnLimit });
+    const entries = [];
+    const lines = [];
+    let totalChars = 0;
+    let reachedLimit = false;
 
-    // Pass 1: classify each session in the batch and collect sessions needing full-history fallback.
-    const prepared = [];
-    const fallbackConvs = [];
-    for (const conv of batch) {
-      const loaded = loadedBatch.get(conv.session_id);
-      if (!loaded || (!loaded.truncated && loaded.messages.length === 0)) {
-        continue;
+    for (
+      let offset = 0;
+      offset < metas.length && !reachedLimit && entries.length < maxSessions;
+      offset += SESSION_BATCH_SIZE
+    ) {
+      const batch = metas.slice(offset, offset + SESSION_BATCH_SIZE);
+      const loadedBatch = store.loadUserMessagesForSessions(batch, { edgeTurnLimit });
+
+      // Pass 1: classify each session in the batch and collect sessions needing full-history fallback.
+      const prepared = [];
+      const fallbackConvs = [];
+      for (const conv of batch) {
+        const loaded = loadedBatch.get(conv.session_id);
+        if (!loaded || (!loaded.truncated && loaded.messages.length === 0)) {
+          continue;
+        }
+
+        if (loaded.truncated) {
+          const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
+          const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
+          if (
+            maxMsgsPerSession >= 2 &&
+            loaded.headMessages.length > 0 &&
+            headCleaned.length >= 1 &&
+            tailCleaned.length >= maxMsgsPerSession
+          ) {
+            const firstRaw = loaded.headMessages[0].content;
+            if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
+              continue;
+            }
+            const head = truncateText(headCleaned[0], maxMsgChars);
+            const tail = tailCleaned
+              .slice(-(maxMsgsPerSession - 1))
+              .map((line) => truncateText(line, maxMsgChars))
+              .filter(Boolean);
+            const userTurns = [head, "[...]", ...tail].filter(Boolean);
+            const turnCount = (head ? 1 : 0) + tail.length;
+            prepared.push({ conv, mode: "windowed", userTurns, turnCount });
+          } else {
+            // Defer full-history query so all fallback sessions in this batch load in one call.
+            fallbackConvs.push(conv);
+            prepared.push({ conv, mode: "fallback" });
+          }
+        } else {
+          prepared.push({ conv, mode: "full", loaded });
+        }
       }
 
-      if (loaded.truncated) {
-        const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
-        const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
-        if (
-          maxMsgsPerSession >= 2 &&
-          loaded.headMessages.length > 0 &&
-          headCleaned.length >= 1 &&
-          tailCleaned.length >= maxMsgsPerSession
-        ) {
-          const firstRaw = loaded.headMessages[0].content;
+      const fullBatch =
+        fallbackConvs.length > 0 ? store.loadUserMessagesForSessions(fallbackConvs) : null;
+
+      // Pass 2: emit formatted lines in original batch order while enforcing stop limits.
+      for (const item of prepared) {
+        if (entries.length >= maxSessions) {
+          reachedLimit = true;
+          break;
+        }
+
+        const { conv } = item;
+        let userTurns = null;
+        let turnCount = 0;
+
+        if (item.mode === "windowed") {
+          userTurns = item.userTurns;
+          turnCount = item.turnCount;
+        } else {
+          const loaded = item.mode === "fallback" ? fullBatch.get(conv.session_id) : item.loaded;
+          if (!loaded || loaded.messages.length === 0) continue;
+
+          const firstRaw = loaded.messages[0]?.content || "";
           if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
             continue;
           }
-          const head = truncateText(headCleaned[0], maxMsgChars);
-          const tail = tailCleaned
-            .slice(-(maxMsgsPerSession - 1))
-            .map((line) => truncateText(line, maxMsgChars))
-            .filter(Boolean);
-          const userTurns = [head, "[...]", ...tail].filter(Boolean);
-          const turnCount = (head ? 1 : 0) + tail.length;
-          prepared.push({ conv, mode: "windowed", userTurns, turnCount });
-        } else {
-          // Defer full-history query so all fallback sessions in this batch load in one call.
-          fallbackConvs.push(conv);
-          prepared.push({ conv, mode: "fallback" });
+          const selected = selectSessionUserMessages(loaded.messages, {
+            maxMsgChars,
+            maxMsgsPerSession,
+            filterNoise,
+            language,
+          });
+          userTurns = selected.parts;
+          turnCount = selected.turnCount;
         }
-      } else {
-        prepared.push({ conv, mode: "full", loaded });
-      }
-    }
 
-    const fullBatch =
-      fallbackConvs.length > 0 ? store.loadUserMessagesForSessions(fallbackConvs) : null;
+        if (userTurns.length === 0) continue;
 
-    // Pass 2: emit formatted lines in original batch order while enforcing stop limits.
-    for (const item of prepared) {
-      if (entries.length >= maxSessions) {
-        reachedLimit = true;
-        break;
-      }
-
-      const { conv } = item;
-      let userTurns = null;
-      let turnCount = 0;
-
-      if (item.mode === "windowed") {
-        userTurns = item.userTurns;
-        turnCount = item.turnCount;
-      } else {
-        const loaded = item.mode === "fallback" ? fullBatch.get(conv.session_id) : item.loaded;
-        if (!loaded || loaded.messages.length === 0) continue;
-
-        const firstRaw = loaded.messages[0]?.content || "";
-        if (filterNoise && isNoiseSession({ title: conv.title, firstUserMessage: firstRaw })) {
-          continue;
+        const ts = formatTimestampUtc(conv.last_user_at);
+        const title = sanitizeSingleLine(conv.title || "");
+        const headerParts = [ts, conv.source];
+        if (!isRedundantTitle(title, userTurns[0] || "")) {
+          headerParts.push(truncateText(title, 48));
         }
-        const selected = selectSessionUserMessages(loaded.messages, {
-          maxMsgChars,
-          maxMsgsPerSession,
-          filterNoise,
-          language,
+        const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
+
+        const addedLen = line.length + (lines.length > 0 ? 1 : 0);
+        if (totalChars + addedLen > maxTotalChars && lines.length > 0) {
+          reachedLimit = true;
+          break;
+        }
+
+        lines.push(line);
+        totalChars += addedLen;
+        entries.push({
+          session_id: conv.session_id,
+          source: conv.source,
+          title,
+          last_user_at: conv.last_user_at,
+          turn_count: turnCount,
         });
-        userTurns = selected.parts;
-        turnCount = selected.turnCount;
       }
-
-      if (userTurns.length === 0) continue;
-
-      const ts = formatTimestampUtc(conv.last_user_at);
-      const title = sanitizeSingleLine(conv.title || "");
-      const headerParts = [ts, conv.source];
-      if (!isRedundantTitle(title, userTurns[0] || "")) {
-        headerParts.push(truncateText(title, 48));
-      }
-      const line = `- [${headerParts.join(" | ")}] ${userTurns.join(MESSAGE_DELIMITER)}`;
-
-      const addedLen = line.length + (lines.length > 0 ? 1 : 0);
-      if (totalChars + addedLen > maxTotalChars && lines.length > 0) {
-        reachedLimit = true;
-        break;
-      }
-
-      lines.push(line);
-      totalChars += addedLen;
-      entries.push({
-        session_id: conv.session_id,
-        source: conv.source,
-        title,
-        last_user_at: conv.last_user_at,
-        turn_count: turnCount,
-      });
     }
-  }
 
-  const markdown = lines.join("\n");
-  return {
-    markdown,
-    sessionCount: entries.length,
-    totalChars: markdown.length,
-    entries,
-  };
+    const markdown = lines.join("\n");
+    return {
+      markdown,
+      sessionCount: entries.length,
+      totalChars: markdown.length,
+      entries,
+    };
+  });
 }
 
 export function readRecentConversations(cfg) {

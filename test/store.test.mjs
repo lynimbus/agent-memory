@@ -41,7 +41,11 @@ import {
   LITERAL_FTS_CANDIDATE_LIMIT,
   buildLiteralMatchClause,
   buildLocalLiteralFtsPrefilterSql,
+  queryLocalOverview,
+  queryLocalRecentMessages,
+  queryLocalSessions,
   queryLocalUserMessagesForSessions,
+  queryLocalUserSessionMetadata,
   saveExplicitMemory,
   searchLocalDb,
 } from "../src/store/sqlite.mjs";
@@ -3427,3 +3431,395 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("buildRecentConversations reuses at most one read-only handle per DB across 40 and 120 sessions and supports nested withReadSession", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-read-session-"));
+  try {
+    const stateDir = path.join(root, "state");
+    const archiveDbPath = path.join(stateDir, "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.db");
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    const db = openArchiveDb(archiveDbPath);
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertMsg = db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `);
+    db.exec("BEGIN;");
+    for (let i = 0; i < 80; i += 1) {
+      const sid = `alma:sess-${i}`;
+      const startMs = baseMs + i * 60_000;
+      const turns = i % 10 === 0
+        ? [...Array.from({ length: 8 }, () => "ok"), `Fallback anchor ${i}`, ...Array.from({ length: 8 }, (_, k) => `tail ${i}-${k}`)]
+        : [`User prompt ${i}-a`, `User prompt ${i}-b`];
+      const lastMs = startMs + (turns.length - 1) * 1000;
+      insertSession.run(
+        sid,
+        "alma",
+        `Archive Topic ${i}`,
+        "/repo/app",
+        new Date(startMs).toISOString(),
+        startMs,
+        new Date(lastMs).toISOString(),
+        lastMs,
+        turns.length,
+        lastMs,
+      );
+      for (let t = 0; t < turns.length; t += 1) {
+        const ms = startMs + t * 1000;
+        insertMsg.run(`${sid}-m${t}`, sid, t, "alma", "user", turns[t], turns[t], new Date(ms).toISOString(), ms);
+      }
+    }
+    db.exec("COMMIT;");
+    db.close();
+
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+      CREATE INDEX idx_ob_messages_session ON messages(session_id, role, visibility, is_meta, timestamp);
+    `);
+    const insertObSess = obDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const insertObMsg = obDb.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 'visible', 0)");
+    obDb.exec("BEGIN;");
+    for (let i = 0; i < 60; i += 1) {
+      const sid = `pi:ob-sess-${i}`;
+      const startMs = baseMs + (i * 60_000) + 30_000;
+      const turns = i % 12 === 0
+        ? [...Array.from({ length: 8 }, () => "ok"), `Obelisk fallback ${i}`, ...Array.from({ length: 8 }, (_, k) => `ob-tail ${i}-${k}`)]
+        : [`Obelisk prompt ${i}-a`, `Obelisk prompt ${i}-b`];
+      const endMs = startMs + (turns.length - 1) * 1000;
+      insertObSess.run(sid, "pi", `Obelisk Topic ${i}`, "/repo/ob", new Date(startMs).toISOString(), new Date(endMs).toISOString(), turns.length);
+      for (let t = 0; t < turns.length; t += 1) {
+        const ms = startMs + t * 1000;
+        insertObMsg.run(`${sid}-m${t}`, sid, "user", turns[t], new Date(ms).toISOString());
+      }
+    }
+    obDb.exec("COMMIT;");
+    obDb.close();
+
+    const cfg = loadConfig({
+      dataDir: stateDir,
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+      },
+    });
+
+    const countOpens = (fn) => {
+      const origRealpath = fs.realpathSync;
+      let archiveOpens = 0;
+      let obeliskOpens = 0;
+      fs.realpathSync = function patchedRealpath(p, ...rest) {
+        if (p === archiveDbPath) archiveOpens += 1;
+        else if (p === obeliskDbPath) obeliskOpens += 1;
+        return origRealpath.call(this, p, ...rest);
+      };
+      try {
+        const value = fn();
+        return { value, archiveOpens, obeliskOpens };
+      } finally {
+        fs.realpathSync = origRealpath;
+      }
+    };
+
+    // 40-session multi-batch run opens each DB at most once
+    const run40 = countOpens(() =>
+      buildRecentConversations(cfg, { maxSessions: 40, maxTotalChars: 50_000 }),
+    );
+    assert.equal(run40.value.sessionCount, 40);
+    assert.equal(run40.archiveOpens, 1, "40-session buildRecentConversations must open archive.sqlite once");
+    assert.equal(run40.obeliskOpens, 1, "40-session buildRecentConversations must open obelisk.db once");
+
+    // 120-session multi-batch run also opens each DB at most once
+    const run120 = countOpens(() =>
+      buildRecentConversations(cfg, { maxSessions: 120, maxTotalChars: 200_000 }),
+    );
+    assert.equal(run120.value.sessionCount, 120);
+    assert.equal(run120.archiveOpens, 1, "120-session buildRecentConversations must open archive.sqlite once");
+    assert.equal(run120.obeliskOpens, 1, "120-session buildRecentConversations must open obelisk.db once");
+
+    // Output matches a store without withReadSession byte-for-byte
+    const plainStore = createStoreApi(cfg);
+    const { withReadSession: _omit, ...noSessionStore } = plainStore;
+    const baseline40 = buildRecentConversations(cfg, {
+      maxSessions: 40,
+      maxTotalChars: 50_000,
+      store: noSessionStore,
+    });
+    assert.equal(run40.value.markdown, baseline40.markdown);
+    assert.deepEqual(run40.value.entries, baseline40.entries);
+
+    // Nested withReadSession reuses outer handles and cleans up on thrown errors
+    const store = createStoreApi(cfg);
+    const nested = countOpens(() =>
+      store.withReadSession(() => {
+        const s1 = store.sessions({ limit: 5 });
+        const inner = store.withReadSession(() => store.recentUserConversations({ limit: 10 }));
+        const s2 = store.sessions({ limit: 5 });
+        assert.equal(s1.length, 5);
+        assert.equal(s2.length, 5);
+        return inner;
+      }),
+    );
+    assert.equal(nested.value.length, 20);
+    assert.equal(nested.archiveOpens, 1);
+    assert.equal(nested.obeliskOpens, 1);
+
+    // Error inside withReadSession closes handles and allows subsequent sessions to work cleanly
+    assert.throws(() => {
+      store.withReadSession(() => {
+        store.sessions({ limit: 1 });
+        throw new Error("boom inside read session");
+      });
+    }, /boom inside read session/);
+    const afterErr = countOpens(() => store.recentUserConversations({ limit: 5 }));
+    assert.equal(afterErr.value.length, 10);
+    assert.equal(afterErr.archiveOpens, 1);
+    assert.equal(afterErr.obeliskOpens, 1);
+
+    // Corrupt Obelisk DB degrades silently with warning inside withReadSession
+    const corruptObPath = path.join(root, "corrupt-obelisk.db");
+    fs.writeFileSync(corruptObPath, "not-a-sqlite-file");
+    const warnings = [];
+    const corruptCfg = loadConfig({
+      dataDir: stateDir,
+      sources: {
+        alma: { enable: false },
+        antigravity: { enable: false },
+        obelisk: { enable: true, dbPath: corruptObPath },
+      },
+    });
+    const corruptStore = createStoreApi(corruptCfg, { onWarning: (msg) => warnings.push(msg) });
+    const degradedBuilt = buildRecentConversations(corruptCfg, {
+      maxSessions: 20,
+      maxTotalChars: 30_000,
+      store: corruptStore,
+    });
+    assert.equal(degradedBuilt.sessionCount, 20);
+    assert.ok(degradedBuilt.entries.every((e) => !e.source.startsWith("obelisk:")));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Obelisk database error/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pure read helpers open 0444 archive read-only without chmod and guard missing legacy tables/columns", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-ro-pure-"));
+  const roDir = path.join(root, "ro-state");
+  const roDbPath = path.join(roDir, "archive.sqlite");
+  try {
+    const db = openArchiveDb(roDbPath);
+    const ts = Date.parse("2026-12-22T12:00:00.000Z");
+    db.prepare(`
+      INSERT INTO sessions (id, source, title, project, project_norm, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms)
+      VALUES ('alma:ro-1', 'alma', 'Readonly Session', '/repo/ro', '/repo/ro', ?, ?, ?, ?, 1, ?)
+    `).run(new Date(ts).toISOString(), ts, new Date(ts).toISOString(), ts, ts);
+    db.prepare(`
+      INSERT INTO messages (id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms)
+      VALUES ('m-ro-1', 'alma:ro-1', 0, 'alma', 'user', 'Readonly hello world', 'readonly hello world', NULL, ?, ?)
+    `).run(new Date(ts).toISOString(), ts);
+    db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+    saveExplicitMemory(db, { content: "Active pinned fact", category: "fact", project: "/repo/ro", now: new Date(ts) });
+    db.close();
+
+    // Verify withReadonlyDb enables PRAGMA query_only = ON
+    const queryOnlyVal = withReadonlyDb(roDbPath, (roDb) => roDb.prepare("PRAGMA query_only").get()?.query_only);
+    assert.equal(Number(queryOnlyVal), 1);
+
+    // Lock down file mode to 0444 and verify pure reads succeed without mutating permissions
+    fs.chmodSync(roDbPath, 0o444);
+    const cfg = loadConfig({
+      dataDir: roDir,
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+    const store = createStoreApi(cfg);
+
+    const ov = queryLocalOverview(roDbPath);
+    assert.equal(ov.sessionCount, 1);
+    assert.equal(ov.messageCount, 1);
+    assert.equal(ov.explicitMemoryCount, 1);
+    assert.equal(queryLocalSessions(roDbPath, { limit: 10 }).length, 1);
+    assert.equal(queryLocalRecentMessages(roDbPath, { sinceMs: ts - 1000, limit: 10 }).length, 1);
+    assert.equal(queryLocalUserSessionMetadata(roDbPath, 10).length, 1);
+    assert.equal(queryLocalUserMessagesForSessions(roDbPath, ["alma:ro-1"]).length, 1);
+    assert.equal(store.sessions({ limit: 10 }).length, 1);
+    assert.equal(store.search({ query: "readonly", limit: 10 }).length, 1);
+    assert.equal(store.turns("alma:ro-1")?.messages.length, 1);
+    assert.equal(store.listExplicit({ limit: 10 }).length, 1);
+    assert.deepEqual(store.recentForgotten({ limit: 10 }), []);
+    assert.equal(fs.statSync(roDbPath).mode & 0o777, 0o444, "pure read helpers must leave 0444 mode unchanged");
+
+    // Empty SQLite DB with no tables returns empty defaults without throwing
+    const emptyDbPath = path.join(root, "empty.sqlite");
+    const emptyRaw = new DatabaseSync(emptyDbPath);
+    emptyRaw.exec("CREATE TABLE dummy (id INTEGER PRIMARY KEY);");
+    emptyRaw.close();
+    fs.chmodSync(emptyDbPath, 0o444);
+
+    assert.deepEqual(queryLocalOverview(emptyDbPath), {
+      sessionCount: 0,
+      messageCount: 0,
+      explicitMemoryCount: 0,
+      earliestAt: null,
+      latestAt: null,
+      bySource: [],
+    });
+    assert.deepEqual(queryLocalSessions(emptyDbPath, { limit: 10 }), []);
+    assert.deepEqual(queryLocalRecentMessages(emptyDbPath, { sinceMs: 0, limit: 10 }), []);
+    assert.deepEqual(queryLocalUserSessionMetadata(emptyDbPath, 10), []);
+    assert.deepEqual(queryLocalUserMessagesForSessions(emptyDbPath, ["alma:1"]), []);
+    const emptyStore = createStoreApi({ ...cfg, archiveDbPath: emptyDbPath });
+    assert.deepEqual(emptyStore.recentForgotten({ limit: 10 }), []);
+    assert.equal(fs.statSync(emptyDbPath).mode & 0o777, 0o444);
+
+    // Legacy DB with sessions/messages but no last_user_at_ms or explicit_memories works read-only
+    const legacyDbPath = path.join(root, "legacy.sqlite");
+    const legacyRaw = new DatabaseSync(legacyDbPath);
+    legacyRaw.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+        role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+      );
+    `);
+    legacyRaw.prepare(
+      "INSERT INTO sessions VALUES ('alma:leg-1', 'alma', 'Legacy', '/repo/leg', ?, ?, ?, ?, 1)",
+    ).run(new Date(ts).toISOString(), ts, new Date(ts).toISOString(), ts);
+    legacyRaw.prepare(
+      "INSERT INTO messages VALUES ('m-leg-1', 'alma:leg-1', 0, 'alma', 'user', 'Legacy user prompt', 'legacy user prompt', NULL, ?, ?)",
+    ).run(new Date(ts).toISOString(), ts);
+    legacyRaw.close();
+    fs.chmodSync(legacyDbPath, 0o444);
+
+    const legOv = queryLocalOverview(legacyDbPath);
+    assert.equal(legOv.sessionCount, 1);
+    assert.equal(legOv.messageCount, 1);
+    assert.equal(legOv.explicitMemoryCount, 0);
+    const legMeta = queryLocalUserSessionMetadata(legacyDbPath, 10);
+    assert.equal(legMeta.length, 1);
+    assert.equal(legMeta[0].id, "alma:leg-1");
+    assert.equal(Number(legMeta[0].last_user_ms), ts);
+    assert.equal(fs.statSync(legacyDbPath).mode & 0o777, 0o444);
+  } finally {
+    try { fs.chmodSync(roDbPath, 0o600); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb memoizes schema init per (path, dev, ino), keeps foreign_keys ON, and invalidates on inode replacement", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-schema-cache-"));
+  try {
+    const stateDir = path.join(root, "state");
+    const archiveDbPath = path.join(stateDir, "archive.sqlite");
+
+    // 1. First open initializes full schema and populates cache
+    const db1 = openArchiveDb(archiveDbPath);
+    assert.equal(Number(db1.prepare("PRAGMA foreign_keys").get()?.foreign_keys), 1);
+    db1.close();
+
+    // 2. Drop a non-critical index via raw DatabaseSync on the SAME inode; cached openArchiveDb must skip SCHEMA_SQL
+    const rawSameInode = new DatabaseSync(archiveDbPath);
+    rawSameInode.exec("DROP INDEX idx_messages_source;");
+    rawSameInode.close();
+
+    const db2 = openArchiveDb(archiveDbPath);
+    try {
+      assert.equal(Number(db2.prepare("PRAGMA foreign_keys").get()?.foreign_keys), 1, "PRAGMA foreign_keys must stay ON on cached opens");
+      const hasIdx = db2
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_source'")
+        .get();
+      assert.equal(hasIdx, undefined, "Cached openArchiveDb must skip SCHEMA_SQL for unchanged inode");
+    } finally {
+      db2.close();
+    }
+
+    // 3. Replace archive.sqlite with a brand-new empty SQLite file (new inode) -> cache must invalidate and run SCHEMA_SQL
+    const oldIno = fs.statSync(archiveDbPath).ino;
+    const replacementPath = path.join(stateDir, "archive-replacement.sqlite");
+    const emptyReplacement = new DatabaseSync(replacementPath);
+    emptyReplacement.exec("CREATE TABLE placeholder (id INTEGER PRIMARY KEY);");
+    emptyReplacement.close();
+    fs.renameSync(replacementPath, archiveDbPath);
+    const newIno = fs.statSync(archiveDbPath).ino;
+    assert.notEqual(newIno, oldIno, "Replacement file must have a distinct inode");
+
+    const db3 = openArchiveDb(archiveDbPath);
+    try {
+      assert.equal(Number(db3.prepare("PRAGMA foreign_keys").get()?.foreign_keys), 1);
+      const tables = new Set(
+        db3.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name),
+      );
+      assert.ok(tables.has("sessions"), "Inode replacement must trigger SCHEMA_SQL and create sessions");
+      assert.ok(tables.has("messages"), "Inode replacement must trigger SCHEMA_SQL and create messages");
+      assert.ok(tables.has("explicit_memories"), "Inode replacement must trigger SCHEMA_SQL and create explicit_memories");
+      assert.ok(tables.has("ingest_meta"), "Inode replacement must trigger SCHEMA_SQL and create ingest_meta");
+      const hasIdx = db3
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_source'")
+        .get();
+      assert.ok(hasIdx, "Inode replacement must recreate indexes via SCHEMA_SQL");
+    } finally {
+      db3.close();
+    }
+
+    // 4. No-op collectAll across 5 enabled sources runs SCHEMA_SQL once instead of 5 times
+    const syncStateDir = path.join(root, "sync-state");
+    const almaDbPath = path.join(root, "alma.db");
+    const almaRaw = new DatabaseSync(almaDbPath);
+    almaRaw.exec(`
+      CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT, workspace_id TEXT);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT, created_at TEXT, model TEXT);
+      CREATE TABLE workspaces (id TEXT PRIMARY KEY, path TEXT);
+    `);
+    almaRaw.close();
+    const agyDir = path.join(root, "agy");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    const cursorDir = path.join(root, "cursor");
+    for (const d of [agyDir, claudeDir, codexDir, cursorDir]) fs.mkdirSync(d, { recursive: true });
+
+    const syncCfg = loadConfig({
+      dataDir: syncStateDir,
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        antigravity: { enable: true, brainDir: agyDir },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+        cursor: { enable: true, storageDir: cursorDir },
+        obelisk: { enable: false },
+      },
+    });
+    // First collectAll initializes archive.sqlite once across all 5 collectors
+    collectAll(syncCfg);
+    const syncDb = syncCfg.archiveDbPath;
+    // Drop idx_messages_source on the initialized inode, then run no-op collectAll across all 5 sources
+    const rawSync = new DatabaseSync(syncDb);
+    rawSync.exec("DROP INDEX idx_messages_source;");
+    rawSync.close();
+    collectAll(syncCfg);
+    const verifySync = new DatabaseSync(syncDb, { readOnly: true });
+    try {
+      const idxAfterNoop = verifySync
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_source'")
+        .get();
+      assert.equal(idxAfterNoop, undefined, "No-op collectAll across 5 sources must not re-run SCHEMA_SQL on cached inode");
+    } finally {
+      verifySync.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

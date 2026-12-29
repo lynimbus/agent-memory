@@ -18,8 +18,8 @@ import {
   queryObeliskRecentMessages,
   queryObeliskSessionsDb,
   queryObeliskTurnsDb,
-  queryObeliskUserMessagesForSessions,
-  queryObeliskUserSessionMetadata,
+  queryObeliskUserMessagesForSessionsDb,
+  queryObeliskUserSessionMetadataDb,
   searchObeliskWithDb,
   withObeliskDb,
 } from "./obelisk.mjs";
@@ -36,17 +36,19 @@ import {
   forgetExplicitMemory,
   listExplicitMemories,
   listRecentForgottenMemories,
+  openReadonlyDb,
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessionsDb,
   queryLocalTurnsDb,
-  queryLocalUserMessagesForSessions,
-  queryLocalUserSessionMetadata,
+  queryLocalUserMessagesForSessionsDb,
+  queryLocalUserSessionMetadataDb,
   restoreExplicitMemory,
   saveExplicitMemory,
   searchExplicitMemoriesDb,
   searchLocalDb,
   withArchiveDb,
+  withReadonlyDb,
 } from "./sqlite.mjs";
 
 function dedupeSessionsPreferLocal(sessions, limit) {
@@ -105,16 +107,27 @@ function appendLoadedUserMessages(
   }
 }
 
-function getRecentUserSessionMetadata(
-  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags: shouldStripPrivate = true },
-  { limit = 120 } = {},
-) {
+function getRecentUserSessionMetadata(ctx, { limit = 120 } = {}) {
+  const {
+    archiveDbPath,
+    obeliskPath,
+    excludedProjects,
+    isExcludedProject,
+    stripPrivateTags: shouldStripPrivate = true,
+    onWarning = null,
+  } = ctx;
   const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
+  const providers = getReadProviders(ctx);
   const byKey = new Map();
   const formatTitle = (rawTitle) =>
     sanitizeSingleLine(shouldStripPrivate ? stripPrivateTags(rawTitle ?? "") : String(rawTitle ?? ""));
 
-  for (const s of queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects })) {
+  const localRows = providers.withArchiveRead(
+    archiveDbPath,
+    (db) => queryLocalUserSessionMetadataDb(db, fetchLimit, { excludedProjects }),
+    { fallback: [] },
+  );
+  for (const s of localRows) {
     if (isExcludedProject(s.project)) continue;
     const lastMs = Number(s.last_user_ms || 0);
     byKey.set(canonicalSessionKey(s.id), {
@@ -128,7 +141,12 @@ function getRecentUserSessionMetadata(
     });
   }
 
-  for (const s of queryObeliskUserSessionMetadata(obeliskPath, fetchLimit, { excludedProjects })) {
+  const obeliskRows = providers.withObeliskRead(
+    obeliskPath,
+    (db) => queryObeliskUserSessionMetadataDb(db, fetchLimit, { excludedProjects }),
+    { fallback: [], onWarning },
+  );
+  for (const s of obeliskRows) {
     if (isExcludedProject(s.project)) continue;
     const key = canonicalSessionKey(s.id);
     if (byKey.has(key)) continue;
@@ -147,11 +165,8 @@ function getRecentUserSessionMetadata(
   return [...byKey.values()].sort((a, b) => b.last_user_ms - a.last_user_ms);
 }
 
-function loadUserMessagesForSessions(
-  { archiveDbPath, obeliskPath, isExcludedProject, stripPrivateTags },
-  sessionMetas = [],
-  { edgeTurnLimit = null } = {},
-) {
+function loadUserMessagesForSessions(ctx, sessionMetas = [], { edgeTurnLimit = null } = {}) {
+  const { archiveDbPath, obeliskPath, isExcludedProject, stripPrivateTags, onWarning = null } = ctx;
   const result = new Map();
   if (!sessionMetas || sessionMetas.length === 0) return result;
 
@@ -166,9 +181,14 @@ function loadUserMessagesForSessions(
     else archiveIds.push(meta.session_id);
   }
 
+  const providers = getReadProviders(ctx);
   const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
   if (archiveIds.length > 0) {
-    const rows = queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit });
+    const rows = providers.withArchiveRead(
+      archiveDbPath,
+      (db) => queryLocalUserMessagesForSessionsDb(db, archiveIds, { edgeTurnLimit }),
+      { fallback: [] },
+    );
     appendLoadedUserMessages(result, rows, {
       useWindow,
       edgeTurnLimit,
@@ -178,7 +198,11 @@ function loadUserMessagesForSessions(
     });
   }
   if (obeliskIds.length > 0) {
-    const rows = queryObeliskUserMessagesForSessions(obeliskPath, obeliskIds, { edgeTurnLimit });
+    const rows = providers.withObeliskRead(
+      obeliskPath,
+      (db) => queryObeliskUserMessagesForSessionsDb(db, obeliskIds, { edgeTurnLimit }),
+      { fallback: [], onWarning },
+    );
     appendLoadedUserMessages(result, rows, {
       useWindow,
       edgeTurnLimit,
@@ -191,17 +215,19 @@ function loadUserMessagesForSessions(
 }
 
 function getRecentUserConversations(ctx, { limit = 120 } = {}) {
-  const metas = getRecentUserSessionMetadata(ctx, { limit });
-  if (metas.length === 0) return [];
-  const msgsBySession = loadUserMessagesForSessions(ctx, metas);
-  const results = [];
-  for (const meta of metas) {
-    const messages = msgsBySession.get(meta.session_id)?.messages || [];
-    if (messages.length === 0) continue;
-    const { origin, ...publicMeta } = meta;
-    results.push({ ...publicMeta, messages });
-  }
-  return results;
+  return withReadSession(ctx, () => {
+    const metas = getRecentUserSessionMetadata(ctx, { limit });
+    if (metas.length === 0) return [];
+    const msgsBySession = loadUserMessagesForSessions(ctx, metas);
+    const results = [];
+    for (const meta of metas) {
+      const messages = msgsBySession.get(meta.session_id)?.messages || [];
+      if (messages.length === 0) continue;
+      const { origin, ...publicMeta } = meta;
+      results.push({ ...publicMeta, messages });
+    }
+    return results;
+  });
 }
 
 function getOverview({ archiveDbPath, obeliskPath }) {
@@ -229,11 +255,83 @@ function resolveWarningHandler(ctxOnWarning, callOnWarning) {
 const syncReadProviders = {
   withArchiveRead: (archiveDbPath, fn, { fallback = null } = {}) => {
     if (!archiveDbPath || !fs.existsSync(archiveDbPath)) return fallback;
-    return withArchiveDb(archiveDbPath, fn);
+    return withReadonlyDb(archiveDbPath, fn);
   },
   withObeliskRead: (obeliskPath, fn, { fallback = null, onWarning = null } = {}) =>
     withObeliskDb(obeliskPath, fn, { fallback, onWarning }),
 };
+
+function createSessionReadProviders(session) {
+  return {
+    withArchiveRead: (archiveDbPath, fn, { fallback = null } = {}) => {
+      if (!archiveDbPath) return fallback;
+      if (session.archiveDbPath !== archiveDbPath) {
+        return syncReadProviders.withArchiveRead(archiveDbPath, fn, { fallback });
+      }
+      if (!session.archiveHandle) {
+        if (session.archiveMissing || !fs.existsSync(archiveDbPath)) {
+          session.archiveMissing = true;
+          return fallback;
+        }
+        session.archiveHandle = openReadonlyDb(archiveDbPath);
+      }
+      return fn(session.archiveHandle.db);
+    },
+    withObeliskRead: (obeliskPath, fn, { fallback = null, onWarning = null } = {}) => {
+      if (!obeliskPath) return fallback;
+      if (session.obeliskPath !== obeliskPath) {
+        return syncReadProviders.withObeliskRead(obeliskPath, fn, { fallback, onWarning });
+      }
+      if (session.obeliskFailed) return fallback;
+      try {
+        if (!session.obeliskHandle) {
+          if (!fs.existsSync(obeliskPath)) {
+            session.obeliskFailed = true;
+            return fallback;
+          }
+          session.obeliskHandle = openReadonlyDb(obeliskPath);
+        }
+        return fn(session.obeliskHandle.db);
+      } catch (err) {
+        if (session.obeliskHandle) {
+          session.obeliskHandle.close();
+          session.obeliskHandle = null;
+        }
+        session.obeliskFailed = true;
+        if (typeof onWarning === "function") {
+          onWarning(`Obelisk database error (${obeliskPath}): ${err?.message || String(err)}`);
+        }
+        return fallback;
+      }
+    },
+  };
+}
+
+function getReadProviders(ctx) {
+  return ctx.readSession ? ctx.readSession.providers : syncReadProviders;
+}
+
+function withReadSession(ctx, fn) {
+  if (ctx.readSession) return fn();
+  const session = {
+    archiveDbPath: ctx.archiveDbPath,
+    obeliskPath: ctx.obeliskPath,
+    archiveHandle: null,
+    archiveMissing: false,
+    obeliskHandle: null,
+    obeliskFailed: false,
+    providers: null,
+  };
+  session.providers = createSessionReadProviders(session);
+  ctx.readSession = session;
+  try {
+    return fn();
+  } finally {
+    ctx.readSession = null;
+    if (session.archiveHandle) session.archiveHandle.close();
+    if (session.obeliskHandle) session.obeliskHandle.close();
+  }
+}
 
 export { resolveSourceFilter };
 
@@ -273,7 +371,7 @@ export function listSessionsWithProviders(
 }
 
 function listSessions(ctx, opts = {}) {
-  return listSessionsWithProviders(ctx, opts, syncReadProviders);
+  return listSessionsWithProviders(ctx, opts, getReadProviders(ctx));
 }
 
 const RRF_K = 60;
@@ -416,7 +514,7 @@ export function searchArchiveWithProviders(
 }
 
 function searchArchive(ctx, opts = {}) {
-  return searchArchiveWithProviders(ctx, opts, syncReadProviders);
+  return searchArchiveWithProviders(ctx, opts, getReadProviders(ctx));
 }
 
 function saveExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
@@ -439,7 +537,7 @@ export function listExplicitWithProviders(
 }
 
 function listExplicit(ctx, opts = {}) {
-  return listExplicitWithProviders(ctx, opts, syncReadProviders);
+  return listExplicitWithProviders(ctx, opts, getReadProviders(ctx));
 }
 
 function editExplicit({ archiveDbPath }, opts = {}) {
@@ -494,10 +592,12 @@ function restoreExplicit({ archiveDbPath }, opts = {}) {
   return withArchiveDb(archiveDbPath, (db) => restoreExplicitMemory(db, opts));
 }
 
-function recentForgotten({ archiveDbPath, excludedProjects, isExcludedProject }, opts = {}) {
-  if (!fs.existsSync(archiveDbPath)) return [];
-  const rows = withArchiveDb(archiveDbPath, (db) =>
-    listRecentForgottenMemories(db, { ...opts, excludedProjects }),
+function recentForgotten(ctx, opts = {}) {
+  const { archiveDbPath, excludedProjects, isExcludedProject } = ctx;
+  const rows = getReadProviders(ctx).withArchiveRead(
+    archiveDbPath,
+    (db) => listRecentForgottenMemories(db, { ...opts, excludedProjects }),
+    { fallback: [] },
   );
   return rows.filter((row) => !isExcludedProject(row.project));
 }
@@ -543,7 +643,7 @@ export function getTurnsWithProviders(
 }
 
 function getTurns(ctx, sessionId, opts = {}) {
-  return getTurnsWithProviders(ctx, sessionId, opts, syncReadProviders);
+  return getTurnsWithProviders(ctx, sessionId, opts, getReadProviders(ctx));
 }
 
 function resolveSqlTargetPath({ archiveDbPath, obeliskPath, obeliskEnabled }, target) {
@@ -625,9 +725,11 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     isExcludedProject: compileProjectMatcher(excludedProjects),
     stripPrivateTags,
     onWarning: typeof onWarning === "function" ? onWarning : null,
+    readSession: null,
   };
 
   return {
+    withReadSession: (fn) => withReadSession(ctx, fn),
     overview: () => getOverview(ctx),
     sessions: (opts) => listSessions(ctx, opts),
     sessionsAsync: (opts) => runReadInWorker("sessions", ctx, opts),

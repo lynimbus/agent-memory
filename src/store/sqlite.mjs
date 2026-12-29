@@ -120,7 +120,7 @@ export function openSnapshotDb(resolved, directErr, onTempDir) {
   }
 }
 
-export function withReadonlyDb(dbPath, fn, { onTempDir = null } = {}) {
+export function openReadonlyDb(dbPath, { onTempDir = null } = {}) {
   if (!dbPath || !fs.existsSync(dbPath)) throw new Error(`SQLite database not found: ${dbPath}`);
   const resolved = fs.realpathSync(dbPath);
   let db = null;
@@ -136,18 +136,56 @@ export function withReadonlyDb(dbPath, fn, { onTempDir = null } = {}) {
     ({ db, tmpDir } = openSnapshotDb(resolved, directErr, onTempDir));
   }
 
+  let closed = false;
+  return {
+    db,
+    close() {
+      if (closed) return;
+      closed = true;
+      if (db) try { db.close(); } catch {}
+      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    },
+  };
+}
+
+export function withReadonlyDb(dbPath, fn, { onTempDir = null } = {}) {
+  const handle = openReadonlyDb(dbPath, { onTempDir });
   // Phase 2: Execute callback outside the open/probe catch so query errors propagate directly.
   try {
-    return fn(db);
+    return fn(handle.db);
   } finally {
-    if (db) try { db.close(); } catch {}
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    handle.close();
+  }
+}
+
+const initializedArchiveSchemaCache = new Map();
+
+function ensurePrivateMode(filePath, mode) {
+  try {
+    const st = fs.statSync(filePath);
+    if ((st.mode & 0o077) !== 0) {
+      safeChmodSync(filePath, mode);
+    }
+  } catch {
+    // Ignore missing files (e.g. absent -wal/-shm sidecars) or non-POSIX FS.
   }
 }
 
 function tightenSqlitePermissions(archiveDbPath) {
   for (const filePath of [archiveDbPath, `${archiveDbPath}-wal`, `${archiveDbPath}-shm`]) {
-    if (fs.existsSync(filePath)) safeChmodSync(filePath, 0o600);
+    ensurePrivateMode(filePath, 0o600);
+  }
+}
+
+function recordInitializedArchiveSchema(archiveDbPath) {
+  try {
+    const resolved = fs.realpathSync(archiveDbPath);
+    const stat = fs.statSync(resolved);
+    if (stat.isFile()) {
+      initializedArchiveSchemaCache.set(resolved, { dev: stat.dev, ino: stat.ino });
+    }
+  } catch {
+    // Best-effort cache population; ignore if path cannot be stat'd.
   }
 }
 
@@ -217,49 +255,78 @@ function runImmediateTx(db, fn) {
 
 export function openArchiveDb(archiveDbPath) {
   const dir = path.dirname(archiveDbPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  safeChmodSync(dir, 0o700);
-  const db = new DatabaseSync(archiveDbPath, { timeout: 5000 });
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
+  let resolved = null;
+  let stat = null;
+  try {
+    resolved = fs.realpathSync(archiveDbPath);
+    stat = fs.statSync(resolved);
+  } catch {
+    // File does not exist yet; proceed to full initialization.
+  }
 
-  const existingCols = db.prepare("PRAGMA table_info(sessions)").all();
-  if (existingCols.length === 0) {
+  if (resolved && stat?.isFile()) {
+    const cached = initializedArchiveSchemaCache.get(resolved);
+    if (cached && cached.dev === stat.dev && cached.ino === stat.ino) {
+      ensurePrivateMode(dir, 0o700);
+      if ((stat.mode & 0o077) !== 0) safeChmodSync(resolved, 0o600);
+      const db = new DatabaseSync(resolved, { timeout: 5000 });
+      db.exec("PRAGMA foreign_keys = ON;");
+      ensurePrivateMode(`${resolved}-wal`, 0o600);
+      ensurePrivateMode(`${resolved}-shm`, 0o600);
+      return db;
+    }
+  }
+
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensurePrivateMode(dir, 0o700);
+  const db = new DatabaseSync(archiveDbPath, { timeout: 5000 });
+  try {
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+
+    const existingCols = db.prepare("PRAGMA table_info(sessions)").all();
+    if (existingCols.length === 0) {
+      db.exec(SCHEMA_SQL);
+      setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
+      setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
+      setMeta(db, PROJECT_NORM_BACKFILL_KEY, { completed: true });
+      tightenSqlitePermissions(archiveDbPath);
+      recordInitializedArchiveSchema(archiveDbPath);
+      return db;
+    }
+    if (!existingCols.some((col) => col.name === "last_user_at_ms")) {
+      runImmediateTx(db, () => {
+        db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+        const cols = db.prepare("PRAGMA table_info(sessions)").all();
+        if (!cols.some((col) => col.name === "last_user_at_ms")) db.exec("ALTER TABLE sessions ADD COLUMN last_user_at_ms INTEGER;");
+        if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db);
+      });
+    }
+    if (!existingCols.some((col) => col.name === "project_norm")) {
+      runImmediateTx(db, () => {
+        db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+        const cols = db.prepare("PRAGMA table_info(sessions)").all();
+        if (!cols.some((col) => col.name === "project_norm")) db.exec("ALTER TABLE sessions ADD COLUMN project_norm TEXT;");
+        if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db);
+      });
+    }
     db.exec(SCHEMA_SQL);
-    setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
-    setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
-    setMeta(db, PROJECT_NORM_BACKFILL_KEY, { completed: true });
+    if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
+      runImmediateTx(db, () => { if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db); });
+    }
+    if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) {
+      runImmediateTx(db, () => { if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db); });
+    }
+    if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) {
+      runImmediateTx(db, () => { if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) migrateMessagesFtsExternalContent(db); });
+    }
     tightenSqlitePermissions(archiveDbPath);
+    recordInitializedArchiveSchema(archiveDbPath);
     return db;
+  } catch (err) {
+    try { db.close(); } catch {}
+    throw err;
   }
-  if (!existingCols.some((col) => col.name === "last_user_at_ms")) {
-    runImmediateTx(db, () => {
-      db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
-      const cols = db.prepare("PRAGMA table_info(sessions)").all();
-      if (!cols.some((col) => col.name === "last_user_at_ms")) db.exec("ALTER TABLE sessions ADD COLUMN last_user_at_ms INTEGER;");
-      if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db);
-    });
-  }
-  if (!existingCols.some((col) => col.name === "project_norm")) {
-    runImmediateTx(db, () => {
-      db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
-      const cols = db.prepare("PRAGMA table_info(sessions)").all();
-      if (!cols.some((col) => col.name === "project_norm")) db.exec("ALTER TABLE sessions ADD COLUMN project_norm TEXT;");
-      if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db);
-    });
-  }
-  db.exec(SCHEMA_SQL);
-  if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
-    runImmediateTx(db, () => { if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db); });
-  }
-  if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) {
-    runImmediateTx(db, () => { if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db); });
-  }
-  if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) {
-    runImmediateTx(db, () => { if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) migrateMessagesFtsExternalContent(db); });
-  }
-  tightenSqlitePermissions(archiveDbPath);
-  return db;
 }
 
 export function withArchiveDb(archiveDbPath, fn) {
@@ -821,14 +888,23 @@ export function searchLocalDb(
 }
 
 export function queryLocalOverview(archiveDbPath) {
-  if (!fs.existsSync(archiveDbPath)) {
+  if (!archiveDbPath || !fs.existsSync(archiveDbPath)) {
     return { sessionCount: 0, messageCount: 0, explicitMemoryCount: 0, earliestAt: null, latestAt: null, bySource: [] };
   }
-  return withArchiveDb(archiveDbPath, (db) => {
-    const sessions = db.prepare("SELECT COUNT(*) AS c, MIN(created_at) AS min_at, MAX(updated_at) AS max_at FROM sessions").get();
-    const messages = db.prepare("SELECT COUNT(*) AS c FROM messages").get();
-    const explicit = db.prepare("SELECT COUNT(*) AS c FROM explicit_memories WHERE status = 'active'").get();
-    const bySource = db.prepare("SELECT source, COUNT(*) AS c FROM messages GROUP BY source ORDER BY source").all();
+  return withReadonlyDb(archiveDbPath, (db) => {
+    const hasSessions = hasTable(db, "sessions");
+    const hasMessages = hasTable(db, "messages");
+    const hasExplicit = hasTable(db, "explicit_memories");
+    const sessions = hasSessions
+      ? db.prepare("SELECT COUNT(*) AS c, MIN(created_at) AS min_at, MAX(updated_at) AS max_at FROM sessions").get()
+      : null;
+    const messages = hasMessages ? db.prepare("SELECT COUNT(*) AS c FROM messages").get() : null;
+    const explicit = hasExplicit
+      ? db.prepare("SELECT COUNT(*) AS c FROM explicit_memories WHERE status = 'active'").get()
+      : null;
+    const bySource = hasMessages
+      ? db.prepare("SELECT source, COUNT(*) AS c FROM messages GROUP BY source ORDER BY source").all()
+      : [];
     return {
       sessionCount: Number(sessions?.c ?? 0), messageCount: Number(messages?.c ?? 0),
       explicitMemoryCount: Number(explicit?.c ?? 0),
@@ -871,75 +947,100 @@ export function queryLocalSessions(
   { source = null, since = null, until = null, project = null, limit = 25, excludedProjects = [] } = {},
 ) {
   const filter = resolveSourceFilter(source);
-  if (!fs.existsSync(archiveDbPath) || !filter.queryLocal) return [];
-  return withArchiveDb(archiveDbPath, (db) =>
+  if (!archiveDbPath || !fs.existsSync(archiveDbPath) || !filter.queryLocal) return [];
+  return withReadonlyDb(archiveDbPath, (db) =>
     queryLocalSessionsDb(db, { source, since, until, project, limit, excludedProjects }),
   );
 }
 
 export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit, excludedProjects = [] }) {
-  if (!fs.existsSync(archiveDbPath)) return [];
+  if (!archiveDbPath || !fs.existsSync(archiveDbPath)) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const sql = `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at, m.created_at_ms,
                       s.title AS session_title, s.project
                FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
                WHERE m.created_at_ms >= ? AND m.role != 'tool' ORDER BY m.created_at_ms DESC`;
-  return withArchiveDb(archiveDbPath, (db) =>
-    runFilteredOrLimitedQuery(db, sql, [sinceMs], limit, isExcluded).reverse(),
-  );
+  return withReadonlyDb(archiveDbPath, (db) => {
+    if (!hasTable(db, "messages") || !hasTable(db, "sessions")) return [];
+    return runFilteredOrLimitedQuery(db, sql, [sinceMs], limit, isExcluded).reverse();
+  });
 }
 
-export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects = [] } = {}) {
-  if (!fs.existsSync(archiveDbPath)) return [];
+export function queryLocalUserSessionMetadataDb(db, fetchLimit, { excludedProjects = [] } = {}) {
+  if (!hasTable(db, "sessions")) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
-  return withArchiveDb(archiveDbPath, (db) =>
-    runFilteredOrLimitedQuery(
+  if (hasColumn(db, "sessions", "last_user_at_ms")) {
+    return runFilteredOrLimitedQuery(
       db,
       `SELECT id, source, title, project, last_user_at_ms AS last_user_ms
        FROM sessions WHERE last_user_at_ms IS NOT NULL ORDER BY last_user_at_ms DESC`,
       [],
       fetchLimit,
       isExcluded,
-    ),
+    );
+  }
+  if (!hasTable(db, "messages")) return [];
+  return runFilteredOrLimitedQuery(
+    db,
+    `SELECT s.id, s.source, s.title, s.project, MAX(m.created_at_ms) AS last_user_ms
+     FROM messages m JOIN sessions s ON s.id = m.session_id
+     WHERE m.role = 'user'
+     GROUP BY s.id
+     ORDER BY last_user_ms DESC`,
+    [],
+    fetchLimit,
+    isExcluded,
   );
 }
 
-export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit = null } = {}) {
-  if (!archiveIds || archiveIds.length === 0 || !fs.existsSync(archiveDbPath)) return [];
+export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects = [] } = {}) {
+  if (!archiveDbPath || !fs.existsSync(archiveDbPath)) return [];
+  return withReadonlyDb(archiveDbPath, (db) =>
+    queryLocalUserSessionMetadataDb(db, fetchLimit, { excludedProjects }),
+  );
+}
+
+export function queryLocalUserMessagesForSessionsDb(db, archiveIds, { edgeTurnLimit = null } = {}) {
+  if (!archiveIds || archiveIds.length === 0 || !hasTable(db, "messages")) return [];
   const useWindow = Number.isInteger(edgeTurnLimit) && edgeTurnLimit > 0;
   const placeholders = archiveIds.map(() => "?").join(", ");
-  return withArchiveDb(archiveDbPath, (db) => {
-    if (useWindow) {
-      return db.prepare(
-        `WITH ranked AS (
-           SELECT
-             rowid AS msg_rowid,
-             session_id,
-             ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
-             COUNT(*) OVER (PARTITION BY session_id) AS total_cnt
-           FROM messages
-           WHERE role = 'user' AND session_id IN (${placeholders})
-         )
-         SELECT
-           r.session_id,
-           m.content,
-           m.created_at,
-           m.created_at_ms,
-           r.rn_asc,
-           (r.total_cnt - r.rn_asc + 1) AS rn_desc
-         FROM ranked r
-         JOIN messages m ON m.rowid = r.msg_rowid
-         WHERE r.rn_asc <= ? OR (r.total_cnt - r.rn_asc + 1) <= ?
-         ORDER BY r.session_id, r.rn_asc ASC`,
-      ).all(...archiveIds, edgeTurnLimit, edgeTurnLimit);
-    }
+  if (useWindow) {
     return db.prepare(
-      `SELECT session_id, content, created_at, created_at_ms
-       FROM messages
-       WHERE role = 'user' AND session_id IN (${placeholders})
-       ORDER BY turn_index ASC, created_at_ms ASC`,
-    ).all(...archiveIds);
-  });
+      `WITH ranked AS (
+         SELECT
+           rowid AS msg_rowid,
+           session_id,
+           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index ASC, created_at_ms ASC, id ASC) AS rn_asc,
+           COUNT(*) OVER (PARTITION BY session_id) AS total_cnt
+         FROM messages
+         WHERE role = 'user' AND session_id IN (${placeholders})
+       )
+       SELECT
+         r.session_id,
+         m.content,
+         m.created_at,
+         m.created_at_ms,
+         r.rn_asc,
+         (r.total_cnt - r.rn_asc + 1) AS rn_desc
+       FROM ranked r
+       JOIN messages m ON m.rowid = r.msg_rowid
+       WHERE r.rn_asc <= ? OR (r.total_cnt - r.rn_asc + 1) <= ?
+       ORDER BY r.session_id, r.rn_asc ASC`,
+    ).all(...archiveIds, edgeTurnLimit, edgeTurnLimit);
+  }
+  return db.prepare(
+    `SELECT session_id, content, created_at, created_at_ms
+     FROM messages
+     WHERE role = 'user' AND session_id IN (${placeholders})
+     ORDER BY turn_index ASC, created_at_ms ASC`,
+  ).all(...archiveIds);
+}
+
+export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit = null } = {}) {
+  if (!archiveIds || archiveIds.length === 0 || !archiveDbPath || !fs.existsSync(archiveDbPath)) return [];
+  return withReadonlyDb(archiveDbPath, (db) =>
+    queryLocalUserMessagesForSessionsDb(db, archiveIds, { edgeTurnLimit }),
+  );
 }
 
 function clampNonNegativeInt(value) {
@@ -1115,6 +1216,7 @@ export function listExplicitMemories(
 }
 
 export function listRecentForgottenMemories(db, { sinceMs = null, limit = 25, excludedProjects = [] } = {}) {
+  if (!hasTable(db, "explicit_memories")) return [];
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 25));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const where = ["status = 'forgotten'"];
