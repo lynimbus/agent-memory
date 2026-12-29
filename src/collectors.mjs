@@ -8,6 +8,7 @@
  * (Obelisk's SQLite DB for Pi/Claude/Codex is optionally federated read-only in store.mjs.)
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -1720,7 +1721,45 @@ function extractCursorProjectFromObj(obj, fallbackProject = null) {
   return fallbackProject;
 }
 
-function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivate, isExcluded }) {
+const CURSOR_BUBBLE_QUERY_BATCH_SIZE = 500;
+
+function hashCursorRawValue(value) {
+  const hash = crypto.createHash("sha256");
+  if (typeof value === "string") {
+    hash.update(value, "utf8");
+  } else if (value instanceof Uint8Array) {
+    hash.update(value);
+  } else if (value != null) {
+    hash.update(String(value), "utf8");
+  }
+  return hash.digest("hex").slice(0, 32);
+}
+
+function decodeCursorRowText(value) {
+  return typeof value === "string" ? value : Buffer.from(value).toString("utf8");
+}
+
+function getCursorBubbleKey(bubble, index) {
+  if (bubble && typeof bubble === "object") {
+    if (typeof bubble.bubbleId === "string" && bubble.bubbleId.trim()) return bubble.bubbleId.trim();
+    if (typeof bubble.id === "string" && bubble.id.trim()) return bubble.id.trim();
+  }
+  return `b:${index}`;
+}
+
+function hashCursorKeyList(keys, limit = keys.length) {
+  const hash = crypto.createHash("sha256");
+  for (let i = 0; i < limit; i += 1) {
+    hash.update(keys[i], "utf8");
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+function extractCursorSessionsFromDb(
+  roDb,
+  { workspaceProject, shouldStripPrivate, isExcluded, prevCheckpoint = null, getExistingMessageIds = null },
+) {
   const tables = new Set(
     roDb
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1728,22 +1767,44 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
       .map((r) => r.name),
   );
 
+  const prevComposers =
+    prevCheckpoint && typeof prevCheckpoint.composers === "object" && prevCheckpoint.composers
+      ? prevCheckpoint.composers
+      : null;
+  const prevItems =
+    prevCheckpoint && typeof prevCheckpoint.items === "object" && prevCheckpoint.items
+      ? prevCheckpoint.items
+      : null;
+  const nextComposers = {};
+  const nextItems = {};
+
   const sessionMap = new Map();
   const messageMap = new Map();
   const errorSamples = [];
   let parseErrors = 0;
   let skippedRows = 0;
 
-  const recordConversation = (rawSessionId, { title = "", project = null, createdAt = null, updatedAt = null, bubbles = [] }) => {
+  const recordConversation = (
+    rawSessionId,
+    {
+      title = "",
+      project = null,
+      createdAt = null,
+      updatedAt = null,
+      bubbles = [],
+      incremental = false,
+      allowMetadataOnly = false,
+    },
+  ) => {
     const sid = String(rawSessionId ?? "").trim();
-    if (!sid || !Array.isArray(bubbles) || bubbles.length === 0) {
+    if (!sid || (!allowMetadataOnly && (!Array.isArray(bubbles) || bubbles.length === 0))) {
       skippedRows += 1;
-      return;
+      return false;
     }
     const resolvedProject = project || workspaceProject || null;
     if (resolvedProject && isExcluded(resolvedProject)) {
-      skippedRows += bubbles.length;
-      return;
+      skippedRows += Array.isArray(bubbles) ? bubbles.length : 0;
+      return false;
     }
 
     const normalizedMsgs = [];
@@ -1751,60 +1812,63 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
     let lastTs = null;
     let firstUserTitle = "";
 
-    for (let i = 0; i < bubbles.length; i += 1) {
-      const b = bubbles[i];
-      const role = normalizeCursorRole(b);
-      if (!role) {
-        skippedRows += 1;
-        continue;
+    if (Array.isArray(bubbles)) {
+      for (let i = 0; i < bubbles.length; i += 1) {
+        const b = bubbles[i];
+        const role = normalizeCursorRole(b);
+        if (!role) {
+          skippedRows += 1;
+          continue;
+        }
+        const rawText = extractCursorBubbleText(b);
+        const text = stripSystemWrappers(rawText, {
+          source: "cursor",
+          role,
+          stripPrivateTags: shouldStripPrivate,
+        });
+        if (!text) {
+          skippedRows += 1;
+          continue;
+        }
+        const ts = toIsoAndMs(b.createdAt ?? b.timestamp ?? b.timingInfo?.clientStartTime ?? updatedAt ?? createdAt);
+        if (!firstTs) firstTs = ts;
+        lastTs = ts;
+        if (!firstUserTitle && role === "user") {
+          const cleanFirst = shouldStripPrivate ? stripPrivateTags(text) : text;
+          firstUserTitle = sanitizeSingleLine(cleanFirst).slice(0, 90);
+        }
+        const bubbleKey = getCursorBubbleKey(b, i);
+        const msgId = `cursor:${sid}:${bubbleKey}`;
+        normalizedMsgs.push({
+          id: msgId,
+          session_id: `cursor:${sid}`,
+          source: "cursor",
+          role,
+          content: text,
+          model: role === "assistant" ? (b.modelInfo?.modelName || b.modelType || b.model || null) : null,
+          created_at: ts.iso,
+          created_at_ms: ts.ms,
+        });
       }
-      const rawText = extractCursorBubbleText(b);
-      const text = stripSystemWrappers(rawText, {
-        source: "cursor",
-        role,
-        stripPrivateTags: shouldStripPrivate,
-      });
-      if (!text) {
-        skippedRows += 1;
-        continue;
-      }
-      const ts = toIsoAndMs(b.createdAt ?? b.timestamp ?? b.timingInfo?.clientStartTime ?? updatedAt ?? createdAt);
-      if (!firstTs) firstTs = ts;
-      lastTs = ts;
-      if (!firstUserTitle && role === "user") {
-        const cleanFirst = shouldStripPrivate ? stripPrivateTags(text) : text;
-        firstUserTitle = sanitizeSingleLine(cleanFirst).slice(0, 90);
-      }
-      const bubbleKey =
-        (typeof b.bubbleId === "string" && b.bubbleId.trim()) ||
-        (typeof b.id === "string" && b.id.trim()) ||
-        `b:${i}`;
-      const msgId = `cursor:${sid}:${bubbleKey}`;
-      normalizedMsgs.push({
-        id: msgId,
-        session_id: `cursor:${sid}`,
-        source: "cursor",
-        role,
-        content: text,
-        model: role === "assistant" ? (b.modelInfo?.modelName || b.modelType || b.model || null) : null,
-        created_at: ts.iso,
-        created_at_ms: ts.ms,
-      });
     }
 
-    if (normalizedMsgs.length === 0) return;
+    if (normalizedMsgs.length === 0 && !allowMetadataOnly) return false;
 
-    const tc = createdAt ? toIsoAndMs(createdAt) : firstTs;
-    const tu = updatedAt ? toIsoAndMs(updatedAt) : lastTs;
-    const rawTitle = title || firstUserTitle || sid;
-    const cleanTitle = shouldStripPrivate ? stripPrivateTags(rawTitle) : rawTitle;
+    const tc = createdAt ? toIsoAndMs(createdAt) : (firstTs ?? toIsoAndMs(updatedAt));
+    const tu = updatedAt ? toIsoAndMs(updatedAt) : (lastTs ?? tc);
+    const hasExplicitTitle = typeof title === "string" && title.trim().length > 0;
+    const rawTitle = hasExplicitTitle ? title : (incremental ? "" : (firstUserTitle || sid));
+    const cleanTitle = rawTitle ? (shouldStripPrivate ? stripPrivateTags(rawTitle) : rawTitle) : "";
+    const finalTitle = incremental
+      ? (cleanTitle ? sanitizeSingleLine(cleanTitle) : "")
+      : (sanitizeSingleLine(cleanTitle) || sid);
 
     const fullSessionId = `cursor:${sid}`;
     if (!sessionMap.has(fullSessionId)) {
       sessionMap.set(fullSessionId, {
         id: fullSessionId,
         source: "cursor",
-        title: sanitizeSingleLine(cleanTitle) || sid,
+        title: finalTitle,
         project: resolvedProject,
         created_at: tc.iso,
         created_at_ms: tc.ms,
@@ -1817,50 +1881,105 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
         messageMap.set(m.id, m);
       }
     }
+    return true;
   };
 
   if (tables.has("cursorDiskKV")) {
     const composerRows = roDb
-      .prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
+      .prepare("SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'")
       .all();
 
-    let bubblesByComposer = null;
-    const loadBubblesByComposer = () => {
-      if (bubblesByComposer !== null) return bubblesByComposer;
-      bubblesByComposer = new Map();
-      const bRows = roDb
-        .prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'")
-        .all();
-      for (const row of bRows) {
-        const parts = String(row.key || "").split(":");
-        if (parts.length < 3) continue;
-        const cId = parts[1];
-        const bId = parts.slice(2).join(":");
+    const bubbleRangeStmt = roDb.prepare("SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ?");
+
+    const parseBubbleRows = (bRows, sid) => {
+      const prefix = `bubbleId:${sid}:`;
+      const byBubbleId = new Map();
+      for (const bRow of bRows) {
+        const keyStr = String(bRow.key || "");
+        let bId;
+        if (keyStr.startsWith(prefix)) {
+          bId = keyStr.slice(prefix.length);
+        } else {
+          const parts = keyStr.split(":");
+          if (parts.length < 3) continue;
+          bId = parts.slice(2).join(":");
+        }
+        if (!bId) continue;
         let parsed;
         try {
-          parsed = JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value).toString("utf8"));
+          parsed = JSON.parse(decodeCursorRowText(bRow.value));
         } catch (err) {
           parseErrors += 1;
           pushErrorSample(errorSamples, {
             type: "parse_error",
             table: "cursorDiskKV",
-            key: row.key,
+            key: bRow.key,
             error: formatErrorMessage(err, "Invalid JSON"),
           });
           continue;
         }
         if (!parsed || typeof parsed !== "object") continue;
-        if (!bubblesByComposer.has(cId)) bubblesByComposer.set(cId, new Map());
-        bubblesByComposer.get(cId).set(bId, { bubbleId: bId, ...parsed });
+        byBubbleId.set(bId, { bubbleId: bId, ...parsed });
       }
-      return bubblesByComposer;
+      return byBubbleId;
+    };
+
+    const fetchComposerBubblesByRange = (sid) => {
+      const bRows = bubbleRangeStmt.all(`bubbleId:${sid}:`, `bubbleId:${sid};`);
+      return parseBubbleRows(bRows, sid);
+    };
+
+    const fetchComposerBubblesByIds = (sid, bubbleIds) => {
+      const byBubbleId = new Map();
+      for (let i = 0; i < bubbleIds.length; i += CURSOR_BUBBLE_QUERY_BATCH_SIZE) {
+        const chunk = bubbleIds.slice(i, i + CURSOR_BUBBLE_QUERY_BATCH_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const keys = chunk.map((bId) => `bubbleId:${sid}:${bId}`);
+        const bRows = roDb
+          .prepare(`SELECT key, value FROM cursorDiskKV WHERE key IN (${placeholders})`)
+          .all(...keys);
+        for (const [bId, bubble] of parseBubbleRows(bRows, sid)) {
+          byBubbleId.set(bId, bubble);
+        }
+      }
+      return byBubbleId;
+    };
+
+    const resolveKnownBubbleSet = (sid, keys, prevComp) => {
+      const prevCount = Number.isInteger(prevComp?.n) && prevComp.n >= 0 ? prevComp.n : null;
+      const prevPrefixHash = typeof prevComp?.p === "string" ? prevComp.p : null;
+      if (
+        prevCount !== null &&
+        prevPrefixHash !== null &&
+        keys.length >= prevCount &&
+        hashCursorKeyList(keys, prevCount) === prevPrefixHash
+      ) {
+        return { prefixMatchedCount: prevCount, knownSet: null };
+      }
+      if (typeof getExistingMessageIds === "function") {
+        const msgPrefix = `cursor:${sid}:`;
+        const knownSet = new Set();
+        for (const msgId of getExistingMessageIds(`cursor:${sid}`)) {
+          if (msgId.startsWith(msgPrefix)) knownSet.add(msgId.slice(msgPrefix.length));
+        }
+        return { prefixMatchedCount: 0, knownSet };
+      }
+      return { prefixMatchedCount: 0, knownSet: null };
     };
 
     for (const row of composerRows) {
-      const keySid = String(row.key || "").slice("composerData:".length);
+      const rowKey = String(row.key || "");
+      const rawHash = hashCursorRawValue(row.value);
+      const prevComp = prevComposers ? prevComposers[rowKey] : null;
+      if (prevComp && typeof prevComp === "object" && prevComp.h === rawHash) {
+        nextComposers[rowKey] = prevComp;
+        continue;
+      }
+
+      const keySid = rowKey.slice("composerData:".length);
       let doc;
       try {
-        doc = JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value).toString("utf8"));
+        doc = JSON.parse(decodeCursorRowText(row.value));
       } catch (err) {
         parseErrors += 1;
         pushErrorSample(errorSamples, {
@@ -1869,33 +1988,117 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
           key: row.key,
           error: formatErrorMessage(err, "Invalid JSON"),
         });
+        nextComposers[rowKey] = { h: rawHash };
         continue;
       }
       if (!doc || typeof doc !== "object") {
         skippedRows += 1;
+        nextComposers[rowKey] = { h: rawHash };
         continue;
       }
+
       const sid = doc.composerId || keySid;
       const project = extractCursorProjectFromObj(doc, workspaceProject);
+      const hasPrevCheckpoint = Boolean(prevComp && typeof prevComp === "object");
+      const hadPrevSession = Boolean(hasPrevCheckpoint && prevComp.s === 1);
+
       let bubbles = [];
+      let nextCount = 0;
+      let nextPrefixHash = null;
+
       if (Array.isArray(doc.conversation) && doc.conversation.length > 0) {
-        bubbles = doc.conversation;
-      } else if (Array.isArray(doc.fullConversationHeadersOnly) && doc.fullConversationHeadersOnly.length > 0) {
-        const byComposer = loadBubblesByComposer().get(sid);
-        if (byComposer) {
-          for (const hdr of doc.fullConversationHeadersOnly) {
-            const b = byComposer.get(hdr?.bubbleId);
-            if (b) bubbles.push(b);
+        const allKeys = doc.conversation.map((b, i) => getCursorBubbleKey(b, i));
+        const { prefixMatchedCount, knownSet } = hasPrevCheckpoint
+          ? resolveKnownBubbleSet(sid, allKeys, prevComp)
+          : { prefixMatchedCount: 0, knownSet: null };
+
+        for (let i = prefixMatchedCount; i < doc.conversation.length; i += 1) {
+          const b = doc.conversation[i];
+          const bKey = allKeys[i];
+          if (knownSet && knownSet.has(bKey)) continue;
+          if (
+            b &&
+            typeof b === "object" &&
+            !(typeof b.bubbleId === "string" && b.bubbleId.trim()) &&
+            !(typeof b.id === "string" && b.id.trim())
+          ) {
+            bubbles.push({ ...b, id: bKey });
+          } else {
+            bubbles.push(b);
           }
         }
+        nextCount = allKeys.length;
+        nextPrefixHash = hashCursorKeyList(allKeys, nextCount);
+      } else if (Array.isArray(doc.fullConversationHeadersOnly) && doc.fullConversationHeadersOnly.length > 0) {
+        const headerIds = [];
+        for (const hdr of doc.fullConversationHeadersOnly) {
+          const bId = typeof hdr?.bubbleId === "string" ? hdr.bubbleId.trim() : "";
+          if (bId) headerIds.push(bId);
+        }
+
+        const { prefixMatchedCount, knownSet } = hasPrevCheckpoint
+          ? resolveKnownBubbleSet(sid, headerIds, prevComp)
+          : { prefixMatchedCount: 0, knownSet: null };
+
+        const missingIds = [];
+        const missingSet = new Set();
+        for (let i = prefixMatchedCount; i < headerIds.length; i += 1) {
+          const bId = headerIds[i];
+          if (knownSet && knownSet.has(bId)) continue;
+          if (!missingSet.has(bId)) {
+            missingSet.add(bId);
+            missingIds.push(bId);
+          }
+        }
+
+        let fetched = null;
+        if (!hasPrevCheckpoint) {
+          fetched = fetchComposerBubblesByRange(sid);
+        } else if (missingIds.length > 0) {
+          fetched = fetchComposerBubblesByIds(sid, missingIds);
+        }
+
+        const emittedSet = new Set();
+        let contiguousKnown = prefixMatchedCount;
+        let brokenContiguous = false;
+        for (let i = prefixMatchedCount; i < headerIds.length; i += 1) {
+          const bId = headerIds[i];
+          if (knownSet && knownSet.has(bId)) {
+            if (!brokenContiguous) contiguousKnown += 1;
+            continue;
+          }
+          const b = fetched?.get(bId);
+          if (b) {
+            if (!brokenContiguous) contiguousKnown += 1;
+            if (!emittedSet.has(bId)) {
+              emittedSet.add(bId);
+              bubbles.push(b);
+            }
+          } else {
+            brokenContiguous = true;
+          }
+        }
+        nextCount = contiguousKnown;
+        nextPrefixHash = hashCursorKeyList(headerIds, nextCount);
       }
-      recordConversation(sid, {
+
+      const emitted = recordConversation(sid, {
         title: doc.name || doc.title || "",
         project,
         createdAt: doc.createdAt ?? null,
         updatedAt: doc.lastUpdatedAt ?? doc.updatedAt ?? null,
         bubbles,
+        incremental: hadPrevSession,
+        allowMetadataOnly: hadPrevSession && bubbles.length === 0,
       });
+
+      const nextEntry = { h: rawHash };
+      if (nextCount > 0 && nextPrefixHash) {
+        nextEntry.n = nextCount;
+        nextEntry.p = nextPrefixHash;
+      }
+      if (emitted || hadPrevSession) nextEntry.s = 1;
+      nextComposers[rowKey] = nextEntry;
     }
   }
 
@@ -1907,9 +2110,16 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
       .all();
 
     for (const row of itemRows) {
+      const rowKey = String(row.key || "");
+      const rawHash = hashCursorRawValue(row.value);
+      nextItems[rowKey] = rawHash;
+      if (prevItems && prevItems[rowKey] === rawHash) {
+        continue;
+      }
+
       let doc;
       try {
-        doc = JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value).toString("utf8"));
+        doc = JSON.parse(decodeCursorRowText(row.value));
       } catch (err) {
         parseErrors += 1;
         pushErrorSample(errorSamples, {
@@ -1963,6 +2173,10 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
     parseErrors,
     skippedRows,
     errorSamples,
+    checkpoint: {
+      composers: nextComposers,
+      items: nextItems,
+    },
   };
 }
 
@@ -2003,6 +2217,14 @@ export function collectCursor(cfg, { full = false } = {}) {
     let parseErrors = 0;
     let skippedRows = 0;
 
+    let existingMsgIdsStmt = null;
+    const getExistingMessageIds = (sessionId) => {
+      if (!existingMsgIdsStmt) {
+        existingMsgIdsStmt = archiveDb.prepare("SELECT id FROM messages WHERE session_id = ?");
+      }
+      return existingMsgIdsStmt.all(sessionId).map((r) => r.id);
+    };
+
     for (const candidate of candidates) {
       let fp;
       try {
@@ -2030,6 +2252,17 @@ export function collectCursor(cfg, { full = false } = {}) {
         continue;
       }
 
+      const hasPrevCheckpoint =
+        !full &&
+        Boolean(prev && typeof prev === "object") &&
+        ((prev.composers && typeof prev.composers === "object") || (prev.items && typeof prev.items === "object"));
+      const prevCheckpoint = hasPrevCheckpoint
+        ? {
+            composers: prev.composers && typeof prev.composers === "object" ? prev.composers : null,
+            items: prev.items && typeof prev.items === "object" ? prev.items : null,
+          }
+        : null;
+
       const workspaceProject = readCursorWorkspaceProject(candidate.workspaceJsonPath);
       let extracted;
       try {
@@ -2038,6 +2271,8 @@ export function collectCursor(cfg, { full = false } = {}) {
             workspaceProject,
             shouldStripPrivate,
             isExcluded,
+            prevCheckpoint,
+            getExistingMessageIds,
           }),
         );
       } catch (err) {
@@ -2063,6 +2298,8 @@ export function collectCursor(cfg, { full = false } = {}) {
       nextDbStates[dbKey] = {
         dbStat: fp.dbStat,
         walStat: fp.walStat,
+        composers: extracted.checkpoint.composers,
+        items: extracted.checkpoint.items,
       };
     }
 
@@ -2071,7 +2308,7 @@ export function collectCursor(cfg, { full = false } = {}) {
         ? ingestBatch(
             archiveDb,
             { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
+            { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
           )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 

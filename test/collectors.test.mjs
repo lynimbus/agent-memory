@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { collectAll, collectAlma, collectAntigravity, formatToolResultForL2, TOOL_RESULT_MAX_BYTES } from "../src/collectors.mjs";
+import { collectAll, collectAlma, collectAntigravity, collectCursor, formatToolResultForL2, TOOL_RESULT_MAX_BYTES } from "../src/collectors.mjs";
 import { formatTranscriptForDreaming } from "../src/dreaming.mjs";
 import { loadConfig } from "../src/config.mjs";
 import * as messageClean from "../src/message-clean.mjs";
@@ -2498,3 +2498,375 @@ test("L2 collectors store high-signal tool_result as role='tool' searchable in L
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("collectCursor uses indexed queries, skips unchanged composers on unrelated KV writes, and ingests only new bubbles or metadata updates", () => {
+  const root = makeTempDir("agent-memory-cursor-incremental-");
+  try {
+    const dataDir = path.join(root, "state");
+    const cursorDir = path.join(root, "cursor");
+    const globalDir = path.join(cursorDir, "globalStorage");
+    fs.mkdirSync(globalDir, { recursive: true });
+    const dbPath = path.join(globalDir, "state.vscdb");
+
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);");
+
+    const insertKv = db.prepare("INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)");
+    const insertItem = db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)");
+
+    // Composer 1: fullConversationHeadersOnly
+    insertKv.run(
+      "composerData:comp-1",
+      JSON.stringify({
+        composerId: "comp-1",
+        name: "Auth refactor",
+        workspaceUri: "file:///home/dev/app-one",
+        createdAt: "2026-12-23T10:00:00.000Z",
+        lastUpdatedAt: "2026-12-23T10:02:00.000Z",
+        fullConversationHeadersOnly: [
+          { bubbleId: "b1", type: 1 },
+          { bubbleId: "b2", type: 2 },
+        ],
+      }),
+    );
+    insertKv.run(
+      "bubbleId:comp-1:b1",
+      JSON.stringify({ type: 1, text: "Refactor OAuth token refresh", createdAt: "2026-12-23T10:00:00.000Z" }),
+    );
+    insertKv.run(
+      "bubbleId:comp-1:b2",
+      JSON.stringify({ type: 2, text: "Split refresh logic into a mutex-guarded helper.", createdAt: "2026-12-23T10:02:00.000Z" }),
+    );
+
+    // Composer 2: fullConversationHeadersOnly (will receive a metadata-only update later)
+    insertKv.run(
+      "composerData:comp-2",
+      JSON.stringify({
+        composerId: "comp-2",
+        name: "Initial Comp2 Title",
+        workspaceUri: "file:///home/dev/app-two",
+        createdAt: "2026-12-23T11:00:00.000Z",
+        lastUpdatedAt: "2026-12-23T11:02:00.000Z",
+        fullConversationHeadersOnly: [
+          { bubbleId: "c1", type: 1 },
+          { bubbleId: "c2", type: 2 },
+        ],
+      }),
+    );
+    insertKv.run(
+      "bubbleId:comp-2:c1",
+      JSON.stringify({ type: 1, text: "Optimize CSS grid layout", createdAt: "2026-12-23T11:00:00.000Z" }),
+    );
+    insertKv.run(
+      "bubbleId:comp-2:c2",
+      JSON.stringify({ type: 2, text: "Use minmax(0, 1fr) to avoid horizontal overflow.", createdAt: "2026-12-23T11:02:00.000Z" }),
+    );
+
+    // Composer 3: inline conversation with empty name (title derived from first user message)
+    insertKv.run(
+      "composerData:comp-inline",
+      JSON.stringify({
+        composerId: "comp-inline",
+        workspaceUri: "file:///home/dev/app-three",
+        createdAt: "2026-12-23T12:00:00.000Z",
+        lastUpdatedAt: "2026-12-23T12:02:00.000Z",
+        conversation: [
+          { bubbleId: "i1", type: 1, text: "Original inline title question", createdAt: "2026-12-23T12:00:00.000Z" },
+          { bubbleId: "i2", type: 2, text: "Inline answer text.", createdAt: "2026-12-23T12:02:00.000Z" },
+        ],
+      }),
+    );
+
+    // ItemTable legacy chat
+    insertItem.run(
+      "workbench.panel.aichat.view.aichat.chatdata",
+      JSON.stringify({
+        tabs: [
+          {
+            tabId: "tab-legacy",
+            chatTitle: "Legacy Tab",
+            lastSendTime: 1766494800000,
+            bubbles: [
+              { id: "lt1", type: "user", text: "Legacy question" },
+              { id: "lt2", type: "ai", text: "Legacy answer" },
+            ],
+          },
+        ],
+      }),
+    );
+
+    // Verify EXPLAIN QUERY PLAN for all cursorDiskKV queries uses index SEARCH and zero SCAN
+    const plans = [
+      db
+        .prepare("EXPLAIN QUERY PLAN SELECT key, value FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'")
+        .all(),
+      db
+        .prepare("EXPLAIN QUERY PLAN SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ?")
+        .all("bubbleId:comp-1:", "bubbleId:comp-1;"),
+      db
+        .prepare("EXPLAIN QUERY PLAN SELECT key, value FROM cursorDiskKV WHERE key IN (?, ?)")
+        .all("bubbleId:comp-1:b1", "bubbleId:comp-1:b2"),
+    ];
+    for (const rows of plans) {
+      const details = rows.map((r) => String(r.detail || "")).join("\n");
+      assert.match(details, /SEARCH cursorDiskKV USING INDEX/);
+      assert.doesNotMatch(details, /SCAN cursorDiskKV/);
+    }
+    db.close();
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: true, storageDir: cursorDir },
+      },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+    });
+
+    // 1. Initial baseline collection
+    const initial = collectCursor(cfg);
+    assert.equal(initial.ok, true);
+    assert.equal(initial.filesScanned, 1);
+    assert.equal(initial.sessionsUpserted, 4);
+    assert.equal(initial.messagesInserted, 8);
+
+    // Verify checkpoint metadata is compact (no raw message content stored)
+    const meta1 = withArchiveDb(cfg.archiveDbPath, (adb) => getMeta(adb, "cursor:cursor"));
+    const metaJson = JSON.stringify(meta1);
+    assert.ok(!metaJson.includes("Refactor OAuth token refresh"));
+    assert.ok(!metaJson.includes("Legacy answer"));
+
+    // 2. Unrelated non-chat KV update in state.vscdb -> 0 session upserts, 0 message inserts
+    const dbUnrelated = new DatabaseSync(dbPath);
+    dbUnrelated
+      .prepare("INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run("workbench.editor.state", JSON.stringify({ activeTab: "src/index.ts", cursorLine: 42 }));
+    dbUnrelated
+      .prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)")
+      .run("workbench.colorTheme", "Default Dark Modern");
+    dbUnrelated.close();
+
+    const afterUnrelated = collectCursor(cfg);
+    assert.equal(afterUnrelated.ok, true);
+    assert.equal(afterUnrelated.filesScanned, 1);
+    assert.equal(afterUnrelated.sessionsUpserted, 0);
+    assert.equal(afterUnrelated.messagesInserted, 0);
+
+    // 3. Append 1 bubble to 1 composer -> exactly 1 session upsert and 1 message insert
+    const dbDelta = new DatabaseSync(dbPath);
+    dbDelta
+      .prepare("INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)")
+      .run(
+        "bubbleId:comp-1:b3",
+        JSON.stringify({ type: 1, text: "Add retry backoff for 429 responses", createdAt: "2026-12-23T10:05:00.000Z" }),
+      );
+    dbDelta
+      .prepare("UPDATE cursorDiskKV SET value = ? WHERE key = ?")
+      .run(
+        JSON.stringify({
+          composerId: "comp-1",
+          name: "Auth refactor",
+          workspaceUri: "file:///home/dev/app-one",
+          createdAt: "2026-12-23T10:00:00.000Z",
+          lastUpdatedAt: "2026-12-23T10:05:00.000Z",
+          fullConversationHeadersOnly: [
+            { bubbleId: "b1", type: 1 },
+            { bubbleId: "b2", type: 2 },
+            { bubbleId: "b3", type: 1 },
+          ],
+        }),
+        "composerData:comp-1",
+      );
+    dbDelta.close();
+
+    const afterOneBubble = collectCursor(cfg);
+    assert.equal(afterOneBubble.ok, true);
+    assert.equal(afterOneBubble.filesScanned, 1);
+    assert.equal(afterOneBubble.sessionsUpserted, 1);
+    assert.equal(afterOneBubble.messagesInserted, 1);
+
+    // 4. Metadata-only change (title + lastUpdatedAt) on comp-2 without new bubbles
+    const dbMetaOnly = new DatabaseSync(dbPath);
+    dbMetaOnly
+      .prepare("UPDATE cursorDiskKV SET value = ? WHERE key = ?")
+      .run(
+        JSON.stringify({
+          composerId: "comp-2",
+          name: "Renamed Comp2 Title",
+          workspaceUri: "file:///home/dev/app-two",
+          createdAt: "2026-12-23T11:00:00.000Z",
+          lastUpdatedAt: "2026-12-23T11:30:00.000Z",
+          fullConversationHeadersOnly: [
+            { bubbleId: "c1", type: 1 },
+            { bubbleId: "c2", type: 2 },
+          ],
+        }),
+        "composerData:comp-2",
+      );
+    dbMetaOnly.close();
+
+    const afterMetaOnly = collectCursor(cfg);
+    assert.equal(afterMetaOnly.ok, true);
+    assert.equal(afterMetaOnly.filesScanned, 1);
+    assert.equal(afterMetaOnly.sessionsUpserted, 1);
+    assert.equal(afterMetaOnly.messagesInserted, 0);
+
+    // 5. Append 1 bubble to inline-conversation composer without explicit title -> preserves original title
+    const dbInlineDelta = new DatabaseSync(dbPath);
+    dbInlineDelta
+      .prepare("UPDATE cursorDiskKV SET value = ? WHERE key = ?")
+      .run(
+        JSON.stringify({
+          composerId: "comp-inline",
+          workspaceUri: "file:///home/dev/app-three",
+          createdAt: "2026-12-23T12:00:00.000Z",
+          lastUpdatedAt: "2026-12-23T12:10:00.000Z",
+          conversation: [
+            { bubbleId: "i1", type: 1, text: "Original inline title question", createdAt: "2026-12-23T12:00:00.000Z" },
+            { bubbleId: "i2", type: 2, text: "Inline answer text.", createdAt: "2026-12-23T12:02:00.000Z" },
+            { bubbleId: "i3", type: 1, text: "Follow-up inline turn", createdAt: "2026-12-23T12:10:00.000Z" },
+          ],
+        }),
+        "composerData:comp-inline",
+      );
+    dbInlineDelta.close();
+
+    const afterInline = collectCursor(cfg);
+    assert.equal(afterInline.ok, true);
+    assert.equal(afterInline.filesScanned, 1);
+    assert.equal(afterInline.sessionsUpserted, 1);
+    assert.equal(afterInline.messagesInserted, 1);
+
+    const store = createStoreApi(cfg);
+    const sessions = store.sessions({ limit: 20 });
+    assert.equal(sessions.length, 4);
+    assert.equal(sessions.find((s) => s.id === "cursor:comp-2")?.title, "Renamed Comp2 Title");
+    assert.equal(sessions.find((s) => s.id === "cursor:comp-2")?.updated_at, "2026-12-23T11:30:00.000Z");
+    assert.equal(sessions.find((s) => s.id === "cursor:comp-inline")?.title, "Original inline title question");
+    assert.equal(store.overview().local.messageCount, 10);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectCursor honors full: true rebuilds and upgrades legacy cursor:cursor metadata cleanly", () => {
+  const root = makeTempDir("agent-memory-cursor-full-legacy-");
+  try {
+    const dataDir = path.join(root, "state");
+    const cursorDir = path.join(root, "cursor");
+    const globalDir = path.join(cursorDir, "globalStorage");
+    fs.mkdirSync(globalDir, { recursive: true });
+    const dbPath = path.join(globalDir, "state.vscdb");
+
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    const insertKv = db.prepare("INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)");
+    for (const [sid, title, q, a] of [
+      ["comp-a", "Session A", "Question A", "Answer A"],
+      ["comp-b", "Session B", "Question B", "Answer B"],
+    ]) {
+      insertKv.run(
+        `composerData:${sid}`,
+        JSON.stringify({
+          composerId: sid,
+          name: title,
+          createdAt: "2026-12-23T10:00:00.000Z",
+          lastUpdatedAt: "2026-12-23T10:01:00.000Z",
+          fullConversationHeadersOnly: [
+            { bubbleId: "b1", type: 1 },
+            { bubbleId: "b2", type: 2 },
+          ],
+        }),
+      );
+      insertKv.run(`bubbleId:${sid}:b1`, JSON.stringify({ type: 1, text: q, createdAt: "2026-12-23T10:00:00.000Z" }));
+      insertKv.run(`bubbleId:${sid}:b2`, JSON.stringify({ type: 2, text: a, createdAt: "2026-12-23T10:01:00.000Z" }));
+    }
+    db.close();
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: true, storageDir: cursorDir },
+      },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+    });
+
+    // Initial run
+    const first = collectCursor(cfg);
+    assert.equal(first.sessionsUpserted, 2);
+    assert.equal(first.messagesInserted, 4);
+
+    // Wipe archive messages/sessions while keeping cursor:cursor checkpoints, then run full: true
+    withArchiveDb(cfg.archiveDbPath, (adb) => {
+      adb.exec("DELETE FROM messages; DELETE FROM sessions;");
+    });
+    const fullRes = collectCursor(cfg, { full: true });
+    assert.equal(fullRes.ok, true);
+    assert.equal(fullRes.filesScanned, 1);
+    assert.equal(fullRes.sessionsUpserted, 2);
+    assert.equal(fullRes.messagesInserted, 4);
+
+    // Seed legacy cursor:cursor entry containing only dbStat/walStat (no per-composer checkpoints)
+    const realDbPath = fs.realpathSync(dbPath);
+    const st = fs.statSync(realDbPath);
+    withArchiveDb(cfg.archiveDbPath, (adb) => {
+      setMeta(adb, "cursor:cursor", {
+        [realDbPath]: {
+          dbStat: { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs - 1000 },
+          walStat: null,
+        },
+      });
+    });
+
+    // Next run treats missing per-composer checkpoints as baseline scan and populates them
+    const upgraded = collectCursor(cfg);
+    assert.equal(upgraded.ok, true);
+    assert.equal(upgraded.filesScanned, 1);
+    assert.equal(upgraded.sessionsUpserted, 2);
+    assert.equal(upgraded.messagesInserted, 0);
+
+    const upgradedMeta = withArchiveDb(cfg.archiveDbPath, (adb) => getMeta(adb, "cursor:cursor"));
+    assert.ok(upgradedMeta[realDbPath]?.composers?.["composerData:comp-a"]?.h);
+    assert.ok(upgradedMeta[realDbPath]?.composers?.["composerData:comp-b"]?.h);
+
+    // Subsequent unrelated KV change now uses the populated checkpoints -> 0 upserts, 0 inserts
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare("INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)").run("misc.ui.layout", "{\"zoom\":1}");
+    db2.close();
+
+    const postUpgrade = collectCursor(cfg);
+    assert.equal(postUpgrade.ok, true);
+    assert.equal(postUpgrade.filesScanned, 1);
+    assert.equal(postUpgrade.sessionsUpserted, 0);
+    assert.equal(postUpgrade.messagesInserted, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
