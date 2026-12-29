@@ -311,6 +311,8 @@ export const DEFAULT_CONFIG = {
     maxAssistantChars: 450,
     maxMemoryChars: 2000,
     maxIndexChars: 1600,
+    maxFetchSessions: 200,
+    maxFetchMessages: 4000,
   },
   recentConversations: {
     enabled: true,

@@ -14,6 +14,8 @@ import {
   toIsoAndMs,
 } from "../utils.mjs";
 import {
+  queryObeliskLookbackSessionMetadata,
+  queryObeliskMessagesForSessions,
   queryObeliskOverview,
   queryObeliskRecentMessages,
   queryObeliskSessionsDb,
@@ -36,6 +38,8 @@ import {
   forgetExplicitMemory,
   listExplicitMemories,
   listRecentForgottenMemories,
+  queryLocalLookbackSessionMetadata,
+  queryLocalMessagesForSessions,
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessionsDb,
@@ -522,6 +526,147 @@ function getRecentMessages(
     .slice(-limit);
 }
 
+function getLookbackSessionMetadata(
+  { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags = true, onWarning = null },
+  { sinceMs },
+) {
+  const byKey = new Map();
+  for (const s of queryLocalLookbackSessionMetadata(archiveDbPath, { sinceMs, excludedProjects })) {
+    if (isExcludedProject(s.project)) continue;
+    const key = canonicalSessionKey(s.id);
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      session_id: s.id,
+      source: s.source,
+      title: s.title || "",
+      project: s.project || null,
+      latest_at_ms: Number(s.latest_at_ms) || 0,
+      message_count: Number(s.message_count) || 0,
+      origin: "archive",
+    });
+  }
+
+  const localSessionKeys = new Set(byKey.keys());
+  for (const s of queryObeliskLookbackSessionMetadata(obeliskPath, {
+    sinceMs,
+    excludedSessionKeys: localSessionKeys,
+    excludedProjects,
+    stripPrivateTags,
+    onWarning,
+  })) {
+    if (isExcludedProject(s.project)) continue;
+    const key = canonicalSessionKey(s.id);
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      session_id: s.id,
+      source: s.source,
+      title: s.title || "",
+      project: s.project || null,
+      latest_at_ms: Number(s.latest_at_ms) || 0,
+      message_count: Number(s.message_count) || 0,
+      origin: "obelisk",
+    });
+  }
+
+  return [...byKey.values()].sort(
+    (a, b) => b.latest_at_ms - a.latest_at_ms || String(b.session_id).localeCompare(String(a.session_id)),
+  );
+}
+
+function loadLookbackMessagesForSessionMetas(
+  { archiveDbPath, obeliskPath, isExcludedProject, stripPrivateTags = true, onWarning = null },
+  sessionMetas = [],
+  { sinceMs },
+) {
+  if (!sessionMetas || sessionMetas.length === 0) return [];
+
+  const archiveIds = [];
+  const obeliskIds = [];
+  for (const meta of sessionMetas) {
+    if (isExcludedProject(meta.project)) continue;
+    const isObelisk = meta.origin === "obelisk" || String(meta.source || "").startsWith("obelisk:");
+    if (isObelisk) obeliskIds.push(meta.session_id);
+    else archiveIds.push(meta.session_id);
+  }
+
+  const bySession = new Map();
+  const appendRows = (rows) => {
+    for (const row of rows) {
+      if (isExcludedProject(row.project)) continue;
+      let list = bySession.get(row.session_id);
+      if (!list) {
+        list = [];
+        bySession.set(row.session_id, list);
+      }
+      list.push(row);
+    }
+  };
+
+  if (archiveIds.length > 0) {
+    appendRows(queryLocalMessagesForSessions(archiveDbPath, archiveIds, { sinceMs }));
+  }
+  if (obeliskIds.length > 0) {
+    appendRows(queryObeliskMessagesForSessions(obeliskPath, obeliskIds, { sinceMs, stripPrivateTags, onWarning }));
+  }
+
+  return sessionMetas.map((meta) => {
+    const messages = bySession.get(meta.session_id) || [];
+    return {
+      session_id: meta.session_id,
+      source: meta.source,
+      title: meta.title,
+      project: meta.project,
+      latest_at_ms: meta.latest_at_ms,
+      message_count: messages.length,
+      messages,
+    };
+  });
+}
+
+function createLookbackSessionLoader(ctx, { sinceIso, batchSize = 20 } = {}) {
+  const sinceMs = parseTimeBoundMs(sinceIso, { isEnd: false }) ?? (Date.now() - 72 * 3_600_000);
+  const defaultBatchSize = Math.max(1, Math.trunc(Number(batchSize) || 20));
+  const allMetas = getLookbackSessionMetadata(ctx, { sinceMs });
+  let cursor = 0;
+
+  return {
+    totalSessions: allMetas.length,
+    hasMore: () => cursor < allMetas.length,
+    remainingSessions: () => Math.max(0, allMetas.length - cursor),
+    nextBatch: (limit = defaultBatchSize) => {
+      const safeLimit = Math.max(1, Math.trunc(Number(limit) || defaultBatchSize));
+      const slice = allMetas.slice(cursor, cursor + safeLimit);
+      cursor += slice.length;
+      const sessions = loadLookbackMessagesForSessionMetas(ctx, slice, { sinceMs });
+      return {
+        sessions,
+        loadedCount: slice.length,
+        remainingSessions: Math.max(0, allMetas.length - cursor),
+        totalSessions: allMetas.length,
+        hasMore: cursor < allMetas.length,
+      };
+    },
+  };
+}
+
+function getRecentLookbackSessions(ctx, { sinceIso, limit = 20, offset = 0 } = {}) {
+  const sinceMs = parseTimeBoundMs(sinceIso, { isEnd: false }) ?? (Date.now() - 72 * 3_600_000);
+  const safeLimit = Math.max(1, Math.trunc(Number(limit) || 20));
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+  const allMetas = getLookbackSessionMetadata(ctx, { sinceMs });
+  const slice = allMetas.slice(safeOffset, safeOffset + safeLimit);
+  const sessions = loadLookbackMessagesForSessionMetas(ctx, slice, { sinceMs });
+  const nextPos = safeOffset + slice.length;
+  const hasMore = nextPos < allMetas.length;
+  return {
+    sessions,
+    totalSessions: allMetas.length,
+    offset: safeOffset,
+    nextOffset: hasMore ? nextPos : null,
+    hasMore,
+  };
+}
+
 export function getTurnsWithProviders(
   { archiveDbPath, obeliskPath, excludedProjects, stripPrivateTags, onWarning: ctxOnWarning = null },
   sessionId,
@@ -634,6 +779,8 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     search: (opts) => searchArchive(ctx, opts),
     searchAsync: (opts) => runReadInWorker("search", ctx, opts),
     recentMessages: (opts) => getRecentMessages(ctx, opts),
+    recentLookbackSessions: (opts) => getRecentLookbackSessions(ctx, opts),
+    createLookbackSessionLoader: (opts) => createLookbackSessionLoader(ctx, opts),
     recentUserSessionMetadata: (opts) => getRecentUserSessionMetadata(ctx, opts),
     loadUserMessagesForSessions: (sessionMetas, opts) => loadUserMessagesForSessions(ctx, sessionMetas, opts),
     recentUserConversations: (opts) => getRecentUserConversations(ctx, opts),

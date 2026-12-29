@@ -3427,3 +3427,180 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("recentLookbackSessions and createLookbackSessionLoader paginate complete federated sessions newest-first with dedupe, excludedProjects, private-tag stripping, and degradation", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lookback-loader-"));
+  try {
+    const baseMs = Date.parse("2026-12-23T00:00:00.000Z");
+    const ts = (min) => new Date(baseMs + min * 60_000).toISOString();
+
+    const archiveDbPath = path.join(root, "archive.sqlite");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    // Local archive:
+    // - local-old (t=10..12, 3 messages + 1 tool msg which must be excluded)
+    // - agy:shared-dup (t=40..41, 2 messages - overlaps with Obelisk antigravity-cli:shared-dup)
+    // - local-excluded (t=50, project=/secret/repo - must be excluded)
+    // - local-newest (t=60..62, 3 messages)
+    // - local-too-old (t=-60, outside sinceIso)
+    withArchiveDb(archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "local-too-old",
+            source: "alma",
+            title: "Outside Window",
+            project: "/repo/app",
+            created_at: ts(-60),
+            updated_at: ts(-60),
+          },
+          {
+            id: "local-old",
+            source: "alma",
+            title: "Local Old Session",
+            project: "/repo/app",
+            created_at: ts(10),
+            updated_at: ts(12),
+          },
+          {
+            id: "agy:shared-dup",
+            source: "antigravity",
+            title: "Local Preferred Shared Session",
+            project: "/repo/app",
+            created_at: ts(40),
+            updated_at: ts(41),
+          },
+          {
+            id: "local-excluded",
+            source: "alma",
+            title: "Secret Local Session",
+            project: "/secret/repo",
+            created_at: ts(50),
+            updated_at: ts(50),
+          },
+          {
+            id: "local-newest",
+            source: "claude",
+            title: "Local Newest Session",
+            project: "/repo/app",
+            created_at: ts(60),
+            updated_at: ts(62),
+          },
+        ],
+        messages: [
+          { id: "m-too-old", session_id: "local-too-old", source: "alma", role: "user", content: "too old", created_at: ts(-60) },
+          { id: "lo-1", session_id: "local-old", source: "alma", role: "user", content: "old turn 1", created_at: ts(10) },
+          { id: "lo-tool", session_id: "local-old", source: "alma", role: "tool", content: "tool output ignored", created_at: ts(11) },
+          { id: "lo-2", session_id: "local-old", source: "alma", role: "assistant", content: "old turn 2", created_at: ts(11) },
+          { id: "lo-3", session_id: "local-old", source: "alma", role: "user", content: "old turn 3", created_at: ts(12) },
+          { id: "sd-1", session_id: "agy:shared-dup", source: "antigravity", role: "user", content: "local canonical turn 1", created_at: ts(40) },
+          { id: "sd-2", session_id: "agy:shared-dup", source: "antigravity", role: "assistant", content: "local canonical turn 2", created_at: ts(41) },
+          { id: "ex-1", session_id: "local-excluded", source: "alma", role: "user", content: "should be excluded", created_at: ts(50) },
+          { id: "ln-1", session_id: "local-newest", source: "claude", role: "user", content: "newest turn 1", created_at: ts(60) },
+          { id: "ln-2", session_id: "local-newest", source: "claude", role: "assistant", content: "newest turn 2", created_at: ts(61) },
+          { id: "ln-3", session_id: "local-newest", source: "claude", role: "user", content: "newest turn 3", created_at: ts(62) },
+        ],
+      });
+    });
+
+    // Obelisk DB:
+    // - ob-mid (t=30..32, 3 messages with <private> tag in title & content)
+    // - antigravity-cli:shared-dup (t=45, duplicate of local agy:shared-dup -> must be deduped)
+    // - ob-excluded (t=55, project=/secret/obelisk -> must be excluded)
+    // - ob-earliest (t=5..6, 2 messages)
+    createObeliskDb(obeliskDbPath, {
+      sessions: [
+        { id: "ob-earliest", source: "pi", title: "Obelisk Earliest", project_path: "/repo/app", started_at: ts(5), ended_at: ts(6), message_count: 2 },
+        { id: "ob-mid", source: "pi", title: "Obelisk Mid <private>SECRET_TITLE</private>", project_path: "/repo/app", started_at: ts(30), ended_at: ts(32), message_count: 3 },
+        { id: "antigravity-cli:shared-dup", source: "antigravity-cli", title: "Obelisk Dup", project_path: "/repo/app", started_at: ts(45), ended_at: ts(45), message_count: 1 },
+        { id: "ob-excluded", source: "pi", title: "Secret Obelisk", project_path: "/secret/obelisk", started_at: ts(55), ended_at: ts(55), message_count: 1 },
+      ],
+      messages: [
+        { uuid: "oe-1", session_id: "ob-earliest", role: "user", text: "ob earliest 1", timestamp: ts(5), visibility: "visible", is_meta: 0 },
+        { uuid: "oe-2", session_id: "ob-earliest", role: "assistant", text: "ob earliest 2", timestamp: ts(6), visibility: "visible", is_meta: 0 },
+        { uuid: "om-1", session_id: "ob-mid", role: "user", text: "public msg <private>SECRET_BODY</private>", timestamp: ts(30), visibility: "visible", is_meta: 0 },
+        { uuid: "om-2", session_id: "ob-mid", role: "assistant", text: "ob mid reply", timestamp: ts(31), visibility: "visible", is_meta: 0 },
+        { uuid: "om-3", session_id: "ob-mid", role: "user", text: "<private>ONLY_PRIVATE</private>", timestamp: ts(32), visibility: "visible", is_meta: 0 },
+        { uuid: "od-1", session_id: "antigravity-cli:shared-dup", role: "user", text: "obelisk duplicate must not appear", timestamp: ts(45), visibility: "visible", is_meta: 0 },
+        { uuid: "ox-1", session_id: "ob-excluded", role: "user", text: "obelisk excluded must not appear", timestamp: ts(55), visibility: "visible", is_meta: 0 },
+      ],
+    });
+
+    const cfg = {
+      ...loadConfig({
+        dataDir: path.join(root, "state"),
+        sources: { obelisk: { enable: true, dbPath: obeliskDbPath } },
+        privacy: { stripPrivateTags: true, excludedProjects: ["/secret"] },
+      }),
+      archiveDbPath,
+    };
+    const store = createStoreApi(cfg);
+
+    // 1. Paginated recentLookbackSessions returns complete sessions newest-first without splitting
+    const page1 = store.recentLookbackSessions({ sinceIso: ts(0), limit: 2, offset: 0 });
+    assert.equal(page1.totalSessions, 5);
+    assert.equal(page1.hasMore, true);
+    assert.equal(page1.nextOffset, 2);
+    assert.deepEqual(
+      page1.sessions.map((s) => s.session_id),
+      ["local-newest", "agy:shared-dup"],
+    );
+    assert.equal(page1.sessions[0].messages.length, 3);
+    assert.equal(page1.sessions[1].messages.length, 2);
+
+    const page2 = store.recentLookbackSessions({ sinceIso: ts(0), limit: 2, offset: page1.nextOffset });
+    assert.equal(page2.hasMore, true);
+    assert.equal(page2.nextOffset, 4);
+    assert.deepEqual(
+      page2.sessions.map((s) => s.session_id),
+      ["ob-mid", "local-old"],
+    );
+    // ob-mid strips <private> from title and content, and drops message that became empty
+    assert.ok(!page2.sessions[0].title.includes("SECRET_TITLE"));
+    assert.equal(page2.sessions[0].messages.length, 2);
+    assert.ok(!page2.sessions[0].messages[0].content.includes("SECRET_BODY"));
+    assert.match(page2.sessions[0].messages[0].content, /public msg/);
+    // local-old excludes role='tool' and keeps all 3 non-tool messages in chronological order
+    assert.deepEqual(
+      page2.sessions[1].messages.map((m) => m.id),
+      ["lo-1", "lo-2", "lo-3"],
+    );
+
+    const page3 = store.recentLookbackSessions({ sinceIso: ts(0), limit: 2, offset: page2.nextOffset });
+    assert.equal(page3.hasMore, false);
+    assert.equal(page3.nextOffset, null);
+    assert.deepEqual(
+      page3.sessions.map((s) => s.session_id),
+      ["ob-earliest"],
+    );
+    assert.equal(page3.sessions[0].messages.length, 2);
+
+    // 2. createLookbackSessionLoader iterates identically without duplicating or skipping sessions
+    const loader = store.createLookbackSessionLoader({ sinceIso: ts(0), batchSize: 2 });
+    assert.equal(loader.totalSessions, 5);
+    const seenIds = [];
+    while (loader.hasMore()) {
+      const batch = loader.nextBatch();
+      for (const s of batch.sessions) seenIds.push(s.session_id);
+    }
+    assert.deepEqual(seenIds, ["local-newest", "agy:shared-dup", "ob-mid", "local-old", "ob-earliest"]);
+    assert.equal(loader.remainingSessions(), 0);
+
+    // 3. Corrupt Obelisk degrades gracefully to local sessions
+    const corruptPath = path.join(root, "corrupt.sqlite");
+    fs.writeFileSync(corruptPath, "NOT_A_SQLITE_DB");
+    const warnings = [];
+    const corruptStore = createStoreApi(
+      { ...cfg, sources: { ...cfg.sources, obelisk: { enable: true, dbPath: corruptPath } } },
+      { onWarning: (msg) => warnings.push(msg) },
+    );
+    const degraded = corruptStore.recentLookbackSessions({ sinceIso: ts(0), limit: 10 });
+    assert.deepEqual(
+      degraded.sessions.map((s) => s.session_id),
+      ["local-newest", "agy:shared-dup", "local-old"],
+    );
+    assert.ok(warnings.length >= 1, "expected warning callback on corrupt Obelisk DB");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

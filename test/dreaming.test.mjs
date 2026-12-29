@@ -59,7 +59,7 @@ import {
   stripPrivateTags,
   withLock,
 } from "../src/utils.mjs";
-import { makeFixture, deferred } from "./helpers.mjs";
+import { createObeliskDb, makeFixture, deferred } from "./helpers.mjs";
 
 test("Dreaming v3 synthesizes Git-versioned MEMORY.md + INDEX.md, injects safely, and rolls back", async () => {
   const { root, cfg, piDir, agyDir, almaDir } = makeFixture();
@@ -3012,4 +3012,280 @@ test("Dreaming prompts split L0 into static vs volatile KV-overwrite state with 
   ]);
   assert.match(packed.transcript, /排查构建报错/);
   assert.ok(!packed.transcript.includes("SECRET_TOOL_NOISE_999"));
+});
+
+test("prepareDreaming incrementally loads >400 lookback messages, skips noise/synthetic bursts, enforces safety ceilings, and reports accurate truncation telemetry", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-dream-incremental-"));
+  try {
+    const baseMs = Date.parse("2026-12-23T00:00:00.000Z");
+    const ts = (sec) => new Date(baseMs + sec * 1000).toISOString();
+    const now = new Date(baseMs + 70 * 3_600_000);
+
+    // Scenario 1: >400 raw messages (520 messages across 26 substantive sessions) fit within maxInputChars -> all included, zero truncation
+    const db1 = path.join(root, "archive-1.sqlite");
+    withArchiveDb(db1, (db) => {
+      const sessions = [];
+      const messages = [];
+      for (let s = 0; s < 26; s += 1) {
+        const sid = `alma:substantive-${s}`;
+        const firstTs = ts(s * 100);
+        const lastTs = ts(s * 100 + 19 * 2);
+        sessions.push({
+          id: sid,
+          source: "alma",
+          title: `Work Session ${s}`,
+          project: "/repo/project",
+          created_at: firstTs,
+          updated_at: lastTs,
+        });
+        for (let m = 0; m < 20; m += 1) {
+          const t = ts(s * 100 + m * 2);
+          messages.push({
+            id: `s${s}-m${m}`,
+            session_id: sid,
+            source: "alma",
+            role: m % 2 === 0 ? "user" : "assistant",
+            content: m === 0 ? `Decision marker S${s}: choose SQLite WAL mode` : `Follow-up note ${s}-${m}`,
+            created_at: t,
+          });
+        }
+      }
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const cfg1 = {
+      ...loadConfig({
+        dataDir: path.join(root, "state-1"),
+        sources: { obelisk: { enable: false, dbPath: path.join(root, "missing-ob.sqlite") } },
+        dreaming: { lookbackHours: 72, maxInputChars: 64_000 },
+      }),
+      archiveDbPath: db1,
+    };
+    const prep1 = prepareDreaming(cfg1, { now });
+    assert.equal(prep1.skipped, false);
+    assert.equal(prep1.messageCount, 520);
+    assert.equal(prep1.includedSessionCount, 26);
+    assert.equal(prep1.omittedSessionCount, 0);
+    assert.equal(prep1.truncated, false);
+    assert.match(prep1.transcript, /Decision marker S0:/, "oldest session beyond 400 raw messages must be included");
+    assert.match(prep1.transcript, /Decision marker S25:/, "newest session must be included");
+    assert.ok(
+      prep1.transcript.indexOf("Decision marker S0:") < prep1.transcript.indexOf("Decision marker S25:"),
+      "selected sessions must remain in chronological order",
+    );
+
+    // Scenario 2: Budget truncation across multiple batches reports accurate omittedSessionCount in prepareDreaming and commitDreaming
+    const cfg1SmallBudget = {
+      ...cfg1,
+      dreaming: { ...cfg1.dreaming, maxInputChars: 3500 },
+    };
+    const prepBudget = prepareDreaming(cfg1SmallBudget, { now });
+    assert.equal(prepBudget.skipped, false);
+    assert.equal(prepBudget.truncated, true);
+    assert.ok(prepBudget.includedSessionCount >= 1 && prepBudget.includedSessionCount < 26);
+    assert.equal(prepBudget.includedSessionCount + prepBudget.omittedSessionCount, 26);
+    assert.match(prepBudget.transcript, /Decision marker S25:/);
+    assert.doesNotMatch(prepBudget.transcript, /Decision marker S0:/);
+
+    const committedBudget = commitDreaming(
+      cfg1SmallBudget,
+      prepBudget,
+      {
+        memory_md: "## Profile\n- Uses SQLite WAL mode",
+        index_md: "- [2026-12-23 | alma | alma:substantive-25] WAL mode",
+        summary: "budget truncated synthesis",
+      },
+      { dryRun: true },
+    );
+    assert.equal(committedBudget.truncated, true);
+    assert.equal(committedBudget.includedSessionCount, prepBudget.includedSessionCount);
+    assert.equal(committedBudget.omittedSessionCount, prepBudget.omittedSessionCount);
+
+    // Scenario 3: Burst of >400 noisy/synthetic messages does not crowd out older substantive sessions
+    const db2 = path.join(root, "archive-2.sqlite");
+    withArchiveDb(db2, (db) => {
+      const sessions = [
+        {
+          id: "alma:older-real-1",
+          source: "alma",
+          title: "Database Migration Plan",
+          project: "/repo/project",
+          created_at: ts(10),
+          updated_at: ts(20),
+        },
+        {
+          id: "alma:older-real-2",
+          source: "alma",
+          title: "Cache Eviction Design",
+          project: "/repo/project",
+          created_at: ts(30),
+          updated_at: ts(40),
+        },
+      ];
+      const messages = [
+        { id: "real1-u", session_id: "alma:older-real-1", source: "alma", role: "user", content: "OLDER_SUBSTANTIVE_1: migrate archive index safely", created_at: ts(10) },
+        { id: "real1-a", session_id: "alma:older-real-1", source: "alma", role: "assistant", content: "Use transactional migration with idempotent meta key.", created_at: ts(20) },
+        { id: "real2-u", session_id: "alma:older-real-2", source: "alma", role: "user", content: "OLDER_SUBSTANTIVE_2: bound memory with LRU cache", created_at: ts(30) },
+        { id: "real2-a", session_id: "alma:older-real-2", source: "alma", role: "assistant", content: "Cap entries at 500 and evict least recently used.", created_at: ts(40) },
+      ];
+      // Add 25 recent noisy/synthetic sessions (20 messages each = 500 noisy messages)
+      for (let n = 0; n < 25; n += 1) {
+        const sid = `alma:noise-burst-${n}`;
+        const firstTs = ts(1000 + n * 100);
+        const lastTs = ts(1000 + n * 100 + 19 * 2);
+        const isCronNoise = n % 2 === 0;
+        sessions.push({
+          id: sid,
+          source: "alma",
+          title: isCronNoise ? `⏰ cron: automated check ${n}` : `Synthetic Burst ${n}`,
+          project: "/repo/project",
+          created_at: firstTs,
+          updated_at: lastTs,
+        });
+        for (let m = 0; m < 20; m += 1) {
+          const t = ts(1000 + n * 100 + m * 2);
+          messages.push({
+            id: `noise-${n}-${m}`,
+            session_id: sid,
+            source: "alma",
+            role: m % 2 === 0 ? "user" : "assistant",
+            content:
+              m % 2 === 0
+                ? isCronNoise
+                  ? `Run scheduled cron check ${n}-${m}`
+                  : "[background update posted in this thread while idle] heartbeat"
+                : "acknowledged",
+            created_at: t,
+          });
+        }
+      }
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const cfg2 = {
+      ...loadConfig({
+        dataDir: path.join(root, "state-2"),
+        sources: { obelisk: { enable: false, dbPath: path.join(root, "missing-ob.sqlite") } },
+        dreaming: { lookbackHours: 72, maxInputChars: 32_000 },
+      }),
+      archiveDbPath: db2,
+    };
+    const prepNoise = prepareDreaming(cfg2, { now });
+    assert.equal(prepNoise.skipped, false);
+    assert.equal(prepNoise.includedSessionCount, 2);
+    assert.equal(prepNoise.omittedSessionCount, 0);
+    assert.equal(prepNoise.truncated, false);
+    assert.match(prepNoise.transcript, /OLDER_SUBSTANTIVE_1/);
+    assert.match(prepNoise.transcript, /OLDER_SUBSTANTIVE_2/);
+    assert.ok(
+      prepNoise.transcript.indexOf("OLDER_SUBSTANTIVE_1") < prepNoise.transcript.indexOf("OLDER_SUBSTANTIVE_2"),
+    );
+
+    // Scenario 4: Safety ceilings (maxFetchSessions & maxFetchMessages) stop early and report truncated: true, omittedSessionCount > 0
+    const prepCapSessions = prepareDreaming(
+      { ...cfg1, dreaming: { ...cfg1.dreaming, maxInputChars: 64_000, maxFetchSessions: 5, maxFetchMessages: 4000 } },
+      { now },
+    );
+    assert.equal(prepCapSessions.skipped, false);
+    assert.equal(prepCapSessions.includedSessionCount, 5);
+    assert.equal(prepCapSessions.omittedSessionCount, 21);
+    assert.equal(prepCapSessions.truncated, true);
+
+    const prepCapMessages = prepareDreaming(
+      { ...cfg1, dreaming: { ...cfg1.dreaming, maxInputChars: 64_000, maxFetchSessions: 200, maxFetchMessages: 60 } },
+      { now },
+    );
+    assert.equal(prepCapMessages.skipped, false);
+    assert.equal(prepCapMessages.includedSessionCount, 3);
+    assert.equal(prepCapMessages.omittedSessionCount, 23);
+    assert.equal(prepCapMessages.truncated, true);
+
+    // Safety ceiling hit when all examined sessions were noise still reports truncation telemetry on skip
+    const prepNoiseCap = prepareDreaming(
+      { ...cfg2, dreaming: { ...cfg2.dreaming, maxFetchSessions: 10, maxFetchMessages: 4000 } },
+      { now },
+    );
+    assert.equal(prepNoiseCap.skipped, true);
+    assert.equal(prepNoiseCap.includedSessionCount, 0);
+    assert.equal(prepNoiseCap.omittedSessionCount, 17);
+    assert.equal(prepNoiseCap.truncated, true);
+
+    // Scenario 5: Federated local + Obelisk lookback >400 messages deduplicates, strips <private>, and preserves chronological order
+    const obDbPath = path.join(root, "obelisk-fed.sqlite");
+    createObeliskDb(obDbPath, {
+      sessions: [
+        {
+          id: "ob-older-substantive",
+          source: "pi",
+          title: "Obelisk Architecture <private>HIDDEN_TITLE</private>",
+          project_path: "/repo/project",
+          started_at: ts(5),
+          ended_at: ts(6),
+          message_count: 2,
+        },
+        {
+          id: "alma:substantive-25",
+          source: "alma",
+          title: "Duplicate of Local Session 25",
+          project_path: "/repo/project",
+          started_at: ts(2600),
+          ended_at: ts(2605),
+          message_count: 1,
+        },
+      ],
+      messages: [
+        {
+          uuid: "ob-u1",
+          session_id: "ob-older-substantive",
+          role: "user",
+          text: "OBELISK_OLDER_MARKER <private>SECRET_OB_TOKEN</private>",
+          timestamp: ts(5),
+          visibility: "visible",
+          is_meta: 0,
+        },
+        {
+          uuid: "ob-a1",
+          session_id: "ob-older-substantive",
+          role: "assistant",
+          text: "Obelisk reply preserved cleanly.",
+          timestamp: ts(6),
+          visibility: "visible",
+          is_meta: 0,
+        },
+        {
+          uuid: "ob-dup1",
+          session_id: "alma:substantive-25",
+          role: "user",
+          text: "OBELISK_DUPLICATE_SHOULD_NOT_APPEAR",
+          timestamp: ts(2605),
+          visibility: "visible",
+          is_meta: 0,
+        },
+      ],
+    });
+    const cfgFed = {
+      ...loadConfig({
+        dataDir: path.join(root, "state-fed"),
+        sources: { obelisk: { enable: true, dbPath: obDbPath } },
+        privacy: { stripPrivateTags: true },
+        dreaming: { lookbackHours: 72, maxInputChars: 64_000 },
+      }),
+      archiveDbPath: db1,
+    };
+    const prepFed = prepareDreaming(cfgFed, { now });
+    assert.equal(prepFed.skipped, false);
+    assert.equal(prepFed.includedSessionCount, 27);
+    assert.equal(prepFed.omittedSessionCount, 0);
+    assert.equal(prepFed.truncated, false);
+    assert.match(prepFed.transcript, /OBELISK_OLDER_MARKER/);
+    assert.ok(!prepFed.transcript.includes("SECRET_OB_TOKEN"));
+    assert.ok(!prepFed.transcript.includes("HIDDEN_TITLE"));
+    assert.ok(!prepFed.transcript.includes("OBELISK_DUPLICATE_SHOULD_NOT_APPEAR"));
+    assert.ok(
+      prepFed.transcript.indexOf("OBELISK_OLDER_MARKER") < prepFed.transcript.indexOf("Decision marker S0:"),
+      "older Obelisk session must appear before newer local sessions chronologically",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

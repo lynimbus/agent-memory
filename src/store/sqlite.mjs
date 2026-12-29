@@ -889,6 +889,74 @@ export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit, exclud
   );
 }
 
+export function queryLocalLookbackSessionMetadata(archiveDbPath, { sinceMs, excludedProjects = [] } = {}) {
+  if (!fs.existsSync(archiveDbPath)) return [];
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  return withArchiveDb(archiveDbPath, (db) => {
+    if (!hasTable(db, "messages") || !hasTable(db, "sessions")) return [];
+    const rows = db.prepare(
+      `SELECT
+         m.session_id AS id,
+         COALESCE(s.source, m.source) AS source,
+         COALESCE(s.title, '') AS title,
+         s.project AS project,
+         MAX(m.created_at_ms) AS latest_at_ms,
+         COUNT(*) AS message_count
+       FROM messages m
+       LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE m.created_at_ms >= ? AND m.role != 'tool'
+       GROUP BY m.session_id
+       ORDER BY latest_at_ms DESC, m.session_id DESC`,
+    ).all(sinceMs);
+    const results = [];
+    for (const r of rows) {
+      if (isExcluded && isExcluded(r.project)) continue;
+      results.push({
+        id: r.id,
+        source: r.source,
+        title: r.title || "",
+        project: r.project || null,
+        latest_at_ms: Number(r.latest_at_ms) || 0,
+        message_count: Number(r.message_count) || 0,
+      });
+    }
+    return results;
+  });
+}
+
+export function queryLocalMessagesForSessions(archiveDbPath, sessionIds, { sinceMs = 0 } = {}) {
+  if (!sessionIds || sessionIds.length === 0 || !fs.existsSync(archiveDbPath)) return [];
+  return withArchiveDb(archiveDbPath, (db) => {
+    if (!hasTable(db, "messages") || !hasTable(db, "sessions")) return [];
+    const results = [];
+    for (let i = 0; i < sessionIds.length; i += SESSION_ID_INLINE_THRESHOLD) {
+      const chunk = sessionIds.slice(i, i + SESSION_ID_INLINE_THRESHOLD);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = db.prepare(
+        `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+                s.title AS session_title, s.project
+         FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE m.session_id IN (${placeholders}) AND m.created_at_ms >= ? AND m.role != 'tool'
+         ORDER BY m.session_id ASC, m.created_at_ms ASC, m.turn_index ASC, m.id ASC`,
+      ).all(...chunk, sinceMs);
+      for (const r of rows) {
+        results.push({
+          id: r.id,
+          session_id: r.session_id,
+          source: r.source,
+          role: r.role,
+          content: r.content,
+          created_at: r.created_at,
+          created_at_ms: Number(r.created_at_ms),
+          session_title: r.session_title || "",
+          project: r.project || null,
+        });
+      }
+    }
+    return results;
+  });
+}
+
 export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects = [] } = {}) {
   if (!fs.existsSync(archiveDbPath)) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;

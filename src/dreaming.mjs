@@ -329,6 +329,44 @@ function trimSingleSessionBlockToBudget(header, turnLines, budget) {
   return [header, ...keptReversed].join("\n");
 }
 
+function formatSingleSessionForDreaming(sid, rawList, { maxMsgChars, maxAssistantChars, orderIndex }) {
+  const list = [...rawList].sort((a, b) => getMessageTimestampMs(a) - getMessageTimestampMs(b));
+  if (list.length === 0) return null;
+  const first = list[0];
+  const firstUser = list.find((m) => m.role === "user" && !isSyntheticUserMessage(m.content));
+  if (!firstUser) return null;
+  if (isNoiseSession({ title: first.session_title, firstUserMessage: firstUser.content })) {
+    return null;
+  }
+
+  const header = `### [${first.source} | ${sid}] ${first.session_title || "(untitled)"}`;
+  const turnLines = [];
+  let latestTsMs = -Infinity;
+  for (const m of list) {
+    if (m.role === "tool") continue;
+    if (m.role === "user" && isSyntheticUserMessage(m.content)) continue;
+    const date = String(m.created_at || "").slice(0, 16).replace("T", " ");
+    const body =
+      m.role === "user"
+        ? truncateText(m.content, maxMsgChars)
+        : compactAssistantContent(m.content, Math.min(maxMsgChars, maxAssistantChars));
+    if (!body) continue;
+    turnLines.push(`[${date}] ${m.role}: ${body}`);
+    const ts = getMessageTimestampMs(m);
+    if (ts > latestTsMs) latestTsMs = ts;
+  }
+  if (turnLines.length === 0) return null;
+
+  return {
+    sid,
+    header,
+    turnLines,
+    block: [header, ...turnLines].join("\n"),
+    latestTsMs: Number.isFinite(latestTsMs) ? latestTsMs : 0,
+    orderIndex,
+  };
+}
+
 export function formatTranscriptForDreaming(
   messages,
   { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = 450 } = {},
@@ -347,40 +385,13 @@ export function formatTranscriptForDreaming(
   const eligibleSessions = [];
   let orderIndex = 0;
   for (const [sid, rawList] of bySession.entries()) {
-    const list = [...rawList].sort((a, b) => getMessageTimestampMs(a) - getMessageTimestampMs(b));
-    const first = list[0];
-    const firstUser = list.find((m) => m.role === "user" && !isSyntheticUserMessage(m.content));
-    if (!firstUser) continue;
-    if (isNoiseSession({ title: first.session_title, firstUserMessage: firstUser.content })) {
-      continue;
-    }
-
-    const header = `### [${first.source} | ${sid}] ${first.session_title || "(untitled)"}`;
-    const turnLines = [];
-    let latestTsMs = -Infinity;
-    for (const m of list) {
-      if (m.role === "tool") continue;
-      if (m.role === "user" && isSyntheticUserMessage(m.content)) continue;
-      const date = String(m.created_at || "").slice(0, 16).replace("T", " ");
-      const body =
-        m.role === "user"
-          ? truncateText(m.content, maxMsgChars)
-          : compactAssistantContent(m.content, Math.min(maxMsgChars, maxAssistantChars));
-      if (!body) continue;
-      turnLines.push(`[${date}] ${m.role}: ${body}`);
-      const ts = getMessageTimestampMs(m);
-      if (ts > latestTsMs) latestTsMs = ts;
-    }
-    if (turnLines.length === 0) continue;
-
-    eligibleSessions.push({
-      sid,
-      header,
-      turnLines,
-      block: [header, ...turnLines].join("\n"),
-      latestTsMs: Number.isFinite(latestTsMs) ? latestTsMs : 0,
+    const formatted = formatSingleSessionForDreaming(sid, rawList, {
+      maxMsgChars,
+      maxAssistantChars,
       orderIndex,
     });
+    if (!formatted) continue;
+    eligibleSessions.push(formatted);
     orderIndex += 1;
   }
 
@@ -609,22 +620,129 @@ function hasExplicitChangesSinceCommit(explicitMemories, forgottenMemories, late
   );
 }
 
+const DREAMING_SESSION_BATCH_SIZE = 20;
+
+function loadAndFormatDreamingTranscript(store, { sinceIso, cfg }) {
+  const budget = Math.max(1, Number(cfg.dreaming?.maxInputChars) || 32_000);
+  const maxMsgChars = cfg.dreaming?.maxMsgChars ?? 1200;
+  const maxAssistantChars = cfg.dreaming?.maxAssistantChars ?? 450;
+  const maxFetchSessions = Math.max(1, Math.trunc(Number(cfg.dreaming?.maxFetchSessions) || 200));
+  const maxFetchMessages = Math.max(1, Math.trunc(Number(cfg.dreaming?.maxFetchMessages) || 4000));
+
+  const loader = store.createLookbackSessionLoader({
+    sinceIso,
+    batchSize: DREAMING_SESSION_BATCH_SIZE,
+  });
+
+  const selected = [];
+  let totalChars = 0;
+  let loadedMessageCount = 0;
+  let fetchedSessions = 0;
+  let omittedSessionCount = 0;
+  let truncated = false;
+  let orderIndex = 0;
+  let stopped = false;
+
+  const countRemainingEligibleInBatch = (sessions, startIdx) => {
+    let count = 0;
+    for (let j = startIdx; j < sessions.length; j += 1) {
+      const s = sessions[j];
+      if (
+        formatSingleSessionForDreaming(s.session_id, s.messages, {
+          maxMsgChars,
+          maxAssistantChars,
+          orderIndex: 0,
+        })
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  while (!stopped && loader.hasMore() && fetchedSessions < maxFetchSessions) {
+    const batchLimit = Math.min(DREAMING_SESSION_BATCH_SIZE, maxFetchSessions - fetchedSessions);
+    const batch = loader.nextBatch(batchLimit);
+    if (batch.sessions.length === 0) break;
+
+    for (let i = 0; i < batch.sessions.length; i += 1) {
+      const session = batch.sessions[i];
+      fetchedSessions += 1;
+      loadedMessageCount += session.messages.length;
+
+      const formattedSession = formatSingleSessionForDreaming(session.session_id, session.messages, {
+        maxMsgChars,
+        maxAssistantChars,
+        orderIndex,
+      });
+
+      if (formattedSession) {
+        orderIndex += 1;
+        const sep = selected.length > 0 ? 2 : 0;
+        if (totalChars + sep + formattedSession.block.length <= budget) {
+          selected.push(formattedSession);
+          totalChars += sep + formattedSession.block.length;
+        } else {
+          truncated = true;
+          if (selected.length === 0) {
+            const trimmedBlock = trimSingleSessionBlockToBudget(
+              formattedSession.header,
+              formattedSession.turnLines,
+              budget,
+            );
+            selected.push({ ...formattedSession, block: trimmedBlock });
+            totalChars = trimmedBlock.length;
+          } else {
+            omittedSessionCount += 1;
+          }
+          omittedSessionCount += countRemainingEligibleInBatch(batch.sessions, i + 1);
+          omittedSessionCount += loader.remainingSessions();
+          stopped = true;
+          break;
+        }
+      }
+
+      if (loadedMessageCount >= maxFetchMessages) {
+        const remainingEligibleInBatch = countRemainingEligibleInBatch(batch.sessions, i + 1);
+        const remainingUnexamined = loader.remainingSessions();
+        const extraOmitted = remainingEligibleInBatch + remainingUnexamined;
+        if (extraOmitted > 0) {
+          omittedSessionCount += extraOmitted;
+          truncated = true;
+        }
+        stopped = true;
+        break;
+      }
+    }
+  }
+
+  if (!stopped && loader.remainingSessions() > 0) {
+    omittedSessionCount += loader.remainingSessions();
+    truncated = true;
+  }
+
+  if (omittedSessionCount > 0) {
+    truncated = true;
+  }
+
+  selected.sort((a, b) => a.latestTsMs - b.latestTsMs || b.orderIndex - a.orderIndex);
+
+  return {
+    transcript: selected.map((s) => s.block).join("\n\n"),
+    messageCount: loadedMessageCount,
+    includedSessionCount: selected.length,
+    omittedSessionCount,
+    truncated,
+  };
+}
+
 export function prepareDreaming(
   cfg,
   { lookbackHours = cfg.dreaming.lookbackHours, now = new Date() } = {},
 ) {
   const store = createStoreApi(cfg);
   const sinceIso = new Date(now.getTime() - Math.max(1, lookbackHours) * 3_600_000).toISOString();
-  const recent = store.recentMessages({ sinceIso, limit: 400 });
-
-  const formatted =
-    recent.length > 0
-      ? formatTranscriptForDreaming(recent, {
-          maxInputChars: cfg.dreaming.maxInputChars,
-          maxMsgChars: cfg.dreaming.maxMsgChars,
-          maxAssistantChars: cfg.dreaming.maxAssistantChars ?? 450,
-        })
-      : { transcript: "", includedSessionCount: 0, omittedSessionCount: 0, truncated: false };
+  const formatted = loadAndFormatDreamingTranscript(store, { sinceIso, cfg });
 
   const current = readCurrentMemory(cfg);
   const baseHead = getHeadCommit(cfg.repoDir);
@@ -645,20 +763,20 @@ export function prepareDreaming(
       return {
         skipped: true,
         reason:
-          recent.length === 0
+          formatted.messageCount === 0
             ? "no recent messages in lookback window"
             : "no substantive user conversations in lookback window",
-        messageCount: recent.length,
+        messageCount: formatted.messageCount,
         includedSessionCount: 0,
-        omittedSessionCount: 0,
-        truncated: false,
+        omittedSessionCount: formatted.omittedSessionCount,
+        truncated: formatted.truncated,
       };
     }
   }
 
   return {
     skipped: false,
-    messageCount: recent.length,
+    messageCount: formatted.messageCount,
     includedSessionCount: formatted.includedSessionCount,
     omittedSessionCount: formatted.omittedSessionCount,
     truncated: formatted.truncated,

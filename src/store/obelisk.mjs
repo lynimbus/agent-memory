@@ -649,6 +649,84 @@ export function queryObeliskRecentMessages(
   );
 }
 
+export function queryObeliskLookbackSessionMetadata(
+  obeliskDbPath,
+  { sinceMs, excludedSessionKeys = null, excludedProjects = [], stripPrivateTags = true, onWarning = null } = {},
+) {
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const sinceIso = new Date(sinceMs).toISOString();
+  return withObeliskDb(
+    obeliskDbPath,
+    (db) => {
+      const rows = db.prepare(
+        `SELECT
+           m.session_id AS id,
+           COALESCE(s.source, 'unknown') AS source,
+           s.title AS title,
+           s.project_path AS project,
+           MAX(m.timestamp) AS latest_at,
+           COUNT(*) AS message_count
+         FROM messages m
+         LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE ${OBELISK_VISIBLE_MESSAGE_FILTER} AND COALESCE(m.role, 'assistant') != 'tool' AND m.timestamp >= ?
+         GROUP BY m.session_id
+         ORDER BY latest_at DESC, m.session_id DESC`,
+      ).all(sinceIso);
+      const results = [];
+      for (const r of rows) {
+        if (excludedSessionKeys?.has(canonicalSessionKey(r.id))) continue;
+        if (isExcluded && isExcluded(r.project)) continue;
+        const ts = toIsoAndMs(r.latest_at);
+        results.push({
+          id: r.id,
+          source: `obelisk:${r.source || "unknown"}`,
+          title: sanitizeObeliskTitle(r.title, { stripPrivateTags }),
+          project: r.project || null,
+          latest_at_ms: ts.ms,
+          message_count: Number(r.message_count) || 0,
+        });
+      }
+      return results;
+    },
+    { fallback: [], onWarning },
+  );
+}
+
+export function queryObeliskMessagesForSessions(
+  obeliskDbPath,
+  sessionIds,
+  { sinceMs = 0, stripPrivateTags = true, onWarning = null } = {},
+) {
+  if (!sessionIds || sessionIds.length === 0) return [];
+  const sinceIso = new Date(sinceMs).toISOString();
+  return withObeliskDb(
+    obeliskDbPath,
+    (db) => {
+      const results = [];
+      for (let i = 0; i < sessionIds.length; i += OBELISK_SESSION_ID_CHUNK_SIZE) {
+        const chunk = sessionIds.slice(i, i + OBELISK_SESSION_ID_CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const stmt = db.prepare(
+          `SELECT ${OBELISK_SEARCH_COLS}
+           FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE m.session_id IN (${placeholders})
+             AND ${OBELISK_VISIBLE_MESSAGE_FILTER}
+             AND COALESCE(m.role, 'assistant') != 'tool'
+             AND m.timestamp >= ?
+           ORDER BY m.session_id ASC, m.timestamp ASC, m.rowid ASC`,
+        );
+        for (const r of stmt.iterate(...chunk, sinceIso)) {
+          const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
+          if (!normalized.content) continue;
+          results.push(normalized);
+        }
+      }
+      return results;
+    },
+    { fallback: [], onWarning },
+  );
+}
+
 function queryObeliskLastUserAtForCandidates(db, candidates) {
   const lastUserBySession = new Map();
   for (let i = 0; i < candidates.length; i += OBELISK_SESSION_ID_CHUNK_SIZE) {
