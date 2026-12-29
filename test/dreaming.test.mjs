@@ -2744,6 +2744,64 @@ test("commitDreaming treats unchanged memory_md and index_md as no-op regardless
     assert.equal(dryRunNoOp.skipped, true);
     assert.equal(dryRunNoOp.reason, "no-op: memory and index unchanged");
     assert.equal(dryRunNoOp.summary, "No updates needed");
+    assert.equal(dryRunNoOp.memory.changed, false);
+    assert.deepEqual(dryRunNoOp.memory.files["MEMORY.md"], {
+      changed: false,
+      currentChars: initialMemory.length,
+      targetChars: initialMemory.length,
+      charDelta: 0,
+      addedLines: 0,
+      removedLines: 0,
+    });
+    assert.deepEqual(dryRunNoOp.memory.files["INDEX.md"], {
+      changed: false,
+      currentChars: initialIndex.length,
+      targetChars: initialIndex.length,
+      charDelta: 0,
+      addedLines: 0,
+      removedLines: 0,
+    });
+    assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
+    assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
+
+    // 3. Dry-run with changes computes per-file diff stats via summarizeTextDiff while preserving all top-level fields and disk state
+    const updatedMemory = "## 画像与技术栈\n- NixOS 用户，主力工具 Pi 与 Alma\n- 新增干跑预览检查";
+    const dryRunPartial = await runDreaming(cfg, {
+      dryRun: true,
+      callApi: async () => ({
+        memory_md: updatedMemory,
+        index_md: initialIndex,
+        summary: "add dry-run preview note",
+      }),
+    });
+    assert.equal(dryRunPartial.dryRun, true);
+    assert.equal(dryRunPartial.skipped, undefined);
+    assert.equal(dryRunPartial.summary, "add dry-run preview note");
+    assert.equal(dryRunPartial.memoryChars, updatedMemory.length);
+    assert.equal(dryRunPartial.indexChars, initialIndex.length);
+    assert.equal(dryRunPartial.memory_md, updatedMemory);
+    assert.equal(dryRunPartial.index_md, initialIndex);
+    assert.equal(typeof dryRunPartial.messageCount, "number");
+    assert.equal(typeof dryRunPartial.includedSessionCount, "number");
+    assert.equal(typeof dryRunPartial.omittedSessionCount, "number");
+    assert.equal(typeof dryRunPartial.truncated, "boolean");
+    assert.equal(dryRunPartial.memory.changed, true);
+    assert.deepEqual(dryRunPartial.memory.files["MEMORY.md"], {
+      changed: true,
+      currentChars: initialMemory.length,
+      targetChars: updatedMemory.length,
+      charDelta: updatedMemory.length - initialMemory.length,
+      addedLines: 1,
+      removedLines: 0,
+    });
+    assert.deepEqual(dryRunPartial.memory.files["INDEX.md"], {
+      changed: false,
+      currentChars: initialIndex.length,
+      targetChars: initialIndex.length,
+      charDelta: 0,
+      addedLines: 0,
+      removedLines: 0,
+    });
     assert.equal(fs.statSync(cfg.memoryMdPath).mtimeMs, memMtimeBefore);
     assert.equal(fs.statSync(cfg.indexMdPath).mtimeMs, idxMtimeBefore);
   } finally {

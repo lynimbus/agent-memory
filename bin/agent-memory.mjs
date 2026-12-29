@@ -47,6 +47,22 @@ function formatSignedDelta(n) {
   return n > 0 ? `+${n}` : String(n);
 }
 
+function formatMemoryFileDiffsTty(files) {
+  if (!files || typeof files !== "object") return [];
+  const lines = [];
+  for (const [name, diff] of Object.entries(files)) {
+    if (!diff || typeof diff !== "object") continue;
+    if (diff.changed) {
+      lines.push(
+        `    - ${name}: update (+${diff.addedLines}/-${diff.removedLines} lines, ${diff.currentChars} -> ${diff.targetChars} chars, ${formatSignedDelta(diff.charDelta)})`,
+      );
+    } else {
+      lines.push(`    - ${name}: unchanged (${diff.currentChars} chars)`);
+    }
+  }
+  return lines;
+}
+
 function formatTargetResultsTty(results) {
   const entries = Object.entries(results || {});
   if (entries.length === 0) return ["  (no enabled targets)"];
@@ -222,16 +238,7 @@ function formatRollbackTty(data) {
       `  Target commit: ${c.shortHash || c.hash || data.ref}${c.date ? ` (${c.date})` : ""}${c.subject ? ` — ${c.subject}` : ""}`,
       "  Memory files:",
     ];
-    const files = data.memory?.files || {};
-    for (const [name, diff] of Object.entries(files)) {
-      if (diff.changed) {
-        lines.push(
-          `    - ${name}: update (+${diff.addedLines}/-${diff.removedLines} lines, ${diff.currentChars} -> ${diff.targetChars} chars, ${formatSignedDelta(diff.charDelta)})`,
-        );
-      } else {
-        lines.push(`    - ${name}: unchanged (${diff.currentChars} chars)`);
-      }
-    }
+    lines.push(...formatMemoryFileDiffsTty(data.memory?.files));
     lines.push("  Target files:");
     const targets = Array.isArray(data.targets) ? data.targets : [];
     if (targets.length === 0) {
@@ -271,7 +278,7 @@ function formatSyncLikeTty(cmd, data) {
   const titleMap = {
     archive: "Archive complete",
     recent: "Recent conversations refresh",
-    dream: "Dreaming synthesis",
+    dream: isDryRun ? "Dreaming preview (dry-run)" : "Dreaming synthesis",
     sync: isDryRun ? "Sync preview (dry-run)" : "Sync complete",
   };
   const lines = [titleMap[cmd] || `${cmd} complete`];
@@ -360,6 +367,36 @@ function formatSyncLikeTty(cmd, data) {
       lines.push(
         `  Dreaming: ${dream.dryRun ? "preview" : "updated"} — ${dream.summary || "synthesized"} (${dream.memoryChars ?? 0} memory chars, ${dream.indexChars ?? 0} index chars)`,
       );
+    }
+
+    if (dream.dryRun && !dream.degraded) {
+      lines.push(...formatMemoryFileDiffsTty(dream.memory?.files));
+    }
+
+    const omittedSessions = Number(dream.omittedSessionCount) || 0;
+    const includedSessions = Number(dream.includedSessionCount) || 0;
+    if (!dream.degraded && (Boolean(dream.truncated) || omittedSessions > 0)) {
+      const includedLabel = `${includedSessions} session${includedSessions === 1 ? "" : "s"}`;
+      const omittedDetail =
+        omittedSessions > 0
+          ? `omitted ${omittedSessions} older session${omittedSessions === 1 ? "" : "s"}`
+          : "omitted 0 sessions (message content trimmed to fit budget)";
+      lines.push(
+        `    Warning: transcript truncated — included ${includedLabel}, ${omittedDetail}. Adjust --hours or dreaming.maxInputChars to include more context.`,
+      );
+    }
+
+    if (dream.dryRun && !dream.skipped && !dream.degraded) {
+      for (const [name, content] of [
+        ["MEMORY.md", dream.memory_md],
+        ["INDEX.md", dream.index_md],
+      ]) {
+        if (typeof content === "string" && content.trim()) {
+          lines.push("");
+          lines.push(`--- ${name} (preview) ---`);
+          lines.push(content.replace(/\n+$/, ""));
+        }
+      }
     }
   }
   const inject = data?.inject ?? data?.injected;

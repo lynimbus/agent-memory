@@ -721,6 +721,8 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   };
 
   if (dryRun) {
+    const memoryDiff = summarizeTextDiff(prevMemoryMd, validated.memory_md);
+    const indexDiff = summarizeTextDiff(prevIndexMd, validated.index_md);
     return {
       dryRun: true,
       ...(unchangedNoOp ? { skipped: true, reason: "no-op: memory and index unchanged" } : {}),
@@ -729,6 +731,13 @@ export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
       summary: validated.summary,
       memoryChars: validated.memory_md.length,
       indexChars: validated.index_md.length,
+      memory: {
+        changed: memoryDiff.changed || indexDiff.changed,
+        files: {
+          "MEMORY.md": memoryDiff,
+          "INDEX.md": indexDiff,
+        },
+      },
       memory_md: validated.memory_md,
       index_md: validated.index_md,
     };

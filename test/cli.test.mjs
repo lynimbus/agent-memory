@@ -1359,12 +1359,20 @@ test("formatOutput TTY contract for runDreamCommand and runSyncCommand renders s
 
     const dryDream = await runDreamCommand(cfg, { dryRun: true, callApi: mockDreamApi });
     const ttyDryDream = formatOutput("dream", dryDream, { isTTY: true });
-    assert.match(ttyDryDream, /^Dreaming synthesis\n/);
+    assert.match(ttyDryDream, /^Dreaming preview \(dry-run\)\n/);
     assert.match(ttyDryDream, /Dreaming: preview — Captured NixOS and Magpie notes/);
+    assert.match(ttyDryDream, /    - MEMORY\.md: update \(\+3\/-0 lines, 0 -> \d+ chars, \+\d+\)/);
+    assert.match(ttyDryDream, /    - INDEX\.md: update \(\+4\/-0 lines, 0 -> \d+ chars, \+\d+\)/);
+    assert.match(ttyDryDream, /--- MEMORY\.md \(preview\) ---\n# Core Memory\n\n- Host runs NixOS with Magpie\./);
+    assert.match(ttyDryDream, /--- INDEX\.md \(preview\) ---\n# Topic Index\n\n- NixOS\n- Magpie/);
+    assert.deepEqual(JSON.parse(formatOutput("dream", dryDream, { isTTY: false })), dryDream);
+    assert.deepEqual(JSON.parse(formatOutput("dream", dryDream, { isTTY: true, json: true })), dryDream);
 
     const realDream = await runDreamCommand(cfg, { dryRun: false, callApi: mockDreamApi });
     const ttyRealDream = formatOutput("dream", realDream, { isTTY: true });
+    assert.match(ttyRealDream, /^Dreaming synthesis\n/);
     assert.match(ttyRealDream, /Dreaming: updated — Captured NixOS and Magpie notes/);
+    assert.doesNotMatch(ttyRealDream, /--- MEMORY\.md \(preview\) ---/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1510,6 +1518,10 @@ test("runSyncCommand dry-run skips archive ingestion, leaves archive.sqlite unto
         assert.match(ttyDryPreview, /^Sync preview \(dry-run\)\n/);
         assert.match(ttyDryPreview, /  Archive: skipped \(dry-run\)\n/);
         assert.match(ttyDryPreview, /  Dreaming: preview — dry-run preview/);
+        assert.match(ttyDryPreview, /    - MEMORY\.md: update \(\+2\/-0 lines, 0 -> \d+ chars, \+\d+\)/);
+        assert.match(ttyDryPreview, /    - INDEX\.md: update \(\+1\/-0 lines, 0 -> \d+ chars, \+\d+\)/);
+        assert.match(ttyDryPreview, /--- MEMORY\.md \(preview\) ---\n## 画像与技术栈\n- dry-run preview/);
+        assert.match(ttyDryPreview, /--- INDEX\.md \(preview\) ---\n- \[2026-12-23 \| alma \| alma:t1\] dry-run preview/);
       });
     });
 
@@ -1540,4 +1552,137 @@ test("runSyncCommand dry-run skips archive ingestion, leaves archive.sqlite unto
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("formatOutput TTY renders dream dry-run mixed diffs, no-op runs, and truncation warnings across dry-run, live, and skipped payloads", () => {
+  // 1. Dry-run with partial change + truncation warning (dream and sync)
+  const partialDreamPayload = {
+    dryRun: true,
+    messageCount: 12,
+    includedSessionCount: 2,
+    omittedSessionCount: 3,
+    truncated: true,
+    summary: "update memory only",
+    memoryChars: 38,
+    indexChars: 24,
+    memory: {
+      changed: true,
+      files: {
+        "MEMORY.md": { changed: true, currentChars: 20, targetChars: 38, charDelta: 18, addedLines: 2, removedLines: 1 },
+        "INDEX.md": { changed: false, currentChars: 24, targetChars: 24, charDelta: 0, addedLines: 0, removedLines: 0 },
+      },
+    },
+    memory_md: "## Profile\n- Runs NixOS\n- Uses Pi",
+    index_md: "- [2026-12-23] baseline",
+  };
+
+  for (const [cmd, wrapper, expectedHeader] of [
+    ["dream", { dreamed: partialDreamPayload, recent: null, injected: null }, /^Dreaming preview \(dry-run\)\n/],
+    ["sync", { dryRun: true, archive: { skipped: true, reason: "dry-run" }, recent: null, dream: partialDreamPayload, inject: null }, /^Sync preview \(dry-run\)\n/],
+  ]) {
+    const tty = formatOutput(cmd, wrapper, { isTTY: true, json: false });
+    assert.match(tty, expectedHeader);
+    assert.match(tty, /    - MEMORY\.md: update \(\+2\/-1 lines, 20 -> 38 chars, \+18\)/);
+    assert.match(tty, /    - INDEX\.md: unchanged \(24 chars\)/);
+    assert.match(tty, /    Warning: transcript truncated — included 2 sessions, omitted 3 older sessions\. Adjust --hours or dreaming\.maxInputChars/);
+    assert.match(tty, /--- MEMORY\.md \(preview\) ---\n## Profile\n- Runs NixOS\n- Uses Pi/);
+    assert.match(tty, /--- INDEX\.md \(preview\) ---\n- \[2026-12-23\] baseline/);
+    assert.deepEqual(JSON.parse(formatOutput(cmd, wrapper, { isTTY: false, json: false })), wrapper);
+    assert.deepEqual(JSON.parse(formatOutput(cmd, wrapper, { isTTY: true, json: true })), wrapper);
+  }
+
+  // 2. Dry-run no-op with truncation warning omits full preview blocks while keeping unchanged stats and warning
+  const noOpDryDream = {
+    dreamed: {
+      dryRun: true,
+      skipped: true,
+      reason: "no-op: memory and index unchanged",
+      includedSessionCount: 1,
+      omittedSessionCount: 2,
+      truncated: true,
+      summary: "No updates needed",
+      memoryChars: 20,
+      indexChars: 15,
+      memory: {
+        changed: false,
+        files: {
+          "MEMORY.md": { changed: false, currentChars: 20, targetChars: 20, charDelta: 0, addedLines: 0, removedLines: 0 },
+          "INDEX.md": { changed: false, currentChars: 15, targetChars: 15, charDelta: 0, addedLines: 0, removedLines: 0 },
+        },
+      },
+      memory_md: "## Profile\n- Same",
+      index_md: "- Same index",
+    },
+    recent: null,
+    injected: null,
+  };
+  const ttyNoOpDry = formatOutput("dream", noOpDryDream, { isTTY: true, json: false });
+  assert.match(ttyNoOpDry, /^Dreaming preview \(dry-run\)\n/);
+  assert.match(ttyNoOpDry, /  Dreaming: skipped \(no-op: memory and index unchanged\)/);
+  assert.match(ttyNoOpDry, /    - MEMORY\.md: unchanged \(20 chars\)/);
+  assert.match(ttyNoOpDry, /    - INDEX\.md: unchanged \(15 chars\)/);
+  assert.match(ttyNoOpDry, /    Warning: transcript truncated — included 1 session, omitted 2 older sessions\. Adjust --hours or dreaming\.maxInputChars/);
+  assert.doesNotMatch(ttyNoOpDry, /--- MEMORY\.md \(preview\) ---/);
+  assert.doesNotMatch(ttyNoOpDry, /--- INDEX\.md \(preview\) ---/);
+
+  // 3. Live dreaming run with truncation (both omittedSessionCount > 0 and truncated: true with omittedSessionCount: 0)
+  const liveTruncated = formatOutput(
+    "dream",
+    {
+      dreamed: {
+        skipped: false,
+        includedSessionCount: 1,
+        omittedSessionCount: 4,
+        truncated: true,
+        summary: "live update",
+        memoryChars: 50,
+        indexChars: 40,
+      },
+      recent: null,
+      injected: null,
+    },
+    { isTTY: true, json: false },
+  );
+  assert.match(liveTruncated, /^Dreaming synthesis\n/);
+  assert.match(liveTruncated, /  Dreaming: updated — live update/);
+  assert.match(liveTruncated, /    Warning: transcript truncated — included 1 session, omitted 4 older sessions\. Adjust --hours or dreaming\.maxInputChars/);
+  assert.doesNotMatch(liveTruncated, /--- MEMORY\.md \(preview\) ---/);
+
+  const liveTrimmedOnly = formatOutput(
+    "dream",
+    {
+      dreamed: {
+        skipped: false,
+        includedSessionCount: 1,
+        omittedSessionCount: 0,
+        truncated: true,
+        summary: "trimmed single session",
+        memoryChars: 50,
+        indexChars: 40,
+      },
+      recent: null,
+      injected: null,
+    },
+    { isTTY: true, json: false },
+  );
+  assert.match(liveTrimmedOnly, /    Warning: transcript truncated — included 1 session, omitted 0 sessions.*Adjust --hours or dreaming\.maxInputChars/);
+
+  const liveOmittedOnly = formatOutput(
+    "sync",
+    {
+      archive: { alma: { messagesInserted: 0 } },
+      recent: null,
+      dream: {
+        skipped: true,
+        reason: "no-op: memory and index unchanged",
+        includedSessionCount: 3,
+        omittedSessionCount: 1,
+        truncated: false,
+      },
+      inject: null,
+    },
+    { isTTY: true, json: false },
+  );
+  assert.match(liveOmittedOnly, /^Sync complete\n/);
+  assert.match(liveOmittedOnly, /    Warning: transcript truncated — included 3 sessions, omitted 1 older session\. Adjust --hours or dreaming\.maxInputChars/);
 });
