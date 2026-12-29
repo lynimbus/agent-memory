@@ -1006,14 +1006,21 @@ test("doctor --fix applies safe repairs and respects all safety guardrails", asy
     const badCodexToml = path.join(badCodexDir, "config.toml");
     const badAlmaDir = path.join(guardDir, ".alma");
     const badAlmaMarkers = path.join(badAlmaDir, "MEMORY.md");
+    const badCursorDir = path.join(guardDir, ".cursor");
+    const badCursorMcp = path.join(badCursorDir, "mcp.json");
+    const badCursorRulesDir = path.join(badCursorDir, "rules");
+    const badCursorRules = path.join(badCursorRulesDir, "agent-memory.mdc");
     fs.mkdirSync(badCodexDir, { recursive: true });
     fs.mkdirSync(badAlmaDir, { recursive: true });
+    fs.mkdirSync(badCursorRulesDir, { recursive: true });
     const rawBadJson = "{ broken json";
     const rawBadToml = "[mcp_servers.agent-memory\ncommand = \"unclosed";
     const rawBadMarker = "user text\n<!-- agent-memory:begin -->\nunclosed block\n";
+    const rawBadCursorRules = "---\ndescription: user rule\nalwaysApply: true\n---\n<!-- agent-memory:begin -->\nunclosed cursor block\n";
     fs.writeFileSync(badClaudeMcp, rawBadJson);
     fs.writeFileSync(badCodexToml, rawBadToml);
     fs.writeFileSync(badAlmaMarkers, rawBadMarker);
+    fs.writeFileSync(badCursorRules, rawBadCursorRules);
 
     const cfgGuard = loadConfig({
       configPath: path.join(guardDir, "nonexistent.json"),
@@ -1026,7 +1033,7 @@ test("doctor --fix applies safe repairs and respects all safety guardrails", asy
         antigravity: { enable: false },
         claude: { enable: true, dir: path.join(guardDir, ".claude"), mcpConfigPath: badClaudeMcp },
         codex: { enable: true, dir: badCodexDir, configPath: badCodexToml },
-        cursor: { enable: false },
+        cursor: { enable: true, dir: badCursorDir, mcpConfigPath: badCursorMcp, rulesFile: badCursorRules },
       },
     });
 
@@ -1055,13 +1062,21 @@ test("doctor --fix applies safe repairs and respects all safety guardrails", asy
     assert.equal(fs.existsSync(cfgGuard.lockPath), true, "doctor --fix must NEVER delete an active lock");
     assert.ok(guardReport.fixes.skipped.some((s) => s.id === "storage.lock.main"));
     assert.ok(guardReport.fixes.skipped.some((s) => s.id === "storage.archiveDb" && /active lock/i.test(s.message)));
-    // Corrupt JSON, TOML, and marker files must NEVER be overwritten
+    // Corrupt JSON, TOML, and marker files (including Cursor rulesFile) must NEVER be overwritten
     assert.equal(fs.readFileSync(badClaudeMcp, "utf8"), rawBadJson);
     assert.equal(fs.readFileSync(badCodexToml, "utf8"), rawBadToml);
     assert.equal(fs.readFileSync(badAlmaMarkers, "utf8"), rawBadMarker);
+    assert.equal(fs.readFileSync(badCursorRules, "utf8"), rawBadCursorRules);
+    assert.equal(fs.existsSync(badCursorMcp), false, "doctor --fix must skip Cursor install when rulesFile markers are corrupt");
     assert.ok(guardReport.fixes.skipped.some((s) => s.id === "target.claude.mcp"));
     assert.ok(guardReport.fixes.skipped.some((s) => s.id === "target.codex.mcp"));
     assert.ok(guardReport.fixes.skipped.some((s) => s.id === "target.alma.markers"));
+    assert.ok(
+      guardReport.fixes.skipped.some(
+        (s) => s.id === "target.cursor.markers" && s.target === "cursor" && s.action === "install_target",
+      ),
+    );
+    assert.equal(guardReport.checks.find((c) => c.id === "target.cursor.markers")?.status, "fail");
     assert.match(formatDoctorTty(guardReport), /\[SKIPPED\] storage\.lock\.main:/);
 
     // Corrupt SQLite file must skip FTS5 rebuild even with no lock
