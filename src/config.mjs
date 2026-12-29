@@ -537,6 +537,39 @@ function readApiKeyFileDetailed(filePath) {
   }
 }
 
+function resolveApiKey({ restOverrides, fileCfg, env = process.env, configWarnings }) {
+  const candidates = [
+    { type: "value", value: restOverrides.apiKey, source: "override" },
+    { type: "file", path: restOverrides.apiKeyFile, source: "override:apiKeyFile" },
+    { type: "value", value: env.AGENT_MEMORY_API_KEY, source: "env:AGENT_MEMORY_API_KEY" },
+    { type: "file", path: env.AGENT_MEMORY_API_KEY_FILE, source: "env:AGENT_MEMORY_API_KEY_FILE" },
+    { type: "value", value: fileCfg.apiKey, source: "config:apiKey" },
+    { type: "file", path: fileCfg.apiKeyFile, source: "config:apiKeyFile" },
+    { type: "value", value: env.OPENAI_API_KEY, source: "env:OPENAI_API_KEY" },
+  ];
+
+  let fileAttempted = false;
+  for (const candidate of candidates) {
+    if (candidate.type === "value") {
+      if (candidate.value) {
+        return { apiKey: candidate.value, apiKeySource: candidate.source };
+      }
+      continue;
+    }
+    if (!candidate.path || fileAttempted) {
+      continue;
+    }
+    fileAttempted = true;
+    const fileRes = readApiKeyFileDetailed(expandHome(candidate.path));
+    if (fileRes.warning) configWarnings.push(fileRes.warning);
+    if (fileRes.value) {
+      return { apiKey: fileRes.value, apiKeySource: candidate.source };
+    }
+  }
+
+  return { apiKey: null, apiKeySource: null };
+}
+
 function isGoogleDecisionsUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || ""));
@@ -717,70 +750,13 @@ export function loadConfig(overrides = {}) {
   const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
   cfg.apiKeyFile = apiKeyFile;
 
-  let apiKeySource = null;
-
-  if (restOverrides.apiKey) {
-    cfg.apiKey = restOverrides.apiKey;
-    apiKeySource = "override";
-  } else if (restOverrides.apiKeyFile) {
-    const fileRes = readApiKeyFileDetailed(expandHome(restOverrides.apiKeyFile));
-    if (fileRes.warning) configWarnings.push(fileRes.warning);
-    if (fileRes.value) {
-      cfg.apiKey = fileRes.value;
-      apiKeySource = "override:apiKeyFile";
-    } else if (process.env.AGENT_MEMORY_API_KEY) {
-      cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
-      apiKeySource = "env:AGENT_MEMORY_API_KEY";
-    } else if (fileCfg.apiKey) {
-      cfg.apiKey = fileCfg.apiKey;
-      apiKeySource = "config:apiKey";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
-    } else {
-      cfg.apiKey = null;
-      apiKeySource = null;
-    }
-  } else if (process.env.AGENT_MEMORY_API_KEY) {
-    cfg.apiKey = process.env.AGENT_MEMORY_API_KEY;
-    apiKeySource = "env:AGENT_MEMORY_API_KEY";
-  } else if (process.env.AGENT_MEMORY_API_KEY_FILE) {
-    const fileRes = readApiKeyFileDetailed(expandHome(process.env.AGENT_MEMORY_API_KEY_FILE));
-    if (fileRes.warning) configWarnings.push(fileRes.warning);
-    if (fileRes.value) {
-      cfg.apiKey = fileRes.value;
-      apiKeySource = "env:AGENT_MEMORY_API_KEY_FILE";
-    } else if (fileCfg.apiKey) {
-      cfg.apiKey = fileCfg.apiKey;
-      apiKeySource = "config:apiKey";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
-    } else {
-      cfg.apiKey = null;
-      apiKeySource = null;
-    }
-  } else if (fileCfg.apiKey) {
-    cfg.apiKey = fileCfg.apiKey;
-    apiKeySource = "config:apiKey";
-  } else {
-    let fromFile = null;
-    if (apiKeyFile) {
-      const fileRes = readApiKeyFileDetailed(apiKeyFile);
-      if (fileRes.warning) configWarnings.push(fileRes.warning);
-      fromFile = fileRes.value;
-    }
-    if (fromFile) {
-      cfg.apiKey = fromFile;
-      apiKeySource = "config:apiKeyFile";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
-    } else {
-      cfg.apiKey = null;
-      apiKeySource = null;
-    }
-  }
+  const { apiKey, apiKeySource } = resolveApiKey({
+    restOverrides,
+    fileCfg,
+    env: process.env,
+    configWarnings,
+  });
+  cfg.apiKey = apiKey;
 
   const dreamingApiUrl =
     typeof cfg.dreaming?.apiUrl === "string" && cfg.dreaming.apiUrl.trim()

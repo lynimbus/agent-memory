@@ -1059,6 +1059,226 @@ test("loadConfig records structured warnings for unknown/misspelled keys and mis
   }
 });
 
+test("loadConfig falls back across value candidates and skips lower-precedence key files when override or env apiKeyFile is missing/empty", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-apikey-fallback-"));
+  const savedHome = process.env.HOME;
+  const withKeyEnv = (vars, fn) => {
+    const keys = ["AGENT_MEMORY_API_KEY", "AGENT_MEMORY_API_KEY_FILE", "OPENAI_API_KEY"];
+    const saved = new Map();
+    for (const k of keys) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+    for (const [k, v] of Object.entries(vars)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+    try {
+      return fn();
+    } finally {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  };
+
+  try {
+    process.env.HOME = root;
+    const secretDir = path.join(root, "secrets");
+    fs.mkdirSync(secretDir, { recursive: true });
+
+    const validOverrideFile = path.join(secretDir, "override.key");
+    const validEnvFile = path.join(secretDir, "env.key");
+    const validConfigFile = path.join(secretDir, "config.key");
+    const emptyOverrideFile = path.join(secretDir, "empty-override.key");
+    const emptyEnvFile = path.join(secretDir, "empty-env.key");
+    const missingOverrideFile = path.join(secretDir, "missing-override.key");
+    const missingEnvFile = path.join(secretDir, "missing-env.key");
+    const missingConfigFile = path.join(secretDir, "missing-config.key");
+
+    fs.writeFileSync(validOverrideFile, "sk-override-file\n");
+    fs.writeFileSync(validEnvFile, "sk-env-file\n");
+    fs.writeFileSync(validConfigFile, "sk-config-file\n");
+    fs.writeFileSync(emptyOverrideFile, "  \n\t ");
+    fs.writeFileSync(emptyEnvFile, "\r\n  ");
+
+    const cfgWithValidFile = path.join(root, "cfg-with-valid-file.json");
+    fs.writeFileSync(cfgWithValidFile, JSON.stringify({ apiKeyFile: validConfigFile }));
+
+    const cfgWithMissingFile = path.join(root, "cfg-with-missing-file.json");
+    fs.writeFileSync(cfgWithMissingFile, JSON.stringify({ apiKeyFile: missingConfigFile }));
+
+    const cfgWithKeyAndFile = path.join(root, "cfg-with-key-and-file.json");
+    fs.writeFileSync(
+      cfgWithKeyAndFile,
+      JSON.stringify({ apiKey: "sk-config-inline", apiKeyFile: validConfigFile }),
+    );
+
+    // 1. Valid override:apiKeyFile, env:AGENT_MEMORY_API_KEY_FILE, and config:apiKeyFile report exact apiKeySource labels
+    const okOverrideFile = withKeyEnv({}, () =>
+      loadConfig({ configPath: cfgWithValidFile, apiKeyFile: "~/secrets/override.key" }),
+    );
+    assert.equal(okOverrideFile.apiKey, "sk-override-file");
+    assert.equal(okOverrideFile.apiKeySource, "override:apiKeyFile");
+    assert.deepEqual(okOverrideFile.configWarnings, []);
+
+    const okEnvFile = withKeyEnv({ AGENT_MEMORY_API_KEY_FILE: "~/secrets/env.key" }, () =>
+      loadConfig({ configPath: cfgWithValidFile }),
+    );
+    assert.equal(okEnvFile.apiKey, "sk-env-file");
+    assert.equal(okEnvFile.apiKeySource, "env:AGENT_MEMORY_API_KEY_FILE");
+    assert.deepEqual(okEnvFile.configWarnings, []);
+
+    const okConfigFile = withKeyEnv({}, () => loadConfig({ configPath: cfgWithValidFile }));
+    assert.equal(okConfigFile.apiKey, "sk-config-file");
+    assert.equal(okConfigFile.apiKeySource, "config:apiKeyFile");
+    assert.deepEqual(okConfigFile.configWarnings, []);
+
+    // 2. Missing restOverrides.apiKeyFile records one warning and skips AGENT_MEMORY_API_KEY_FILE and fileCfg.apiKeyFile
+    const overrideMissingSkipFiles = withKeyEnv({ AGENT_MEMORY_API_KEY_FILE: validEnvFile }, () =>
+      loadConfig({ configPath: cfgWithValidFile, apiKeyFile: "~/secrets/missing-override.key" }),
+    );
+    assert.equal(overrideMissingSkipFiles.apiKey, null);
+    assert.equal(overrideMissingSkipFiles.apiKeySource, null);
+    assert.equal(overrideMissingSkipFiles.apiKeyFile, missingOverrideFile);
+    assert.equal(overrideMissingSkipFiles.configWarnings.length, 1);
+    assert.equal(overrideMissingSkipFiles.configWarnings[0].code, "api_key_file_missing");
+    assert.equal(overrideMissingSkipFiles.configWarnings[0].path, missingOverrideFile);
+
+    // Also does not emit extra warnings when lower-precedence files are themselves missing
+    const overrideMissingNoExtraWarns = withKeyEnv({ AGENT_MEMORY_API_KEY_FILE: missingEnvFile }, () =>
+      loadConfig({ configPath: cfgWithMissingFile, apiKeyFile: missingOverrideFile }),
+    );
+    assert.equal(overrideMissingNoExtraWarns.configWarnings.length, 1);
+    assert.equal(overrideMissingNoExtraWarns.configWarnings[0].path, missingOverrideFile);
+
+    // Fallback precedence for missing restOverrides.apiKeyFile: AGENT_MEMORY_API_KEY > fileCfg.apiKey > OPENAI_API_KEY
+    const overrideMissingToEnvKey = withKeyEnv(
+      {
+        AGENT_MEMORY_API_KEY: "sk-env-inline",
+        AGENT_MEMORY_API_KEY_FILE: validEnvFile,
+        OPENAI_API_KEY: "sk-openai-inline",
+      },
+      () => loadConfig({ configPath: cfgWithKeyAndFile, apiKeyFile: missingOverrideFile }),
+    );
+    assert.equal(overrideMissingToEnvKey.apiKey, "sk-env-inline");
+    assert.equal(overrideMissingToEnvKey.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.equal(overrideMissingToEnvKey.configWarnings.length, 1);
+    assert.equal(overrideMissingToEnvKey.configWarnings[0].code, "api_key_file_missing");
+
+    const overrideMissingToCfgKey = withKeyEnv(
+      {
+        AGENT_MEMORY_API_KEY_FILE: validEnvFile,
+        OPENAI_API_KEY: "sk-openai-inline",
+      },
+      () => loadConfig({ configPath: cfgWithKeyAndFile, apiKeyFile: missingOverrideFile }),
+    );
+    assert.equal(overrideMissingToCfgKey.apiKey, "sk-config-inline");
+    assert.equal(overrideMissingToCfgKey.apiKeySource, "config:apiKey");
+    assert.equal(overrideMissingToCfgKey.configWarnings.length, 1);
+    assert.equal(overrideMissingToCfgKey.configWarnings[0].code, "api_key_file_missing");
+
+    const overrideMissingToOpenAi = withKeyEnv(
+      {
+        AGENT_MEMORY_API_KEY_FILE: validEnvFile,
+        OPENAI_API_KEY: "sk-openai-inline",
+      },
+      () => loadConfig({ configPath: cfgWithValidFile, apiKeyFile: missingOverrideFile }),
+    );
+    assert.equal(overrideMissingToOpenAi.apiKey, "sk-openai-inline");
+    assert.equal(overrideMissingToOpenAi.apiKeySource, "env:OPENAI_API_KEY");
+    assert.equal(overrideMissingToOpenAi.configWarnings.length, 1);
+    assert.equal(overrideMissingToOpenAi.configWarnings[0].code, "api_key_file_missing");
+
+    // 3. Empty restOverrides.apiKeyFile records api_key_file_empty, skips lower key files, and falls back to value candidates
+    const overrideEmptySkipFiles = withKeyEnv({ AGENT_MEMORY_API_KEY_FILE: validEnvFile }, () =>
+      loadConfig({ configPath: cfgWithValidFile, apiKeyFile: emptyOverrideFile }),
+    );
+    assert.equal(overrideEmptySkipFiles.apiKey, null);
+    assert.equal(overrideEmptySkipFiles.apiKeySource, null);
+    assert.equal(overrideEmptySkipFiles.configWarnings.length, 1);
+    assert.equal(overrideEmptySkipFiles.configWarnings[0].code, "api_key_file_empty");
+    assert.equal(overrideEmptySkipFiles.configWarnings[0].path, emptyOverrideFile);
+
+    const overrideEmptyToEnvKey = withKeyEnv(
+      { AGENT_MEMORY_API_KEY: "sk-env-inline", OPENAI_API_KEY: "sk-openai-inline" },
+      () => loadConfig({ configPath: cfgWithKeyAndFile, apiKeyFile: emptyOverrideFile }),
+    );
+    assert.equal(overrideEmptyToEnvKey.apiKey, "sk-env-inline");
+    assert.equal(overrideEmptyToEnvKey.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.equal(overrideEmptyToEnvKey.configWarnings.length, 1);
+    assert.equal(overrideEmptyToEnvKey.configWarnings[0].code, "api_key_file_empty");
+
+    // 4. Missing AGENT_MEMORY_API_KEY_FILE records one warning, skips fileCfg.apiKeyFile, and falls back to fileCfg.apiKey > OPENAI_API_KEY > null
+    const envMissingSkipConfigFile = withKeyEnv(
+      { AGENT_MEMORY_API_KEY_FILE: "~/secrets/missing-env.key" },
+      () => loadConfig({ configPath: cfgWithValidFile }),
+    );
+    assert.equal(envMissingSkipConfigFile.apiKey, null);
+    assert.equal(envMissingSkipConfigFile.apiKeySource, null);
+    assert.equal(envMissingSkipConfigFile.apiKeyFile, missingEnvFile);
+    assert.equal(envMissingSkipConfigFile.configWarnings.length, 1);
+    assert.equal(envMissingSkipConfigFile.configWarnings[0].code, "api_key_file_missing");
+    assert.equal(envMissingSkipConfigFile.configWarnings[0].path, missingEnvFile);
+
+    const envMissingNoExtraWarns = withKeyEnv({ AGENT_MEMORY_API_KEY_FILE: missingEnvFile }, () =>
+      loadConfig({ configPath: cfgWithMissingFile }),
+    );
+    assert.equal(envMissingNoExtraWarns.configWarnings.length, 1);
+    assert.equal(envMissingNoExtraWarns.configWarnings[0].path, missingEnvFile);
+
+    const envMissingToCfgKey = withKeyEnv(
+      { AGENT_MEMORY_API_KEY_FILE: missingEnvFile, OPENAI_API_KEY: "sk-openai-inline" },
+      () => loadConfig({ configPath: cfgWithKeyAndFile }),
+    );
+    assert.equal(envMissingToCfgKey.apiKey, "sk-config-inline");
+    assert.equal(envMissingToCfgKey.apiKeySource, "config:apiKey");
+    assert.equal(envMissingToCfgKey.configWarnings.length, 1);
+    assert.equal(envMissingToCfgKey.configWarnings[0].code, "api_key_file_missing");
+
+    const envMissingToOpenAi = withKeyEnv(
+      { AGENT_MEMORY_API_KEY_FILE: missingEnvFile, OPENAI_API_KEY: "sk-openai-inline" },
+      () => loadConfig({ configPath: cfgWithValidFile }),
+    );
+    assert.equal(envMissingToOpenAi.apiKey, "sk-openai-inline");
+    assert.equal(envMissingToOpenAi.apiKeySource, "env:OPENAI_API_KEY");
+    assert.equal(envMissingToOpenAi.configWarnings.length, 1);
+    assert.equal(envMissingToOpenAi.configWarnings[0].code, "api_key_file_missing");
+
+    // 5. Empty AGENT_MEMORY_API_KEY_FILE records api_key_file_empty, skips fileCfg.apiKeyFile, and falls back to fileCfg.apiKey > OPENAI_API_KEY > null
+    const envEmptySkipConfigFile = withKeyEnv({ AGENT_MEMORY_API_KEY_FILE: emptyEnvFile }, () =>
+      loadConfig({ configPath: cfgWithValidFile }),
+    );
+    assert.equal(envEmptySkipConfigFile.apiKey, null);
+    assert.equal(envEmptySkipConfigFile.apiKeySource, null);
+    assert.equal(envEmptySkipConfigFile.configWarnings.length, 1);
+    assert.equal(envEmptySkipConfigFile.configWarnings[0].code, "api_key_file_empty");
+    assert.equal(envEmptySkipConfigFile.configWarnings[0].path, emptyEnvFile);
+
+    const envEmptyToCfgKey = withKeyEnv(
+      { AGENT_MEMORY_API_KEY_FILE: emptyEnvFile, OPENAI_API_KEY: "sk-openai-inline" },
+      () => loadConfig({ configPath: cfgWithKeyAndFile }),
+    );
+    assert.equal(envEmptyToCfgKey.apiKey, "sk-config-inline");
+    assert.equal(envEmptyToCfgKey.apiKeySource, "config:apiKey");
+    assert.equal(envEmptyToCfgKey.configWarnings.length, 1);
+    assert.equal(envEmptyToCfgKey.configWarnings[0].code, "api_key_file_empty");
+
+    const envEmptyToOpenAi = withKeyEnv(
+      { AGENT_MEMORY_API_KEY_FILE: emptyEnvFile, OPENAI_API_KEY: "sk-openai-inline" },
+      () => loadConfig({ configPath: cfgWithValidFile }),
+    );
+    assert.equal(envEmptyToOpenAi.apiKey, "sk-openai-inline");
+    assert.equal(envEmptyToOpenAi.apiKeySource, "env:OPENAI_API_KEY");
+    assert.equal(envEmptyToOpenAi.configWarnings.length, 1);
+    assert.equal(envEmptyToOpenAi.configWarnings[0].code, "api_key_file_empty");
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("loadConfig resolves language with precedence (override > env > config > default) and falls back to 'zh' on invalid values", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-i18n-cfg-"));
   const prevEnvLang = process.env.AGENT_MEMORY_LANGUAGE;
