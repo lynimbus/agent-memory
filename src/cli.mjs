@@ -359,6 +359,20 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "boolean",
         description: "Auto-detect and inject only targets whose config directory already exists",
       }),
+      local: Object.freeze({
+        type: "boolean",
+        description: "Write project-scoped memory blocks into repo-local prompt files (CLAUDE.md, AGENTS.md, .cursor/rules/agent-memory.mdc) without modifying user-global files",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Project path or name filter (used with --local)",
+      }),
+      cwd: Object.freeze({
+        type: "string",
+        valueLabel: "<path>",
+        description: "Repository directory for --local injection (default: current working directory)",
+      }),
       "dry-run": Object.freeze({
         type: "boolean",
         description: "Preview target file updates without writing",
@@ -372,6 +386,8 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory inject",
       "agent-memory inject --target claude,codex",
       "agent-memory inject --detect",
+      "agent-memory inject --local --cwd /path/to/repo",
+      "agent-memory inject --local --project my-repo --dry-run",
       "agent-memory inject --dry-run",
       "agent-memory inject --force",
     ]),

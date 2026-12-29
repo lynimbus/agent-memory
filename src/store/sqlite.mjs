@@ -889,19 +889,38 @@ export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit, exclud
   );
 }
 
-export function queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects = [] } = {}) {
+export function queryLocalUserSessionMetadata(
+  archiveDbPath,
+  fetchLimit,
+  { excludedProjects = [], project = null, allowAncestor = false } = {},
+) {
   if (!fs.existsSync(archiveDbPath)) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
-  return withArchiveDb(archiveDbPath, (db) =>
-    runFilteredOrLimitedQuery(
+  const normalizedProject = normalizeProjectPath(project);
+  if (normalizedProject && isExcluded && isExcluded(normalizedProject)) {
+    return [];
+  }
+  return withArchiveDb(archiveDbPath, (db) => {
+    const where = ["last_user_at_ms IS NOT NULL"];
+    const params = [];
+    if (normalizedProject) {
+      const projectSql = hasColumn(db, "sessions", "project_norm")
+        ? buildNormalizedProjectFilterSql("project_norm", normalizedProject, { allowAncestor })
+        : buildProjectFilterSql("project", normalizedProject, { allowAncestor });
+      if (projectSql) {
+        where.push(projectSql.clause);
+        params.push(...projectSql.params);
+      }
+    }
+    return runFilteredOrLimitedQuery(
       db,
       `SELECT id, source, title, project, last_user_at_ms AS last_user_ms
-       FROM sessions WHERE last_user_at_ms IS NOT NULL ORDER BY last_user_at_ms DESC`,
-      [],
+       FROM sessions WHERE ${where.join(" AND ")} ORDER BY last_user_at_ms DESC`,
+      params,
       fetchLimit,
       isExcluded,
-    ),
-  );
+    );
+  });
 }
 
 export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { edgeTurnLimit = null } = {}) {
@@ -1083,7 +1102,17 @@ export function saveExplicitMemory(
 
 export function listExplicitMemories(
   db,
-  { status = "active", category = null, project = null, limit = 100, offset = 0, excludedProjects = [] } = {},
+  {
+    status = "active",
+    category = null,
+    project = null,
+    allowAncestor = false,
+    includeGlobal = false,
+    matchProjectPath = false,
+    limit = 100,
+    offset = 0,
+    excludedProjects = [],
+  } = {},
 ) {
   if (!hasTable(db, "explicit_memories")) return [];
   const safeStatus = status === "forgotten" || status === "all" ? status : "active";
@@ -1104,8 +1133,23 @@ export function listExplicitMemories(
   }
   const cleanProject = normalizeOptionalTag(project);
   if (cleanProject) {
-    where.push("LOWER(project) = LOWER(?)");
-    params.push(cleanProject);
+    if (isExcluded && isExcluded(cleanProject)) {
+      return [];
+    }
+    if (matchProjectPath || allowAncestor || includeGlobal) {
+      const projectSql = buildProjectFilterSql("project", cleanProject, { allowAncestor });
+      if (projectSql) {
+        if (includeGlobal) {
+          where.push(`((project IS NULL OR TRIM(project) = '') OR ${projectSql.clause})`);
+        } else {
+          where.push(projectSql.clause);
+        }
+        params.push(...projectSql.params);
+      }
+    } else {
+      where.push("LOWER(project) = LOWER(?)");
+      params.push(cleanProject);
+    }
   }
 
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";

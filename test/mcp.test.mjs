@@ -4035,3 +4035,271 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
 });
+
+test("MCP memory_read supports project/cwd/include_global/sections and resources/templates/list serves project-scoped markdown", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const scopedCfg = {
+      ...cfg,
+      explicitMemories: { ...cfg.explicitMemories, maxTotalChars: 260, maxEntryChars: 120 },
+      recentConversations: { ...cfg.recentConversations, maxTotalChars: 260 },
+      privacy: { ...cfg.privacy, excludedProjects: ["/repos/secret"] },
+    };
+
+    fs.mkdirSync(path.dirname(scopedCfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(scopedCfg.memoryMdPath, "## Memory\n- GLOBAL_MEMORY_L0\n");
+    fs.writeFileSync(scopedCfg.indexMdPath, "- [2026-12-23 | alma | a1] GLOBAL_INDEX_L1\n");
+
+    const store = createStoreApi(scopedCfg);
+    store.saveExplicit({
+      content: "ALPHA_PINNED_RULE use pnpm workspace",
+      category: "rule",
+      project: "/repos/alpha",
+      now: new Date("2026-12-23T01:00:00.000Z"),
+    });
+    store.saveExplicit({
+      content: "GLOBAL_PINNED_RULE keep diffs focused",
+      category: "style",
+      project: null,
+      now: new Date("2026-12-23T02:00:00.000Z"),
+    });
+    store.saveExplicit({
+      content: "SECRET_PINNED_RULE do not expose",
+      category: "rule",
+      project: "/repos/secret",
+      now: new Date("2026-12-23T02:30:00.000Z"),
+    });
+    for (let i = 0; i < 6; i += 1) {
+      store.saveExplicit({
+        content: `BETA_FILLER_${i} ${"x".repeat(70)}`,
+        category: "rule",
+        project: "/repos/beta",
+        now: new Date(`2026-12-23T0${3 + i}:00:00.000Z`),
+      });
+    }
+
+    withArchiveDb(scopedCfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "mcp-alpha",
+            source: "codex",
+            title: "Alpha Session",
+            project: "/repos/alpha",
+            created_at: "2026-12-23T01:00:00.000Z",
+            updated_at: "2026-12-23T01:05:00.000Z",
+          },
+          {
+            id: "mcp-beta",
+            source: "codex",
+            title: "Beta Session",
+            project: "/repos/beta",
+            created_at: "2026-12-23T10:00:00.000Z",
+            updated_at: "2026-12-23T10:05:00.000Z",
+          },
+          {
+            id: "mcp-secret",
+            source: "codex",
+            title: "Secret Session",
+            project: "/repos/secret",
+            created_at: "2026-12-23T11:00:00.000Z",
+            updated_at: "2026-12-23T11:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "mcp-m-alpha",
+            session_id: "mcp-alpha",
+            source: "codex",
+            role: "user",
+            content: "alpha mcp recent conversation prompt",
+            created_at: "2026-12-23T01:05:00.000Z",
+          },
+          {
+            id: "mcp-m-beta",
+            session_id: "mcp-beta",
+            source: "codex",
+            role: "user",
+            content: `beta mcp recent conversation ${"y".repeat(220)}`,
+            created_at: "2026-12-23T10:05:00.000Z",
+          },
+          {
+            id: "mcp-m-secret",
+            session_id: "mcp-secret",
+            source: "codex",
+            role: "user",
+            content: "secret mcp recent prompt",
+            created_at: "2026-12-23T11:05:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // 1. memory_read with cwd (ancestor match) + default include_global: true
+    const cwdRead = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "memory_read",
+          arguments: { cwd: "/repos/alpha/packages/api", sections: ["explicit", "recent"] },
+        },
+      },
+      { cfg: scopedCfg },
+    );
+    const cwdData = cwdRead.result.structuredContent;
+    assert.equal(cwdData.project, "/repos/alpha/packages/api");
+    assert.match(cwdData.explicitMd, /ALPHA_PINNED_RULE/);
+    assert.match(cwdData.explicitMd, /GLOBAL_PINNED_RULE/);
+    assert.doesNotMatch(cwdData.explicitMd, /BETA_FILLER/);
+    assert.match(cwdData.recentMd, /alpha mcp recent conversation prompt/);
+    assert.doesNotMatch(cwdData.recentMd, /beta mcp recent conversation/);
+    assert.equal(cwdData.memoryMd, "");
+    assert.equal(cwdData.indexMd, "");
+
+    // 2. memory_read with project + include_global: false
+    const projectOnlyRead = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_read",
+          arguments: { project: "alpha", include_global: false, sections: ["explicit"] },
+        },
+      },
+      { cfg: scopedCfg },
+    );
+    const projectOnlyData = projectOnlyRead.result.structuredContent;
+    assert.match(projectOnlyData.explicitMd, /ALPHA_PINNED_RULE/);
+    assert.doesNotMatch(projectOnlyData.explicitMd, /GLOBAL_PINNED_RULE/);
+    assert.equal(projectOnlyData.recentMd, "");
+
+    // 3. Excluded project returns empty explicit memories and empty recent conversations
+    const secretRead = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_read",
+          arguments: { project: "/repos/secret", include_global: true },
+        },
+      },
+      { cfg: scopedCfg },
+    );
+    const secretData = secretRead.result.structuredContent;
+    assert.equal(secretData.explicitMd, "");
+    assert.deepEqual(secretData.explicitMemories, []);
+    assert.equal(secretData.recentMd, "");
+
+    // 4. Invalid memory_read arguments are rejected
+    for (const badArgs of [
+      { project: "" },
+      { project: "   " },
+      { cwd: "" },
+      { sections: [] },
+      { sections: ["bogus"] },
+      { include_global: "yes" },
+    ]) {
+      const errRes = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "memory_read", arguments: badArgs },
+        },
+        { cfg: scopedCfg },
+      );
+      assert.equal(errRes.result.isError, true, `Expected error for memory_read(${JSON.stringify(badArgs)})`);
+    }
+
+    // 5. resources/templates/list returns memory://projects/{project}/{section}
+    const templatesRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 5, method: "resources/templates/list", params: {} },
+      { cfg: scopedCfg },
+    );
+    assert.ok(Array.isArray(templatesRes.result.resourceTemplates));
+    assert.equal(
+      templatesRes.result.resourceTemplates[0].uriTemplate,
+      "memory://projects/{project}/{section}",
+    );
+
+    // 6. resources/read with URL-encoded project path for EXPLICIT.md, RECENT.md, and OVERVIEW.md
+    const encodedAlpha = encodeURIComponent("/repos/alpha");
+    const explicitRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "resources/read",
+        params: { uri: `memory://projects/${encodedAlpha}/EXPLICIT.md` },
+      },
+      { cfg: scopedCfg },
+    );
+    assert.match(explicitRes.result.contents[0].text, /ALPHA_PINNED_RULE/);
+    assert.match(explicitRes.result.contents[0].text, /GLOBAL_PINNED_RULE/);
+    assert.doesNotMatch(explicitRes.result.contents[0].text, /BETA_FILLER/);
+
+    const recentRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "resources/read",
+        params: { uri: `memory://projects/${encodedAlpha}/RECENT.md` },
+      },
+      { cfg: scopedCfg },
+    );
+    assert.match(recentRes.result.contents[0].text, /alpha mcp recent conversation prompt/);
+    assert.doesNotMatch(recentRes.result.contents[0].text, /beta mcp recent conversation/);
+
+    const overviewRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "resources/read",
+        params: { uri: `memory://projects/${encodedAlpha}/OVERVIEW.md` },
+      },
+      { cfg: scopedCfg },
+    );
+    assert.match(overviewRes.result.contents[0].text, /ALPHA_PINNED_RULE/);
+    assert.match(overviewRes.result.contents[0].text, /alpha mcp recent conversation prompt/);
+    assert.doesNotMatch(overviewRes.result.contents[0].text, /GLOBAL_MEMORY_L0/);
+
+    // 7. Excluded project returns empty markdown for project resources
+    const encodedSecret = encodeURIComponent("/repos/secret");
+    for (const sec of ["EXPLICIT.md", "RECENT.md", "OVERVIEW.md"]) {
+      const excludedRes = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 9,
+          method: "resources/read",
+          params: { uri: `memory://projects/${encodedSecret}/${sec}` },
+        },
+        { cfg: scopedCfg },
+      );
+      assert.equal(excludedRes.result.contents[0].text, "", `Expected empty result for excluded ${sec}`);
+    }
+
+    // 8. Path-traversal, empty project, invalid percent-encoding, and unknown sections return JSON-RPC -32602
+    for (const badUri of [
+      "memory://projects//EXPLICIT.md",
+      "memory://projects/%20/EXPLICIT.md",
+      "memory://projects/../EXPLICIT.md",
+      "memory://projects/%2e%2e/EXPLICIT.md",
+      "memory://projects/alpha%2F..%2Fsecret/EXPLICIT.md",
+      "memory://projects/alpha/MEMORY.md",
+      "memory://projects/%E0%A4%A/EXPLICIT.md",
+    ]) {
+      const badRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 10, method: "resources/read", params: { uri: badUri } },
+        { cfg: scopedCfg },
+      );
+      assert.equal(badRes.error?.code, -32602, `Expected -32602 for ${badUri}`);
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

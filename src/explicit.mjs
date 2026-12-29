@@ -4,7 +4,7 @@
  * Zero LLM calls, zero network requests, and zero Git commits on the write path.
  */
 
-import { isEnabled } from "./config.mjs";
+import { isEnabled, isProjectExcluded, normalizeProjectPath } from "./config.mjs";
 import { DEFAULT_LANGUAGE, formatExplicitMemoryBudgetFooter } from "./i18n.mjs";
 import { createStoreApi } from "./store.mjs";
 import { injectTargets } from "./targets.mjs";
@@ -136,7 +136,31 @@ export function formatExplicitMemoriesMarkdown(cfg, memories) {
   });
 }
 
-export function readExplicitMemoriesWithMeta(cfg) {
+function resolveExplicitProjectFilter({ project = null, cwd = null, allowAncestor = undefined } = {}) {
+  const normProject = normalizeProjectPath(project);
+  if (normProject) {
+    return {
+      project: normProject,
+      allowAncestor: Boolean(allowAncestor),
+    };
+  }
+  const normCwd = normalizeProjectPath(cwd);
+  if (normCwd) {
+    return {
+      project: normCwd,
+      allowAncestor: allowAncestor !== undefined ? Boolean(allowAncestor) : true,
+    };
+  }
+  return {
+    project: null,
+    allowAncestor: false,
+  };
+}
+
+export function readExplicitMemoriesWithMeta(
+  cfg,
+  { project = null, cwd = null, allowAncestor = undefined, includeGlobal = true, store = null } = {},
+) {
   if (!isEnabled(cfg?.explicitMemories, true)) {
     return {
       enabled: false,
@@ -149,19 +173,52 @@ export function readExplicitMemoriesWithMeta(cfg) {
       truncated: false,
     };
   }
-  const store = createStoreApi(cfg);
-  const active = store.listExplicit({ status: "active", limit: 200 });
+  const scope = resolveExplicitProjectFilter({ project, cwd, allowAncestor });
+  if (scope.project && isProjectExcluded(scope.project, cfg?.privacy?.excludedProjects)) {
+    return inspectExplicitMemoriesBudget(cfg, []);
+  }
+  const activeStore = store ?? createStoreApi(cfg);
+  const active = activeStore.listExplicit({
+    status: "active",
+    limit: 200,
+    ...(scope.project
+      ? {
+          project: scope.project,
+          allowAncestor: scope.allowAncestor,
+          includeGlobal: Boolean(includeGlobal),
+          matchProjectPath: true,
+        }
+      : {}),
+  });
   return inspectExplicitMemoriesBudget(cfg, active);
 }
 
-export function readExplicitMemoriesMarkdown(cfg) {
-  return readExplicitMemoriesWithMeta(cfg).markdown;
+export function readExplicitMemoriesMarkdown(cfg, opts = {}) {
+  return readExplicitMemoriesWithMeta(cfg, opts).markdown;
 }
 
-export async function readExplicitMemoriesMarkdownAsync(cfg, { store = null } = {}) {
+export async function readExplicitMemoriesMarkdownAsync(
+  cfg,
+  { store = null, project = null, cwd = null, allowAncestor = undefined, includeGlobal = true } = {},
+) {
   if (!isEnabled(cfg?.explicitMemories, true)) return "";
+  const scope = resolveExplicitProjectFilter({ project, cwd, allowAncestor });
+  if (scope.project && isProjectExcluded(scope.project, cfg?.privacy?.excludedProjects)) {
+    return "";
+  }
   const activeStore = store ?? createStoreApi(cfg);
-  const active = await activeStore.listExplicitAsync({ status: "active", limit: 200 });
+  const active = await activeStore.listExplicitAsync({
+    status: "active",
+    limit: 200,
+    ...(scope.project
+      ? {
+          project: scope.project,
+          allowAncestor: scope.allowAncestor,
+          includeGlobal: Boolean(includeGlobal),
+          matchProjectPath: true,
+        }
+      : {}),
+  });
   return formatExplicitMemoriesMarkdown(cfg, active);
 }
 

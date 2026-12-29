@@ -11,11 +11,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { getTargetMode, isEnabled } from "./config.mjs";
+import { expandHome, getTargetMode, isEnabled, normalizeProjectPath } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesWithMeta } from "./explicit.mjs";
 import { formatMarkdownTruncationFooter, getTargetMemoryTemplates } from "./i18n.mjs";
-import { readRecentConversations } from "./recent.mjs";
+import { buildRecentConversations, readRecentConversations } from "./recent.mjs";
 import {
   dirExists,
   formatTargetReadinessLabel,
@@ -255,6 +255,33 @@ function fitSectionsToMaxBytes(sections, maxBytes, { language }) {
   };
 }
 
+export const LOCAL_TARGET_FILES = Object.freeze({
+  claude: "CLAUDE.md",
+  codex: "AGENTS.md",
+  cursor: path.join(".cursor", "rules", "agent-memory.mdc"),
+});
+
+function resolveTargetProjectScope({ project = null, cwd = null, allowAncestor = undefined } = {}) {
+  const normProject = normalizeProjectPath(project);
+  if (normProject) {
+    return {
+      project: normProject,
+      allowAncestor: Boolean(allowAncestor),
+    };
+  }
+  const normCwd = normalizeProjectPath(cwd);
+  if (normCwd) {
+    return {
+      project: normCwd,
+      allowAncestor: allowAncestor !== undefined ? Boolean(allowAncestor) : true,
+    };
+  }
+  return {
+    project: null,
+    allowAncestor: false,
+  };
+}
+
 export function buildSharedMemoryBlockWithMeta(
   cfg,
   {
@@ -264,18 +291,46 @@ export function buildSharedMemoryBlockWithMeta(
     explicitMetaOverride = null,
     recentOverride = null,
     language = cfg?.language,
+    project = null,
+    cwd = null,
+    allowAncestor = undefined,
+    includeGlobal = true,
+    includeGlobalMemory = null,
   } = {},
 ) {
+  const scope = resolveTargetProjectScope({ project, cwd, allowAncestor });
+  const isScoped = Boolean(scope.project);
   const resolvedProfile = String(profile ?? "full").toLowerCase() === "compact" ? "compact" : "full";
+  const shouldIncludeGlobalMemory =
+    includeGlobalMemory !== null && includeGlobalMemory !== undefined ? Boolean(includeGlobalMemory) : !isScoped;
   const explicitMeta = isEnabled(cfg.explicitMemories, true)
-    ? (explicitMetaOverride ?? readExplicitMemoriesWithMeta(cfg))
+    ? (explicitMetaOverride ??
+      readExplicitMemoriesWithMeta(
+        cfg,
+        isScoped
+          ? { project: scope.project, allowAncestor: scope.allowAncestor, includeGlobal }
+          : {},
+      ))
     : { enabled: false, markdown: "", totalCount: 0, shownCount: 0, omittedCount: 0, truncated: false };
   const explicitMd = explicitMeta.markdown || "";
-  const { memoryMd, indexMd } = memoryOverride ?? readCurrentMemory(cfg);
-  const recentMd =
-    resolvedProfile === "full" && isEnabled(cfg.recentConversations)
-      ? (recentOverride ?? readRecentConversations(cfg))
-      : "";
+  const { memoryMd, indexMd } =
+    memoryOverride !== null
+      ? memoryOverride
+      : shouldIncludeGlobalMemory
+        ? readCurrentMemory(cfg)
+        : { memoryMd: "", indexMd: "" };
+  const includeRecent = isScoped
+    ? isEnabled(cfg.recentConversations)
+    : resolvedProfile === "full" && isEnabled(cfg.recentConversations);
+  const recentMd = includeRecent
+    ? (recentOverride ??
+      (isScoped
+        ? buildRecentConversations(cfg, {
+            project: scope.project,
+            allowAncestor: scope.allowAncestor,
+          }).markdown
+        : readRecentConversations(cfg)))
+    : "";
 
   if (!explicitMd && !memoryMd && !recentMd && !indexMd) {
     return {
@@ -294,8 +349,8 @@ export function buildSharedMemoryBlockWithMeta(
   }
 
   const t = getTargetMemoryTemplates(language);
-  const usageNote = resolvedProfile === "compact" ? t.compactUsageNote : t.usageNote;
-  const header = `${t.title}\n\n${usageNote}`;
+  const usageNote = !isScoped && resolvedProfile === "compact" ? t.compactUsageNote : t.usageNote;
+  const header = isScoped ? `${t.title} — ${scope.project}\n\n${usageNote}` : `${t.title}\n\n${usageNote}`;
 
   // Display order: Header -> Pinned Explicit -> L0 -> L1 Index -> Recent Conversations (full only).
   // L1 Index intentionally precedes Recent Conversations so high-value pointers survive tail truncation.
@@ -513,13 +568,51 @@ export function injectTargets(
     force = false,
     targets = null,
     detect = false,
+    local = false,
+    cwd = null,
+    project = null,
+    includeGlobal = true,
+    includeGlobalMemory = false,
   } = {},
 ) {
+  const isLocal = Boolean(local);
+  let repoDir = null;
+  let localScope = { project: null, allowAncestor: false };
+  if (isLocal) {
+    const rawCwd = typeof cwd === "string" && cwd.trim() ? expandHome(cwd.trim()) : process.cwd();
+    repoDir = path.resolve(rawCwd);
+    if (!dirExists(repoDir)) {
+      throw new Error(`Local injection directory not found: ${repoDir}`);
+    }
+    localScope = resolveTargetProjectScope({
+      project,
+      cwd: project ? null : repoDir,
+      allowAncestor: project ? false : true,
+    });
+  }
+
   const explicitMeta = isEnabled(cfg.explicitMemories, true)
-    ? readExplicitMemoriesWithMeta(cfg)
+    ? readExplicitMemoriesWithMeta(
+        cfg,
+        isLocal
+          ? { project: localScope.project, allowAncestor: localScope.allowAncestor, includeGlobal }
+          : {},
+      )
     : { enabled: false, markdown: "", totalCount: 0, shownCount: 0, omittedCount: 0, truncated: false };
-  const resolvedMemory = memoryOverride ?? readCurrentMemory(cfg);
-  const hasAnyRecent = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
+  const resolvedMemory =
+    memoryOverride !== null
+      ? memoryOverride
+      : !isLocal || includeGlobalMemory
+        ? readCurrentMemory(cfg)
+        : { memoryMd: "", indexMd: "" };
+  const hasAnyRecent = isEnabled(cfg.recentConversations)
+    ? isLocal
+      ? buildRecentConversations(cfg, {
+          project: localScope.project,
+          allowAncestor: localScope.allowAncestor,
+        }).markdown
+      : readRecentConversations(cfg)
+    : "";
   const hasAnySource = Boolean(
     explicitMeta.markdown || resolvedMemory.memoryMd || resolvedMemory.indexMd || hasAnyRecent,
   );
@@ -536,6 +629,16 @@ export function injectTargets(
 
   for (const name of KNOWN_TARGETS) {
     if (!selected.has(name)) continue;
+    if (isLocal && !Object.hasOwn(LOCAL_TARGET_FILES, name)) {
+      if (explicitlySelected) {
+        results[name] = buildSkippedTargetResult(
+          null,
+          "target does not support repo-local injection",
+          { dryRun },
+        );
+      }
+      continue;
+    }
     const targetCfg = cfg.targets?.[name];
     if (!targetCfg) {
       if (explicitlySelected) {
@@ -543,7 +646,9 @@ export function injectTargets(
       }
       continue;
     }
-    const targetPath = resolveMarkerFilePath(name, targetCfg);
+    const targetPath = isLocal
+      ? path.join(repoDir, LOCAL_TARGET_FILES[name])
+      : resolveMarkerFilePath(name, targetCfg);
     if (!targetPath) {
       if (explicitlySelected) {
         results[name] = buildSkippedTargetResult(null, "target has no configured marker file", { dryRun });
@@ -563,11 +668,16 @@ export function injectTargets(
     runnableTargets.push([name, targetPath, targetCfg]);
   }
 
+  const localMetaFields = isLocal ? { local: true, cwd: repoDir, project: localScope.project } : {};
+
   if (!hasAnySource) {
     if (!clearIfEmpty) {
       return {
         skipped: true,
-        reason: "no explicit memories, MEMORY.md, RECENT.md, or INDEX.md yet",
+        reason: isLocal
+          ? `no project-scoped explicit memories or recent conversations for ${localScope.project}`
+          : "no explicit memories, MEMORY.md, RECENT.md, or INDEX.md yet",
+        ...localMetaFields,
         ...(dryRun ? { dryRun: true } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
         results,
@@ -581,6 +691,7 @@ export function injectTargets(
     return {
       skipped: false,
       cleared: true,
+      ...localMetaFields,
       ...(dryRun ? { dryRun: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
       results,
@@ -595,14 +706,22 @@ export function injectTargets(
         continue;
       }
     }
-    const profile = resolveTargetProfile(name, targetCfg);
+    const profile = isLocal ? "full" : resolveTargetProfile(name, targetCfg);
     const maxBytes = resolveTargetMaxBytes(name, targetCfg);
     const built = buildSharedMemoryBlockWithMeta(cfg, {
       profile,
       maxBytes,
       memoryOverride: resolvedMemory,
       explicitMetaOverride: explicitMeta,
-      recentOverride: profile === "full" ? hasAnyRecent : "",
+      recentOverride: isLocal || profile === "full" ? hasAnyRecent : "",
+      ...(isLocal
+        ? {
+            project: localScope.project,
+            allowAncestor: localScope.allowAncestor,
+            includeGlobal,
+            includeGlobalMemory,
+          }
+        : {}),
     });
     if (built.trimmed) {
       const affected = [...built.trimmedSections, ...built.droppedSections].join(", ");
@@ -630,6 +749,7 @@ export function injectTargets(
 
   return {
     skipped: false,
+    ...localMetaFields,
     ...(dryRun ? { dryRun: true } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     results,

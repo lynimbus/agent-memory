@@ -2592,3 +2592,185 @@ test("tiered target profiles place L1 Index before Recent Conversations, omit Re
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("injectTargets --local and CLI inject --local write project-scoped repo-local marker blocks without touching user-global files", async () => {
+  const { root, cfg, almaDir, piDir, agyDir } = makeFixture();
+  try {
+    const repoDir = path.join(root, "repos", "alpha");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const globalClaudeDir = path.join(root, "home-claude");
+    const globalCodexDir = path.join(root, "home-codex");
+    const globalCursorDir = path.join(root, "home-cursor");
+    const globalClaudeFile = path.join(globalClaudeDir, "CLAUDE.md");
+    const globalCodexFile = path.join(globalCodexDir, "AGENTS.md");
+    const globalCursorFile = path.join(globalCursorDir, "rules", "agent-memory.mdc");
+    fs.mkdirSync(globalClaudeDir, { recursive: true });
+    fs.mkdirSync(globalCodexDir, { recursive: true });
+    fs.mkdirSync(path.dirname(globalCursorFile), { recursive: true });
+    fs.writeFileSync(globalClaudeFile, "# Global Claude\n");
+    fs.writeFileSync(globalCodexFile, "# Global Codex\n");
+    fs.writeFileSync(globalCursorFile, "---\nalwaysApply: true\n---\n# Global Cursor\n");
+
+    const localCfg = {
+      ...cfg,
+      targets: {
+        ...cfg.targets,
+        claude: { ...cfg.targets.claude, enable: true, dir: globalClaudeDir, claudeFile: globalClaudeFile },
+        codex: { ...cfg.targets.codex, enable: true, dir: globalCodexDir, agentsFile: globalCodexFile },
+        cursor: { ...cfg.targets.cursor, enable: true, dir: globalCursorDir, rulesFile: globalCursorFile },
+      },
+    };
+
+    // Seed global MEMORY.md / INDEX.md + project-scoped explicit memories + recent sessions
+    fs.mkdirSync(path.dirname(localCfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(localCfg.memoryMdPath, "## Profile\n- GLOBAL_L0_ONLY_WHEN_REQUESTED\n");
+    fs.writeFileSync(localCfg.indexMdPath, "- [2026-12-23 | alma | a1] GLOBAL_L1_ONLY_WHEN_REQUESTED\n");
+
+    const store = createStoreApi(localCfg);
+    store.saveExplicit({ content: "LOCAL_ALPHA_RULE use strict eslint", category: "rule", project: repoDir });
+    store.saveExplicit({ content: "LOCAL_GLOBAL_RULE prefer small diffs", category: "style", project: null });
+    store.saveExplicit({ content: "LOCAL_OTHER_REPO_RULE do not leak", category: "rule", project: "/repos/beta" });
+
+    const { ingestBatch, withArchiveDb } = await import("../src/store.mjs");
+    withArchiveDb(localCfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "local-alpha-sess",
+            source: "claude",
+            title: "Alpha Local",
+            project: repoDir,
+            created_at: "2026-12-23T08:00:00.000Z",
+            updated_at: "2026-12-23T08:05:00.000Z",
+          },
+          {
+            id: "local-beta-sess",
+            source: "claude",
+            title: "Beta Local",
+            project: "/repos/beta",
+            created_at: "2026-12-23T09:00:00.000Z",
+            updated_at: "2026-12-23T09:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "local-m-alpha",
+            session_id: "local-alpha-sess",
+            source: "claude",
+            role: "user",
+            content: "alpha repo local recent message",
+            created_at: "2026-12-23T08:05:00.000Z",
+          },
+          {
+            id: "local-m-beta",
+            session_id: "local-beta-sess",
+            source: "claude",
+            role: "user",
+            content: "beta repo unrelated recent message",
+            created_at: "2026-12-23T09:05:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // 1. buildSharedMemoryBlock with project omits global MEMORY/INDEX by default, includes when requested
+    const scopedBlock = buildSharedMemoryBlock(localCfg, { cwd: repoDir });
+    assert.match(scopedBlock, /LOCAL_ALPHA_RULE/);
+    assert.match(scopedBlock, /LOCAL_GLOBAL_RULE/);
+    assert.match(scopedBlock, /alpha repo local recent message/);
+    assert.doesNotMatch(scopedBlock, /LOCAL_OTHER_REPO_RULE/);
+    assert.doesNotMatch(scopedBlock, /beta repo unrelated recent message/);
+    assert.doesNotMatch(scopedBlock, /GLOBAL_L0_ONLY_WHEN_REQUESTED/);
+    assert.doesNotMatch(scopedBlock, /GLOBAL_L1_ONLY_WHEN_REQUESTED/);
+
+    const scopedWithGlobal = buildSharedMemoryBlock(localCfg, { cwd: repoDir, includeGlobalMemory: true });
+    assert.match(scopedWithGlobal, /GLOBAL_L0_ONLY_WHEN_REQUESTED/);
+    assert.match(scopedWithGlobal, /GLOBAL_L1_ONLY_WHEN_REQUESTED/);
+
+    // 2. Dry-run reports planned repo-local file changes without creating or writing files
+    const dryRes = injectTargets(localCfg, { local: true, cwd: repoDir, dryRun: true });
+    assert.equal(dryRes.local, true);
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.results.claude.action, "create");
+    assert.equal(dryRes.results.codex.action, "create");
+    assert.equal(dryRes.results.cursor.action, "create");
+    assert.equal(dryRes.results.claude.path, path.join(repoDir, "CLAUDE.md"));
+    assert.equal(dryRes.results.codex.path, path.join(repoDir, "AGENTS.md"));
+    assert.equal(dryRes.results.cursor.path, path.join(repoDir, ".cursor", "rules", "agent-memory.mdc"));
+    assert.equal(fs.existsSync(path.join(repoDir, "CLAUDE.md")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "AGENTS.md")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, ".cursor")), false);
+
+    // 3. Seed existing user content in repo CLAUDE.md and run real CLI `inject --local --cwd <repo>`
+    fs.writeFileSync(path.join(repoDir, "CLAUDE.md"), "# Repo Alpha Notes\n- Existing repo rule.\n");
+    const cfgPath = path.join(root, "local-config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: localCfg.dataDir,
+        sources: localCfg.sources,
+        targets: localCfg.targets,
+      }),
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const cliDry = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--local", "--cwd", repoDir, "--dry-run", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cliDry.status, 0, cliDry.stderr);
+    const cliDryJson = JSON.parse(cliDry.stdout);
+    assert.equal(cliDryJson.local, true);
+    assert.equal(cliDryJson.dryRun, true);
+    assert.equal(cliDryJson.results.claude.action, "update");
+    assert.equal(fs.readFileSync(path.join(repoDir, "CLAUDE.md"), "utf8"), "# Repo Alpha Notes\n- Existing repo rule.\n");
+
+    const cliRun = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--local", "--cwd", repoDir, "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cliRun.status, 0, cliRun.stderr);
+    const cliRunJson = JSON.parse(cliRun.stdout);
+    assert.equal(cliRunJson.local, true);
+    assert.equal(cliRunJson.results.claude.changed, true);
+    assert.equal(cliRunJson.results.codex.changed, true);
+    assert.equal(cliRunJson.results.cursor.changed, true);
+    assert.equal(cliRunJson.results.alma, undefined);
+    assert.equal(cliRunJson.results.pi, undefined);
+    assert.equal(cliRunJson.results.antigravity, undefined);
+
+    const repoClaude = fs.readFileSync(path.join(repoDir, "CLAUDE.md"), "utf8");
+    const repoAgents = fs.readFileSync(path.join(repoDir, "AGENTS.md"), "utf8");
+    const repoCursor = fs.readFileSync(path.join(repoDir, ".cursor", "rules", "agent-memory.mdc"), "utf8");
+    assert.match(repoClaude, /Existing repo rule\./);
+    assert.match(repoClaude, /LOCAL_ALPHA_RULE/);
+    assert.match(repoClaude, /alpha repo local recent message/);
+    assert.doesNotMatch(repoClaude, /LOCAL_OTHER_REPO_RULE/);
+    assert.doesNotMatch(repoClaude, /GLOBAL_L0_ONLY_WHEN_REQUESTED/);
+    assert.match(repoAgents, /LOCAL_ALPHA_RULE/);
+    assert.match(repoCursor, /alwaysApply: true/);
+    assert.match(repoCursor, /LOCAL_ALPHA_RULE/);
+
+    // 4. User-global files remain completely untouched
+    assert.equal(fs.readFileSync(globalClaudeFile, "utf8"), "# Global Claude\n");
+    assert.equal(fs.readFileSync(globalCodexFile, "utf8"), "# Global Codex\n");
+    assert.equal(fs.readFileSync(globalCursorFile, "utf8"), "---\nalwaysApply: true\n---\n# Global Cursor\n");
+    assert.equal(fs.existsSync(path.join(almaDir, "MEMORY.md")), false);
+    assert.doesNotMatch(fs.readFileSync(path.join(piDir, "AGENTS.md"), "utf8"), /LOCAL_ALPHA_RULE/);
+    assert.doesNotMatch(fs.readFileSync(path.join(agyDir, "GEMINI.md"), "utf8"), /LOCAL_ALPHA_RULE/);
+
+    // 5. Passing --project or --cwd without --local fails clearly
+    const badCli = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--cwd", repoDir, "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(badCli.status, 0);
+    assert.match(badCli.stderr, /require --local/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

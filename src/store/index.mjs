@@ -4,7 +4,13 @@
 
 import fs from "node:fs";
 
-import { compileProjectMatcher, isEnabled, normalizeExcludedProjects } from "../config.mjs";
+import {
+  compileProjectMatcher,
+  isEnabled,
+  matchesProjectFilter,
+  normalizeExcludedProjects,
+  normalizeProjectPath,
+} from "../config.mjs";
 import {
   canonicalSessionKey,
   parseTimeBoundMs,
@@ -107,15 +113,24 @@ function appendLoadedUserMessages(
 
 function getRecentUserSessionMetadata(
   { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags: shouldStripPrivate = true },
-  { limit = 120 } = {},
+  { limit = 120, project = null, allowAncestor = false } = {},
 ) {
   const fetchLimit = Math.max(1, Math.min(400, Number(limit) || 120));
+  const normalizedProject = normalizeProjectPath(project);
+  if (normalizedProject && isExcludedProject(normalizedProject)) {
+    return [];
+  }
   const byKey = new Map();
   const formatTitle = (rawTitle) =>
     sanitizeSingleLine(shouldStripPrivate ? stripPrivateTags(rawTitle ?? "") : String(rawTitle ?? ""));
 
-  for (const s of queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, { excludedProjects })) {
+  for (const s of queryLocalUserSessionMetadata(archiveDbPath, fetchLimit, {
+    excludedProjects,
+    project: normalizedProject || null,
+    allowAncestor,
+  })) {
     if (isExcludedProject(s.project)) continue;
+    if (normalizedProject && !matchesProjectFilter(s.project, normalizedProject, { allowAncestor })) continue;
     const lastMs = Number(s.last_user_ms || 0);
     byKey.set(canonicalSessionKey(s.id), {
       session_id: s.id,
@@ -128,8 +143,13 @@ function getRecentUserSessionMetadata(
     });
   }
 
-  for (const s of queryObeliskUserSessionMetadata(obeliskPath, fetchLimit, { excludedProjects })) {
+  for (const s of queryObeliskUserSessionMetadata(obeliskPath, fetchLimit, {
+    excludedProjects,
+    project: normalizedProject || null,
+    allowAncestor,
+  })) {
     if (isExcludedProject(s.project)) continue;
+    if (normalizedProject && !matchesProjectFilter(s.project, normalizedProject, { allowAncestor })) continue;
     const key = canonicalSessionKey(s.id);
     if (byKey.has(key)) continue;
     const ts = toIsoAndMs(s.last_user_at);
@@ -190,8 +210,8 @@ function loadUserMessagesForSessions(
   return result;
 }
 
-function getRecentUserConversations(ctx, { limit = 120 } = {}) {
-  const metas = getRecentUserSessionMetadata(ctx, { limit });
+function getRecentUserConversations(ctx, { limit = 120, project = null, allowAncestor = false } = {}) {
+  const metas = getRecentUserSessionMetadata(ctx, { limit, project, allowAncestor });
   if (metas.length === 0) return [];
   const msgsBySession = loadUserMessagesForSessions(ctx, metas);
   const results = [];

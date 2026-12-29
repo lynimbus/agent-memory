@@ -37,6 +37,7 @@ import {
   normalizeLanguage,
   resolveLocale,
 } from "../src/i18n.mjs";
+import { buildRecentConversations } from "../src/recent.mjs";
 import {
   createStoreApi,
   ingestBatch,
@@ -1343,3 +1344,180 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("project-scoped readExplicitMemoriesMarkdown/Async and buildRecentConversations filter before budgets and honor excludedProjects", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    const obDb = new DatabaseSync(obeliskDbPath);
+    obDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, project_path TEXT, started_at TEXT, ended_at TEXT, message_count INTEGER);
+      CREATE TABLE messages (uuid TEXT PRIMARY KEY, session_id TEXT, role TEXT, text TEXT, timestamp TEXT, visibility TEXT, is_meta INTEGER);
+    `);
+    obDb.prepare(
+      "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("ob-alpha", "pi", "Obelisk Alpha Session", "/repos/alpha", "2026-12-23T08:00:00.000Z", "2026-12-23T08:05:00.000Z", 1);
+    obDb.prepare(
+      "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("ob-m1", "ob-alpha", "user", "obelisk alpha migration checklist", "2026-12-23T08:05:00.000Z", "visible", 0);
+    obDb.prepare(
+      "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("ob-beta", "pi", "Obelisk Beta Session", "/repos/beta", "2026-12-23T09:00:00.000Z", "2026-12-23T09:05:00.000Z", 1);
+    obDb.prepare(
+      "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("ob-m2", "ob-beta", "user", "obelisk beta unrelated checklist", "2026-12-23T09:05:00.000Z", "visible", 0);
+    obDb.close();
+
+    const scopedCfg = {
+      ...cfg,
+      explicitMemories: { ...cfg.explicitMemories, maxTotalChars: 260, maxEntryChars: 120 },
+      recentConversations: { ...cfg.recentConversations, maxTotalChars: 260 },
+      sources: { ...cfg.sources, obelisk: { enable: true, dbPath: obeliskDbPath } },
+      privacy: { ...cfg.privacy, excludedProjects: ["/repos/secret"] },
+    };
+
+    const store = createStoreApi(scopedCfg);
+    // Older alpha rule + global rule, followed by newer large beta rules that would fill a 260-char global cap.
+    store.saveExplicit({
+      content: "ALPHA_RULE_KEEP use vitest for alpha",
+      category: "rule",
+      project: "/repos/alpha",
+      now: new Date("2026-12-23T01:00:00.000Z"),
+    });
+    store.saveExplicit({
+      content: "GLOBAL_RULE_KEEP always write concise commit messages",
+      category: "style",
+      project: null,
+      now: new Date("2026-12-23T02:00:00.000Z"),
+    });
+    store.saveExplicit({
+      content: "SECRET_RULE_NEVER_LEAK",
+      category: "rule",
+      project: "/repos/secret",
+      now: new Date("2026-12-23T03:00:00.000Z"),
+    });
+    for (let i = 0; i < 6; i += 1) {
+      store.saveExplicit({
+        content: `BETA_SPAM_${i} ${"z".repeat(70)}`,
+        category: "rule",
+        project: "/repos/beta",
+        now: new Date(`2026-12-23T0${4 + i}:00:00.000Z`),
+      });
+    }
+
+    // Seed local sessions: older alpha session + newer heavy beta sessions + secret session
+    withArchiveDb(scopedCfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "s-alpha",
+            source: "claude",
+            title: "Alpha Work",
+            project: "/repos/alpha",
+            created_at: "2026-12-23T01:00:00.000Z",
+            updated_at: "2026-12-23T01:05:00.000Z",
+          },
+          {
+            id: "s-secret",
+            source: "claude",
+            title: "Secret Work",
+            project: "/repos/secret",
+            created_at: "2026-12-23T09:30:00.000Z",
+            updated_at: "2026-12-23T09:35:00.000Z",
+          },
+          {
+            id: "s-beta-1",
+            source: "claude",
+            title: "Beta Heavy 1",
+            project: "/repos/beta",
+            created_at: "2026-12-23T10:00:00.000Z",
+            updated_at: "2026-12-23T10:05:00.000Z",
+          },
+          {
+            id: "s-beta-2",
+            source: "claude",
+            title: "Beta Heavy 2",
+            project: "/repos/beta",
+            created_at: "2026-12-23T11:00:00.000Z",
+            updated_at: "2026-12-23T11:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "m-alpha",
+            session_id: "s-alpha",
+            source: "claude",
+            role: "user",
+            content: "alpha local deploy steps for web package",
+            created_at: "2026-12-23T01:05:00.000Z",
+          },
+          {
+            id: "m-secret",
+            session_id: "s-secret",
+            source: "claude",
+            role: "user",
+            content: "secret repo prompt that must never appear",
+            created_at: "2026-12-23T09:35:00.000Z",
+          },
+          {
+            id: "m-beta-1",
+            session_id: "s-beta-1",
+            source: "claude",
+            role: "user",
+            content: `beta heavy session one ${"b".repeat(160)}`,
+            created_at: "2026-12-23T10:05:00.000Z",
+          },
+          {
+            id: "m-beta-2",
+            session_id: "s-beta-2",
+            source: "claude",
+            role: "user",
+            content: `beta heavy session two ${"b".repeat(160)}`,
+            created_at: "2026-12-23T11:05:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // Global explicit view is crowded out by beta spam, but project-scoped view keeps alpha + global rule
+    const globalMd = readExplicitMemoriesMarkdown(scopedCfg);
+    assert.doesNotMatch(globalMd, /ALPHA_RULE_KEEP/);
+
+    const alphaSyncMd = readExplicitMemoriesMarkdown(scopedCfg, { cwd: "/repos/alpha/packages/web" });
+    const alphaAsyncMd = await readExplicitMemoriesMarkdownAsync(scopedCfg, { cwd: "/repos/alpha/packages/web" });
+    assert.equal(alphaAsyncMd, alphaSyncMd);
+    assert.match(alphaSyncMd, /ALPHA_RULE_KEEP/);
+    assert.match(alphaSyncMd, /GLOBAL_RULE_KEEP/);
+    assert.doesNotMatch(alphaSyncMd, /BETA_SPAM/);
+    assert.doesNotMatch(alphaSyncMd, /SECRET_RULE_NEVER_LEAK/);
+
+    const alphaNoGlobalMd = readExplicitMemoriesMarkdown(scopedCfg, {
+      project: "alpha",
+      includeGlobal: false,
+    });
+    assert.match(alphaNoGlobalMd, /ALPHA_RULE_KEEP/);
+    assert.doesNotMatch(alphaNoGlobalMd, /GLOBAL_RULE_KEEP/);
+
+    // Excluded project returns empty explicit memories even when global rules exist
+    assert.equal(readExplicitMemoriesMarkdown(scopedCfg, { project: "/repos/secret" }), "");
+    assert.equal(await readExplicitMemoriesMarkdownAsync(scopedCfg, { project: "/repos/secret" }), "");
+
+    // Recent conversations filtered by cwd (ancestor match) include both local and Obelisk alpha sessions
+    // without being crowded out by newer heavy beta sessions
+    const alphaRecent = buildRecentConversations(scopedCfg, { cwd: "/repos/alpha/packages/web" });
+    assert.match(alphaRecent.markdown, /alpha local deploy steps/);
+    assert.match(alphaRecent.markdown, /obelisk alpha migration checklist/);
+    assert.doesNotMatch(alphaRecent.markdown, /beta heavy session/);
+    assert.doesNotMatch(alphaRecent.markdown, /obelisk beta unrelated/);
+    assert.doesNotMatch(alphaRecent.markdown, /secret repo prompt/);
+
+    // Excluded project returns empty recent conversations
+    const secretRecent = buildRecentConversations(scopedCfg, { project: "/repos/secret" });
+    assert.equal(secretRecent.markdown, "");
+    assert.equal(secretRecent.sessionCount, 0);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

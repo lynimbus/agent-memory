@@ -10,7 +10,7 @@
 
 import fs from "node:fs";
 
-import { isEnabled } from "./config.mjs";
+import { isEnabled, isProjectExcluded, normalizeProjectPath } from "./config.mjs";
 import { DEFAULT_LANGUAGE, formatOmittedTurnsMarker } from "./i18n.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
@@ -94,6 +94,27 @@ function selectSessionUserMessages(
   return { parts, turnCount: parts.length };
 }
 
+function resolveRecentProjectFilter({ project = null, cwd = null, allowAncestor = undefined } = {}) {
+  const normProject = normalizeProjectPath(project);
+  if (normProject) {
+    return {
+      project: normProject,
+      allowAncestor: Boolean(allowAncestor),
+    };
+  }
+  const normCwd = normalizeProjectPath(cwd);
+  if (normCwd) {
+    return {
+      project: normCwd,
+      allowAncestor: allowAncestor !== undefined ? Boolean(allowAncestor) : true,
+    };
+  }
+  return {
+    project: null,
+    allowAncestor: false,
+  };
+}
+
 export function buildRecentConversations(
   cfg,
   {
@@ -103,11 +124,24 @@ export function buildRecentConversations(
     maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 4500,
     filterNoise = cfg.recentConversations?.filterNoise ?? true,
     language = cfg?.language ?? DEFAULT_LANGUAGE,
+    project = null,
+    cwd = null,
+    allowAncestor = undefined,
     store = createStoreApi(cfg),
   } = {},
 ) {
+  const scope = resolveRecentProjectFilter({ project, cwd, allowAncestor });
+  if (scope.project && isProjectExcluded(scope.project, cfg?.privacy?.excludedProjects)) {
+    return {
+      markdown: "",
+      sessionCount: 0,
+      totalChars: 0,
+      entries: [],
+    };
+  }
   const allMetas = store.recentUserSessionMetadata({
     limit: Math.max(maxSessions * 4, 120),
+    ...(scope.project ? { project: scope.project, allowAncestor: scope.allowAncestor } : {}),
   });
   const metas = filterNoise
     ? allMetas.filter((meta) => !isNoiseSession({ title: meta.title, firstUserMessage: "" }))

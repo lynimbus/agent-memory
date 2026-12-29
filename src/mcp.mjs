@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import readline from "node:readline";
 
-import { isEnabled } from "./config.mjs";
+import { isEnabled, isProjectExcluded, normalizeProjectPath } from "./config.mjs";
 import {
   editExplicitMemoryAndRefresh,
   forgetExplicitMemoryAndRefresh,
@@ -18,8 +18,9 @@ import {
   restoreExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
-import { getMcpResourceEmptyState } from "./i18n.mjs";
+import { getMcpResourceEmptyState, getTargetMemoryTemplates } from "./i18n.mjs";
 import { SERVER_INFO } from "./meta.mjs";
+import { buildRecentConversations } from "./recent.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 import { shutdownReadWorker } from "./store/read-worker.mjs";
@@ -191,9 +192,37 @@ export const MCP_TOOLS = [
   {
     name: "memory_read",
     description:
-      "Read the current explicit pinned memories, Dreaming-synthesized L0 MEMORY.md, L0.5 RECENT.md (recent user-only conversations), and L1 INDEX.md.",
+      "Read explicit pinned memories, Dreaming-synthesized L0 MEMORY.md, L0.5 RECENT.md (recent user-only conversations), and L1 INDEX.md. Optionally filter explicit memories and recent conversations by project or cwd.",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: {
+          type: "string",
+          minLength: 1,
+          maxLength: 500,
+          description: "Optional project path or basename filter.",
+        },
+        cwd: {
+          type: "string",
+          minLength: 1,
+          maxLength: 500,
+          description: "Optional working directory path (matches project and ancestor paths).",
+        },
+        include_global: {
+          type: "boolean",
+          description:
+            "Include unscoped global explicit memories (project IS NULL) when filtering by project or cwd (default: true).",
+        },
+        sections: {
+          type: "array",
+          minItems: 1,
+          items: { type: "string", enum: ["explicit", "recent", "memory", "index"] },
+          description: "Optional subset of sections to read: explicit, recent, memory, index (default: all).",
+        },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "memory_save",
@@ -301,6 +330,16 @@ export const MCP_RESOURCES = [
   { uri: "memory://MEMORY.md", name: "Unified L0 Memory", mimeType: "text/markdown" },
   { uri: "memory://RECENT.md", name: "Recent Conversations (User Messages)", mimeType: "text/markdown" },
   { uri: "memory://INDEX.md", name: "Unified L1 Topic Index", mimeType: "text/markdown" },
+];
+
+export const MCP_RESOURCE_TEMPLATES = [
+  {
+    uriTemplate: "memory://projects/{project}/{section}",
+    name: "Project-Scoped Memory Section",
+    description:
+      "Read project-filtered markdown for a URL-encoded project name or path. Supported sections: EXPLICIT.md, RECENT.md, OVERVIEW.md.",
+    mimeType: "text/markdown",
+  },
 ];
 
 function toolResult(data) {
@@ -415,12 +454,101 @@ const MCP_RESOURCE_READERS = Object.freeze({
   },
 });
 
+const PROJECT_RESOURCE_PREFIX = "memory://projects/";
+const PROJECT_RESOURCE_SECTIONS = new Set(["EXPLICIT.md", "RECENT.md", "OVERVIEW.md"]);
+const MEMORY_READ_SECTIONS = new Set(["explicit", "recent", "memory", "index"]);
+
+function hasPathTraversalSegment(value) {
+  if (typeof value !== "string") return false;
+  if (value.includes("\0")) return true;
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
+}
+
+function parseProjectResourceUri(uri) {
+  if (typeof uri !== "string" || !uri.startsWith(PROJECT_RESOURCE_PREFIX)) {
+    return null;
+  }
+  const rest = uri.slice(PROJECT_RESOURCE_PREFIX.length);
+  if (!rest || rest.includes("?") || rest.includes("#")) {
+    return { error: `Invalid project resource URI: ${uri}` };
+  }
+  const parts = rest.split("/");
+  if (parts.length !== 2) {
+    return { error: `Invalid project resource URI: ${uri}` };
+  }
+  const [rawProject, section] = parts;
+  if (!rawProject || hasPathTraversalSegment(rawProject)) {
+    return { error: `Invalid project in resource URI: ${uri}` };
+  }
+  if (!PROJECT_RESOURCE_SECTIONS.has(section)) {
+    return {
+      error: `Invalid section '${section}' in resource URI: expected EXPLICIT.md, RECENT.md, or OVERVIEW.md`,
+    };
+  }
+  let decodedProject;
+  try {
+    decodedProject = decodeURIComponent(rawProject);
+  } catch {
+    return { error: `Invalid percent-encoding in resource URI: ${uri}` };
+  }
+  if (!decodedProject.trim() || hasPathTraversalSegment(decodedProject)) {
+    return { error: `Invalid project in resource URI: ${uri}` };
+  }
+  const normalizedProject = normalizeProjectPath(decodedProject);
+  if (!normalizedProject) {
+    return { error: `Invalid project in resource URI: ${uri}` };
+  }
+  return { project: normalizedProject, section };
+}
+
+async function readProjectResource(cfg, { project, section }) {
+  const excluded = isProjectExcluded(project, cfg.privacy?.excludedProjects);
+  if (section === "EXPLICIT.md") {
+    if (!isEnabled(cfg.explicitMemories, true)) {
+      return "EXPLICIT.md is disabled in config.json (`explicitMemories.enabled: false`). Enable `explicitMemories` in config.json to render explicit pinned memories.";
+    }
+    if (excluded) return "";
+    const text = await readExplicitMemoriesMarkdownAsync(cfg, { project, includeGlobal: true });
+    return text || getMcpResourceEmptyState("memory://EXPLICIT.md", cfg?.language);
+  }
+  if (section === "RECENT.md") {
+    if (!isEnabled(cfg.recentConversations)) {
+      return "RECENT.md is disabled in config.json (`recentConversations.enabled: false`). Enable `recentConversations` in config.json to generate recent conversation summaries.";
+    }
+    if (excluded) return "";
+    const built = buildRecentConversations(cfg, { project });
+    return built.markdown || getMcpResourceEmptyState("memory://RECENT.md", cfg?.language);
+  }
+  // OVERVIEW.md
+  if (excluded) return "";
+  const explicitMd = isEnabled(cfg.explicitMemories, true)
+    ? await readExplicitMemoriesMarkdownAsync(cfg, { project, includeGlobal: true })
+    : "";
+  const recentMd = isEnabled(cfg.recentConversations)
+    ? buildRecentConversations(cfg, { project }).markdown
+    : "";
+  if (!explicitMd && !recentMd) return "";
+  const t = getTargetMemoryTemplates(cfg?.language);
+  const parts = [`# Project Memory: ${project}`];
+  if (explicitMd) parts.push(`${t.explicitHeading}\n\n${explicitMd}`);
+  if (recentMd) parts.push(`${t.recentHeading}\n\n${recentMd}`);
+  return parts.join("\n\n");
+}
+
 async function handleResourceRead(uri, cfg, { ok, fail }) {
   const reader = Object.hasOwn(MCP_RESOURCE_READERS, uri) ? MCP_RESOURCE_READERS[uri] : null;
-  if (!reader) {
-    return fail(-32602, `Unknown resource URI: ${uri}`);
+  if (reader) {
+    return ok({ contents: [{ uri, mimeType: "text/markdown", text: await reader(cfg) }] });
   }
-  return ok({ contents: [{ uri, mimeType: "text/markdown", text: await reader(cfg) }] });
+  const parsedProjectUri = parseProjectResourceUri(uri);
+  if (parsedProjectUri) {
+    if (parsedProjectUri.error) {
+      return fail(-32602, parsedProjectUri.error);
+    }
+    const text = await readProjectResource(cfg, parsedProjectUri);
+    return ok({ contents: [{ uri, mimeType: "text/markdown", text }] });
+  }
+  return fail(-32602, `Unknown resource URI: ${uri}`);
 }
 
 function parseDateRangeArgs(args) {
@@ -539,37 +667,107 @@ async function handleMemorySql({ store, args, sqlOptions }) {
     : { count: rows.length, truncated: false, rows };
 }
 
+function parseMemoryReadSections(rawSections) {
+  if (rawSections === undefined) {
+    return MEMORY_READ_SECTIONS;
+  }
+  if (!Array.isArray(rawSections) || rawSections.length === 0) {
+    throw new Error("Invalid parameter 'sections': expected a non-empty array of explicit, recent, memory, index");
+  }
+  const out = new Set();
+  for (const item of rawSections) {
+    if (typeof item !== "string" || !MEMORY_READ_SECTIONS.has(item)) {
+      throw new Error(
+        `Invalid parameter 'sections': '${String(item)}' must be one of explicit, recent, memory, index`,
+      );
+    }
+    out.add(item);
+  }
+  return out;
+}
+
 async function handleMemoryRead({ cfg, store, args }) {
-  rejectUnknownKeys(args, new Set());
+  rejectUnknownKeys(args, new Set(["project", "cwd", "include_global", "sections"]));
+  const project =
+    args.project !== undefined
+      ? parseStringArg(args.project, "project", { required: true, maxLength: 500 })
+      : null;
+  const cwd =
+    args.cwd !== undefined
+      ? parseStringArg(args.cwd, "cwd", { required: true, maxLength: 500 })
+      : null;
+  const includeGlobal = parseBoolArg(args.include_global, "include_global", { defaultValue: true });
+  const requestedSections = parseMemoryReadSections(args.sections);
+
+  const normProject = project ? normalizeProjectPath(project) : "";
+  const normCwd = cwd ? normalizeProjectPath(cwd) : "";
+  const resolvedProject = normProject || normCwd || null;
+  const allowAncestor = !normProject && Boolean(normCwd);
+  const excluded = Boolean(resolvedProject && isProjectExcluded(resolvedProject, cfg.privacy?.excludedProjects));
+
   const recentEnabled = isEnabled(cfg.recentConversations);
   const explicitEnabled = isEnabled(cfg.explicitMemories, true);
+  const wantMemory = requestedSections.has("memory");
+  const wantIndex = requestedSections.has("index");
+  const wantRecent = requestedSections.has("recent");
+  const wantExplicit = requestedSections.has("explicit");
+
   const [memoryFile, indexFile, recentFile, explicitMemories] = await Promise.all([
-    readOptionalMarkdownFile(cfg.memoryMdPath),
-    readOptionalMarkdownFile(cfg.indexMdPath),
-    recentEnabled ? readOptionalMarkdownFile(cfg.recentMdPath) : Promise.resolve({ exists: false, text: "" }),
-    store.listExplicitAsync({ status: "active", limit: 200 }),
+    wantMemory ? readOptionalMarkdownFile(cfg.memoryMdPath) : Promise.resolve({ exists: true, text: "" }),
+    wantIndex ? readOptionalMarkdownFile(cfg.indexMdPath) : Promise.resolve({ exists: true, text: "" }),
+    !wantRecent || !recentEnabled
+      ? Promise.resolve({ exists: true, text: "" })
+      : resolvedProject
+        ? Promise.resolve({
+            exists: true,
+            text: excluded
+              ? ""
+              : buildRecentConversations(cfg, {
+                  project: resolvedProject,
+                  allowAncestor,
+                  store,
+                }).markdown,
+          })
+        : readOptionalMarkdownFile(cfg.recentMdPath),
+    !wantExplicit || excluded
+      ? Promise.resolve([])
+      : store.listExplicitAsync({
+          status: "active",
+          limit: 200,
+          ...(resolvedProject
+            ? {
+                project: resolvedProject,
+                allowAncestor,
+                includeGlobal,
+                matchProjectPath: true,
+              }
+            : {}),
+        }),
   ]);
   const missingFiles = [];
   const disabledFiles = [];
-  if (!memoryFile.exists) missingFiles.push("MEMORY.md");
-  if (!indexFile.exists) missingFiles.push("INDEX.md");
-  if (!recentEnabled) {
-    disabledFiles.push("RECENT.md");
-  } else if (!recentFile.exists) {
-    missingFiles.push("RECENT.md");
+  if (wantMemory && !memoryFile.exists) missingFiles.push("MEMORY.md");
+  if (wantIndex && !indexFile.exists) missingFiles.push("INDEX.md");
+  if (wantRecent) {
+    if (!recentEnabled) {
+      disabledFiles.push("RECENT.md");
+    } else if (!resolvedProject && !recentFile.exists) {
+      missingFiles.push("RECENT.md");
+    }
   }
-  if (!explicitEnabled) {
+  if (wantExplicit && !explicitEnabled) {
     disabledFiles.push("EXPLICIT.md");
   }
   return {
     memoryMd: memoryFile.text,
     indexMd: indexFile.text,
     recentMd: recentFile.text,
-    explicitMd: formatExplicitMemoriesMarkdown(cfg, explicitMemories),
+    explicitMd: wantExplicit ? formatExplicitMemoriesMarkdown(cfg, explicitMemories) : "",
     explicitMemories,
     initialized: missingFiles.length === 0,
     missingFiles,
     disabledFiles,
+    ...(resolvedProject ? { project: resolvedProject } : {}),
   };
 }
 
@@ -717,6 +915,8 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions
         return ok({ tools: MCP_TOOLS });
       case "resources/list":
         return ok({ resources: MCP_RESOURCES });
+      case "resources/templates/list":
+        return ok({ resourceTemplates: MCP_RESOURCE_TEMPLATES });
       case "resources/read":
         return await handleResourceRead(msg.params?.uri, cfg, { ok, fail });
       case "tools/call":

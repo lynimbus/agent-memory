@@ -662,16 +662,30 @@ function queryObeliskLastUserAtForCandidates(db, candidates) {
   return lastUserBySession;
 }
 
-export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { excludedProjects = [] } = {}) {
+export function queryObeliskUserSessionMetadata(
+  obeliskDbPath,
+  fetchLimit,
+  { excludedProjects = [], project = null, allowAncestor = false } = {},
+) {
   const safeLimit = clampNonNegativeInt(fetchLimit);
   if (safeLimit === 0) return [];
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const normalizedProject = normalizeProjectPath(project);
+  if (normalizedProject && isExcluded && isExcluded(normalizedProject)) {
+    return [];
+  }
   return withObeliskDb(
     obeliskDbPath,
     (db) => {
+      const projectSql = normalizedProject
+        ? buildProjectFilterSql("project_path", normalizedProject, { allowAncestor })
+        : null;
+      const whereClause = projectSql ? `WHERE ${projectSql.clause}` : "";
+      const params = projectSql ? projectSql.params : [];
       const sessStmt = db.prepare(
         `SELECT id, source, title, project_path AS project
          FROM sessions
+         ${whereClause}
          ORDER BY COALESCE(ended_at, started_at) DESC`,
       );
       const collected = [];
@@ -694,7 +708,7 @@ export function queryObeliskUserSessionMetadata(obeliskDbPath, fetchLimit, { exc
         candidateBatch = [];
       };
 
-      for (const s of sessStmt.iterate()) {
+      for (const s of sessStmt.iterate(...params)) {
         if (isExcluded && isExcluded(s.project)) continue;
         candidateBatch.push(s);
         if (candidateBatch.length >= targetBatchSize) {

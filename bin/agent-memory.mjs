@@ -416,7 +416,8 @@ function formatExplicitTty(cmd, data) {
 function formatTargetsCommandTty(cmd, data) {
   const dryTag = data?.dryRun ? " (dry-run)" : "";
   if (cmd === "inject") {
-    const lines = [`Target injection${dryTag}`];
+    const scopeTag = data?.local ? ` [local${data?.project ? `: ${data.project}` : ""}]` : "";
+    const lines = [`Target injection${scopeTag}${dryTag}`];
     if (data?.skipped) {
       lines.push(`  Skipped: ${data.reason || "nothing to inject"}`);
     } else {
@@ -951,6 +952,15 @@ function parseTargetSelectionFlags(flags, { KNOWN_TARGETS, normalizeTargetSelect
 }
 
 async function handleInject({ cfg, flags }) {
+  const local = optBool(flags, "local");
+  const project = parseProjectFlag(flags);
+  const cwd = flags.cwd !== undefined ? optStr(flags, "cwd") : null;
+  if (flags.cwd !== undefined && (!cwd || !cwd.trim())) {
+    throw new Error("--cwd requires a non-empty directory path");
+  }
+  if (!local && (project !== null || cwd !== null)) {
+    throw new Error("--project and --cwd require --local for repo-local target injection");
+  }
   const targetsMod = await import("../src/targets.mjs");
   const targets = parseTargetSelectionFlags(flags, targetsMod);
   const res = targetsMod.injectTargets(cfg, {
@@ -958,6 +968,9 @@ async function handleInject({ cfg, flags }) {
     force: optBool(flags, "force"),
     targets,
     detect: optBool(flags, "detect"),
+    local,
+    cwd,
+    project,
   });
   warnTargetErrors(res.results);
   return res;
