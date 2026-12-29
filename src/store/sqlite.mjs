@@ -40,6 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, tur
 CREATE INDEX IF NOT EXISTS idx_messages_user_session_turn ON messages(session_id, turn_index, created_at_ms, id) WHERE role = 'user';
 CREATE INDEX IF NOT EXISTS idx_messages_created_ms ON messages(created_at_ms, id);
 CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source);
+CREATE INDEX IF NOT EXISTS idx_messages_source_created_ms ON messages(source, created_at_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_ms ON sessions(updated_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sessions_last_user_ms ON sessions(last_user_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_project_norm ON sessions(project_norm);
@@ -515,7 +516,7 @@ function buildLocalSearchWhere({ since, until, source, sessionIds = null }) {
     where.push(sessSql.clause);
     params.push(...sessSql.params);
   }
-  return { where, params };
+  return { where, params, hasDateFilter: sinceMs !== null || untilMs !== null };
 }
 
 export function mergeFtsPhaseRows(primaryRows, fallbackRows, safeLimit) {
@@ -566,10 +567,69 @@ function isTinyLocalSessionMessageSet(db, sessionIds) {
   return count <= SPARSE_SESSION_ROWID_MSG_CAP;
 }
 
+function resolveLocalFtsFilterPlan(db, { baseWhere, baseParams, hasDateFilter, sessionFilter }) {
+  let skipCtePass =
+    sessionFilter.active &&
+    (sessionFilter.ids.length <= SPARSE_SESSION_ROWID_SESSION_CAP ||
+      (sessionFilter.totalSessions > 0 && sessionFilter.ids.length * 2 < sessionFilter.totalSessions));
+  const sparseSessionIds =
+    sessionFilter.active && isTinyLocalSessionMessageSet(db, sessionFilter.ids) ? sessionFilter.ids : null;
+  let rowidBounds = null;
+
+  if (baseWhere.length > 0 && (hasDateFilter || !skipCtePass)) {
+    const whereSql = baseWhere.join(" AND ");
+    if (hasDateFilter) {
+      const slice = db
+        .prepare(`SELECT COUNT(*) AS c, MIN(m.rowid) AS min_r, MAX(m.rowid) AS max_r FROM messages m WHERE ${whereSql}`)
+        .get(...baseParams);
+      if (slice?.min_r === null || slice?.min_r === undefined) {
+        return { empty: true, skipCtePass: false, sparseSessionIds: null, rowidBounds: null };
+      }
+      const filteredCount = Number(slice.c ?? 0);
+      if (filteredCount === 0) {
+        return { empty: true, skipCtePass: false, sparseSessionIds: null, rowidBounds: null };
+      }
+      const totalMessages = Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0);
+      if (totalMessages > 0 && filteredCount * 2 < totalMessages) {
+        skipCtePass = true;
+      }
+      const minRowid = Number(slice.min_r);
+      const maxRowid = Number(slice.max_r);
+      if (totalMessages > 0 && maxRowid >= minRowid && (maxRowid - minRowid + 1) * 2 < totalMessages) {
+        rowidBounds = { min: minRowid, max: maxRowid };
+        skipCtePass = true;
+      }
+    } else {
+      const slice = db
+        .prepare(`SELECT COUNT(*) AS c FROM messages m WHERE ${whereSql}`)
+        .get(...baseParams);
+      const filteredCount = Number(slice?.c ?? 0);
+      if (filteredCount === 0) {
+        return { empty: true, skipCtePass: false, sparseSessionIds: null, rowidBounds: null };
+      }
+      const totalMessages = Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0);
+      if (totalMessages > 0 && filteredCount * 2 < totalMessages) {
+        skipCtePass = true;
+      }
+    }
+  }
+
+  return { empty: false, skipCtePass, sparseSessionIds, rowidBounds };
+}
+
 function runLocalFtsPhase(
   db,
   ftsExpr,
-  { where, params, safeLimit, skipCtePass = false, sparseSessionIds = null, baseWhere = [], baseParams = [] },
+  {
+    where,
+    params,
+    safeLimit,
+    skipCtePass = false,
+    sparseSessionIds = null,
+    rowidBounds = null,
+    baseWhere = [],
+    baseParams = [],
+  },
 ) {
   // Fast FTS5 rowid pre-check for tiny eligible session sets (e.g., sparse cwd):
   // avoids scanning 40k+ FTS5 postings when 0 or 1 rows match in the eligible sessions.
@@ -605,14 +665,24 @@ function runLocalFtsPhase(
     }
   }
 
-  const fallbackWhere = where.length > 0 ? ` AND ${where.join(" AND ")}` : "";
+  const fallbackWhereClauses = [];
+  const fallbackParams = [ftsExpr];
+  if (rowidBounds) {
+    fallbackWhereClauses.push("messages_fts.rowid >= ?", "messages_fts.rowid <= ?");
+    fallbackParams.push(rowidBounds.min, rowidBounds.max);
+  }
+  if (where.length > 0) {
+    fallbackWhereClauses.push(...where);
+    fallbackParams.push(...params);
+  }
+  const fallbackWhere = fallbackWhereClauses.length > 0 ? ` AND ${fallbackWhereClauses.join(" AND ")}` : "";
   return db
     .prepare(
       `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
        FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
        WHERE messages_fts MATCH ?${fallbackWhere} ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
     )
-    .all(ftsExpr, ...params, safeLimit);
+    .all(...fallbackParams, safeLimit);
 }
 
 export const LITERAL_FALLBACK_SCAN_LIMIT = 5000;
@@ -775,25 +845,22 @@ export function searchLocalDb(
     return [];
   }
 
-  const { where: baseWhere, params: baseParams } = buildLocalSearchWhere({ since, until, source });
+  const { where: baseWhere, params: baseParams, hasDateFilter } = buildLocalSearchWhere({ since, until, source });
   const { where, params } = sessionFilter.active
     ? buildLocalSearchWhere({ since, until, source, sessionIds: sessionFilter.ids })
     : { where: baseWhere, params: baseParams };
 
-  const skipCtePass =
-    sessionFilter.active &&
-    (sessionFilter.ids.length <= SPARSE_SESSION_ROWID_SESSION_CAP ||
-      (sessionFilter.totalSessions > 0 && sessionFilter.ids.length * 2 < sessionFilter.totalSessions));
-  const sparseSessionIds =
-    sessionFilter.active && isTinyLocalSessionMessageSet(db, sessionFilter.ids) ? sessionFilter.ids : null;
-
-  const ftsOpts = { where, params, safeLimit, skipCtePass, sparseSessionIds, baseWhere, baseParams };
   let rows;
   if (rawFts) {
     const ftsExpr = String(query || "").trim();
-    rows = ftsExpr
-      ? runLocalFtsPhase(db, ftsExpr, ftsOpts)
-      : runLocalRecentFallback(db, { where, params, safeLimit });
+    if (!ftsExpr) {
+      rows = runLocalRecentFallback(db, { where, params, safeLimit });
+    } else {
+      const ftsPlan = resolveLocalFtsFilterPlan(db, { baseWhere, baseParams, hasDateFilter, sessionFilter });
+      if (ftsPlan.empty) return [];
+      const ftsOpts = { where, params, safeLimit, ...ftsPlan, baseWhere, baseParams };
+      rows = runLocalFtsPhase(db, ftsExpr, ftsOpts);
+    }
   } else if (!cleanQuery) {
     rows = runLocalRecentFallback(db, { where, params, safeLimit });
   } else {
@@ -801,15 +868,20 @@ export function searchLocalDb(
     const terms = extractQueryTerms(cleanQuery);
     if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
       rows = runLocalLiteralFallback(db, cleanQuery, literalTerms, { where, params, safeLimit });
-    } else if (terms.length === 1) {
-      rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
     } else {
-      const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), ftsOpts);
-      if (andRows.length >= safeLimit) {
-        rows = andRows;
+      const ftsPlan = resolveLocalFtsFilterPlan(db, { baseWhere, baseParams, hasDateFilter, sessionFilter });
+      if (ftsPlan.empty) return [];
+      const ftsOpts = { where, params, safeLimit, ...ftsPlan, baseWhere, baseParams };
+      if (terms.length === 1) {
+        rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
       } else {
-        const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
-        rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+        const andRows = runLocalFtsPhase(db, formatFtsTerms(terms, "and"), ftsOpts);
+        if (andRows.length >= safeLimit) {
+          rows = andRows;
+        } else {
+          const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
+          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+        }
       }
     }
   }

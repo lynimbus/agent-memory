@@ -3427,3 +3427,312 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("openArchiveDb creates idx_messages_source_created_ms on fresh and legacy archives and avoids temp B-tree sorts", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-source-created-idx-"));
+  try {
+    const freshPath = path.join(root, "fresh.sqlite");
+    const legacyPath = path.join(root, "legacy.sqlite");
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+
+    const assertSourcePlans = (db) => {
+      const indexes = db.prepare("PRAGMA index_list(messages)").all();
+      assert.ok(
+        indexes.some((idx) => idx.name === "idx_messages_source_created_ms"),
+        "expected idx_messages_source_created_ms on messages",
+      );
+
+      const rawSourcePlan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT m.id FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE m.source = ? ORDER BY m.created_at_ms DESC LIMIT ?`,
+        )
+        .all("alma", 15);
+      const rawSourceDetails = rawSourcePlan.map((r) => String(r.detail || "")).join(" | ");
+      assert.match(rawSourceDetails, /SEARCH m USING INDEX idx_messages_source_created_ms/);
+      assert.doesNotMatch(rawSourceDetails, /USE TEMP B-TREE FOR ORDER BY/i);
+
+      const rawSourceDatePlan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT m.id FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE m.created_at_ms >= ? AND m.created_at_ms <= ? AND m.source = ?
+           ORDER BY m.created_at_ms DESC LIMIT ?`,
+        )
+        .all(baseMs, baseMs + 86_400_000, "alma", 15);
+      const rawSourceDateDetails = rawSourceDatePlan.map((r) => String(r.detail || "")).join(" | ");
+      assert.match(rawSourceDateDetails, /SEARCH m USING INDEX idx_messages_source_created_ms/);
+      assert.doesNotMatch(rawSourceDateDetails, /USE TEMP B-TREE FOR ORDER BY/i);
+    };
+
+    // 1. Fresh archive
+    withArchiveDb(freshPath, (db) => {
+      assertSourcePlans(db);
+    });
+
+    // 2. Pre-existing archive lacking idx_messages_source_created_ms
+    const legacyDb = new DatabaseSync(legacyPath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT, project_norm TEXT,
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+          message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+          role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_messages_session_turn ON messages(session_id, turn_index);
+        CREATE INDEX idx_messages_created_ms ON messages(created_at_ms, id);
+        CREATE INDEX idx_messages_source ON messages(source);
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+          search_text, content = 'messages', content_rowid = 'rowid', tokenize = 'unicode61'
+        );
+      `);
+      legacyDb
+        .prepare("INSERT INTO ingest_meta VALUES (?, ?)")
+        .run("migration:sessions_last_user_at_ms_v1", '{"completed":true}');
+      legacyDb
+        .prepare("INSERT INTO ingest_meta VALUES (?, ?)")
+        .run("migration:sessions_project_norm_v1", '{"completed":true}');
+      legacyDb
+        .prepare("INSERT INTO ingest_meta VALUES (?, ?)")
+        .run("migration:messages_fts_external_content_v1", '{"completed":true}');
+      legacyDb
+        .prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run("s1", "alma", "Legacy", "/repo", "/repo", new Date(baseMs).toISOString(), baseMs, new Date(baseMs).toISOString(), baseMs, 1, baseMs);
+      const ins = legacyDb
+        .prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run("m1", "s1", 0, "alma", "user", "sqlite legacy note", "sqlite legacy note", null, new Date(baseMs).toISOString(), baseMs);
+      legacyDb.prepare("INSERT INTO messages_fts (rowid, search_text) VALUES (?, ?)").run(ins.lastInsertRowid, "sqlite legacy note");
+
+      const beforeIndexes = legacyDb.prepare("PRAGMA index_list(messages)").all();
+      assert.equal(beforeIndexes.some((idx) => idx.name === "idx_messages_source_created_ms"), false);
+    } finally {
+      legacyDb.close();
+    }
+
+    // 3. Read-only open before migration still works accurately without idx_messages_source_created_ms
+    withReadonlyDb(legacyPath, (roDb) => {
+      const rawHits = searchLocalDb(roDb, { query: "", source: "alma", limit: 10 });
+      assert.deepEqual(rawHits.map((r) => r.id), ["m1"]);
+      const ftsHits = searchLocalDb(roDb, {
+        query: "sqlite",
+        source: "alma",
+        since: new Date(baseMs - 1000).toISOString(),
+        until: new Date(baseMs + 1000).toISOString(),
+        limit: 10,
+      });
+      assert.deepEqual(ftsHits.map((r) => r.id), ["m1"]);
+    });
+
+    // 4. Write open via openArchiveDb upgrades schema in-place without rebuilding messages_fts
+    withArchiveDb(legacyPath, (db) => {
+      assertSourcePlans(db);
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("searchLocalDb uses selectivity-aware skipCtePass and rowid bounds with exact parity across date windows, rare sources, backfills, and empty slices", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-fts-selectivity-"));
+  try {
+    const dbPath = path.join(root, "archive.sqlite");
+    const dayMs = 86_400_000;
+    const baseMs = Date.parse("2026-10-01T00:00:00.000Z");
+
+    const sessions = [
+      { id: "s-alma", source: "alma", title: "Alma work", project: "/repo/app", created_at_ms: baseMs, updated_at_ms: baseMs + 60 * dayMs },
+      { id: "s-codex", source: "codex", title: "Codex rare", project: "/repo/app", created_at_ms: baseMs, updated_at_ms: baseMs + 60 * dayMs },
+    ];
+    const messages = [];
+
+    // 100 chronological messages across 50 days: 95% alma, 5% codex (rare source)
+    for (let i = 0; i < 100; i += 1) {
+      const isRare = i % 20 === 0;
+      const source = isRare ? "codex" : "alma";
+      const ts = baseMs + Math.floor(i / 2) * dayMs + (i % 2) * 3_600_000;
+      const content =
+        i % 5 === 0
+          ? `sqlite migration entry ${i} extra context`
+          : `sqlite notes entry ${i} general discussion`;
+      messages.push({
+        id: `m-${i}`,
+        session_id: isRare ? "s-codex" : "s-alma",
+        source,
+        role: i % 2 === 0 ? "user" : "assistant",
+        content,
+        created_at_ms: ts,
+      });
+    }
+
+    // Interleaved out-of-order historical backfill rows inserted at high rowids (inside recent rowid span, old timestamp)
+    const oldBackfillMs = baseMs - 30 * dayMs;
+    messages.push({
+      id: "backfill-old-1",
+      session_id: "s-alma",
+      source: "alma",
+      role: "user",
+      content: "sqlite sqlite sqlite migration old backfill",
+      created_at_ms: oldBackfillMs,
+    });
+    // Recent message inserted after the old backfill so narrow recent rowid range spans backfill-old-1
+    const latestMs = baseMs + 50 * dayMs;
+    messages.push({
+      id: "recent-after-backfill",
+      session_id: "s-alma",
+      source: "alma",
+      role: "user",
+      content: "sqlite migration newest post backfill",
+      created_at_ms: latestMs,
+    });
+
+    // Reference direct-SQL FTS5 helper (no CTE, no rowid bounds) to verify exact IDs, ordering, and rank parity
+    const referenceFts = (db, ftsExpr, { source = null, sinceMs = null, untilMs = null, limit = 15 }) => {
+      const clauses = [];
+      const params = [ftsExpr];
+      if (sinceMs !== null) { clauses.push("m.created_at_ms >= ?"); params.push(sinceMs); }
+      if (untilMs !== null) { clauses.push("m.created_at_ms <= ?"); params.push(untilMs); }
+      if (source) { clauses.push("m.source = ?"); params.push(source); }
+      const extra = clauses.length ? ` AND ${clauses.join(" AND ")}` : "";
+      return db
+        .prepare(
+          `SELECT m.id, bm25(messages_fts) AS rank
+           FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+           WHERE messages_fts MATCH ?${extra}
+           ORDER BY rank ASC, m.created_at_ms DESC LIMIT ?`,
+        )
+        .all(...params, limit)
+        .map((r) => ({ id: r.id, rank: Number(r.rank) }));
+    };
+
+    withArchiveDb(dbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+
+      const captured = [];
+      const spiedDb = {
+        prepare(sql) {
+          const stmt = db.prepare(sql);
+          return {
+            all(...args) {
+              captured.push({ sql, args });
+              return stmt.all(...args);
+            },
+            get(...args) {
+              captured.push({ sql, args });
+              return stmt.get(...args);
+            },
+            iterate(...args) {
+              captured.push({ sql, args });
+              return stmt.iterate(...args);
+            },
+          };
+        },
+      };
+
+      // 1. Narrow date window (last 2 days): uses rowid bounds (INDEX 0:M1><), skips CTE/cap pass, excludes interleaved old backfill
+      const winStartMs = baseMs + 48 * dayMs;
+      const winEndMs = latestMs;
+      captured.length = 0;
+      const dateHits = searchLocalDb(spiedDb, {
+        query: "sqlite",
+        since: new Date(winStartMs).toISOString(),
+        until: new Date(winEndMs).toISOString(),
+        limit: 10,
+      });
+      const expectedDate = referenceFts(db, '"sqlite"', { sinceMs: winStartMs, untilMs: winEndMs, limit: 10 });
+      assert.deepEqual(
+        dateHits.map((r) => ({ id: r.id, rank: r.rank })),
+        expectedDate,
+      );
+      assert.equal(dateHits.some((r) => r.id === "backfill-old-1"), false, "exact created_at_ms predicate must exclude interleaved old backfill");
+      assert.ok(dateHits.some((r) => r.id === "recent-after-backfill"));
+
+      const dateFtsQueries = captured.filter((q) => /messages_fts\s+MATCH\s+\?/i.test(q.sql));
+      assert.equal(dateFtsQueries.length, 1, "narrow date window should run a single FTS5 pass");
+      assert.doesNotMatch(dateFtsQueries[0].sql, /WITH\s+hits\s+AS/i);
+      assert.doesNotMatch(dateFtsQueries[0].sql, /OFFSET\s+\?/i);
+      assert.match(dateFtsQueries[0].sql, /messages_fts\.rowid\s*>=\s*\?\s+AND\s+messages_fts\.rowid\s*<=\s*\?/i);
+
+      const datePlan = db.prepare(`EXPLAIN QUERY PLAN ${dateFtsQueries[0].sql}`).all(...dateFtsQueries[0].args);
+      const datePlanText = datePlan.map((r) => String(r.detail || "")).join(" | ");
+      assert.match(datePlanText, /SCAN messages_fts VIRTUAL TABLE INDEX 0:M1></);
+
+      // 2. Rare source (codex, 5% of archive): uses single-pass skipCtePass without CTE or cap check
+      captured.length = 0;
+      const rareHits = searchLocalDb(spiedDb, { query: "sqlite", source: "codex", limit: 10 });
+      const expectedRare = referenceFts(db, '"sqlite"', { source: "codex", limit: 10 });
+      assert.deepEqual(
+        rareHits.map((r) => ({ id: r.id, rank: r.rank })),
+        expectedRare,
+      );
+      const rareFtsQueries = captured.filter((q) => /messages_fts\s+MATCH\s+\?/i.test(q.sql));
+      assert.equal(rareFtsQueries.length, 1, "rare source should execute single-pass without CTE or cap check");
+      assert.doesNotMatch(rareFtsQueries[0].sql, /WITH\s+hits\s+AS/i);
+      assert.doesNotMatch(rareFtsQueries[0].sql, /OFFSET\s+\?/i);
+      assert.doesNotMatch(rareFtsQueries[0].sql, /rowid\s+IN\s*\(/i);
+
+      // 3. Multi-term AND -> OR fallback on rare source preserves Phase 1 order and skips CTE on both phases
+      captured.length = 0;
+      const multiRareHits = searchLocalDb(spiedDb, { query: "sqlite migration", source: "codex", limit: 5 });
+      assert.equal(multiRareHits.length, 5);
+      const multiFtsQueries = captured.filter((q) => /messages_fts\s+MATCH\s+\?/i.test(q.sql));
+      assert.ok(multiFtsQueries.length >= 1 && multiFtsQueries.length <= 2);
+      for (const q of multiFtsQueries) {
+        assert.doesNotMatch(q.sql, /WITH\s+hits\s+AS/i);
+        assert.doesNotMatch(q.sql, /OFFSET\s+\?/i);
+      }
+
+      // 4. Empty filter slices short-circuit without executing messages_fts MATCH
+      for (const emptyOpts of [
+        { query: "sqlite", source: "nonexistent-agent", limit: 10 },
+        { query: "sqlite", since: "2030-01-01T00:00:00.000Z", until: "2030-01-02T00:00:00.000Z", limit: 10 },
+        { query: "sqlite", since: "2026-12-10T00:00:00.000Z", until: "2026-12-01T00:00:00.000Z", limit: 10 },
+      ]) {
+        captured.length = 0;
+        assert.deepEqual(searchLocalDb(spiedDb, emptyOpts), []);
+        const ftsCalls = captured.filter((q) => /messages_fts\s+MATCH\s+\?/i.test(q.sql));
+        assert.equal(ftsCalls.length, 0, `empty slice should short-circuit before FTS5: ${JSON.stringify(emptyOpts)}`);
+      }
+
+      // 5. Out-of-order wide rowid span (>50% of total rows): skips rowid bounds, still uses skipCtePass, exact results
+      // Insert a second message at oldBackfillMs with rowid 1's timestamp? Instead, update rowid 1's timestamp to oldBackfillMs
+      // so oldBackfillMs spans from rowid 1 to rowid 101 (>50% of total rows) while only matching 2 rows.
+      db.prepare("UPDATE messages SET created_at_ms = ? WHERE id = 'm-0'").run(oldBackfillMs);
+      captured.length = 0;
+      const wideSpanHits = searchLocalDb(spiedDb, {
+        query: "sqlite",
+        since: new Date(oldBackfillMs - 1000).toISOString(),
+        until: new Date(oldBackfillMs + 1000).toISOString(),
+        limit: 10,
+      });
+      const expectedWideSpan = referenceFts(db, '"sqlite"', {
+        sinceMs: oldBackfillMs - 1000,
+        untilMs: oldBackfillMs + 1000,
+        limit: 10,
+      });
+      assert.deepEqual(
+        wideSpanHits.map((r) => ({ id: r.id, rank: r.rank })),
+        expectedWideSpan,
+      );
+      const wideFtsQueries = captured.filter((q) => /messages_fts\s+MATCH\s+\?/i.test(q.sql));
+      assert.equal(wideFtsQueries.length, 1);
+      assert.doesNotMatch(wideFtsQueries[0].sql, /WITH\s+hits\s+AS/i);
+      assert.doesNotMatch(
+        wideFtsQueries[0].sql,
+        /messages_fts\.rowid\s*>=\s*\?/i,
+        "wide rowid span (>50% of archive) must skip rowid range bounds",
+      );
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
