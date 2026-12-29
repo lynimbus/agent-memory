@@ -23,6 +23,7 @@ import {
   TARGET_HOST_SAFETY_BYTES,
   buildSharedMemoryBlock,
   buildSharedMemoryBlockWithMeta,
+  collectTargetErrors,
   formatTargetReadinessLabel,
   injectTargets,
   inspectTarget,
@@ -433,13 +434,14 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
     });
     assert.equal(almaSettingsState.theme, "dark");
 
-    // 6. Verify CLI surfaces malformed JSON warning on stderr while still finishing other targets
+    // 6. Verify CLI surfaces malformed JSON error on stderr and exits 1 while still finishing other targets
     fs.writeFileSync(almaMcpPath, "{ broken json");
-    const warnRun = await execFileAsync(
+    const warnRun = spawnSync(
       process.execPath,
       [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
       { encoding: "utf8" },
     );
+    assert.equal(warnRun.status, 1, `expected exit 1 on malformed MCP JSON, got ${warnRun.status}`);
     assert.match(warnRun.stderr, /agent-memory: warning:/);
     assert.ok(warnRun.stderr.includes(almaMcpPath));
     const warnOut = JSON.parse(warnRun.stdout);
@@ -2588,6 +2590,154 @@ test("tiered target profiles place L1 Index before Recent Conversations, omit Re
       overflowInj.warnings?.some((w) => /explicitMemories\.maxTotalChars/.test(w)),
       `expected explicit overflow warning, got: ${JSON.stringify(overflowInj.warnings)}`,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectTargetErrors extracts structured errors, ignores skipped targets, and CLI inject/install-targets/uninstall-targets/archive exit 1 on target failures", () => {
+  // 1. Unit tests for collectTargetErrors across all result tree shapes
+  assert.deepEqual(collectTargetErrors(null), []);
+  assert.deepEqual(collectTargetErrors(undefined), []);
+  assert.deepEqual(collectTargetErrors({}), []);
+  assert.deepEqual(
+    collectTargetErrors({
+      almaMcp: { path: "/tmp/alma/mcp.json", changed: true },
+      almaSettings: { skipped: true, reason: "Alma offline (ECONNREFUSED)" },
+      piExtension: { path: "/tmp/pi/ext.ts", changed: false, skipped: true, reason: "agent directory not found" },
+    }),
+    [],
+  );
+
+  assert.deepEqual(
+    collectTargetErrors({
+      skipped: false,
+      warnings: ["non-fatal warning"],
+      results: {
+        alma: { path: "/tmp/alma/MEMORY.md", changed: false, error: "EACCES: permission denied" },
+        pi: { path: "/tmp/pi/AGENTS.md", changed: true },
+        cursor: { path: "/tmp/cursor/rules.mdc", changed: false, skipped: true, reason: "disabled" },
+      },
+    }),
+    [{ target: "alma", path: "/tmp/alma/MEMORY.md", message: "EACCES: permission denied" }],
+  );
+
+  assert.deepEqual(
+    collectTargetErrors({
+      markers: {
+        alma: { path: "/tmp/alma/MEMORY.md", changed: false, error: "Unmatched begin marker" },
+      },
+      almaMcp: { path: "/tmp/alma/mcp.json", changed: false, error: "Failed to parse MCP JSON" },
+      almaSettings: { skipped: true, reason: "Alma offline (fetch failed)" },
+      warnings: ["orphan warning"],
+    }),
+    [
+      { target: "markers.alma", path: "/tmp/alma/MEMORY.md", message: "Unmatched begin marker" },
+      { target: "almaMcp", path: "/tmp/alma/mcp.json", message: "Failed to parse MCP JSON" },
+    ],
+  );
+
+  // 2. End-to-end CLI exit codes for inject, install-targets, uninstall-targets, and archive
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "target-err-config.json");
+  const almaDir = cfg.targets.alma.dir;
+  const almaMemoryPath = cfg.targets.alma.memoryFile;
+  const almaMcpPath = path.join(almaDir, "mcp.json");
+  const piAgentsPath = cfg.targets.pi.agentsFile;
+
+  try {
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.mkdirSync(cfg.targets.pi.dir, { recursive: true });
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Core\n- Test memory entry\n", "utf8");
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: true, dir: almaDir, memoryFile: almaMemoryPath, apiUrl: "http://127.0.0.1:1" },
+          pi: { enable: true, dir: cfg.targets.pi.dir, agentsFile: piAgentsPath },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    // 2a. Clean install-targets with offline Alma settings (skipped, not an error) exits 0
+    const cleanInstall = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cleanInstall.status, 0, cleanInstall.stderr);
+    const cleanInstallJson = JSON.parse(cleanInstall.stdout);
+    assert.equal(cleanInstallJson.almaSettings.skipped, true);
+    assert.equal(cleanInstallJson.almaMcp.changed, true);
+
+    // 2b. inject with unmatched begin marker in Alma MEMORY.md exits 1, logs stderr, still updates healthy Pi target
+    fs.writeFileSync(almaMemoryPath, "<!-- agent-memory:begin -->\ncorrupted\n", "utf8");
+    const badInject = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "inject", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(badInject.status, 1);
+    assert.ok(badInject.stderr.includes(almaMemoryPath), `expected stderr to include ${almaMemoryPath}, got: ${badInject.stderr}`);
+    const badInjectJson = JSON.parse(badInject.stdout);
+    assert.ok(badInjectJson.results.alma.error);
+    assert.equal(badInjectJson.results.pi.changed, true);
+
+    // 2c. archive (sync-like handler) with failing target refresh exits 1 and logs stderr
+    const badArchive = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "archive", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(badArchive.status, 1);
+    assert.ok(badArchive.stderr.includes(almaMemoryPath), `expected stderr to include ${almaMemoryPath}, got: ${badArchive.stderr}`);
+    const badArchiveJson = JSON.parse(badArchive.stdout);
+    assert.ok(badArchiveJson.inject.results.alma.error);
+
+    // 2d. uninstall-targets with malformed JSON MCP config exits 1 and logs stderr
+    fs.writeFileSync(almaMemoryPath, "", "utf8");
+    fs.writeFileSync(almaMcpPath, "{ malformed json", "utf8");
+    const badUninstall = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "uninstall-targets", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(badUninstall.status, 1);
+    assert.ok(badUninstall.stderr.includes(almaMcpPath), `expected stderr to include ${almaMcpPath}, got: ${badUninstall.stderr}`);
+    const badUninstallJson = JSON.parse(badUninstall.stdout);
+    assert.ok(badUninstallJson.almaMcp.error);
+
+    // 2e. Repairing Alma MCP JSON makes uninstall-targets and inject exit 0
+    fs.writeFileSync(almaMcpPath, JSON.stringify({ mcpServers: {} }), "utf8");
+    const cleanUninstall = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "uninstall-targets", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cleanUninstall.status, 0, cleanUninstall.stderr);
+
+    const cleanInject = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "inject", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cleanInject.status, 0, cleanInject.stderr);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

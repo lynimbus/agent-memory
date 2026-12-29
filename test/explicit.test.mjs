@@ -1343,3 +1343,115 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("CLI remember, edit, forget, and unforget persist mutations, surface target errors in TTY/stderr, and exit 1 on unwritable target", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-explicit-target-err-"));
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "config.json");
+  const dataDir = path.join(root, "state");
+  const almaDir = path.join(root, "alma");
+  const almaMemoryPath = path.join(almaDir, "MEMORY.md");
+  const piDir = path.join(root, "pi");
+  const piAgentsPath = path.join(piDir, "AGENTS.md");
+
+  const runCli = (args) =>
+    spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", cliPath, ...args, "--config", cfgPath], {
+      encoding: "utf8",
+    });
+
+  try {
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.mkdirSync(piDir, { recursive: true });
+    // Point Alma memoryFile at a directory path so reading/writing always fails (even as root)
+    fs.mkdirSync(almaMemoryPath, { recursive: true });
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: true, dir: almaDir, memoryFile: almaMemoryPath },
+          pi: { enable: true, dir: piDir, agentsFile: piAgentsPath },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    // 1. remember persists memory, updates healthy pi target, logs alma error to stderr, and exits 1
+    const remRes = runCli(["remember", "Prefer Bun for workspace scripts", "--json"]);
+    assert.equal(remRes.status, 1);
+    assert.ok(remRes.stderr.includes(almaMemoryPath), `expected stderr to include ${almaMemoryPath}, got: ${remRes.stderr}`);
+    const remJson = JSON.parse(remRes.stdout);
+    assert.ok(remJson.id);
+    assert.ok(remJson.inject.results.alma.error);
+    assert.equal(remJson.inject.results.pi.changed, true);
+    const remTty = formatOutput("remember", remJson, { isTTY: true });
+    assert.match(remTty, /Saved explicit memory/);
+    assert.match(remTty, /Target errors:/);
+    assert.ok(remTty.includes(almaMemoryPath));
+    assert.ok(remTty.includes(remJson.inject.results.alma.error));
+
+    // Verify memory actually persisted in SQLite
+    const listAfterRem = runCli(["list", "--json"]);
+    assert.equal(listAfterRem.status, 0, listAfterRem.stderr);
+    assert.equal(JSON.parse(listAfterRem.stdout).count, 1);
+
+    // 2. edit persists mutation, logs error to stderr, surfaces error in TTY, and exits 1
+    const editRes = runCli(["edit", remJson.id, "--content", "Prefer Bun for all scripts", "--json"]);
+    assert.equal(editRes.status, 1);
+    assert.ok(editRes.stderr.includes(almaMemoryPath));
+    const editJson = JSON.parse(editRes.stdout);
+    assert.equal(editJson.memory.content, "Prefer Bun for all scripts");
+    assert.ok(editJson.inject.results.alma.error);
+    const editTty = formatOutput("edit", editJson, { isTTY: true });
+    assert.match(editTty, /Updated explicit memory/);
+    assert.match(editTty, /Target errors:/);
+    assert.ok(editTty.includes(almaMemoryPath));
+
+    // 3. forget persists soft-delete, logs error to stderr, surfaces error in TTY, and exits 1
+    const forgetRes = runCli(["forget", remJson.id, "--json"]);
+    assert.equal(forgetRes.status, 1);
+    assert.ok(forgetRes.stderr.includes(almaMemoryPath));
+    const forgetJson = JSON.parse(forgetRes.stdout);
+    assert.equal(forgetJson.forgotten, true);
+    assert.ok(forgetJson.inject.results.alma.error);
+    const forgetTty = formatOutput("forget", forgetJson, { isTTY: true });
+    assert.match(forgetTty, /Forgot 1 explicit memory\./);
+    assert.match(forgetTty, /Target errors:/);
+    assert.ok(forgetTty.includes(almaMemoryPath));
+
+    // 4. unforget restores memory, logs error to stderr, surfaces error in TTY, and exits 1
+    const unforgetRes = runCli(["unforget", remJson.id, "--json"]);
+    assert.equal(unforgetRes.status, 1);
+    assert.ok(unforgetRes.stderr.includes(almaMemoryPath));
+    const unforgetJson = JSON.parse(unforgetRes.stdout);
+    assert.equal(unforgetJson.restored, true);
+    assert.ok(unforgetJson.inject.results.alma.error);
+    const unforgetTty = formatOutput("unforget", unforgetJson, { isTTY: true });
+    assert.match(unforgetTty, /Restored 1 explicit memory\./);
+    assert.match(unforgetTty, /Target errors:/);
+    assert.ok(unforgetTty.includes(almaMemoryPath));
+
+    // 5. Fixing the target file restores exit code 0 and clean TTY output without Target errors section
+    fs.rmSync(almaMemoryPath, { recursive: true, force: true });
+    const cleanRemRes = runCli(["remember", "Clean target run", "--json"]);
+    assert.equal(cleanRemRes.status, 0, cleanRemRes.stderr);
+    assert.equal(cleanRemRes.stderr, "");
+    const cleanRemJson = JSON.parse(cleanRemRes.stdout);
+    const cleanRemTty = formatOutput("remember", cleanRemJson, { isTTY: true });
+    assert.equal(cleanRemTty, `Saved explicit memory ${cleanRemJson.id}: Clean target run\n`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

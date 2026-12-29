@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-import { formatBackupTty, formatRestoreTty } from "../src/backup-format.mjs";
+import { collectTargetErrors, formatBackupTty, formatRestoreTty } from "../src/backup-format.mjs";
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { formatConfigTty, formatConfigView, formatDoctorTty } from "../src/doctor-format.mjs";
 import {
@@ -370,12 +370,29 @@ function formatSyncLikeTty(cmd, data) {
   return `${lines.join("\n")}\n`;
 }
 
+function appendTargetErrorsTty(baseOutput, inject) {
+  const errors = collectTargetErrors(inject);
+  if (errors.length === 0) return baseOutput;
+  const lines = [baseOutput.replace(/\n$/, ""), "  Target errors:"];
+  for (const err of errors) {
+    const targetLabel = err.target || "target";
+    lines.push(`    - ${targetLabel}: error (${err.message})${err.path ? ` [${err.path}]` : ""}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 function formatExplicitTty(cmd, data) {
   if (cmd === "remember") {
-    return `Saved explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`;
+    return appendTargetErrorsTty(
+      `Saved explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`,
+      data?.inject,
+    );
   }
   if (cmd === "edit") {
-    return `Updated explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`;
+    return appendTargetErrorsTty(
+      `Updated explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`,
+      data?.inject,
+    );
   }
   if (cmd === "forget") {
     const count = data?.count ?? data?.forgottenCount ?? data?.ids?.length ?? 0;
@@ -389,11 +406,11 @@ function formatExplicitTty(cmd, data) {
       }
       return `${lines.join("\n")}\n`;
     }
-    return `Forgot ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`;
+    return appendTargetErrorsTty(`Forgot ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`, data?.inject);
   }
   if (cmd === "unforget") {
     const count = data?.count ?? data?.ids?.length ?? 0;
-    return `Restored ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`;
+    return appendTargetErrorsTty(`Restored ${count} explicit memor${count === 1 ? "y" : "ies"}.\n`, data?.inject);
   }
   if (cmd === "list") {
     const items = Array.isArray(data?.memories) ? data.memories : [];
@@ -823,16 +840,18 @@ export function runListCommand(cfg, { category = null, project = null, status = 
   return { count: memories.length, memories };
 }
 
-function handleArchive({ cfg, flags }) {
-  return runArchiveCommand(cfg, {
+async function handleArchive({ cfg, flags }) {
+  const res = await runArchiveCommand(cfg, {
     full: optBool(flags, "full"),
     noRecent: optBool(flags, "no-recent"),
     noInject: optBool(flags, "no-inject"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
-function handleRecent({ cfg, flags }) {
-  return runRecentCommand(cfg, {
+async function handleRecent({ cfg, flags }) {
+  const res = await runRecentCommand(cfg, {
     dryRun: optBool(flags, "dry-run"),
     noInject: optBool(flags, "no-inject"),
     maxSessions: optNum(flags, "limit", cfg.recentConversations.maxSessions),
@@ -840,22 +859,28 @@ function handleRecent({ cfg, flags }) {
     maxTotalChars: optNum(flags, "max-total-chars", cfg.recentConversations.maxTotalChars),
     filterNoise: optBool(flags, "no-filter") ? false : cfg.recentConversations.filterNoise,
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
-function handleDream({ cfg, flags }) {
-  return runDreamCommand(cfg, {
+async function handleDream({ cfg, flags }) {
+  const res = await runDreamCommand(cfg, {
     lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
     dryRun: optBool(flags, "dry-run"),
   });
+  reportTargetErrors(res?.injected);
+  return res;
 }
 
-function handleSync({ cfg, flags }) {
-  return runSyncCommand(cfg, {
+async function handleSync({ cfg, flags }) {
+  const res = await runSyncCommand(cfg, {
     full: optBool(flags, "full"),
     archiveOnly: optBool(flags, "archive-only"),
     lookbackHours: optNum(flags, "hours", cfg.dreaming.lookbackHours),
     dryRun: optBool(flags, "dry-run"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
 async function handleRecommend({ cfg, positional, flags }) {
@@ -920,19 +945,17 @@ async function handleSql({ cfg, positional, flags }) {
   return rows;
 }
 
-function warnTargetErrors(obj, prefix = "") {
-  if (!obj || typeof obj !== "object") return;
-  if (typeof obj.error === "string" && obj.error) {
-    const loc = obj.path ? ` (${obj.path})` : "";
-    const label = prefix ? `${prefix}${loc}` : loc.trim();
-    process.stderr.write(`agent-memory: warning: ${label ? `${label}: ` : ""}${obj.error}\n`);
-    return;
+function reportTargetErrors(obj) {
+  const errors = collectTargetErrors(obj);
+  for (const err of errors) {
+    const loc = err.path ? ` (${err.path})` : "";
+    const label = err.target ? `${err.target}${loc}` : loc.trim();
+    process.stderr.write(`agent-memory: warning: ${label ? `${label}: ` : ""}${err.message}\n`);
   }
-  for (const [key, val] of Object.entries(obj)) {
-    if (val && typeof val === "object" && !Array.isArray(val)) {
-      warnTargetErrors(val, prefix ? `${prefix}.${key}` : key);
-    }
+  if (errors.length > 0) {
+    process.exitCode = 1;
   }
+  return errors;
 }
 
 function parseTargetSelectionFlags(flags, { KNOWN_TARGETS, normalizeTargetSelection }) {
@@ -959,7 +982,7 @@ async function handleInject({ cfg, flags }) {
     targets,
     detect: optBool(flags, "detect"),
   });
-  warnTargetErrors(res.results);
+  reportTargetErrors(res.results);
   return res;
 }
 
@@ -976,7 +999,7 @@ async function handleInstallTargets({ cfg, flags }) {
     targets,
     detect: optBool(flags, "detect"),
   });
-  warnTargetErrors(res);
+  reportTargetErrors(res);
   return res;
 }
 
@@ -989,7 +1012,7 @@ async function handleUninstallTargets({ cfg, flags }) {
     detect: optBool(flags, "detect"),
     all: optBool(flags, "all"),
   });
-  warnTargetErrors(res);
+  reportTargetErrors(res);
   if (Array.isArray(res.warnings)) {
     for (const warning of res.warnings) {
       process.stderr.write(`agent-memory: warning: ${warning}\n`);
@@ -1003,24 +1026,28 @@ async function handleHistory({ cfg, flags }) {
   return getHistory(cfg.repoDir, { limit: optNum(flags, "limit", 15) });
 }
 
-function handleRollback({ cfg, positional, flags }) {
-  return runRollbackCommand(cfg, String(flags.commit || positional[0] || ""), {
+async function handleRollback({ cfg, positional, flags }) {
+  const res = await runRollbackCommand(cfg, String(flags.commit || positional[0] || ""), {
     dryRun: optBool(flags, "dry-run"),
   });
+  reportTargetErrors(res?.injected);
+  return res;
 }
 
-function handleRemember({ cfg, positional, flags }) {
+async function handleRemember({ cfg, positional, flags }) {
   const content = String(flags.content ?? positional.join(" "));
-  return runRememberCommand(cfg, {
+  const res = await runRememberCommand(cfg, {
     content,
     category: optStr(flags, "category"),
     project: optStr(flags, "project"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
-function handleEdit({ cfg, positional, flags }) {
+async function handleEdit({ cfg, positional, flags }) {
   const id = optStr(flags, "id") || (positional[0] ? String(positional[0]).trim() : null);
-  return runEditCommand(cfg, {
+  const res = await runEditCommand(cfg, {
     id,
     content: Object.hasOwn(flags, "content") ? String(flags.content) : undefined,
     category: Object.hasOwn(flags, "category") ? String(flags.category) : undefined,
@@ -1029,9 +1056,11 @@ function handleEdit({ cfg, positional, flags }) {
     clearProject: optBool(flags, "clear-project"),
     expectedUpdatedAt: optStr(flags, "expected-updated-at"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
-function handleForget({ cfg, positional, flags }) {
+async function handleForget({ cfg, positional, flags }) {
   let id = optStr(flags, "id");
   let query = optStr(flags, "query");
   if (!id && !query && positional.length > 0) {
@@ -1042,16 +1071,18 @@ function handleForget({ cfg, positional, flags }) {
       query = joined;
     }
   }
-  return runForgetCommand(cfg, {
+  const res = await runForgetCommand(cfg, {
     id,
     query,
     category: optStr(flags, "category"),
     project: optStr(flags, "project"),
     dryRun: optBool(flags, "dry-run"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
-function handleUnforget({ cfg, positional, flags }) {
+async function handleUnforget({ cfg, positional, flags }) {
   let id = optStr(flags, "id");
   let query = optStr(flags, "query");
   if (!id && !query && positional.length > 0) {
@@ -1062,12 +1093,14 @@ function handleUnforget({ cfg, positional, flags }) {
       query = joined;
     }
   }
-  return runRestoreCommand(cfg, {
+  const res = await runRestoreCommand(cfg, {
     id,
     query,
     category: optStr(flags, "category"),
     project: optStr(flags, "project"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
 async function handleList({ cfg, flags }) {
@@ -1211,11 +1244,13 @@ async function handleBackup({ cfg, positional, flags }) {
 async function handleRestore({ cfg, positional, flags }) {
   const { restoreBackup } = await import("../src/backup.mjs");
   const snapshotRef = positional[0];
-  return restoreBackup(cfg, snapshotRef, {
+  const res = await restoreBackup(cfg, snapshotRef, {
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),
     noInject: optBool(flags, "no-inject"),
   });
+  reportTargetErrors(res?.inject);
+  return res;
 }
 
 export const COMMAND_HANDLERS = Object.freeze({

@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { collectTargetErrors } from "./backup-format.mjs";
 import { getTargetMode, isEnabled } from "./config.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import { readExplicitMemoriesWithMeta } from "./explicit.mjs";
@@ -34,6 +35,7 @@ import {
 } from "./utils.mjs";
 
 export {
+  collectTargetErrors,
   formatTargetReadinessLabel,
   inspectTarget,
   inspectTargets,
