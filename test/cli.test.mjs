@@ -71,7 +71,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| show \| history \| diff \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore \| serve\n$/,
       );
     }
     assert.equal(failed, true);
@@ -808,7 +808,9 @@ test("formatOutput has an explicit TTY formatter case for every command in COMMA
     "install-targets": { markers: {} },
     "uninstall-targets": { markers: {} },
     status: { dataDir: "/tmp/data", apiUrl: "http://localhost", dreamingModel: "m", recommenderModel: "m" },
+    show: { target: "memory", file: "MEMORY.md", path: "/tmp/MEMORY.md", exists: true, disabled: false, chars: 5, lines: 1, content: "hello" },
     history: [],
+    diff: { mode: "commit", fromRef: "aaa1111", toRef: "bbb2222", commit: { shortHash: "bbb2222", subject: "update" }, changed: true, files: {}, diff: "@@ -1 +1 @@\n-old\n+new" },
     rollback: { git: { committed: false, head: "abc1234" }, injected: { results: {} } },
     remember: { id: "mem-1", memory: { content: "hello" } },
     edit: { id: "mem-1", memory: { content: "updated" } },
@@ -830,6 +832,7 @@ test("formatOutput has an explicit TTY formatter case for every command in COMMA
     doctor: { ok: true, checks: [], summary: { pass: 0, warn: 0, fail: 0 } },
     backup: { action: "status", backupDir: "/tmp/backups", snapshotCount: 0, totalBytes: 0, preRestoreCount: 0 },
     restore: { snapshotId: "snap-1", restored: { archiveSqlite: true, gitHistory: false }, inject: true },
+    serve: { url: "http://127.0.0.1:3777", host: "127.0.0.1", port: 3777, dataDir: "/tmp/data" },
   };
 
   for (const cmd of COMMAND_ORDER) {
@@ -1537,6 +1540,201 @@ test("runSyncCommand dry-run skips archive ingestion, leaves archive.sqlite unto
     );
     assert.match(normalTty, /^Sync complete\n/);
     assert.match(normalTty, /  Archive: 1 new messages ingested \(alma=\+1\)\n/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI show reads MEMORY.md, INDEX.md, RECENT.md, explicit memories, and all in TTY and --json modes", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    // Before dreaming/recent: missing-file indicators work cleanly
+    const missingMem = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "show", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(missingMem.target, "memory");
+    assert.equal(missingMem.exists, false);
+    assert.equal(missingMem.content, "");
+    assert.match(formatOutput("show", missingMem, { isTTY: true, json: false }), /MEMORY\.md \(missing:/);
+
+    // Populate archive, recent, explicit, and dreaming memory
+    collectAll(cfg);
+    await runRecentCommand(cfg);
+    await runRememberCommand(cfg, { content: "Always verify with node:test", category: "testing", project: "agent-memory" });
+    await runDreamCommand(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Uses NixOS and Node 24",
+        index_md: "- [2026-12-23 | alma | alma:t1] sing-box memory check",
+        summary: "initial show fixture",
+      }),
+    });
+
+    // Default `show` -> MEMORY.md
+    const memJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "show", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(memJson.file, "MEMORY.md");
+    assert.equal(memJson.exists, true);
+    assert.match(memJson.content, /Uses NixOS and Node 24/);
+    assert.equal(formatOutput("show", memJson, { isTTY: true, json: false }), "## Profile\n- Uses NixOS and Node 24\n");
+
+    // `show index`
+    const idxJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "show", "index", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(idxJson.file, "INDEX.md");
+    assert.equal(idxJson.exists, true);
+    assert.match(idxJson.content, /sing-box memory check/);
+
+    // `show recent`
+    const recJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "show", "recent", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(recJson.file, "RECENT.md");
+    assert.equal(recJson.exists, true);
+    assert.match(recJson.content, /valgrind/);
+
+    // `show explicit`
+    const expJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "show", "explicit", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(expJson.file, "EXPLICIT.md");
+    assert.equal(expJson.count, 1);
+    assert.match(expJson.content, /Always verify with node:test/);
+
+    // `show all`
+    const allJson = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "show", "all", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(allJson.target, "all");
+    assert.equal(allJson.initialized, true);
+    assert.deepEqual(allJson.missingFiles, []);
+    const allTty = formatOutput("show", allJson, { isTTY: true, json: false });
+    assert.match(allTty, /# MEMORY\.md/);
+    assert.match(allTty, /# INDEX\.md/);
+    assert.match(allTty, /# RECENT\.md/);
+    assert.match(allTty, /# EXPLICIT\.md/);
+
+    // Unknown target fails cleanly
+    const badTarget = spawnSync(process.execPath, [cliPath, "show", "bogus", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(badTarget.status, 1);
+    assert.match(badTarget.stderr, /Unknown show target: bogus/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI diff inspects commit diffs, working tree changes, --against, --file, and rejects invalid refs", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: cfg.sources,
+        targets: cfg.targets,
+      }),
+    );
+
+    // Missing git history returns clear error
+    const noHist = spawnSync(process.execPath, [cliPath, "diff", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(noHist.status, 1);
+    assert.match(noHist.stderr, /No memory history found/);
+
+    collectAll(cfg);
+    const d1 = await runDreamCommand(cfg, {
+      callApi: async () => ({
+        memory_md: "## Notes\n- alpha line",
+        index_md: "- [2026-12-23 | alma | alma:t1] alpha index",
+        summary: "v1 alpha",
+      }),
+    });
+    const d2 = await runDreamCommand(cfg, {
+      callApi: async () => ({
+        memory_md: "## Notes\n- alpha line\n- beta line",
+        index_md: "- [2026-12-23 | alma | alma:t1] beta index",
+        summary: "v2 beta",
+      }),
+    });
+
+    // Default `diff` shows HEAD~1..HEAD
+    const headDiff = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "diff", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(headDiff.mode, "commit");
+    assert.equal(headDiff.changed, true);
+    assert.equal(headDiff.toRef, d2.dreamed.git.head);
+    assert.match(headDiff.diff, /\+.*beta line/);
+    assert.match(headDiff.files["MEMORY.md"].diff, /\+.*beta line/);
+    assert.match(headDiff.files["INDEX.md"].diff, /-.*alpha index/);
+    assert.match(headDiff.files["INDEX.md"].diff, /\+.*beta index/);
+
+    const headDiffTty = formatOutput("diff", headDiff, { isTTY: true, json: false });
+    assert.match(headDiffTty, /Memory diff \(/);
+    assert.match(headDiffTty, /\+.*beta line/);
+
+    // `diff <firstCommit>` diffs against empty tree cleanly
+    const firstDiff = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "diff", d1.dreamed.git.head, "--json", "--config", cfgPath], {
+        encoding: "utf8",
+      }),
+    );
+    assert.equal(firstDiff.changed, true);
+    assert.equal(firstDiff.fromRef, null);
+    assert.match(firstDiff.diff, /\+.*alpha line/);
+
+    // `diff <c2> --against <c1> --file MEMORY.md` filters to MEMORY.md only
+    const filteredDiff = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliPath, "diff", d2.dreamed.git.head, "--against", d1.dreamed.git.head, "--file", "MEMORY.md", "--json", "--config", cfgPath],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(filteredDiff.mode, "range");
+    assert.deepEqual(Object.keys(filteredDiff.files), ["MEMORY.md"]);
+    assert.doesNotMatch(filteredDiff.diff, /INDEX\.md/);
+
+    // Uncommitted working-tree edit is detected by default `diff`
+    fs.appendFileSync(cfg.memoryMdPath, "- uncommitted line\n", "utf8");
+    const wtDiff = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "diff", "--json", "--config", cfgPath], { encoding: "utf8" }),
+    );
+    assert.equal(wtDiff.mode, "working-tree");
+    assert.equal(wtDiff.toRef, "WORKTREE");
+    assert.match(wtDiff.diff, /\+.*uncommitted line/);
+
+    // Invalid ref and flag-injection ref rejected cleanly
+    const badRef = spawnSync(process.execPath, [cliPath, "diff", "nonexistent-sha-xyz", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    assert.equal(badRef.status, 1);
+    assert.match(badRef.stderr, /Invalid diff commit reference/);
+
+    const flagInj = spawnSync(process.execPath, [cliPath, "diff", "--against=-n", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    assert.equal(flagInj.status, 1);
+    assert.match(flagInj.stderr, /Invalid diff base reference/);
+
+    const badFile = spawnSync(process.execPath, [cliPath, "diff", "--file", "../secret.txt", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    assert.equal(badFile.status, 1);
+    assert.match(badFile.stderr, /Invalid diff file/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

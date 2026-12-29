@@ -98,6 +98,185 @@ export function getHistory(repoDir, { limit = 15 } = {}) {
 }
 
 const ROLLBACK_MEMORY_FILES = ["MEMORY.md", "INDEX.md"];
+const GIT_EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+function validateGitRef(commitRef, label = "commit") {
+  const ref = String(commitRef ?? "").trim();
+  if (!ref || ref.startsWith("-")) {
+    throw new Error(
+      `Invalid ${label} reference${ref ? ` "${ref}"` : ""}. Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+  return ref;
+}
+
+function readCommitMeta(repoDir, hash) {
+  let commit = { hash, shortHash: hash.slice(0, 7), date: null, subject: "" };
+  try {
+    const metaLine = runGit(repoDir, ["show", "-s", "--format=%H\t%h\t%aI\t%s", hash]);
+    const [resolved, shortHash, date, subject] = metaLine.split("\t");
+    if (resolved) {
+      commit = { hash: resolved, shortHash: shortHash || resolved.slice(0, 7), date: date || null, subject: subject || "" };
+    }
+  } catch {
+    // Keep fallback commit metadata derived from hash
+  }
+  return commit;
+}
+
+function resolveCommitHash(repoDir, commitRef, label = "commit") {
+  const ref = validateGitRef(commitRef, label);
+  const gitDir = path.join(repoDir, ".git");
+  if (!fs.existsSync(gitDir)) {
+    throw new Error(
+      `No memory history found (missing ${gitDir}). Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+  try {
+    const hash = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+    return { ref, hash, commit: readCommitMeta(repoDir, hash) };
+  } catch {
+    throw new Error(
+      `Invalid ${label} reference "${ref}": commit not found in memory repository. Run \`agent-memory history\` to list available commits.`,
+    );
+  }
+}
+
+function resolveParentCommitHash(repoDir, hash) {
+  try {
+    return runGit(repoDir, ["rev-parse", "--verify", `${hash}^`]);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDiffFiles(file) {
+  if (file === undefined || file === null || String(file).trim() === "") {
+    return [...ROLLBACK_MEMORY_FILES];
+  }
+  const raw = String(file).trim();
+  const lower = raw.toLowerCase();
+  if (lower === "memory" || lower === "memory.md") return ["MEMORY.md"];
+  if (lower === "index" || lower === "index.md") return ["INDEX.md"];
+  throw new Error(
+    `Invalid diff file "${raw}". Supported files: ${ROLLBACK_MEMORY_FILES.join(", ")}.`,
+  );
+}
+
+function countUnifiedDiffLines(diffText) {
+  let addedLines = 0;
+  let removedLines = 0;
+  for (const line of String(diffText || "").split(/\r?\n/)) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) addedLines += 1;
+    else if (line.startsWith("-")) removedLines += 1;
+  }
+  return { addedLines, removedLines };
+}
+
+export function diffMemoryCommits(repoDir, { ref = null, against = null, file = null } = {}) {
+  const targetFiles = normalizeDiffFiles(file);
+  const gitDir = path.join(repoDir, ".git");
+  if (!fs.existsSync(gitDir)) {
+    throw new Error(
+      `No memory history found (missing ${gitDir}). Run \`agent-memory dream\` first or run \`agent-memory history\`.`,
+    );
+  }
+
+  const headHash = getHeadCommit(repoDir);
+  if (!headHash) {
+    throw new Error(
+      "No commits found in memory repository. Run `agent-memory dream` first.",
+    );
+  }
+
+  const hasRef = ref !== null && ref !== undefined && String(ref).trim() !== "";
+  const hasAgainst = against !== null && against !== undefined && String(against).trim() !== "";
+
+  let mode = "commit";
+  let fromHash = null;
+  let toHash = null;
+  let fromRef = null;
+  let toRef = null;
+  let commit = null;
+
+  if (hasRef && hasAgainst) {
+    const resolvedTo = resolveCommitHash(repoDir, ref, "diff commit");
+    const resolvedFrom = resolveCommitHash(repoDir, against, "diff base");
+    mode = "range";
+    fromHash = resolvedFrom.hash;
+    toHash = resolvedTo.hash;
+    fromRef = resolvedFrom.hash;
+    toRef = resolvedTo.hash;
+    commit = resolvedTo.commit;
+  } else if (hasRef) {
+    const resolvedTo = resolveCommitHash(repoDir, ref, "diff commit");
+    const parentHash = resolveParentCommitHash(repoDir, resolvedTo.hash);
+    mode = "commit";
+    fromHash = parentHash || GIT_EMPTY_TREE_HASH;
+    toHash = resolvedTo.hash;
+    fromRef = parentHash;
+    toRef = resolvedTo.hash;
+    commit = resolvedTo.commit;
+  } else if (hasAgainst) {
+    const resolvedFrom = resolveCommitHash(repoDir, against, "diff base");
+    mode = "range";
+    fromHash = resolvedFrom.hash;
+    toHash = headHash;
+    fromRef = resolvedFrom.hash;
+    toRef = headHash;
+    commit = readCommitMeta(repoDir, headHash);
+  } else {
+    const dirtyStatus = runGit(repoDir, ["status", "--porcelain", "--", ...targetFiles]);
+    if (dirtyStatus) {
+      mode = "working-tree";
+      fromHash = headHash;
+      toHash = null;
+      fromRef = headHash;
+      toRef = "WORKTREE";
+      commit = readCommitMeta(repoDir, headHash);
+    } else {
+      const parentHash = resolveParentCommitHash(repoDir, headHash);
+      mode = "commit";
+      fromHash = parentHash || GIT_EMPTY_TREE_HASH;
+      toHash = headHash;
+      fromRef = parentHash;
+      toRef = headHash;
+      commit = readCommitMeta(repoDir, headHash);
+    }
+  }
+
+  const files = {};
+  const diffParts = [];
+  for (const name of targetFiles) {
+    const gitArgs =
+      mode === "working-tree"
+        ? ["diff", "--no-color", fromHash, "--", name]
+        : ["diff", "--no-color", fromHash, toHash, "--", name];
+    const diffText = runGitRaw(repoDir, gitArgs).trimEnd();
+    const { addedLines, removedLines } = countUnifiedDiffLines(diffText);
+    files[name] = {
+      changed: diffText.length > 0,
+      addedLines,
+      removedLines,
+      diff: diffText,
+    };
+    if (diffText) {
+      diffParts.push(diffText);
+    }
+  }
+
+  const combinedDiff = diffParts.join("\n");
+  return {
+    mode,
+    fromRef,
+    toRef,
+    commit,
+    changed: Object.values(files).some((f) => f.changed),
+    files,
+    diff: combinedDiff,
+  };
+}
 
 function resolveRollbackCommit(repoDir, commitRef) {
   const ref = String(commitRef ?? "").trim();
@@ -142,16 +321,7 @@ function resolveRollbackCommit(repoDir, commitRef) {
     );
   }
 
-  let commit = { hash: resolvedHash, shortHash: resolvedHash.slice(0, 7), date: null, subject: "" };
-  try {
-    const metaLine = runGit(repoDir, ["show", "-s", "--format=%H\t%h\t%aI\t%s", resolvedHash]);
-    const [hash, shortHash, date, subject] = metaLine.split("\t");
-    if (hash) {
-      commit = { hash, shortHash: shortHash || hash.slice(0, 7), date: date || null, subject: subject || "" };
-    }
-  } catch {
-    // Keep fallback commit metadata derived from resolvedHash
-  }
+  const commit = readCommitMeta(repoDir, resolvedHash);
 
   return { ref, commit, files };
 }
@@ -208,6 +378,7 @@ export function previewRollbackMemory(repoDir, commitRef) {
   const resolved = resolveRollbackCommit(repoDir, commitRef);
   const fileSummaries = {};
   const restoredRaw = {};
+  const diffParts = [];
 
   for (const name of ROLLBACK_MEMORY_FILES) {
     const diskPath = path.join(repoDir, name);
@@ -224,9 +395,22 @@ export function previewRollbackMemory(repoDir, commitRef) {
       }
     }
     restoredRaw[name] = targetRaw;
+    const summary = summarizeTextDiff(currentRaw, targetRaw);
+    let unifiedDiff = "";
+    if (presentInCommit && summary.changed) {
+      try {
+        unifiedDiff = runGitRaw(repoDir, ["diff", "--no-color", "-R", resolved.commit.hash, "--", name]).trimEnd();
+      } catch {
+        unifiedDiff = "";
+      }
+    }
+    if (unifiedDiff) {
+      diffParts.push(unifiedDiff);
+    }
     fileSummaries[name] = {
       presentInCommit,
-      ...summarizeTextDiff(currentRaw, targetRaw),
+      ...summary,
+      diff: unifiedDiff,
     };
   }
 
@@ -238,6 +422,7 @@ export function previewRollbackMemory(repoDir, commitRef) {
     memory: {
       changed: Object.values(fileSummaries).some((f) => f.changed),
       files: fileSummaries,
+      diff: diffParts.join("\n"),
     },
     restoredContent: {
       memoryMd: restoredRaw["MEMORY.md"].trim(),

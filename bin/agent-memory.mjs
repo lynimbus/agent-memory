@@ -228,6 +228,11 @@ function formatRollbackTty(data) {
         lines.push(
           `    - ${name}: update (+${diff.addedLines}/-${diff.removedLines} lines, ${diff.currentChars} -> ${diff.targetChars} chars, ${formatSignedDelta(diff.charDelta)})`,
         );
+        if (typeof diff.diff === "string" && diff.diff.trim()) {
+          for (const diffLine of diff.diff.split("\n")) {
+            lines.push(`      ${diffLine}`);
+          }
+        }
       } else {
         lines.push(`    - ${name}: unchanged (${diff.currentChars} chars)`);
       }
@@ -261,6 +266,76 @@ function formatHistoryTty(data) {
   for (const c of data) {
     lines.push(`  ${c.shortHash || String(c.hash || "").slice(0, 7)}  ${c.date || ""}  ${c.subject || ""}`.trimEnd());
   }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatShowSectionTty(section) {
+  const label = section?.file || section?.target || "MEMORY.md";
+  if (section?.disabled) {
+    return `${label} (disabled in configuration)`;
+  }
+  if (!section?.exists) {
+    return `${label} (missing${section?.path ? `: ${section.path}` : ""})`;
+  }
+  if (!section?.content) {
+    return `${label} (empty)`;
+  }
+  return section.content;
+}
+
+function formatShowTty(data) {
+  if (data?.target === "all") {
+    const sections = [
+      ["MEMORY.md", data.memory],
+      ["INDEX.md", data.index],
+      ["RECENT.md", data.recent],
+      ["EXPLICIT.md", data.explicit],
+    ];
+    const blocks = sections.map(([heading, sec]) => {
+      const body = sec?.disabled
+        ? "(disabled in configuration)"
+        : !sec?.exists
+          ? `(missing${sec?.path ? `: ${sec.path}` : ""})`
+          : !sec?.content
+            ? "(empty)"
+            : sec.content;
+      return `# ${heading}\n\n${body}`;
+    });
+    return `${blocks.join("\n\n")}\n`;
+  }
+  return `${formatShowSectionTty(data)}\n`;
+}
+
+function formatDiffTty(data) {
+  const lines = [];
+  if (data?.mode === "working-tree") {
+    const shortHead = data.fromRef ? String(data.fromRef).slice(0, 7) : "HEAD";
+    lines.push(`Memory diff (working tree vs HEAD ${shortHead})`);
+  } else if (data?.mode === "range") {
+    const fromShort = data.fromRef ? String(data.fromRef).slice(0, 7) : "?";
+    const toShort = data.toRef ? String(data.toRef).slice(0, 7) : "?";
+    lines.push(`Memory diff (${fromShort}..${toShort})`);
+  } else {
+    const c = data?.commit || {};
+    const label = c.shortHash || (data?.toRef ? String(data.toRef).slice(0, 7) : "HEAD");
+    const suffix = `${c.date ? ` (${c.date})` : ""}${c.subject ? ` — ${c.subject}` : ""}`;
+    lines.push(`Memory diff (${label}${suffix})`);
+  }
+
+  if (typeof data?.diff === "string" && data.diff.trim()) {
+    lines.push(data.diff);
+  } else {
+    lines.push("  (no changes in MEMORY.md or INDEX.md)");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatServeTty(data) {
+  const lines = [
+    `Agent Memory Viewer listening at ${data?.url || ""}`,
+    ...(data?.dataDir ? [`  Data directory: ${data.dataDir}`] : []),
+    "Press Ctrl+C to stop.",
+  ];
   return `${lines.join("\n")}\n`;
 }
 
@@ -452,10 +527,16 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
   switch (cmd) {
     case "status":
       return formatStatusTty(data);
+    case "show":
+      return formatShowTty(data);
     case "rollback":
       return formatRollbackTty(data);
     case "history":
       return formatHistoryTty(data);
+    case "diff":
+      return formatDiffTty(data);
+    case "serve":
+      return formatServeTty(data);
     case "archive":
     case "recent":
     case "dream":
@@ -1003,6 +1084,58 @@ async function handleHistory({ cfg, flags }) {
   return getHistory(cfg.repoDir, { limit: optNum(flags, "limit", 15) });
 }
 
+const SHOW_TARGET_ALIASES = new Map([
+  ["memory", "memory"],
+  ["memory.md", "memory"],
+  ["index", "index"],
+  ["index.md", "index"],
+  ["recent", "recent"],
+  ["recent.md", "recent"],
+  ["explicit", "explicit"],
+  ["explicit.md", "explicit"],
+  ["all", "all"],
+]);
+
+export async function runShowCommand(cfg, { target = "memory" } = {}) {
+  const raw = String(target ?? "memory").trim().toLowerCase() || "memory";
+  const normalized = SHOW_TARGET_ALIASES.get(raw);
+  if (!normalized) {
+    throw new Error(`Unknown show target: ${target}. Use: memory | index | recent | explicit | all`);
+  }
+  const { readMemorySnapshot } = await import("../src/viewer.mjs");
+  const snapshot = readMemorySnapshot(cfg);
+  if (normalized === "all") {
+    return { target: "all", ...snapshot };
+  }
+  return snapshot[normalized];
+}
+
+function handleShow({ cfg, positional }) {
+  return runShowCommand(cfg, { target: positional[0] || "memory" });
+}
+
+export async function runDiffCommand(cfg, { ref = null, against = null, file = null } = {}) {
+  const { diffMemoryCommits } = await import("../src/dreaming.mjs");
+  return diffMemoryCommits(cfg.repoDir, { ref, against, file });
+}
+
+function handleDiff({ cfg, positional, flags }) {
+  return runDiffCommand(cfg, {
+    ref: positional[0] || null,
+    against: optStr(flags, "against"),
+    file: optStr(flags, "file"),
+  });
+}
+
+async function handleServe({ cfg, flags }) {
+  const { DEFAULT_VIEWER_HOST, DEFAULT_VIEWER_PORT, startViewerServer } = await import("../src/viewer.mjs");
+  return startViewerServer(cfg, {
+    host: optStr(flags, "host", DEFAULT_VIEWER_HOST),
+    port: optNum(flags, "port", DEFAULT_VIEWER_PORT),
+    allowRemote: optBool(flags, "allow-remote"),
+  });
+}
+
 function handleRollback({ cfg, positional, flags }) {
   return runRollbackCommand(cfg, String(flags.commit || positional[0] || ""), {
     dryRun: optBool(flags, "dry-run"),
@@ -1232,6 +1365,7 @@ export const COMMAND_HANDLERS = Object.freeze({
   "install-targets": handleInstallTargets,
   "uninstall-targets": handleUninstallTargets,
   history: handleHistory,
+  diff: handleDiff,
   rollback: handleRollback,
   remember: handleRemember,
   edit: handleEdit,
@@ -1239,10 +1373,12 @@ export const COMMAND_HANDLERS = Object.freeze({
   unforget: handleUnforget,
   list: handleList,
   status: handleStatus,
+  show: handleShow,
   config: handleConfig,
   doctor: handleDoctor,
   backup: handleBackup,
   restore: handleRestore,
+  serve: handleServe,
 });
 
 async function main() {
@@ -1274,6 +1410,32 @@ async function main() {
     throw new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);
   }
   emitConfigWarnings(cfg);
+  if (cmd === "serve") {
+    const started = await handleServe({ cfg, positional, flags });
+    out(
+      "serve",
+      {
+        url: started.url,
+        host: started.host,
+        port: started.port,
+        dataDir: started.dataDir,
+      },
+      flags,
+    );
+    await new Promise((resolve) => {
+      let shuttingDown = false;
+      const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        started.close().finally(resolve);
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    });
+    return;
+  }
   out(cmd, await handler({ cfg, positional, flags }), flags);
 }
 

@@ -1969,6 +1969,12 @@ test("rollback --dry-run succeeds while cfg.lockPath is held and previews commit
       assert.equal(preview.memory.files["INDEX.md"].changed, true);
       assert.ok(preview.memory.files["MEMORY.md"].addedLines >= 1);
       assert.ok(preview.memory.files["MEMORY.md"].removedLines >= 1);
+      assert.match(preview.memory.files["MEMORY.md"].diff, /@@/);
+      assert.match(preview.memory.files["MEMORY.md"].diff, /-.*version two updated/);
+      assert.match(preview.memory.files["MEMORY.md"].diff, /\+.*version one baseline/);
+      assert.match(preview.memory.files["INDEX.md"].diff, /-.*version two/);
+      assert.match(preview.memory.files["INDEX.md"].diff, /\+.*version one/);
+      assert.match(preview.memory.diff, /MEMORY\.md/);
       assert.ok(preview.targets.length >= 3);
       assert.deepEqual(
         preview.targets.map((t) => t.target).sort(),

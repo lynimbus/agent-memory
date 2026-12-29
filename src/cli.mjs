@@ -22,7 +22,9 @@ export const COMMAND_ORDER = Object.freeze([
   "install-targets",
   "uninstall-targets",
   "status",
+  "show",
   "history",
+  "diff",
   "rollback",
   "remember",
   "edit",
@@ -33,6 +35,7 @@ export const COMMAND_ORDER = Object.freeze([
   "doctor",
   "backup",
   "restore",
+  "serve",
 ]);
 
 /**
@@ -75,6 +78,18 @@ export const COMMAND_REGISTRY = Object.freeze({
     usage: "",
     flags: Object.freeze({}),
     examples: Object.freeze(["agent-memory", "agent-memory status --json"]),
+  }),
+  show: Object.freeze({
+    summary: "Read synthesized memory files (MEMORY.md, INDEX.md, RECENT.md, explicit memories, or all)",
+    usage: "[target]",
+    flags: Object.freeze({}),
+    examples: Object.freeze([
+      "agent-memory show",
+      "agent-memory show index",
+      "agent-memory show recent",
+      "agent-memory show explicit",
+      "agent-memory show all --json",
+    ]),
   }),
   sync: Object.freeze({
     summary: "Run L2 archive, recent conversations, Dreaming v3 synthesis, and target injection",
@@ -463,6 +478,27 @@ export const COMMAND_REGISTRY = Object.freeze({
     }),
     examples: Object.freeze(["agent-memory history", "agent-memory history --limit=30"]),
   }),
+  diff: Object.freeze({
+    summary: "Show unified Git diffs for MEMORY.md and INDEX.md across commits or working tree",
+    usage: "[ref]",
+    flags: Object.freeze({
+      against: Object.freeze({
+        type: "string",
+        valueLabel: "<ref>",
+        description: "Compare against another Git commit ref (default: parent commit or HEAD)",
+      }),
+      file: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter diff to a single memory file (MEMORY.md or INDEX.md)",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory diff",
+      "agent-memory diff HEAD~1",
+      "agent-memory diff HEAD --against HEAD~2 --file MEMORY.md",
+    ]),
+  }),
   rollback: Object.freeze({
     summary: "Roll back MEMORY.md and INDEX.md to a previous commit and re-inject targets",
     usage: "<commit>",
@@ -713,6 +749,33 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory restore latest --dry-run",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
+    ]),
+  }),
+  serve: Object.freeze({
+    summary: "Start a local read-only HTTP viewer for memory files, commit diffs, and archive search",
+    usage: "",
+    flags: Object.freeze({
+      port: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "3777",
+        description: "Port to listen on (use 0 for an ephemeral port)",
+      }),
+      host: Object.freeze({
+        type: "string",
+        valueLabel: "<addr>",
+        defaultLabel: "127.0.0.1",
+        description: "Host address to bind (loopback only unless --allow-remote is passed)",
+      }),
+      "allow-remote": Object.freeze({
+        type: "boolean",
+        description: "Allow binding to non-loopback host addresses (exposes memory files on the network)",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory serve",
+      "agent-memory serve --port 3777 --host 127.0.0.1",
+      "agent-memory serve --port 0 --json",
     ]),
   }),
 });
