@@ -34,9 +34,11 @@ programs.agent-memory = {
   targets.codex.enable = true;
   targets.cursor.enable = true;
 
-  # Optional: periodic SQLite + Markdown hot backup to a Git repo subdir
+  # Optional: configure local snapshot directory/retention and/or periodic Git hot backup
   backup = {
     enable = true;
+    dir = "~/.local/state/agent-memory/backups"; # optional local `agent-memory backup` dir
+    keep = 7; # optional max local snapshots to retain
     repo = "git@github.com:your-user/backup.git";
     subdir = "agent-memory"; # only this subdir is synced via sparse-checkout
     branch = "main";
@@ -289,10 +291,14 @@ agent-memory dream                         # Run Dreaming synthesis + inject
 agent-memory recommend --prompt "..."      # Preview context recommendations
 agent-memory search "keyword"              # Search archived conversations
 agent-memory remember "prefer pnpm"        # Save a pinned explicit memory
+agent-memory edit <id> --content "..."     # Edit an active explicit memory in place
 agent-memory list                          # List pinned explicit memories
 agent-memory forget <id-or-query>          # Forget a pinned explicit memory
+agent-memory unforget <id-or-query>        # Restore a forgotten explicit memory
 agent-memory history                       # View Git history of MEMORY.md / INDEX.md
 agent-memory rollback <commit>             # Roll back synthesized memory to a previous commit
+agent-memory backup [run|list|status]      # Create, list, or inspect verified local snapshots
+agent-memory restore <snapshot> [--dry-run] # Validate and atomically restore a local or Git backup snapshot
 ```
 
 ## CLI Reference
@@ -329,10 +335,14 @@ All commands accept these flags before or after the subcommand:
 | `history` | `agent-memory history [--limit <n>]` | Show Git commit history for `MEMORY.md` and `INDEX.md` (default `--limit 15`) |
 | `rollback` | `agent-memory rollback <commit> [--commit <ref>] [--dry-run]` | Roll back `MEMORY.md` and `INDEX.md` to a previous commit and re-inject targets |
 | `remember` | `agent-memory remember <content...> [--content <text>] [--category <name>] [--project <name>]` | Save an explicit memory and refresh targets |
-| `forget` | `agent-memory forget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>]` | Forget explicit memories by ID, query, category, or project and refresh targets |
+| `edit` | `agent-memory edit <id> [--id <id>] [--content <text>] [--category <name>] [--project <name>] [--clear-category] [--clear-project] [--expected-updated-at <iso>]` | Edit an active explicit memory in place by ID and refresh targets |
+| `forget` | `agent-memory forget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>] [--dry-run]` | Forget explicit memories by ID, query, category, or project and refresh targets |
+| `unforget` | `agent-memory unforget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>]` | Restore forgotten explicit memories by ID, query, category, or project and refresh targets |
 | `list` | `agent-memory list [--category <name>] [--project <name>] [--status <active\|forgotten\|all>] [--limit <n>] [--offset <n>]` | List saved explicit memories (defaults: `--status active`, `--limit 100`, `--offset 0`) |
 | `config` | `agent-memory config [--json]` | Inspect effective resolved configuration (with API keys strictly redacted) |
 | `doctor` | `agent-memory doctor [--json] [--check-api] [--fix]` | Run environment, SQLite/FTS5, source, and target health diagnostics (read-only by default; `--fix` for safe repairs) |
+| `backup` | `agent-memory backup [run\|list\|status] [--out <dir>] [--keep <n>]` | Create, list, or inspect verified local snapshots (SQLite, Markdown, and Git history) |
+| `restore` | `agent-memory restore <snapshot> [--dry-run] [--force] [--no-inject]` | Validate and atomically restore a local snapshot or Home Manager Git backup directory (supports `archive.sqlite` and `archive.sqlite.zst`) |
 | `help` | `agent-memory help [command]` | Show top-level usage or detailed help for a specific command |
 
 ## Troubleshooting (`config` & `doctor`)
@@ -375,11 +385,56 @@ Precedence: CLI `--config` / `--language` / explicit overrides > `AGENT_MEMORY_*
 | `AGENT_MEMORY_EXCLUDED_PROJECTS` | Comma-separated project paths or glob patterns to exclude |
 | `XDG_CONFIG_HOME` / `XDG_STATE_HOME` | XDG base directories used when explicit config/data paths are unset |
 
-## Hot Backup (`programs.agent-memory.backup`)
+## Backup & Restore
+
+`agent-memory` supports both **local timestamped snapshots** (`agent-memory backup`) and **periodic Git hot backups** (`programs.agent-memory.backup` / `agent-memory-backup`). Both formats write a version 1 `manifest.json` with SHA-256 checksums and restore cleanly through the same `agent-memory restore` command.
+
+### Local Snapshots (`agent-memory backup`)
+
+Create, inspect, and prune crash-safe local snapshots on demand:
+
+```bash
+agent-memory backup run                          # Snapshot into <dataDir>/backups (or backup.dir)
+agent-memory backup run --out ~/backups --keep 7 # Override directory and retention count
+agent-memory backup list                         # List verified local snapshots
+agent-memory backup status                       # Show backup directory, count, size, and retention
+```
+
+Configure defaults in `~/.config/agent-memory/config.json` (or declaratively in Home Manager via `programs.agent-memory.backup.dir` and `programs.agent-memory.backup.keep`):
+
+```json
+{
+  "backup": {
+    "dir": "~/.local/state/agent-memory/backups",
+    "keep": 7
+  }
+}
+```
+
+### Home Manager Git Hot Backup (`programs.agent-memory.backup`)
 
 Enable `programs.agent-memory.backup` in Home Manager (or run `agent-memory-backup` directly) to periodically back up your memory store to a Git repository subdirectory:
 
-- Uses `sqlite3 .backup` + `PRAGMA quick_check` to safely hot-backup `archive.sqlite` without copying live WAL/SHM files.
-- Syncs `memory/` (`MEMORY.md`, `INDEX.md`, excluding nested `.git` and lock/temp files) along with `RECENT.md` and `state.json` (if present).
+- Uses `sqlite3 .backup` + `VACUUM` + `PRAGMA quick_check` + `zstd` to safely hot-backup `archive.sqlite` as `archive.sqlite.zst` without copying live WAL/SHM files.
+- Syncs `memory/` (`MEMORY.md`, `INDEX.md`, excluding nested `.git` and lock/temp files), exports `memory.bundle` for Git history, copies `RECENT.md` and `state.json` (if present), and writes a version 1 `manifest.json` with byte sizes and SHA-256 checksums.
 - Uses `git sparse-checkout` and `git add -A -- <subdir>` inside a reusable local cache (`~/.cache/agent-memory-backup`) guarded by `flock`, so sibling directories in a shared backup repo (e.g. `alma/`) are never touched.
 - Commits and pushes only when changes exist, with automatic fetch + rebase retries on non-fast-forward pushes.
+
+### Restoring from Local or Git Backups (`agent-memory restore`)
+
+`agent-memory restore` works identically for both local snapshots (`archive.sqlite`) and cloned Home Manager Git backup subdirectories (`archive.sqlite.zst`):
+
+```bash
+# Preview changes without modifying disk state
+agent-memory restore latest --dry-run
+agent-memory restore /path/to/backup-repo/agent-memory --dry-run
+
+# Atomically restore (verifies manifest.json SHA-256 checksums, decompresses archive.sqlite.zst if present,
+# runs PRAGMA quick_check, saves a -pre-restore safety copy, removes stale WAL/SHM sidecars, and refreshes targets)
+agent-memory restore latest
+agent-memory restore /path/to/backup-repo/agent-memory
+
+# Skip target refresh, or restore a legacy manifest-less Git backup directory
+agent-memory restore latest --no-inject
+agent-memory restore /path/to/legacy-backup-subdir --force
+```

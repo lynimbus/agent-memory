@@ -55,6 +55,10 @@ let
       stripPrivateTags = cfg.privacy.stripPrivateTags;
       excludedProjects = cfg.privacy.excludedProjects;
     };
+    backup = {
+      dir = cfg.backup.dir;
+      keep = cfg.backup.keep;
+    };
     sources = {
       alma = {
         enable = cfg.sources.alma.enable;
@@ -637,6 +641,18 @@ in
 
     backup = {
       enable = lib.mkEnableOption "periodic hot backup of agent-memory SQLite archive and Markdown state";
+
+      dir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional directory for local snapshots created by `agent-memory backup` (defaults to `<dataDir>/backups` when null).";
+      };
+
+      keep = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "Optional maximum number of local snapshots retained by `agent-memory backup run` (unlimited when null).";
+      };
 
       package = lib.mkOption {
         type = lib.types.package;

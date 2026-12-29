@@ -53,7 +53,8 @@ flock -n 9 || {
 tmp_db=""
 tmp_zst=""
 tmp_bundle=""
-trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi; if [[ -n "$tmp_zst" ]]; then rm -f "$tmp_zst"; fi; if [[ -n "$tmp_bundle" ]]; then rm -f "$tmp_bundle"; fi' EXIT
+tmp_manifest=""
+trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi; if [[ -n "$tmp_zst" ]]; then rm -f "$tmp_zst"; fi; if [[ -n "$tmp_bundle" ]]; then rm -f "$tmp_bundle"; fi; if [[ -n "$tmp_manifest" ]]; then rm -f "$tmp_manifest"; fi' EXIT
 
 abort_stale_rebase() {
   if [[ -d "$REPO_DIR/.git/rebase-merge" || -d "$REPO_DIR/.git/rebase-apply" ]]; then
@@ -92,6 +93,114 @@ STATE_FILES=(
   state.json
 )
 
+collect_manifest_files() {
+  local base="$1"
+  local prefix="${2:-}"
+  local entry rel
+  for entry in "$base"/*; do
+    [[ -e "$entry" ]] || continue
+    rel="${prefix}${entry##*/}"
+    if [[ -d "$entry" ]]; then
+      collect_manifest_files "$entry" "$rel/"
+    elif [[ -f "$entry" && "$rel" != "manifest.json" ]]; then
+      printf '%s\n' "$rel"
+    fi
+  done
+}
+
+file_sha256() {
+  local sha
+  read -r sha _ < <(sha256sum "$1")
+  printf '%s\n' "$sha"
+}
+
+file_size_bytes() {
+  local size
+  size="$(wc -c < "$1")"
+  printf '%d\n' "$((size + 0))"
+}
+
+write_manifest() {
+  local sqlite_present="$1"
+  local sqlite_size="$2"
+  local git_present="$3"
+  local git_head="$4"
+  local files_json='{}'
+  local total_bytes=0
+  local rel abs_path sha size
+
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    abs_path="$DEST/$rel"
+    sha="$(file_sha256 "$abs_path")"
+    size="$(file_size_bytes "$abs_path")"
+    total_bytes=$((total_bytes + size))
+    files_json="$(
+      jq -n \
+        --argjson files "$files_json" \
+        --arg rel "$rel" \
+        --arg sha "$sha" \
+        --argjson size "$size" \
+        '$files + {($rel): {sha256: $sha, size: $size}}'
+    )"
+  done < <(collect_manifest_files "$DEST" | LC_ALL=C sort)
+
+  local sqlite_json git_json created_at
+  if [[ "$sqlite_present" == "true" ]]; then
+    sqlite_json="$(
+      jq -n \
+        --argjson size "$sqlite_size" \
+        '{present: true, quickCheck: "ok", size: $size, compressed: true, file: "archive.sqlite.zst"}'
+    )"
+  else
+    sqlite_json='{"present":false,"quickCheck":"skipped","size":0}'
+  fi
+
+  if [[ "$git_present" == "true" ]]; then
+    git_json="$(
+      jq -n \
+        --arg head "$git_head" \
+        '{present: true, bundle: "memory.bundle", head: $head}'
+    )"
+  else
+    git_json='{"present":false,"bundle":null,"head":null}'
+  fi
+
+  created_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  tmp_manifest="$(mktemp "$CACHE_DIR/manifest.json.XXXXXX")"
+  jq -n \
+    --arg snapshotId "$SUBDIR" \
+    --arg createdAt "$created_at" \
+    --arg sourceDataDir "$DATA_DIR" \
+    --argjson sqlite "$sqlite_json" \
+    --argjson git "$git_json" \
+    --argjson files "$files_json" \
+    --argjson totalBytes "$total_bytes" \
+    '{
+      version: 1,
+      snapshotId: $snapshotId,
+      createdAt: $createdAt,
+      sourceDataDir: $sourceDataDir,
+      sqlite: $sqlite,
+      git: $git,
+      files: $files,
+      totalBytes: $totalBytes
+    }' > "$tmp_manifest"
+
+  # Preserve existing manifest.json when all non-timestamp fields are unchanged so no-op runs stay idempotent.
+  if [[ -f "$DEST/manifest.json" ]] && \
+     jq -e -n \
+       --slurpfile existing "$DEST/manifest.json" \
+       --slurpfile candidate "$tmp_manifest" \
+       '($existing[0] | del(.createdAt)) == ($candidate[0] | del(.createdAt))' >/dev/null 2>&1; then
+    rm -f "$tmp_manifest"
+    tmp_manifest=""
+  else
+    mv -f "$tmp_manifest" "$DEST/manifest.json"
+    tmp_manifest=""
+  fi
+}
+
 stage_snapshot() {
   mkdir -p "$DEST"
 
@@ -104,13 +213,17 @@ stage_snapshot() {
   fi
 
   # Preserve memory/.git commit history as a portable Git bundle alongside the plain Markdown files.
-  if [[ -d "$DATA_DIR/memory/.git" ]] && git -C "$DATA_DIR/memory" rev-parse --verify HEAD >/dev/null 2>&1; then
+  local git_present="false"
+  local git_head=""
+  if [[ -d "$DATA_DIR/memory/.git" ]] && git_head="$(git -C "$DATA_DIR/memory" rev-parse --verify HEAD 2>/dev/null)"; then
     tmp_bundle="$(mktemp "$CACHE_DIR/memory.bundle.XXXXXX")"
     git -C "$DATA_DIR/memory" bundle create "$tmp_bundle" HEAD --all >/dev/null
     mv -f "$tmp_bundle" "$DEST/memory.bundle"
     tmp_bundle=""
+    git_present="true"
   else
     rm -f "$DEST/memory.bundle"
+    git_head=""
   fi
 
   local f
@@ -123,6 +236,8 @@ stage_snapshot() {
   done
 
   # Export active SQLite database safely via online backup API, compact via VACUUM, and compress with zstd.
+  local sqlite_present="false"
+  local sqlite_size=0
   if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
     tmp_db="$(mktemp "$CACHE_DIR/archive.sqlite.XXXXXX")"
     tmp_zst="$(mktemp "$CACHE_DIR/archive.sqlite.zst.XXXXXX")"
@@ -135,9 +250,13 @@ stage_snapshot() {
     mv -f "$tmp_zst" "$DEST/archive.sqlite.zst"
     tmp_zst=""
     rm -f "$DEST/archive.sqlite"
+    sqlite_present="true"
+    sqlite_size="$(file_size_bytes "$DEST/archive.sqlite.zst")"
   else
     rm -f "$DEST/archive.sqlite" "$DEST/archive.sqlite.zst"
   fi
+
+  write_manifest "$sqlite_present" "$sqlite_size" "$git_present" "$git_head"
 
   # Stage only the target subdirectory so sibling directories (e.g. alma/) are never touched.
   git -C "$REPO_DIR" add -A -- "$SUBDIR"

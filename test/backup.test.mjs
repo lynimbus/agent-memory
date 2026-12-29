@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import zlib from "node:zlib";
 import { formatOutput } from "../bin/agent-memory.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { getHeadCommit, runDreaming } from "../src/dreaming.mjs";
@@ -404,6 +406,214 @@ test("CLI restore aborts cleanly when agent-memory.lock or dream.lock is held by
     assert.match(res2.stderr, /lock is held by PID/);
     assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), "## Profile\n- Untouched while locked\n");
     fs.rmSync(cfg.dreamLockPath, { force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI restore supports compressed archive.sqlite.zst snapshots (with manifest and legacy --force), dry-run reporting, error handling, and temp cleanup", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "restore-zst-config.json");
+
+  const listRestoreTmpDirs = () =>
+    fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("agent-memory-restore-"));
+
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Compressed Git backup memory",
+        index_md: "- [2026-12-29 | alma | alma:t1] compressed backup",
+        summary: "compressed backup commit",
+      }),
+    });
+    refreshRecentConversations(cfg);
+    fs.writeFileSync(cfg.statePath, JSON.stringify({ version: "zst-v1" }), { mode: 0o600 });
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: false },
+          pi: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    const expectedHead = getHeadCommit(cfg.repoDir);
+    const bakRes = spawnSync(process.execPath, [cliPath, "backup", "run", "--json", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    assert.equal(bakRes.status, 0, bakRes.stderr);
+    const localSnapDir = JSON.parse(bakRes.stdout).snapshot.path;
+
+    // Convert the snapshot into a Home Manager Git backup layout: archive.sqlite.zst + version 1 manifest.json
+    const gitBackupDir = path.join(root, "git-backup-subdir");
+    fs.cpSync(localSnapDir, gitBackupDir, { recursive: true });
+    const rawDbBytes = fs.readFileSync(path.join(gitBackupDir, "archive.sqlite"));
+    const zstDbBytes = zlib.zstdCompressSync(rawDbBytes);
+    fs.writeFileSync(path.join(gitBackupDir, "archive.sqlite.zst"), zstDbBytes, { mode: 0o600 });
+    fs.rmSync(path.join(gitBackupDir, "archive.sqlite"), { force: true });
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(gitBackupDir, "manifest.json"), "utf8"));
+    delete manifest.files["archive.sqlite"];
+    manifest.files["archive.sqlite.zst"] = {
+      sha256: crypto.createHash("sha256").update(zstDbBytes).digest("hex"),
+      size: zstDbBytes.length,
+    };
+    manifest.sqlite = {
+      present: true,
+      quickCheck: "ok",
+      size: zstDbBytes.length,
+      compressed: true,
+      file: "archive.sqlite.zst",
+    };
+    manifest.totalBytes = Object.values(manifest.files).reduce((sum, entry) => sum + entry.size, 0);
+    fs.writeFileSync(path.join(gitBackupDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, {
+      mode: 0o600,
+    });
+
+    const tmpBefore = new Set(listRestoreTmpDirs());
+
+    // 1. Dry-run without --force reports archive.sqlite will be replaced from archive.sqlite.zst
+    const dryRes = spawnSync(
+      process.execPath,
+      [cliPath, "restore", gitBackupDir, "--dry-run", "--no-inject", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(dryRes.status, 0, dryRes.stderr);
+    const dryData = JSON.parse(dryRes.stdout);
+    assert.equal(dryData.manifestVerified, true);
+    assert.equal(dryData.sqliteCheck, "ok");
+    assert.equal(dryData.plan.archiveSqlite.action, "replace");
+    assert.equal(dryData.plan.archiveSqlite.compressed, true);
+    assert.equal(dryData.plan.archiveSqlite.source, "archive.sqlite.zst");
+    assert.equal(dryData.plan.archiveSqlite.size, rawDbBytes.length);
+    assert.equal(dryData.plan.archiveSqlite.compressedSize, zstDbBytes.length);
+    assert.match(
+      formatOutput("restore", dryData, { isTTY: true, json: false }),
+      /archive\.sqlite: replace \(from archive\.sqlite\.zst\)/,
+    );
+
+    // 2. Full restore from Git backup subdir succeeds without --force after wiping live DB
+    fs.writeFileSync(cfg.archiveDbPath, "corrupted live sqlite bytes");
+    fs.rmSync(cfg.repoDir, { recursive: true, force: true });
+    const restoreRes = spawnSync(
+      process.execPath,
+      [cliPath, "restore", gitBackupDir, "--no-inject", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(restoreRes.status, 0, restoreRes.stderr);
+    const restoreData = JSON.parse(restoreRes.stdout);
+    assert.equal(restoreData.manifestVerified, true);
+    assert.equal(restoreData.sqliteCheck, "ok");
+    assert.equal(restoreData.restored.archiveSqlite, true);
+    assert.equal(restoreData.restored.gitHistory, true);
+    assert.equal(restoreData.restored.gitHead, expectedHead);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(cfg.archiveDbPath).mode & 0o777, 0o600);
+    }
+
+    const statusAfter = spawnSync(process.execPath, [cliPath, "status", "--json", "--config", cfgPath], {
+      encoding: "utf8",
+    });
+    assert.equal(statusAfter.status, 0, statusAfter.stderr);
+    const statusJson = JSON.parse(statusAfter.stdout);
+    assert.ok(statusJson.l2.local.sessionCount > 0);
+    assert.equal(statusJson.gitHead, expectedHead);
+
+    // 3. Legacy manifest-less directory with archive.sqlite.zst fails without --force and restores with --force
+    const legacyDir = path.join(root, "legacy-manifestless-zst");
+    fs.cpSync(gitBackupDir, legacyDir, { recursive: true });
+    fs.rmSync(path.join(legacyDir, "manifest.json"), { force: true });
+
+    const legacyNoForce = spawnSync(
+      process.execPath,
+      [cliPath, "restore", legacyDir, "--no-inject", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(legacyNoForce.status, 0);
+    assert.match(legacyNoForce.stderr, /missing manifest\.json/);
+
+    fs.rmSync(cfg.archiveDbPath, { force: true });
+    const legacyDry = spawnSync(
+      process.execPath,
+      [cliPath, "restore", legacyDir, "--force", "--dry-run", "--no-inject", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(legacyDry.status, 0, legacyDry.stderr);
+    const legacyDryData = JSON.parse(legacyDry.stdout);
+    assert.equal(legacyDryData.manifestVerified, false);
+    assert.equal(legacyDryData.plan.archiveSqlite.action, "create");
+    assert.equal(legacyDryData.plan.archiveSqlite.source, "archive.sqlite.zst");
+
+    const legacyRestore = spawnSync(
+      process.execPath,
+      [cliPath, "restore", legacyDir, "--force", "--no-inject", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(legacyRestore.status, 0, legacyRestore.stderr);
+    const legacyRestoreData = JSON.parse(legacyRestore.stdout);
+    assert.equal(legacyRestoreData.restored.archiveSqlite, true);
+    assert.ok(fs.existsSync(cfg.archiveDbPath));
+
+    // 4. Corrupt zstd payload fails with clear decompression error
+    const badZstDir = path.join(root, "bad-zst-snap");
+    fs.cpSync(legacyDir, badZstDir, { recursive: true });
+    fs.writeFileSync(path.join(badZstDir, "archive.sqlite.zst"), Buffer.from("not valid zstd stream"));
+    const badZstRes = spawnSync(
+      process.execPath,
+      [cliPath, "restore", badZstDir, "--force", "--no-inject", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(badZstRes.status, 0);
+    assert.match(badZstRes.stderr, /Failed to decompress archive\.sqlite\.zst/);
+
+    // 5. Valid zstd wrapping non-SQLite bytes fails PRAGMA quick_check
+    const corruptInnerDir = path.join(root, "corrupt-inner-zst-snap");
+    fs.cpSync(legacyDir, corruptInnerDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptInnerDir, "archive.sqlite.zst"),
+      zlib.zstdCompressSync(Buffer.from("not a valid sqlite database")),
+    );
+    const corruptInnerRes = spawnSync(
+      process.execPath,
+      [cliPath, "restore", corruptInnerDir, "--force", "--no-inject", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(corruptInnerRes.status, 0);
+    assert.match(corruptInnerRes.stderr, /PRAGMA quick_check/);
+
+    // 6. Unrecognized archive format (e.g. archive.sqlite.gz) fails clearly instead of silently skipping
+    const unsupportedDir = path.join(root, "unsupported-archive-snap");
+    fs.cpSync(legacyDir, unsupportedDir, { recursive: true });
+    fs.rmSync(path.join(unsupportedDir, "archive.sqlite.zst"), { force: true });
+    fs.writeFileSync(path.join(unsupportedDir, "archive.sqlite.gz"), Buffer.from("fake gz archive"));
+    const unsupportedRes = spawnSync(
+      process.execPath,
+      [cliPath, "restore", unsupportedDir, "--force", "--no-inject", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(unsupportedRes.status, 0);
+    assert.match(unsupportedRes.stderr, /Unsupported SQLite archive format.*archive\.sqlite\.gz/);
+
+    // 7. No temporary decompression directories leaked in os.tmpdir()
+    const leaked = listRestoreTmpDirs().filter((name) => !tmpBefore.has(name));
+    assert.deepEqual(leaked, [], `Unexpected leftover restore temp dirs: ${leaked.join(", ")}`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

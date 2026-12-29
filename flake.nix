@@ -112,7 +112,9 @@
           backupPkg = self.packages.${system}.agent-memory-backup;
           backupTestInputs = [
             backupPkg
+            self.packages.${system}.agent-memory
             pkgs.git
+            pkgs.jq
             pkgs.sqlite
             pkgs.zstd
           ]
@@ -133,6 +135,8 @@
                 language = "en";
                 backup = {
                   enable = true;
+                  dir = "/home/tester/.local/state/agent-memory-backups";
+                  keep = 7;
                   repo = backupRepo;
                 };
               };
@@ -173,6 +177,7 @@
           darwinBackupCfg = darwinAgents.agent-memory-backup.config;
           darwinBackupEnv = darwinBackupCfg.EnvironmentVariables;
           linuxConfigJson = hmLinuxEval.config.xdg.configFile."agent-memory/config.json".text;
+          darwinConfigJson = hmDarwinEval.config.xdg.configFile."agent-memory/config.json".text;
           emptyRepoErrors = failedAssertions hmEmptyBackupRepoEval;
           apiKeyErrors = failedAssertions hmRemovedApiKeyEval;
         in
@@ -226,6 +231,8 @@
                 .dataDir == "/home/tester/.local/state/agent-memory"
                 and .language == "en"
                 and .privacy.stripPrivateTags == true
+                and .backup.dir == "/home/tester/.local/state/agent-memory-backups"
+                and .backup.keep == 7
                 and .dreaming.apiUrl == null
                 and .dreaming.apiKeyFile == null
                 and .dreaming.maxMemoryChars == 2000
@@ -252,6 +259,10 @@
                 and .targets.cursor.profile == "compact"
                 and .targets.cursor.maxBytes == 10240
                 and (has("apiKey") | not)
+              ' > /dev/null
+              printf '%s' ${lib.escapeShellArg darwinConfigJson} | jq -e '
+                .backup.dir == null
+                and .backup.keep == null
               ' > /dev/null
               touch $out
             '';
@@ -314,9 +325,44 @@
                 test -f "$VERIFY_CLONE/agent-memory/state.json"
                 test -f "$VERIFY_CLONE/agent-memory/archive.sqlite.zst"
                 test ! -e "$VERIFY_CLONE/agent-memory/archive.sqlite"
+                test -f "$VERIFY_CLONE/agent-memory/manifest.json"
+                jq -e '
+                  .version == 1
+                  and .snapshotId == "agent-memory"
+                  and .sqlite.present == true
+                  and .sqlite.quickCheck == "ok"
+                  and .sqlite.compressed == true
+                  and .sqlite.file == "archive.sqlite.zst"
+                  and .git.present == true
+                  and .git.bundle == "memory.bundle"
+                  and (.files["archive.sqlite.zst"].sha256 | length == 64)
+                  and (.files["memory/MEMORY.md"].sha256 | length == 64)
+                  and (.files["memory.bundle"].sha256 | length == 64)
+                  and (.files["RECENT.md"].sha256 | length == 64)
+                  and (.files["state.json"].sha256 | length == 64)
+                  and (.totalBytes > 0)
+                ' "$VERIFY_CLONE/agent-memory/manifest.json" > /dev/null
                 zstd -q -d "$VERIFY_CLONE/agent-memory/archive.sqlite.zst" -o "$TMPDIR/restored.sqlite"
                 test "$(sqlite3 "$TMPDIR/restored.sqlite" "PRAGMA quick_check;")" = "ok"
                 test "$(sqlite3 "$TMPDIR/restored.sqlite" "SELECT body FROM t WHERE id = 1;")" = "hello-backup"
+
+                # 3b. Restore from the cloned Git backup subdirectory via agent-memory restore without --force.
+                RESTORE_DATA_DIR="$TMPDIR/restored-data"
+                RESTORE_CFG="$TMPDIR/restore-config.json"
+                jq -n --arg dataDir "$RESTORE_DATA_DIR" '{
+                  dataDir: $dataDir,
+                  targets: {
+                    alma: { enable: false },
+                    pi: { enable: false },
+                    antigravity: { enable: false },
+                    claude: { enable: false },
+                    codex: { enable: false },
+                    cursor: { enable: false }
+                  }
+                }' > "$RESTORE_CFG"
+                AGENT_MEMORY_DATA_DIR="$RESTORE_DATA_DIR" agent-memory restore "$VERIFY_CLONE/agent-memory" --no-inject --json --config "$RESTORE_CFG" > "$TMPDIR/restore.json"
+                jq -e '.manifestVerified == true and .sqliteCheck == "ok" and .restored.archiveSqlite == true and .restored.gitHistory == true' "$TMPDIR/restore.json" > /dev/null
+                test "$(sqlite3 "$RESTORE_DATA_DIR/archive.sqlite" "SELECT body FROM t WHERE id = 1;")" = "hello-backup"
 
                 # 4. Idempotent no-change run.
                 HEAD_BEFORE="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"

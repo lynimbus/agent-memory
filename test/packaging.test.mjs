@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { COMMAND_ORDER } from "../src/cli.mjs";
 import { DEFAULT_CONFIG } from "../src/config.mjs";
 
 test("default.nix suppresses SQLite ExperimentalWarning and modules/home-manager.nix configures auto targets, fail-fast activation, and Linux/Darwin scheduling", { skip: !fs.existsSync(path.resolve("modules/home-manager.nix")) }, () => {
@@ -71,10 +72,36 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
 
   const backupNix = fs.readFileSync(path.resolve("pkgs/agent-memory-backup/default.nix"), "utf8");
   assert.match(backupNix, /\bzstd\b/);
+  assert.match(backupNix, /\bjq\b/);
+  assert.match(backupSh, /manifest\.json/);
+  assert.match(backupSh, /sha256sum/);
 
   const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+  assert.match(hmNix, /backup\s*=\s*\{\s*\n\s*dir\s*=\s*cfg\.backup\.dir;\s*\n\s*keep\s*=\s*cfg\.backup\.keep;\s*\n\s*\};/);
+  assert.match(hmNix, /backup\s*=\s*\{[\s\S]*?dir\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*null;/);
+  assert.match(hmNix, /backup\s*=\s*\{[\s\S]*?keep\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*null;/);
   assert.match(hmNix, /launchdStartCalendarInterval\s*=\s*lib\.mkOption/);
   assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
+});
+
+test("README.md documents all 24 CLI commands in COMMAND_ORDER and includes backup, restore, edit, and unforget in CLI Commands", () => {
+  const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
+  const cliCommandsSection = readme.match(/## CLI Commands[\s\S]*?(?=## CLI Reference)/)?.[0] || "";
+  const cliReferenceSection = readme.match(/## CLI Reference[\s\S]*?(?=## Troubleshooting)/)?.[0] || "";
+
+  for (const cmd of ["edit", "unforget", "backup", "restore"]) {
+    assert.ok(
+      cliCommandsSection.includes(`agent-memory ${cmd}`),
+      `README CLI Commands section should include example for "${cmd}"`,
+    );
+  }
+
+  for (const cmd of COMMAND_ORDER) {
+    assert.ok(
+      cliReferenceSection.includes(`| \`${cmd}\` |`),
+      `README CLI Reference table should document command "${cmd}"`,
+    );
+  }
 });

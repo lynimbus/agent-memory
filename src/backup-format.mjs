@@ -71,7 +71,10 @@ export function formatRestoreTty(data) {
       "  Planned changes:",
     ];
     const p = data.plan || {};
-    lines.push(`    - archive.sqlite: ${p.archiveSqlite?.action || "none"}`);
+    const archiveSuffix = p.archiveSqlite?.compressed
+      ? ` (from ${p.archiveSqlite.source || "archive.sqlite.zst"})`
+      : "";
+    lines.push(`    - archive.sqlite: ${p.archiveSqlite?.action || "none"}${archiveSuffix}`);
     lines.push(`    - memory/.git: ${p.memoryGit?.action || "none"}`);
     lines.push(`    - memory/MEMORY.md: ${p.memoryMd?.action || "none"}`);
     lines.push(`    - memory/INDEX.md: ${p.indexMd?.action || "none"}`);

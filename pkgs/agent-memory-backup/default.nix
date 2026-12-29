@@ -6,6 +6,7 @@
   flock,
   git,
   gnugrep,
+  jq,
   openssh,
   rsync,
   sqlite,
@@ -18,6 +19,7 @@ writeShellApplication {
     coreutils
     git
     gnugrep
+    jq
     openssh
     rsync
     sqlite
