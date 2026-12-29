@@ -65,11 +65,12 @@ const DREAMING_SYSTEM_PROMPTS = Object.freeze({
 所有原始对话和工具调用都已无损保存在 L2 SQLite 数据库中，同时最近约 40 个会话的纯用户消息（Recent Conversations）会由系统单独直通给模型。
 你的任务不是记流水账，而是在后台像睡眠巩固一样，将「现有记忆」与「近期跨 Agent 新增对话」整体重合成两份极简、无矛盾、有时间意识的 Markdown：
 
-1. \`memory_md\`（L0 常驻画像，总字数严格不超过要求上限）：
-   包含 4 个精简二级标题：
+1. \`memory_md\`（L0 常驻画像，总字数严格不超过要求上限，显式拆分为静态层与易变状态层）：
+   **静态层（低频变更，仅事实变化时修改）：**
    - \`## 画像与技术栈\`：长期稳定的身份、环境、主力工具与核心仓库（跳过已在「置顶显式记忆」写明的细节）
    - \`## 稳定偏好\`：沟通风格、工程原则、常用习惯（新偏好直接替代旧偏好；禁止复述置顶显式记忆中的条文）
-   - \`## 当前活跃项目与决策\`：极简活跃项目状态、架构方案与有效约束（已完结或被推翻的直接删改，绝不堆叠矛盾）
+   **易变状态层（高频 KV 覆盖式区块，防老化）：**
+   - \`## 当前活跃项目状态\`：采用 KV 覆盖式格式 \`- <项目/主题> = <当前状态> | updated: YYYY-MM-DD | next: <下一步/卡点>\`；同一 key 只保留最新一行并直接覆写旧值，绝不追加历史流水或堆叠矛盾
    - \`## 近 72 小时动态\`：当前主线、关键变更锚点与卡点（过时事项自动转为已完成或移除；注意核对当前日期更新时态）
 
 2. \`index_md\`（L1 原始记忆目录，总字数严格不超过要求上限）：
@@ -79,6 +80,7 @@ const DREAMING_SYSTEM_PROMPTS = Object.freeze({
 
 规则：
 - 严格忠实于现有记忆与对话事实，严禁编造或替截断片段补全数字/细节。
+- **7 天老化下沉**：对比「当前时间（UTC）」及提供的老化截止日期，凡在 \`## 当前活跃项目状态\` 或 \`## 近 72 小时动态\` 中超过 **7 天**无新进展的短期未决项、临时阻塞或阶段性状态，必须主动从 L0 移除并下沉到 L1 \`index_md\`（保留 \`[YYYY-MM-DD | source | session_id]\` 指针），不再滞留在 L0 误导新会话。
 - 主动消解矛盾、合并重复、修正过时时态（例如过去计划的日期已过则改为已完成或移除）。
 - 若提供了「置顶显式记忆（最高优先级约束）」，它们会被系统单独高优先级常驻注入：请遵循其中的约束，**但严禁在 \`memory_md\` 中复述置顶记忆已写明的规则、硬件参数或环境细节**，避免双倍占位；L0 只写补充的活跃项目状态与近 72h 锚点。
 - 若提供了「近期已遗忘条目（禁止重新引入）」，这些是用户明确要求遗忘或撤销的事实：请从 MEMORY.md 与 INDEX.md 中清理对应过时陈述，严禁依据旧对话重新引入。
@@ -94,11 +96,12 @@ const DREAMING_SYSTEM_PROMPTS = Object.freeze({
 All raw conversations and tool calls are stored losslessly in the L2 SQLite database, and user-only messages from roughly the last 40 sessions (Recent Conversations) are passed directly to the model separately.
 Your job is not to keep a chronological log, but to consolidate the "existing memory" and "recent cross-agent conversations" into two concise, contradiction-free, time-aware Markdown documents:
 
-1. \`memory_md\` (L0 persistent profile, strictly within the requested character budget):
-   Include 4 concise level-2 headings:
+1. \`memory_md\` (L0 persistent profile, strictly within the requested character budget, explicitly split into static and volatile layers):
+   **Static layer (low-churn, update only when facts change):**
    - \`## Profile & Tech Stack\`: stable identity, environment, primary tools, and core repositories (omit details already stated in Pinned Explicit Memories)
    - \`## Stable Preferences\`: communication style, engineering principles, recurring habits (replace old preferences with newer ones; do NOT restate pinned explicit rules)
-   - \`## Active Projects & Decisions\`: ultra-concise active project state, architecture choices, and active constraints (remove or update finished/superseded items; never accumulate contradictions)
+   **Volatile state layer (high-churn KV-overwrite section, anti-staleness):**
+   - \`## Active Project State\`: KV-overwrite format \`- <project/topic> = <current state> | updated: YYYY-MM-DD | next: <next step/blocker>\`; keep exactly one latest line per key by overwriting the old value — never append history logs or accumulate contradictions
    - \`## Recent 72h Activity\`: current focus, key change anchors, and blockers (mark past items done or remove stale ones; check the current date to keep tenses accurate)
 
 2. \`index_md\` (L1 topic directory, strictly within the requested character budget):
@@ -108,6 +111,7 @@ Your job is not to keep a chronological log, but to consolidate the "existing me
 
 Rules:
 - Stay strictly faithful to existing memory and conversation facts; never fabricate or extrapolate numbers/details past truncated snippets.
+- **7-day staleness demotion**: Compare against "Current time (UTC)" and the provided stale cutoff date; any short-term open item, temporary blocker, or transient state in \`## Active Project State\` or \`## Recent 72h Activity\` with **no new progress for over 7 days** MUST be removed from L0 and demoted into L1 \`index_md\` (keeping its \`[YYYY-MM-DD | source | session_id]\` pointer) so stale state does not mislead new sessions.
 - Actively resolve contradictions, merge duplicates, and update outdated tenses (e.g. if a planned date has passed, mark it completed or remove it).
 - If "Pinned Explicit Memories (Highest-Priority Constraints)" are provided, they are already injected separately at higher priority: follow their constraints, **and do NOT repeat or paraphrase those rules, hardware specs, or environment details inside \`memory_md\`**. Keep L0 focused on active project state and recent 72h anchors.
 - If "Recently Forgotten Entries (Do Not Reintroduce)" are provided, these are facts the user explicitly asked to forget or revoke: remove corresponding outdated statements from MEMORY.md and INDEX.md, and never reintroduce them from old conversations.
@@ -130,6 +134,7 @@ export function getDreamingSystemPrompt(language = DEFAULT_LANGUAGE) {
 export function buildDreamingUserPrompt(
   {
     nowIso,
+    staleCutoffDate = null,
     maxMemoryChars,
     maxIndexChars,
     memoryMd,
@@ -145,6 +150,9 @@ export function buildDreamingUserPrompt(
   if (locale.templateKey === "zh") {
     const sections = [
       `当前时间（UTC）：${nowIso}`,
+      staleCutoffDate
+        ? `易变状态老化截止日期：早于 ${staleCutoffDate} 且无新进展的短期未决项请下沉到 INDEX.md。`
+        : "",
       `预算上限：memory_md ≤ ${maxMemoryChars} 字符；index_md ≤ ${maxIndexChars} 字符。`,
       "",
       "=== 现有 MEMORY.md ===",
@@ -152,7 +160,7 @@ export function buildDreamingUserPrompt(
       "",
       "=== 现有 INDEX.md ===",
       indexMd || "(空)",
-    ];
+    ].filter((line, idx) => line !== "" || idx >= 3);
     if (explicitBlock) {
       sections.push("", "=== 置顶显式记忆（最高优先级约束）===", explicitBlock);
     }
@@ -171,6 +179,9 @@ export function buildDreamingUserPrompt(
 
   const sections = [
     `Current time (UTC): ${nowIso}`,
+    staleCutoffDate
+      ? `Volatile state stale cutoff: demote short-term open items with no progress since before ${staleCutoffDate} to INDEX.md.`
+      : "",
     `Character budget: memory_md <= ${maxMemoryChars} chars; index_md <= ${maxIndexChars} chars.`,
     "",
     "=== Current MEMORY.md ===",
@@ -178,7 +189,7 @@ export function buildDreamingUserPrompt(
     "",
     "=== Current INDEX.md ===",
     indexMd || "(empty)",
-  ];
+  ].filter((line, idx) => line !== "" || idx >= 3);
   if (explicitBlock) {
     sections.push("", "=== Pinned Explicit Memories (Highest-Priority Constraints) ===", explicitBlock);
   }
@@ -195,67 +206,78 @@ export function buildDreamingUserPrompt(
   return sections.join("\n");
 }
 
-export function getRecommenderSystemPrompt(maxSelected, language = DEFAULT_LANGUAGE) {
+export function getDecisionScoreSystemPrompt(maxSelected, language = DEFAULT_LANGUAGE) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
   if (locale.templateKey === "zh") {
-    return `你是一个实时记忆推荐器（Side-model Recommender）。
-给定用户当前提问、可选的工作目录、以及从历史对话检索出的候选清单（每条带整数 idx），请只挑选**对回答当前问题真正有帮助**的 0~${maxSelected} 条记录。
+    return `你是一个实时记忆推荐器（Side-model Recommender / Decision Scorer）。
+给定用户当前提问与候选清单（每条带整数 idx），只评估相关性并输出 0~${maxSelected} 条最相关候选的 idx 与 0~1 分数。
 铁律：
-- 宁缺毋滥：若候选都无关或只是噪声，必须返回 {"selected": []}。
-- 不要编造清单之外的 idx 或事实。
-- 每条 summary 用一句话高密度提炼关键上下文（保留具体命令、文件名、报错或结论）。
+- 宁缺毋滥：若候选都无关或只是噪声，返回 {"scores": []}。
+- 不要编造清单之外的 idx，不要输出 summary 或 reason 字段。
 
 严格返回 JSON（无多余文字）：
-{
-  "selected": [
-    { "idx": 0, "reason": "为何相关", "summary": "一句高密度上下文" }
-  ]
-}`;
+{"scores":[{"idx":0,"score":0.92}]}`;
   }
 
-  const base = `You are a real-time memory recommender (Side-model Recommender).
-Given the user's current prompt, optional working directory, and a list of candidate snippets retrieved from past conversations (each with an integer idx), select only 0..${maxSelected} items that are genuinely helpful for answering the current request.
+  const base = `You are a real-time memory recommender (Side-model Recommender / Decision Scorer).
+Given the user's current prompt and a list of candidates (each with an integer idx), score relevance only and return 0..${maxSelected} most relevant items as idx and score (0..1).
 Rules:
-- Prefer precision over recall: if all candidates are irrelevant or noise, return {"selected": []}.
-- Never fabricate an idx or facts not present in the candidate list.
-- Summarize each selected item in one high-density sentence (preserving concrete commands, filenames, errors, or conclusions).
+- Prefer precision over recall: if all candidates are irrelevant or noise, return {"scores": []}.
+- Never fabricate an idx outside the list. Do NOT output summary or reason fields.
 
 Return strict JSON only (no extra text):
-{
-  "selected": [
-    { "idx": 0, "reason": "Why it is relevant", "summary": "One concise sentence of key context" }
-  ]
-}`;
+{"scores":[{"idx":0,"score":0.92}]}`;
 
   if (!locale.outputLanguageDirective) return base;
-  return `${base}\n\n${locale.outputLanguageDirective} Write the "reason" and "summary" fields in ${locale.language}.`;
+  return `${base}\n\n${locale.outputLanguageDirective}`;
 }
 
-export function buildRecommenderUserPrompt(
-  { prompt, cwd, project, indexSnippet, manifest, maxSelected },
+export function buildDecisionScoreUserPrompt(
+  { prompt, cwd, project, indexSnippet, candidates, maxSelected },
   language = DEFAULT_LANGUAGE,
 ) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  const compact = (candidates || []).map((c) => ({
+    idx: c.idx,
+    ...(c.source ? { source: c.source } : {}),
+    ...(c.date ? { date: c.date } : {}),
+    ...(c.title ? { title: c.title } : {}),
+    ...(c.project ? { project: c.project } : {}),
+    text: c.text ?? c.snippet ?? "",
+  }));
   const lines =
     locale.templateKey === "zh"
       ? [
           `当前提问：${sanitizeSingleLine(prompt)}`,
           cwd ? `当前目录：${cwd}` : "",
           project ? `项目过滤：${project}` : "",
-          indexSnippet ? `\n近期目录参考：\n${indexSnippet.slice(0, 800)}` : "",
-          `\n最多选择 ${maxSelected} 条。候选清单：`,
-          JSON.stringify(manifest),
+          indexSnippet ? `\n近期目录参考：\n${indexSnippet.slice(0, 600)}` : "",
+          `\n最多返回 ${maxSelected} 条（按 score 降序）。候选清单：`,
+          JSON.stringify(compact),
         ]
       : [
           `Current prompt: ${sanitizeSingleLine(prompt)}`,
           cwd ? `Working directory: ${cwd}` : "",
           project ? `Project filter: ${project}` : "",
-          indexSnippet ? `\nRecent index reference:\n${indexSnippet.slice(0, 800)}` : "",
-          `\nSelect up to ${maxSelected} items. Candidate list:`,
-          JSON.stringify(manifest),
+          indexSnippet ? `\nRecent index reference:\n${indexSnippet.slice(0, 600)}` : "",
+          `\nReturn up to ${maxSelected} items (sorted by score desc). Candidates:`,
+          JSON.stringify(compact),
         ];
-
   return lines.filter(Boolean).join("\n");
+}
+
+export function getRecommenderSystemPrompt(maxSelected, language = DEFAULT_LANGUAGE) {
+  return getDecisionScoreSystemPrompt(maxSelected, language);
+}
+
+export function buildRecommenderUserPrompt(
+  { prompt, cwd, project, indexSnippet, manifest, maxSelected },
+  language = DEFAULT_LANGUAGE,
+) {
+  return buildDecisionScoreUserPrompt(
+    { prompt, cwd, project, indexSnippet, candidates: manifest, maxSelected },
+    language,
+  );
 }
 
 export function formatHeuristicReason(matched, source, language = DEFAULT_LANGUAGE) {

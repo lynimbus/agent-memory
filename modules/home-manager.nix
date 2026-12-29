@@ -43,6 +43,10 @@ let
       enabled = cfg.recommender.enabled;
       mode = cfg.recommender.mode;
       model = cfg.recommender.model;
+      decisionApiUrl = cfg.recommender.decisionApiUrl;
+      decisionModel = cfg.recommender.decisionModel;
+      decisionApiKeyFile = cfg.recommender.decisionApiKeyFile;
+      l1FallbackThreshold = cfg.recommender.l1FallbackThreshold;
       timeoutMs = cfg.recommender.timeoutMs;
       maxSelected = cfg.recommender.maxSelected;
     };
@@ -305,6 +309,26 @@ in
       model = lib.mkOption {
         type = lib.types.str;
         default = "gpt-4o-mini";
+      };
+      decisionApiUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Decision Model REST endpoint (/systemone, /v1beta/decisions, or /decisions). Protocol is auto-detected from URL path; when unset or failing, falls back to chat/completions minimal scoring. Loopback URLs require no API key.";
+      };
+      decisionModel = lib.mkOption {
+        type = lib.types.str;
+        default = "gemini-decision-2";
+        description = "Model identifier sent to recommender.decisionApiUrl (e.g. gemini-decision-2 or gemini-decision-1).";
+      };
+      decisionApiKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime file path containing the API key for non-loopback decisionApiUrl (falls back to AGENT_MEMORY_DECISION_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY).";
+      };
+      l1FallbackThreshold = lib.mkOption {
+        type = lib.types.int;
+        default = 2;
+        description = "Trigger L1 INDEX.md semantic fallback via the decision model when FTS5 unique candidate count is below this threshold.";
       };
       timeoutMs = lib.mkOption {
         type = lib.types.int;

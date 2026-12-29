@@ -883,7 +883,7 @@ export function queryLocalRecentMessages(archiveDbPath, { sinceMs, limit, exclud
   const sql = `SELECT m.id, m.session_id, m.source, m.role, m.content, m.created_at, m.created_at_ms,
                       s.title AS session_title, s.project
                FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
-               WHERE m.created_at_ms >= ? ORDER BY m.created_at_ms DESC`;
+               WHERE m.created_at_ms >= ? AND m.role != 'tool' ORDER BY m.created_at_ms DESC`;
   return withArchiveDb(archiveDbPath, (db) =>
     runFilteredOrLimitedQuery(db, sql, [sinceMs], limit, isExcluded).reverse(),
   );

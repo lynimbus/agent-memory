@@ -359,6 +359,7 @@ export function formatTranscriptForDreaming(
     const turnLines = [];
     let latestTsMs = -Infinity;
     for (const m of list) {
+      if (m.role === "tool") continue;
       if (m.role === "user" && isSyntheticUserMessage(m.content)) continue;
       const date = String(m.created_at || "").slice(0, 16).replace("T", " ");
       const body =
@@ -555,9 +556,14 @@ export async function callDreamingLlm(
   const forgottenBlock = formatExplicitConstraints(forgottenMemories, { includeForgottenAt: true });
 
   const systemPrompt = getDreamingSystemPrompt(language);
+  const nowMs = Date.parse(String(nowIso ?? ""));
+  const staleCutoffDate = Number.isFinite(nowMs)
+    ? new Date(nowMs - 7 * 86_400_000).toISOString().slice(0, 10)
+    : null;
   const userPrompt = buildDreamingUserPrompt(
     {
       nowIso,
+      staleCutoffDate,
       maxMemoryChars,
       maxIndexChars,
       memoryMd,

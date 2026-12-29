@@ -1111,9 +1111,9 @@ test("MCP explicit memory_search handles short terms/symbols, exposes skipReason
       },
     );
     assert.ok(capturedBody, "LLM should have been invoked for limit=20");
-    assert.match(capturedBody.messages[0].content, /0~20 条记录/);
+    assert.match(capturedBody.messages[0].content, /0~20 条最相关候选/);
     assert.doesNotMatch(capturedBody.messages[0].content, /0~3 条记录/);
-    assert.match(capturedBody.messages[1].content, /最多选择 20 条/);
+    assert.match(capturedBody.messages[1].content, /最多返回 20 条/);
     assert.equal(llm20.result.structuredContent.mode, "llm");
     assert.equal(llm20.result.structuredContent.memories.length, 20);
     assert.ok(llm20.result.structuredContent.candidateCount >= 20);

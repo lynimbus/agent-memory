@@ -15,7 +15,14 @@ import { handleMcpMessage } from "../src/mcp.mjs";
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations } from "../src/recent.mjs";
 import * as recommenderMod from "../src/recommender.mjs";
-import { recommendContext, scoreHeuristic } from "../src/recommender.mjs";
+import {
+  callChatScore,
+  callDecisionEndpoint,
+  detectDecisionProtocol,
+  parseDecisionResponse,
+  scoreCandidates,
+} from "../src/decision-model.mjs";
+import { recommendContext, parseIndexEntries, scoreHeuristic } from "../src/recommender.mjs";
 import {
   createStoreApi,
   ingestBatch,
@@ -1009,7 +1016,8 @@ test("recommendContext preserves candidateCount parity across modes, caps LLM ma
     assert.equal(llmRes.mode, "llm");
     assert.equal(llmRes.candidateCount, 9);
     assert.equal(llmRes.memories.length, 1);
-    assert.equal(llmRes.memories[0].reason, "top local hit");
+    assert.equal(llmRes.memories[0].reason, "由侧模型选中");
+    assert.ok(!llmRes.memories[0].content.includes("picked idx 0"), "must reuse local snippet instead of LLM summary");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1891,4 +1899,398 @@ test("Language inheritance preserves BCP-47 tags and localizes MCP empty states,
     await shutdownReadWorker();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("parseIndexEntries parses 3-field and 2-field INDEX.md lines and deduplicates by canonical session key", () => {
+  const indexMd = [
+    "- [2026-12-28 | alma | alma:my742gdfjs3jz9xtug5] 铜傀儡整理方案",
+    "- [2026-12-28 | agy:f5d07e51] agent-memory 方案C落 main 474ae0a",
+    "- [2026-12-27 | antigravity-cli:f5d07e51] duplicate session ignored",
+    "plain note ignored",
+  ].join("\n");
+  const entries = parseIndexEntries(indexMd);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].sessionId, "alma:my742gdfjs3jz9xtug5");
+  assert.equal(entries[0].source, "alma");
+  assert.equal(entries[1].sessionId, "agy:f5d07e51");
+  assert.equal(entries[1].date, "2026-12-28");
+});
+
+test("recommendContext performs L1 INDEX.md semantic fallback when FTS5 hits 0 (including short session ID prefix) or < 2", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    fs.mkdirSync(path.dirname(cfg.indexMdPath), { recursive: true });
+    fs.writeFileSync(
+      cfg.indexMdPath,
+      "- [2026-12-29 | alma | alma:t1] 代理内存泄露排查复现命令\n- [2026-12-29 | antigravity | agy:conv] 记忆模块接入本地网关\n",
+    );
+
+    // 1. Zero FTS5 hits -> L1 fallback selects alma:t1 via synonym query and pulls turns from L2 SQLite
+    let calls = 0;
+    const zeroHitRes = await recommendContext(
+      { ...cfg, apiUrl: "http://127.0.0.1:3425/v1/chat/completions" },
+      {
+        prompt: "怎么定位网络组件 OOM", // zero lexical overlap with valgrind / sing-box
+        mode: "llm",
+        fetchImpl: async () => {
+          calls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                choices: [{ message: { content: JSON.stringify({ scores: [{ idx: 0, score: 0.91 }] }) } }],
+              }),
+          };
+        },
+      },
+    );
+    assert.equal(calls, 1);
+    assert.equal(zeroHitRes.mode, "llm");
+    assert.equal(zeroHitRes.l1Fallback, true);
+    assert.equal(zeroHitRes.memories.length, 1);
+    assert.equal(zeroHitRes.memories[0].session_id, "alma:t1");
+    assert.match(zeroHitRes.memories[0].content, /valgrind/);
+
+    // 2. Custom decisionAdapter supports short session ID prefix matching (agy:co -> agy:conv-1)
+    const prefixRes = await recommendContext(cfg, {
+      prompt: "完全换词提问没有任何关键词匹配",
+      mode: "llm",
+      decisionAdapter: async ({ candidates }) => {
+        assert.equal(candidates.length, 2);
+        return [{ idx: 1, score: 0.88 }];
+      },
+    });
+    assert.equal(prefixRes.l1Fallback, true);
+    assert.equal(prefixRes.memories[0].session_id, "agy:conv-1");
+    assert.match(prefixRes.memories[0].content, /Magpie/);
+
+    // 3. Single FTS5 hit (< 2) triggers L1 fallback to merge a second candidate
+    const lowHitRes = await recommendContext(cfg, {
+      prompt: "valgrind",
+      mode: "llm",
+      decisionAdapter: async ({ candidates }) => {
+        // First call scores L1 index entries; second call scores merged candidates
+        return candidates.map((c) => ({ idx: c.idx, score: 0.85 }));
+      },
+    });
+    assert.equal(lowHitRes.l1Fallback, true);
+    assert.ok(lowHitRes.candidateCount >= 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("detectDecisionProtocol infers systemone and decisions protocols strictly from URL path", () => {
+  assert.equal(detectDecisionProtocol(null), null);
+  assert.equal(detectDecisionProtocol(""), null);
+  assert.equal(detectDecisionProtocol("not-a-url"), null);
+  assert.equal(detectDecisionProtocol("http://127.0.0.1:3425/v1/chat/completions"), null);
+  assert.equal(detectDecisionProtocol("http://127.0.0.1:3425/v1/systemone"), "systemone");
+  assert.equal(detectDecisionProtocol("http://127.0.0.1:3425/v1/systemone/"), "systemone");
+  assert.equal(detectDecisionProtocol("https://generativelanguage.googleapis.com/v1beta/decisions"), "systemone");
+  assert.equal(detectDecisionProtocol("http://127.0.0.1:3425/v1/decisions"), "decisions");
+  assert.equal(detectDecisionProtocol("https://api.example.com/v1/decisions/"), "decisions");
+});
+
+test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & score), key redaction, and fallbackToChat", async () => {
+  let capturedUrl = "";
+  let capturedHeaders = {};
+  let capturedBody = null;
+  const fakeKey = "AIzaTestFakeKeyDoNotLeak12345";
+
+  const noulRes = await callDecisionEndpoint(
+    {
+      prompt: "fix sing-box leak",
+      cwd: "/work/dotfiles",
+      candidates: [
+        { idx: 0, source: "alma", date: "2026-12-29", title: "Leak", text: "valgrind command" },
+        { idx: 1, source: "alma", date: "2026-12-28", title: "Cake", text: "baking recipe" },
+      ],
+      maxSelected: 2,
+      minScore: 0.3,
+    },
+    {
+      decisionApiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+      decisionApiKey: fakeKey,
+      decisionModel: "gemini-decision-2",
+      fetchImpl: async (url, opts) => {
+        capturedUrl = String(url);
+        capturedHeaders = opts.headers;
+        capturedBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              answers: {
+                rel_0: { type: "noul", noul: 0.94, confidence: 0.94 },
+                rel_1: { type: "noul", noul: 0.08, confidence: 0.92 },
+              },
+              usage: { total_input_tokens: 80, total_output_tokens: 0 },
+            }),
+        };
+      },
+    },
+  );
+
+  assert.equal(capturedUrl, "https://generativelanguage.googleapis.com/v1beta/decisions");
+  assert.equal(capturedHeaders["x-goog-api-key"], fakeKey);
+  assert.equal(capturedHeaders.Authorization, undefined);
+  assert.equal(capturedBody.model, "gemini-decision-2");
+  assert.equal(capturedBody.questions.rel_0.type, "noul");
+  assert.ok(capturedBody.questions.rel_0.criteria.true_description);
+  assert.deepEqual(noulRes.scores, [{ idx: 0, score: 0.94 }]);
+  assert.equal(noulRes.protocol, "systemone");
+  assert.equal(noulRes.usage.total_output_tokens, 0);
+
+  // Rubric score question parsing (array legend and object-map legend)
+  assert.deepEqual(
+    parseDecisionResponse(
+      {
+        answers: {
+          rel_0: { type: "score", score: 2.4, legend: ["Irrelevant", "Low", "Medium", "High"] },
+          rel_1: { type: "score", score: 0.3, legend: ["Irrelevant", "Low", "Medium", "High"] },
+        },
+      },
+      { protocol: "systemone", candidateCount: 2, maxSelected: 2, minScore: 0.25 },
+    ),
+    [{ idx: 0, score: 0.8 }],
+  );
+  assert.deepEqual(
+    parseDecisionResponse(
+      {
+        answers: {
+          rel_0: { type: "score", score: 2.25, legend: { "0": "Irrelevant", "1": "Low", "2": "Medium", "3": "High" } },
+        },
+      },
+      { protocol: "systemone", candidateCount: 1, maxSelected: 1, minScore: 0.25 },
+    ),
+    [{ idx: 0, score: 0.75 }],
+  );
+
+  // API key redaction on HTTP error
+  await assert.rejects(
+    () =>
+      callDecisionEndpoint(
+        { prompt: "test", candidates: [{ idx: 0, text: "a" }] },
+        {
+          decisionApiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+          decisionApiKey: fakeKey,
+          fetchImpl: async () => ({
+            ok: false,
+            status: 403,
+            text: async () => `Permission denied for key ${fakeKey}`,
+          }),
+        },
+      ),
+    (err) => {
+      assert.match(err.message, /Decision API HTTP 403/);
+      assert.ok(!err.message.includes(fakeKey), "API key must be redacted from error message");
+      assert.ok(err.message.includes("[REDACTED]"));
+      return true;
+    },
+  );
+
+  // Missing key on non-loopback decisionApiUrl in mode="auto" falls back cleanly to chat/completions -> heuristic
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const fallbackRes = await recommendContext(
+      {
+        ...cfg,
+        recommender: {
+          ...cfg.recommender,
+          decisionApiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+          decisionApiKey: null,
+        },
+      },
+      { prompt: "valgrind sing-box", mode: "auto" },
+    );
+    assert.equal(fallbackRes.mode, "heuristic");
+    assert.equal(fallbackRes.fallback, true);
+    assert.match(fallbackRes.fallbackReason, /API key/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions dialects and falls back to chat-score on failure", async () => {
+  // 1. /systemone loopback requires no key
+  let sysHeaders = null;
+  let sysBody = null;
+  const sysRes = await callDecisionEndpoint(
+    {
+      prompt: "valgrind leak",
+      candidates: [
+        { idx: 0, text: "valgrind --leak-check=full" },
+        { idx: 1, text: "cake recipe" },
+      ],
+      maxSelected: 2,
+      minScore: 0.25,
+    },
+    {
+      decisionApiUrl: "http://127.0.0.1:3425/v1/systemone",
+      decisionModel: "gemini-decision-2",
+      fetchImpl: async (_url, opts) => {
+        sysHeaders = opts.headers;
+        sysBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              answers: {
+                rel_0: { type: "noul", noul: 0.96, confidence: 0.96 },
+                rel_1: { type: "noul", noul: 0.02, confidence: 0.98 },
+              },
+              model: "gemini-decision-2",
+              usage: { input_tokens: 140, output_tokens: 0 },
+            }),
+        };
+      },
+    },
+  );
+  assert.equal(sysHeaders.Authorization, undefined);
+  assert.equal(sysBody.model, "gemini-decision-2");
+  assert.equal(sysBody.questions.rel_0.type, "noul");
+  assert.deepEqual(sysRes.scores, [{ idx: 0, score: 0.96 }]);
+  assert.equal(sysRes.protocol, "systemone");
+
+  // 2. /decisions array dialect with name + type="predicate" and positional fallback when name is null
+  let decHeaders = null;
+  let decBody = null;
+  const decRes = await callDecisionEndpoint(
+    {
+      prompt: "valgrind leak",
+      candidates: [
+        { idx: 0, text: "valgrind --leak-check=full" },
+        { idx: 1, text: "cake recipe" },
+      ],
+      maxSelected: 2,
+      minScore: 0.25,
+    },
+    {
+      decisionApiUrl: "http://127.0.0.1:3425/v1/decisions",
+      decisionApiKey: "optional-bearer",
+      decisionModel: "gemini-decision-2",
+      fetchImpl: async (_url, opts) => {
+        decHeaders = opts.headers;
+        decBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              answers: [
+                { name: "rel_1", type: "predicate", probability: 0.017 },
+                { name: "rel_0", type: "predicate", probability: 0.981 },
+              ],
+              model: "gemini-decision-2",
+              usage: { input_tokens: 131, output_tokens: 0, total_tokens: 131 },
+            }),
+        };
+      },
+    },
+  );
+  assert.equal(decHeaders.Authorization, "Bearer optional-bearer");
+  assert.ok(Array.isArray(decBody.questions));
+  assert.equal(decBody.questions[0].name, "rel_0");
+  assert.equal(decBody.questions[0].type, "predicate");
+  assert.deepEqual(decRes.scores, [{ idx: 0, score: 0.981 }]);
+  assert.equal(decRes.protocol, "decisions");
+
+  assert.deepEqual(
+    parseDecisionResponse(
+      {
+        answers: [
+          { name: null, type: "predicate", probability: 0.1 },
+          { name: null, type: "predicate", probability: 0.9 },
+        ],
+      },
+      { protocol: "decisions", candidateCount: 2, maxSelected: 2, minScore: 0.25 },
+    ),
+    [{ idx: 1, score: 0.9 }],
+  );
+
+  // 3. Non-loopback endpoints require API key
+  await assert.rejects(
+    () => callDecisionEndpoint({ prompt: "q", candidates: [{ idx: 0, text: "a" }] }, { decisionApiUrl: "https://remote.example/v1/systemone" }),
+    /API key/,
+  );
+  await assert.rejects(
+    () => callDecisionEndpoint({ prompt: "q", candidates: [{ idx: 0, text: "a" }] }, { decisionApiUrl: "https://remote.example/v1/decisions" }),
+    /API key/,
+  );
+
+  // 4. fallbackToChat gracefully retries via chat/completions when decisionApiUrl fails
+  const calledUrls = [];
+  const degraded = await scoreCandidates(
+    { prompt: "valgrind", candidates: [{ idx: 0, text: "valgrind --leak-check=full" }], maxSelected: 1 },
+    {
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      model: "deepseek-flash",
+      decisionApiUrl: "http://127.0.0.1:3425/v1/systemone",
+      fallbackToChat: true,
+      fetchImpl: async (url) => {
+        calledUrls.push(String(url));
+        if (String(url).endsWith("/v1/systemone")) {
+          return { ok: false, status: 503, text: async () => "temporarily unavailable" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ scores: [{ idx: 0, score: 0.87 }] }) } }],
+            }),
+        };
+      },
+    },
+  );
+  assert.deepEqual(calledUrls, [
+    "http://127.0.0.1:3425/v1/systemone",
+    "http://127.0.0.1:3425/v1/chat/completions",
+  ]);
+  assert.equal(degraded.protocol, "chat-score");
+  assert.deepEqual(degraded.scores, [{ idx: 0, score: 0.87 }]);
+
+  // 5. callChatScore uses compact token budget without asking for summary/reason
+  let capturedPayload = null;
+  const chatRes = await callChatScore(
+    {
+      prompt: "valgrind",
+      candidates: [{ idx: 0, source: "alma", text: "valgrind --leak-check=full" }],
+      maxSelected: 3,
+      language: "zh",
+    },
+    {
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      model: "deepseek-flash",
+      fetchImpl: async (_url, opts) => {
+        capturedPayload = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ scores: [{ idx: 0, score: 0.95 }] }) } }],
+            }),
+        };
+      },
+    },
+  );
+  assert.ok(capturedPayload.max_tokens <= 320, `expected slim max_tokens <= 320, got ${capturedPayload.max_tokens}`);
+  assert.match(capturedPayload.messages[0].content, /不要输出 summary 或 reason/);
+  assert.deepEqual(chatRes.scores, [{ idx: 0, score: 0.95 }]);
+  assert.equal(chatRes.protocol, "chat-score");
+
+  // 6. Custom adapter contract
+  const customRes = await scoreCandidates(
+    { prompt: "q", candidates: [{ idx: 0, text: "a" }, { idx: 1, text: "b" }], maxSelected: 1 },
+    { adapter: async () => [{ idx: 1, score: 0.77 }, { idx: 0, score: 0.22 }] },
+  );
+  assert.equal(customRes.protocol, "custom");
+  assert.deepEqual(customRes.scores, [{ idx: 1, score: 0.77 }]);
 });

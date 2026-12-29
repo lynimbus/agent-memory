@@ -228,6 +228,9 @@
                 and .privacy.stripPrivateTags == true
                 and .dreaming.maxMemoryChars == 2000
                 and .dreaming.maxIndexChars == 1600
+                and .recommender.decisionApiUrl == null
+                and .recommender.decisionModel == "gemini-decision-2"
+                and .recommender.l1FallbackThreshold == 2
                 and .recentConversations.maxMsgsPerSession == 5
                 and .recentConversations.maxTotalChars == 4500
                 and .targets.alma.enable == "auto"

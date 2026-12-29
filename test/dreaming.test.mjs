@@ -951,7 +951,8 @@ test("callDreamingLlm and recommendContext preserve error prefixes, llm strict m
     assert.equal(llmRes.mode, "llm");
     assert.equal(llmRes.fallback, false);
     assert.equal(llmRes.memories.length, 1);
-    assert.match(llmRes.rendered, /valgrind command/);
+    assert.match(llmRes.rendered, /valgrind/);
+    assert.ok(!llmRes.rendered.includes("valgrind command"), "must reuse local snippet instead of LLM-rewritten summary");
 
     await assert.rejects(
       () =>
@@ -2903,4 +2904,112 @@ test("enforceMarkdownCharCap and commitDreaming enforce hard caps on L0/L1 and d
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Dreaming prompts split L0 into static vs volatile KV-overwrite state with 7-day staleness demotion and exclude tool messages", async () => {
+  const zhSys = getDreamingSystemPrompt("zh");
+  assert.match(zhSys, /静态层/);
+  assert.match(zhSys, /易变状态层/);
+  assert.match(zhSys, /## 当前活跃项目状态/);
+  assert.match(zhSys, /KV 覆盖/);
+  assert.match(zhSys, /7 天/);
+  assert.match(zhSys, /下沉到 L1/);
+
+  const enSys = getDreamingSystemPrompt("en");
+  assert.match(enSys, /Static layer/i);
+  assert.match(enSys, /Volatile state layer/i);
+  assert.match(enSys, /## Active Project State/);
+  assert.match(enSys, /KV-overwrite/i);
+  assert.match(enSys, /7 days/i);
+
+  const zhUser = buildDreamingUserPrompt(
+    {
+      nowIso: "2026-12-29T10:00:00.000Z",
+      staleCutoffDate: "2026-12-22",
+      maxMemoryChars: 2000,
+      maxIndexChars: 1600,
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hi",
+    },
+    "zh",
+  );
+  assert.match(zhUser, /2026-12-22/);
+  const enUser = buildDreamingUserPrompt(
+    {
+      nowIso: "2026-12-29T10:00:00.000Z",
+      staleCutoffDate: "2026-12-22",
+      maxMemoryChars: 2000,
+      maxIndexChars: 1600,
+      memoryMd: "",
+      indexMd: "",
+      transcript: "user: hi",
+    },
+    "en",
+  );
+  assert.match(enUser, /2026-12-22/);
+
+  // callDreamingLlm computes staleCutoffDate automatically as now - 7 days
+  let capturedPrompt = "";
+  await callDreamingLlm(
+    {
+      memoryMd: "## 画像与技术栈\n- NixOS",
+      indexMd: "- [2026-12-20 | alma | t1] old",
+      transcript: "### [alma | t2] test\n[2026-12-29 10:00] user: hello",
+      nowIso: "2026-12-29T10:00:00.000Z",
+      maxMemoryChars: 2000,
+      maxIndexChars: 1600,
+      language: "zh",
+    },
+    {
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      model: "deepseek-flash",
+      fetchImpl: async (_url, opts) => {
+        capturedPrompt = JSON.parse(opts.body).messages[1].content;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      memory_md: "## 画像与技术栈\n- NixOS",
+                      index_md: "- [2026-12-20 | alma | t1] old",
+                      summary: "no-op",
+                    }),
+                  },
+                },
+              ],
+            }),
+        };
+      },
+    },
+  );
+  assert.match(capturedPrompt, /2026-12-22/);
+
+  // formatTranscriptForDreaming strictly omits role='tool'
+  const packed = formatTranscriptForDreaming([
+    {
+      session_id: "alma:t1",
+      source: "alma",
+      role: "user",
+      content: "排查构建报错",
+      created_at: "2026-12-29T10:00:00.000Z",
+      created_at_ms: Date.parse("2026-12-29T10:00:00.000Z"),
+      session_title: "Build",
+    },
+    {
+      session_id: "alma:t1",
+      source: "alma",
+      role: "tool",
+      content: "[tool_result:error:bash] SECRET_TOOL_NOISE_999",
+      created_at: "2026-12-29T10:00:05.000Z",
+      created_at_ms: Date.parse("2026-12-29T10:00:05.000Z"),
+      session_title: "Build",
+    },
+  ]);
+  assert.match(packed.transcript, /排查构建报错/);
+  assert.ok(!packed.transcript.includes("SECRET_TOOL_NOISE_999"));
 });

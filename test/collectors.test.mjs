@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { collectAll, collectAlma, collectAntigravity } from "../src/collectors.mjs";
+import { collectAll, collectAlma, collectAntigravity, formatToolResultForL2, TOOL_RESULT_MAX_BYTES } from "../src/collectors.mjs";
+import { formatTranscriptForDreaming } from "../src/dreaming.mjs";
 import { loadConfig } from "../src/config.mjs";
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations } from "../src/recent.mjs";
@@ -2278,6 +2279,221 @@ test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written mul
     assert.equal(halfRow[0].content, "多行尾部截断测试：确保UTF8完整恢复");
     const strandedRow = store.sql("SELECT content FROM messages WHERE id = ?", ["agy:conv-stranded:1"]);
     assert.equal(strandedRow[0].content, "Previously stranded trailing record");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("formatToolResultForL2 filters benign verbose output, captures errors/key outputs, strips private tags, and caps UTF-8 bytes", () => {
+  // 1. Verbose routine successful output is skipped
+  const verboseOk = "file.txt\n".repeat(120);
+  assert.equal(formatToolResultForL2(verboseOk, { toolName: "bash", exitCode: 0 }), null);
+
+  // 2. Explicit non-zero exit code / error signal is captured
+  const errOut = formatToolResultForL2("ENOENT: missing config.toml", {
+    toolName: "read_file",
+    exitCode: 1,
+    isError: true,
+    source: "claude",
+  });
+  assert.ok(errOut);
+  assert.match(errOut, /\[tool_result:error:read_file exit=1\]/);
+  assert.match(errOut, /ENOENT: missing config\.toml/);
+
+  // 3. Compact key command output is captured
+  const compactKey = formatToolResultForL2("42 tests passed in 1.2s", { toolName: "bash", exitCode: 0 });
+  assert.ok(compactKey);
+  assert.match(compactKey, /\[tool_result:bash\]/);
+  assert.match(compactKey, /42 tests passed/);
+
+  // 4. <private> tags are stripped before storing
+  const redacted = formatToolResultForL2("fatal: auth <private>sk-secret-123</private> denied", {
+    toolName: "curl",
+    isError: true,
+  });
+  assert.ok(redacted);
+  assert.ok(!redacted.includes("sk-secret-123"));
+
+  // 5. Oversized CJK/ASCII error output is capped strictly at <= TOOL_RESULT_MAX_BYTES and preserves tail traceback
+  const giantErr = `HEADER_INFO\n${"日志行填充内容ABCDE".repeat(300)}\nTraceback: FINAL_ROOT_CAUSE_BOOM`;
+  const capped = formatToolResultForL2(giantErr, { toolName: "python", isError: true });
+  assert.ok(capped);
+  assert.ok(Buffer.byteLength(capped, "utf8") <= TOOL_RESULT_MAX_BYTES, `exceeded cap: ${Buffer.byteLength(capped, "utf8")}`);
+  assert.match(capped, /truncated/);
+  assert.match(capped, /FINAL_ROOT_CAUSE_BOOM/);
+});
+
+test("L2 collectors store high-signal tool_result as role='tool' searchable in L2 but excluded from RECENT.md and dreaming", () => {
+  const root = makeTempDir("agent-memory-tool-result-");
+  try {
+    const now = new Date().toISOString();
+    const almaDir = path.join(root, "alma");
+    const brainDir = path.join(root, "agy", "brain");
+    const claudeDir = path.join(root, "claude", "projects", "p1");
+    const codexDir = path.join(root, "codex", "sessions", "2026", "12", "29");
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "c1", ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    // Alma: assistant with tool-invocation error result + benign verbose result
+    const almaDbPath = path.join(almaDir, "chat_threads.db");
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at TEXT);
+    `);
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?)").run("t1", "Alma Build", now, now);
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "u1",
+      "t1",
+      JSON.stringify({ role: "user", parts: [{ type: "text", text: "帮我跑构建" }] }),
+      now,
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "a1",
+      "t1",
+      JSON.stringify({
+        role: "assistant",
+        parts: [
+          { type: "text", text: "正在运行构建" },
+          {
+            type: "tool-invocation",
+            toolInvocation: {
+              toolCallId: "tc-err",
+              toolName: "run_cmd",
+              state: "result",
+              args: { cmd: "nix build" },
+              result: { exitCode: 1, stderr: "error: ALMA_BUILD_FAILED_XYZ" },
+            },
+          },
+          {
+            type: "tool-invocation",
+            toolInvocation: {
+              toolCallId: "tc-ok",
+              toolName: "run_cmd",
+              state: "result",
+              args: { cmd: "ls" },
+              result: "entry.txt\n".repeat(120),
+            },
+          },
+        ],
+      }),
+      now,
+    );
+    almaDb.close();
+
+    // Antigravity: TOOL_RESULT event
+    fs.writeFileSync(
+      path.join(brainDir, "c1", ".system_generated", "logs", "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: now, content: "<USER_REQUEST>\n跑测试\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "TOOL_RESULT",
+          created_at: now,
+          tool_name: "run_command",
+          exit_code: 2,
+          output: "fatal: AGY_TEST_BOOM_999",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // Claude Code: user message containing only tool_result error block
+    fs.writeFileSync(
+      path.join(claudeDir, "s1.jsonl"),
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u-start",
+          timestamp: now,
+          message: { role: "user", content: [{ type: "text", text: "检查 claude 测试" }] },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-tr",
+          timestamp: now,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-1", is_error: true, content: "TypeError: CLAUDE_ERR_ABC" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // Codex CLI: function_call_output error
+    fs.writeFileSync(
+      path.join(codexDir, "rollout-1.jsonl"),
+      [
+        JSON.stringify({
+          type: "response_item",
+          timestamp: now,
+          payload: { type: "message", id: "cx-u", role: "user", content: [{ type: "input_text", text: "检查 codex 构建" }] },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: now,
+          payload: { type: "function_call_output", call_id: "call-1", output: "Command exited with code 1\nCODEX_PANIC_42" },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const cfg = loadConfig({
+      dataDir: path.join(root, "state"),
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        obelisk: { enable: false, dbPath: path.join(root, "missing.sqlite") },
+        antigravity: { enable: true, brainDir },
+        claude: { enable: true, projectsDir: path.join(root, "claude", "projects") },
+        codex: { enable: true, sessionsDir: path.join(root, "codex", "sessions") },
+        cursor: { enable: false, storageDir: path.join(root, "missing-cursor") },
+      },
+    });
+
+    const res = collectAll(cfg);
+    assert.equal(res.alma.ok, true);
+    assert.equal(res.antigravity.ok, true);
+    assert.equal(res.claude.ok, true);
+    assert.equal(res.codex.ok, true);
+
+    const store = createStoreApi(cfg);
+    // All 4 tool error results are searchable in L2 SQLite
+    for (const token of ["ALMA_BUILD_FAILED_XYZ", "AGY_TEST_BOOM_999", "CLAUDE_ERR_ABC", "CODEX_PANIC_42"]) {
+      const hits = store.search({ query: token });
+      assert.equal(hits.length, 1, `expected L2 search hit for ${token}`);
+      assert.equal(hits[0].role, "tool");
+    }
+    // Verbose benign Alma tool result was skipped
+    assert.equal(store.search({ query: "entry.txt" }).length, 0);
+
+    // Visible in memory_turns and memory_sql
+    const turns = store.turns("claude:s1");
+    assert.ok(turns.messages.some((m) => m.role === "tool" && m.content.includes("CLAUDE_ERR_ABC")));
+    const toolRows = store.sql("SELECT role, content FROM messages WHERE role = 'tool'");
+    assert.equal(toolRows.length, 4);
+
+    // Strictly excluded from RECENT.md
+    const recent = buildRecentConversations(cfg);
+    for (const token of ["ALMA_BUILD_FAILED_XYZ", "AGY_TEST_BOOM_999", "CLAUDE_ERR_ABC", "CODEX_PANIC_42"]) {
+      assert.ok(!recent.markdown.includes(token), `tool_result ${token} leaked into RECENT.md`);
+    }
+
+    // Strictly excluded from dreaming recentMessages() and formatTranscriptForDreaming()
+    const dreamMsgs = store.recentMessages({ sinceIso: new Date(Date.now() - 86_400_000).toISOString(), limit: 100 });
+    assert.ok(dreamMsgs.every((m) => m.role !== "tool"), "recentMessages must exclude role='tool'");
+    const formatted = formatTranscriptForDreaming([
+      ...dreamMsgs,
+      {
+        session_id: "alma:t1",
+        source: "alma",
+        role: "tool",
+        content: "DIRECT_TOOL_LEAK_TOKEN",
+        created_at: now,
+        created_at_ms: Date.now(),
+        session_title: "Alma Build",
+      },
+    ]);
+    assert.ok(!formatted.transcript.includes("DIRECT_TOOL_LEAK_TOKEN"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

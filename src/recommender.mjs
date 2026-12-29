@@ -16,17 +16,18 @@ import {
   normalizeExcludedProjects,
   normalizeProjectPath,
 } from "./config.mjs";
+import {
+  DEFAULT_DECISION_MODEL,
+  scoreCandidates,
+} from "./decision-model.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import {
-  buildRecommenderUserPrompt,
   DEFAULT_LANGUAGE,
   formatHeuristicReason,
   getRecallIntroHeader,
   getRecommenderFallbackReason,
-  getRecommenderSystemPrompt,
   normalizeLanguage,
 } from "./i18n.mjs";
-import { callOpenAiJsonChat } from "./llm.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   canonicalSessionKey,
@@ -36,9 +37,14 @@ import {
   isStopwordOnlyQuery,
   sanitizeSingleLine,
   stripPrivateTags,
+  toIsoAndMs,
 } from "./utils.mjs";
 
 const MAX_CANDIDATE_CAP = 60;
+const DEFAULT_L1_FALLBACK_THRESHOLD = 2;
+const DEFAULT_L1_MAX_PICKS = 2;
+const DEFAULT_L1_MAX_ENTRIES = 40;
+const INDEX_ENTRY_RE = /^-\s*\[([^\]]+)\]\s*(.+)$/;
 
 function candidateId(hit) {
   return `${hit.source}|${hit.session_id}|${hit.id}`;
@@ -160,34 +166,218 @@ export function scoreHeuristic(
   return selected;
 }
 
-export async function callRecommenderLlm(
-  { prompt, cwd, project, indexSnippet, manifest, maxSelected, language = DEFAULT_LANGUAGE },
-  { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch },
-) {
-  const userContent = buildRecommenderUserPrompt(
-    { prompt, cwd, project, indexSnippet, manifest, maxSelected },
-    language,
+export function parseIndexEntries(indexMd, { maxEntries = DEFAULT_L1_MAX_ENTRIES } = {}) {
+  const lines = String(indexMd ?? "").split(/\r?\n/);
+  const entries = [];
+  const seenSessions = new Set();
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = INDEX_ENTRY_RE.exec(trimmed);
+    if (!match) continue;
+    const metaParts = match[1].split("|").map((s) => s.trim()).filter(Boolean);
+    const desc = sanitizeSingleLine(match[2]);
+    if (metaParts.length === 0 || !desc) continue;
+
+    let date = "";
+    let source = "";
+    let sessionId = "";
+    if (metaParts.length >= 3) {
+      [date, source, sessionId] = metaParts;
+    } else if (metaParts.length === 2) {
+      if (/^\d{4}-\d{2}-\d{2}/.test(metaParts[0])) {
+        [date, sessionId] = metaParts;
+      } else {
+        [source, sessionId] = metaParts;
+      }
+    } else {
+      sessionId = metaParts[0];
+    }
+
+    sessionId = String(sessionId || "").trim();
+    if (!sessionId) continue;
+    const dedupeKey = canonicalSessionKey(sessionId);
+    if (seenSessions.has(dedupeKey)) continue;
+    seenSessions.add(dedupeKey);
+
+    entries.push({
+      idx: entries.length,
+      date,
+      source,
+      sessionId,
+      text: desc,
+      rawLine: trimmed,
+    });
+    if (entries.length >= maxEntries) break;
+  }
+
+  return entries;
+}
+
+async function resolveSessionForIndexEntry(store, entry, { useReadWorker = false } = {}) {
+  const turnsFn =
+    useReadWorker && typeof store.turnsAsync === "function"
+      ? (sid, opts) => store.turnsAsync(sid, opts)
+      : (sid, opts) => store.turns(sid, opts);
+
+  const exact = await turnsFn(entry.sessionId, { limit: 6 });
+  if (exact && Array.isArray(exact.messages) && exact.messages.length > 0) {
+    return exact;
+  }
+
+  // Support short session IDs recorded in INDEX.md (e.g. `agy:f5d07e51`)
+  const targetKey = canonicalSessionKey(entry.sessionId);
+  if (targetKey.length < 4) return null;
+
+  const sessionsFn =
+    useReadWorker && typeof store.sessionsAsync === "function"
+      ? (opts) => store.sessionsAsync(opts)
+      : (opts) => store.sessions(opts);
+  const candidates = await sessionsFn({ limit: 100 });
+  const matched = (candidates || []).find(
+    (s) =>
+      s.id === entry.sessionId ||
+      s.id.startsWith(entry.sessionId) ||
+      canonicalSessionKey(s.id).startsWith(targetKey),
+  );
+  if (!matched) return null;
+  const fallback = await turnsFn(matched.id, { limit: 6 });
+  if (fallback && Array.isArray(fallback.messages) && fallback.messages.length > 0) {
+    return fallback;
+  }
+  return null;
+}
+
+async function runL1IndexFallback({
+  cfg,
+  store,
+  indexMd,
+  cleanPrompt,
+  cwd,
+  project,
+  maxPicks,
+  mode,
+  language,
+  timeoutMs,
+  fetchImpl,
+  decisionAdapter,
+  useReadWorker,
+}) {
+  const entries = parseIndexEntries(indexMd);
+  if (entries.length === 0) {
+    return { hits: [], backend: null, model: null, latencyMs: 0, attempted: false };
+  }
+
+  const decisionRes = await scoreCandidates(
+    {
+      prompt: cleanPrompt,
+      cwd,
+      project,
+      candidates: entries.map((e) => ({
+        idx: e.idx,
+        source: e.source,
+        date: e.date,
+        title: e.sessionId,
+        text: e.text,
+      })),
+      maxSelected: Math.min(DEFAULT_L1_MAX_PICKS, maxPicks),
+      minScore: cfg.recommender?.minScore ?? 0.25,
+      language,
+    },
+    {
+      apiUrl: cfg.apiUrl,
+      apiKey: cfg.apiKey,
+      model: cfg.recommender.model,
+      decisionApiUrl: cfg.recommender.decisionApiUrl ?? null,
+      decisionApiKey: cfg.recommender.decisionApiKey ?? null,
+      decisionModel: cfg.recommender.decisionModel ?? DEFAULT_DECISION_MODEL,
+      timeoutMs,
+      fetchImpl,
+      fallbackToChat: mode === "auto",
+      adapter: decisionAdapter,
+    },
   );
 
-  const parsed = await callOpenAiJsonChat({
-    apiUrl,
-    apiKey,
-    model,
-    temperature: 0,
-    maxTokens: Math.min(2400, Math.max(600, maxSelected * 120)),
-    timeoutMs,
-    errorPrefix: "Recommender",
-    fetchImpl,
-    messages: [
-      { role: "system", content: getRecommenderSystemPrompt(maxSelected, language) },
-      { role: "user", content: userContent },
-    ],
-  });
+  const hits = [];
+  for (const pick of decisionRes.scores) {
+    const entry = entries[pick.idx];
+    if (!entry) continue;
+    const turnRes = await resolveSessionForIndexEntry(store, entry, { useReadWorker });
+    if (!turnRes || !turnRes.session) continue;
+    const session = turnRes.session;
+    if (project && !matchesProjectFilter(session.project, project)) continue;
 
-  if (!Array.isArray(parsed?.selected)) {
-    throw new Error("Recommender returned invalid selected array");
+    const msgs = turnRes.messages.filter((m) => m.role !== "tool");
+    const chosen = msgs.length > 0 ? msgs : turnRes.messages;
+    const anchorMsg = chosen[chosen.length - 1] || turnRes.messages[0];
+    const combinedContent = chosen
+      .slice(0, 4)
+      .map((m) => `${m.role}: ${sanitizeSingleLine(m.content)}`)
+      .join(" | ");
+    const ts = toIsoAndMs(anchorMsg.created_at || entry.date || undefined);
+
+    hits.push({
+      id: anchorMsg.id || `${session.id}:l1`,
+      session_id: session.id,
+      session_title: session.title || entry.text.slice(0, 60),
+      project: session.project || null,
+      turn_index: Number(anchorMsg.turn_index ?? 0),
+      source: session.source || entry.source || "l1",
+      role: anchorMsg.role || "assistant",
+      content: combinedContent || entry.text,
+      created_at: ts.iso,
+      created_at_ms: ts.ms,
+      rank: 0,
+      _l1Score: pick.score,
+      _l1Fallback: true,
+    });
   }
-  return parsed.selected.slice(0, maxSelected);
+
+  return {
+    hits,
+    protocol: decisionRes.protocol,
+    model: decisionRes.model,
+    latencyMs: decisionRes.latencyMs,
+    usage: decisionRes.usage ?? null,
+    attempted: true,
+  };
+}
+
+export async function callRecommenderLlm(
+  { prompt, cwd, project, indexSnippet, manifest, maxSelected, language = DEFAULT_LANGUAGE },
+  { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch, decisionApiUrl = null, decisionApiKey = null, decisionModel = DEFAULT_DECISION_MODEL } = {},
+) {
+  const res = await scoreCandidates(
+    {
+      prompt,
+      cwd,
+      project,
+      indexSnippet,
+      candidates: (manifest || []).map((m, i) => ({
+        idx: Number.isInteger(m.idx) ? m.idx : i,
+        source: m.source,
+        date: m.date,
+        title: m.title,
+        project: m.project,
+        text: m.snippet ?? m.text ?? "",
+      })),
+      maxSelected,
+      minScore: 0,
+      language,
+    },
+    {
+      apiUrl,
+      apiKey,
+      model,
+      decisionApiUrl,
+      decisionApiKey,
+      decisionModel,
+      timeoutMs,
+      fetchImpl,
+    },
+  );
+  return res.scores;
 }
 
 /**
@@ -364,41 +554,64 @@ async function selectWithLlmOrFallback({
   language,
   timeoutMs,
   fetchImpl,
+  decisionAdapter = null,
 }) {
   let selectedItems = null;
   let usedMode = mode;
   let fallback = false;
   let fallbackReason = null;
+  let decisionProtocol = null;
+  let decisionModel = null;
+  let decisionLatencyMs = null;
+  let decisionUsage = null;
 
   if (mode === "auto" || mode === "llm") {
     try {
       const { indexMd } = readCurrentMemory(cfg);
-      const picks = await callRecommenderLlm(
+      const scoreRes = await scoreCandidates(
         {
           prompt: cleanPrompt,
           cwd,
           project,
           indexSnippet: indexMd,
-          manifest,
+          candidates: manifest.map((m) => ({
+            idx: m.idx,
+            source: m.source,
+            date: m.date,
+            title: m.title,
+            project: m.project,
+            text: m.snippet,
+          })),
           maxSelected: limit,
+          minScore: 0,
           language,
         },
         {
           apiUrl: cfg.apiUrl,
           apiKey: cfg.apiKey,
           model: cfg.recommender.model,
+          decisionApiUrl: cfg.recommender.decisionApiUrl ?? null,
+          decisionApiKey: cfg.recommender.decisionApiKey ?? null,
+          decisionModel: cfg.recommender.decisionModel ?? DEFAULT_DECISION_MODEL,
           timeoutMs,
           fetchImpl,
+          fallbackToChat: mode === "auto",
+          adapter: decisionAdapter,
         },
       );
-      selectedItems = picks
+      decisionProtocol = scoreRes.protocol;
+      decisionModel = scoreRes.model;
+      decisionLatencyMs = scoreRes.latencyMs;
+      decisionUsage = scoreRes.usage ?? null;
+
+      selectedItems = scoreRes.scores
         .map((p) => {
           const hit = hitByIdx[Number(p.idx)];
           if (!hit) return null;
           return formatMemoryItem(hit, {
-            summary: p.summary || extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
-            reason: sanitizeSingleLine(p.reason || getRecommenderFallbackReason(language)),
-            score: 0.9,
+            summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
+            reason: getRecommenderFallbackReason(language),
+            score: typeof p.score === "number" ? p.score : 0.9,
           });
         })
         .filter(Boolean);
@@ -425,7 +638,16 @@ async function selectWithLlmOrFallback({
     usedMode = "heuristic";
   }
 
-  return { selectedItems, usedMode, fallback, fallbackReason };
+  return {
+    selectedItems,
+    usedMode,
+    fallback,
+    fallbackReason,
+    decisionProtocol,
+    decisionModel,
+    decisionLatencyMs,
+    decisionUsage,
+  };
 }
 
 export async function recommendContext(
@@ -441,6 +663,7 @@ export async function recommendContext(
     mode = cfg.recommender.mode,
     timeoutMs = cfg.recommender.timeoutMs,
     fetchImpl = fetch,
+    decisionAdapter = null,
     explicit = false,
     store = null,
     useReadWorker = false,
@@ -496,7 +719,7 @@ export async function recommendContext(
     useReadWorker && typeof resolvedStore.searchAsync === "function"
       ? (opts) => resolvedStore.searchAsync({ ...opts, onWarning })
       : (opts) => resolvedStore.search({ ...opts, onWarning });
-  const rawHits = await retrieveCandidates(searchFn, {
+  let rawHits = await retrieveCandidates(searchFn, {
     cleanPrompt,
     cleanProject,
     cleanCwd,
@@ -507,19 +730,19 @@ export async function recommendContext(
     candidateCap,
     rawMode: isRawMode,
   });
-  if (rawHits.length === 0) {
-    return {
-      memories: [],
-      rendered: "",
-      mode: effectiveMode,
-      skipReason: "no_candidates",
-      fallback: false,
-      candidateCount: 0,
-      ...(warnings.length > 0 ? { warnings } : {}),
-    };
-  }
 
   if (isRawMode) {
+    if (rawHits.length === 0) {
+      return {
+        memories: [],
+        rendered: "",
+        mode: effectiveMode,
+        skipReason: "no_candidates",
+        fallback: false,
+        candidateCount: 0,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
     const terms = resolveScoringTerms(cleanPrompt);
     const seenIds = new Set();
     const dedupedHits = [];
@@ -549,7 +772,93 @@ export async function recommendContext(
     };
   }
 
+  const l1FallbackThreshold = Math.max(
+    0,
+    Math.trunc(Number(cfg.recommender?.l1FallbackThreshold ?? DEFAULT_L1_FALLBACK_THRESHOLD)),
+  );
+  const initialUniqueCount = countUniqueCandidates(rawHits);
+  let l1Fallback = false;
+  let l1FallbackMeta = null;
+
+  if (
+    (effectiveMode === "auto" || effectiveMode === "llm") &&
+    initialUniqueCount < l1FallbackThreshold
+  ) {
+    const { indexMd } = readCurrentMemory(cfg);
+    if (indexMd) {
+      try {
+        const l1Res = await runL1IndexFallback({
+          cfg,
+          store: resolvedStore,
+          indexMd,
+          cleanPrompt,
+          cwd: cleanCwd,
+          project: cleanProject,
+          maxPicks: Math.min(DEFAULT_L1_MAX_PICKS, safeLimit),
+          mode: effectiveMode,
+          language,
+          timeoutMs,
+          fetchImpl,
+          decisionAdapter,
+          useReadWorker,
+        });
+        if (l1Res.hits.length > 0) {
+          l1Fallback = true;
+          l1FallbackMeta = l1Res;
+          const seenSess = new Set(rawHits.map((h) => canonicalSessionKey(h.session_id)));
+          const merged = [...rawHits];
+          for (const h of l1Res.hits) {
+            const key = canonicalSessionKey(h.session_id);
+            if (seenSess.has(key)) continue;
+            seenSess.add(key);
+            merged.push(h);
+          }
+          rawHits = merged;
+        }
+      } catch (err) {
+        if (effectiveMode === "llm" && rawHits.length === 0) throw err;
+        onWarning(`L1 INDEX fallback skipped: ${err?.message || String(err)}`);
+      }
+    }
+  }
+
+  if (rawHits.length === 0) {
+    return {
+      memories: [],
+      rendered: "",
+      mode: effectiveMode,
+      skipReason: "no_candidates",
+      fallback: false,
+      candidateCount: 0,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
   const terms = resolveScoringTerms(cleanPrompt);
+  // If FTS5 returned 0 hits and L1 fallback resolved 1..2 sessions directly, return them without a redundant second LLM call.
+  if (l1Fallback && initialUniqueCount === 0 && l1FallbackMeta) {
+    const selectedItems = rawHits.slice(0, safeLimit).map((hit) =>
+      formatMemoryItem(hit, {
+        summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
+        reason: getRecommenderFallbackReason(language),
+        score: typeof hit._l1Score === "number" ? hit._l1Score : 0.8,
+      }),
+    );
+    return {
+      memories: selectedItems,
+      rendered: renderRecalledBlock(selectedItems, { language }),
+      mode: "llm",
+      fallback: false,
+      l1Fallback: true,
+      decisionProtocol: l1FallbackMeta.protocol,
+      decisionModel: l1FallbackMeta.model,
+      decisionLatencyMs: l1FallbackMeta.latencyMs,
+      ...(l1FallbackMeta.usage ? { decisionUsage: l1FallbackMeta.usage } : {}),
+      candidateCount: selectedItems.length,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
   const needsManifest = effectiveMode === "auto" || effectiveMode === "llm";
   const { hitByIdx, manifest, candidateCount } = needsManifest
     ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap)
@@ -566,7 +875,16 @@ export async function recommendContext(
     };
   }
 
-  const { selectedItems, usedMode, fallback, fallbackReason } = await selectWithLlmOrFallback({
+  const {
+    selectedItems,
+    usedMode,
+    fallback,
+    fallbackReason,
+    decisionProtocol,
+    decisionModel,
+    decisionLatencyMs,
+    decisionUsage,
+  } = await selectWithLlmOrFallback({
     cfg,
     rawHits,
     hitByIdx,
@@ -580,6 +898,7 @@ export async function recommendContext(
     language,
     timeoutMs,
     fetchImpl,
+    decisionAdapter,
   });
 
   return {
@@ -587,6 +906,11 @@ export async function recommendContext(
     rendered: renderRecalledBlock(selectedItems, { language }),
     mode: usedMode,
     fallback,
+    ...(l1Fallback ? { l1Fallback: true } : {}),
+    ...(decisionProtocol ? { decisionProtocol } : {}),
+    ...(decisionModel ? { decisionModel } : {}),
+    ...(decisionLatencyMs !== null ? { decisionLatencyMs } : {}),
+    ...(decisionUsage ? { decisionUsage } : {}),
     ...(fallbackReason ? { fallbackReason } : {}),
     candidateCount,
     ...(warnings.length > 0 ? { warnings } : {}),

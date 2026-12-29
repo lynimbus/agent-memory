@@ -7,10 +7,10 @@
 | 层级 | 载体 | 内容与用途 | 生成方式 | 默认上限 |
 | --- | --- | --- | --- | --- |
 | **Explicit（置顶）** | `archive.sqlite` `explicit_memories` + `explicit_memories_fts` | 用户显式保存的稳定偏好、约束与决策，注入优先级最高 | CLI / MCP 手动 CRUD | `maxTotalChars: 3000`、`maxEntryChars: 500` |
-| **L0** | `<dataDir>/memory/MEMORY.md` | 用户画像、稳定偏好、活跃项目决策与近 72h 滚动动态 | Dreaming v3（Git 版本化） | `maxMemoryChars: 2000` |
-| **L1** | `<dataDir>/memory/INDEX.md` | 主题/项目目录、日期与 `session_id` 指针，便于下钻 L2 | Dreaming v3（Git 版本化） | `maxIndexChars: 1600` |
-| **L0.5（Recent）** | `<dataDir>/RECENT.md` | 跨 Agent 仅用户发言的近期滚动窗口（过滤合成与派发模板消息） | `archive` / `recent` 零 LLM 刷新 | `maxSessions: 40`、`maxMsgsPerSession: 5`、`maxMsgChars: 220`、`maxTotalChars: 4500` |
-| **L2** | `<dataDir>/archive.sqlite` | 完整会话与消息归档 + FTS5（`messages_fts` external-content + `unicode61`） | 增量采集器（零 LLM） | 无固定字符上限 |
+| **L0** | `<dataDir>/memory/MEMORY.md` | 拆分为静态层（画像/技术栈/稳定偏好）与易变状态层（KV 覆盖式活跃项目状态 + 近 72h 动态；超过 7 天无新进展的短期未决项自动下沉 L1） | Dreaming v3（Git 版本化） | `maxMemoryChars: 2000` |
+| **L1** | `<dataDir>/memory/INDEX.md` | 主题/项目目录、日期与 `session_id` 指针，便于下钻 L2 与 FTS5 低命中语义兜底 | Dreaming v3（Git 版本化） | `maxIndexChars: 1600` |
+| **L0.5（Recent）** | `<dataDir>/RECENT.md` | 跨 Agent 仅用户发言的近期滚动窗口（过滤合成、派发模板与 `role='tool'`） | `archive` / `recent` 零 LLM 刷新 | `maxSessions: 40`、`maxMsgsPerSession: 5`、`maxMsgChars: 220`、`maxTotalChars: 4500` |
+| **L2** | `<dataDir>/archive.sqlite` | 完整会话与消息归档 + 高信号 `tool_result`（报错/非零退出码/精简关键输出，`role='tool'`，单条 ≤1800B UTF-8）+ FTS5（`messages_fts` external-content + `unicode61`） | 增量采集器（零 LLM） | 无固定字符上限 |
 
 ### 注入顺序与裁剪策略
 
@@ -49,7 +49,14 @@ recent -> l0 -> l1 -> explicit
 
 - **运行时**：Node.js 24+，ESM（`.mjs`），零外部 npm 依赖；使用内置 `node:sqlite`（`DatabaseSync`）、`node:test`、`node:util`（`parseArgs`）与 `node:crypto`。
 - **MCP 服务**：`src/mcp.mjs` 基于 JSON-RPC 2.0 stdio，零依赖提供 10 个工具：`memory_search`、`memory_sessions`、`memory_turns`、`memory_sql`、`memory_read`、`memory_save`、`memory_edit`、`memory_forget`、`memory_restore`、`memory_list`；只读工具标注 `readOnlyHint: true`。
-- **推荐器**：`src/recommender.mjs` 支持 `auto | llm | heuristic | off`，默认继承顶层 `language`，超时（默认 `4500ms`）或无 Key 时自动回退到本地启发式排序。
+- **通用决策模型与推荐器**：
+  - `src/decision-model.mjs` 提供纯端点驱动的候选相关性打分接口 `scoreCandidates()`，统一返回 `{ scores: [{ idx, score }], protocol, model, latencyMs, usage? }`（正文复用本地 `extractFocusedSnippet`，不再让侧边模型重写 `summary`/`reason` 以降低延迟与 token 消耗）。
+  - 配置项仅保留 `recommender.decisionApiUrl`（默认 `null`）、`recommender.decisionModel`（默认 `"gemini-decision-2"`）和可选 `recommender.decisionApiKeyFile`（以及 `AGENT_MEMORY_DECISION_*` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` 环境变量）；不绑定特定平台命名，按 URL 路径自动识别协议：
+    - **System One / Google Decisions 协议**（路径含 `/systemone` 或 `/v1beta/decisions`）：object-map `questions`（`noul` / `score`），支持数组与对象两种 `legend`；loopback 免密钥，非 loopback 自动带密钥（Google `/v1beta/decisions` 用 `x-goog-api-key`，其余用 `Authorization: Bearer`）。
+    - **OpenAI Decisions 协议**（路径以 `/decisions` 结尾且非 `/v1beta/decisions`）：array `questions`（`name` + `type: "predicate"`）；loopback 免密钥。
+    - **通用 `chat/completions` 极简打分**：未配置 `decisionApiUrl`（或 `auto` 模式下决策端点请求失败降级）时自动回退，仅输出 `{ scores: [{ idx, score }] }`，`max_tokens` 收紧至 `64..320`。
+  - `src/recommender.mjs` 支持 `auto | llm | heuristic | off`，默认继承顶层 `language`，超时（默认 `4500ms`）或无 Key 时自动回退到本地启发式排序。
+  - **L1 `INDEX.md` 语义兜底**：当 FTS5 去重命中数 `< recommender.l1FallbackThreshold`（默认 `2`）且存在 `INDEX.md` 时，把精简目录交给决策模型挑选 1~2 个最相关 `session_id` 并反查 L2 SQLite 补齐候选片段（支持短 ID 前缀匹配）。
 - **Pi 扩展**：`extensions/pi-agent-memory.ts` 通过 `systemPromptOptions.sections["recalled_memory"]` 注入最多 3 条相关片段，带失败冷却、状态栏提示和 `/memory-recall` 命令。
 - **打包与调度**：Nix Flake（`default.nix`、`flake.nix`）提供 `agent-memory`、`agent-memory-backup` 与 `homeManagerModules.default`；Linux 使用 `systemd.user` timers，macOS 使用 `launchd.agents`。
 - **热备份**：`pkgs/agent-memory-backup/agent-memory-backup.sh`（Bash）配合 `sqlite3 .backup` + `VACUUM` + `PRAGMA quick_check` + `zstd` + `git bundle` + `git sparse-checkout`。

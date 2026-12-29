@@ -19,6 +19,129 @@ const ALMA_PROJECT_COLUMNS = ["project_path", "project", "workspace_path", "work
 const ANTIGRAVITY_PROJECT_KEYS = ["project_path", "project", "cwd", "workspace_root", "workspace_path", "workspace", "working_directory"];
 const MAX_ERROR_SAMPLES = 10;
 
+export const TOOL_RESULT_MAX_BYTES = 1800;
+const TOOL_RESULT_COMPACT_MAX_CHARS = 600;
+const TOOL_RESULT_NONZERO_EXIT_RE =
+  /(?:exited with (?:status|code)\s*[:=]?\s*[1-9]\d*|exit(?:_code| status| code)\s*[:=]?\s*[1-9]\d*|returncode\s*[:=]\s*[1-9]\d*)/i;
+const TOOL_RESULT_ERROR_SIGNAL_RE =
+  /(?:\b(?:error|err!|exception|traceback|failed|failure|fatal|panic|segfault|enoent|eacces|econnrefused|etimedout|syntaxerror|typeerror|referenceerror|assertionerror|permission denied|command not found|segmentation fault|oom[- ]killed|out of memory|conflict|aborted)\b|报错|失败|异常|超时|权限不足|未找到)/i;
+const TOOL_RESULT_KEY_OUTPUT_RE =
+  /(?:\b(?:passed|pass|ok|succeeded|built|compiled|deployed|committed|pushed|merged|created|deleted|saved|wrote|installed|upgraded|reverted)\b|\b\d+\s+tests?\b|\bexit(?: code| status)?\s*[:=]?\s*0\b)/i;
+
+function extractToolResultRawText(raw) {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) {
+    const parts = [];
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) {
+        parts.push(item);
+      } else if (item && typeof item === "object" && typeof item.text === "string" && item.text.trim()) {
+        parts.push(item.text);
+      }
+    }
+    return parts.join("\n");
+  }
+  if (typeof raw === "object") {
+    const parts = [];
+    for (const key of ["error", "stderr", "stdout", "output", "result", "message", "text", "content"]) {
+      const val = raw[key];
+      if (val === undefined || val === null) continue;
+      const str = typeof val === "string" ? val : extractToolResultRawText(val);
+      if (str && str.trim()) {
+        parts.push(key === "stderr" || key === "error" ? `[${key}] ${str.trim()}` : str.trim());
+      }
+    }
+    if (parts.length > 0) return parts.join("\n");
+    try {
+      return JSON.stringify(raw);
+    } catch {
+      return String(raw);
+    }
+  }
+  return String(raw);
+}
+
+function extractExplicitExitCode(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const key of ["exitCode", "exit_code", "statusCode", "status_code", "returncode", "return_code"]) {
+    const val = obj[key];
+    if (typeof val === "number" && Number.isInteger(val)) return val;
+    if (typeof val === "string" && /^-?\d+$/.test(val.trim())) return Number(val.trim());
+  }
+  return null;
+}
+
+function truncateUtf8HeadTail(text, maxBytes, { preferTail = false } = {}) {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  const marker = "\n… (truncated)\n";
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  if (maxBytes <= markerBytes + 32) {
+    return buf.subarray(0, Math.max(0, maxBytes)).toString("utf8").replace(/\uFFFD+$/, "");
+  }
+  const usable = maxBytes - markerBytes;
+  if (!preferTail) {
+    return `${buf.subarray(0, usable).toString("utf8").replace(/\uFFFD+$/, "").trimEnd()}\n… (truncated)`;
+  }
+  const headBytes = Math.floor(usable * 0.4);
+  const tailBytes = usable - headBytes;
+  const head = buf.subarray(0, headBytes).toString("utf8").replace(/\uFFFD+$/, "").trimEnd();
+  const tail = buf.subarray(buf.length - tailBytes).toString("utf8").replace(/^\uFFFD+/, "").trimStart();
+  return `${head}${marker}${tail}`;
+}
+
+/**
+ * Selectively format a tool_result for L2-only storage (`role = "tool"`).
+ * - Always captures failures/errors (explicit isError, non-zero exit code, or error/traceback signals)
+ *   and compact key command outputs.
+ * - Skips verbose routine successful outputs to protect SQLite size and FTS5 ranking.
+ * - Strictly bounds output to `maxBytes` UTF-8 bytes (default 1800, within 1.5~2KB).
+ */
+export function formatToolResultForL2(
+  rawResult,
+  {
+    toolName = null,
+    isError = false,
+    exitCode = null,
+    source = "unknown",
+    maxBytes = TOOL_RESULT_MAX_BYTES,
+    stripPrivateTags: shouldStripPrivate = true,
+  } = {},
+) {
+  const rawText = extractToolResultRawText(rawResult);
+  const cleanText = stripSystemWrappers(rawText, {
+    source,
+    role: "tool",
+    stripPrivateTags: shouldStripPrivate,
+  });
+  const hasNonZeroExit = typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0;
+  const matchesNonZeroExit = cleanText ? TOOL_RESULT_NONZERO_EXIT_RE.test(cleanText) : false;
+  const matchesErrorSignal = cleanText ? TOOL_RESULT_ERROR_SIGNAL_RE.test(cleanText) : false;
+  const isFailure = Boolean(isError || hasNonZeroExit || matchesNonZeroExit || matchesErrorSignal);
+
+  if (!cleanText && !isError && !hasNonZeroExit) return null;
+
+  const isKeyCompact =
+    !isFailure &&
+    cleanText.length <= TOOL_RESULT_COMPACT_MAX_CHARS &&
+    TOOL_RESULT_KEY_OUTPUT_RE.test(cleanText);
+
+  if (!isFailure && !isKeyCompact) return null;
+
+  const label = toolName ? sanitizeSingleLine(String(toolName)).slice(0, 64) : "";
+  const tagKind = isFailure ? "tool_result:error" : "tool_result";
+  const exitSuffix = hasNonZeroExit ? ` exit=${exitCode}` : "";
+  const header = `[${tagKind}${label ? `:${label}` : ""}${exitSuffix}]`;
+  const safeMaxBytes = Math.max(256, Math.min(2048, Number(maxBytes) || TOOL_RESULT_MAX_BYTES));
+  const headerBytes = Buffer.byteLength(`${header} `, "utf8");
+  const bodyBudget = Math.max(128, safeMaxBytes - headerBytes);
+  const body = cleanText
+    ? truncateUtf8HeadTail(cleanText, bodyBudget, { preferTail: isFailure })
+    : "(empty error output)";
+  return `${header} ${body}`.trim();
+}
+
 function pushErrorSample(samples, entry) {
   if (samples.length < MAX_ERROR_SAMPLES) {
     samples.push(entry);
@@ -51,16 +174,71 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
   }
   if (!parsed || typeof parsed !== "object") return { status: "skipped" };
   const role = parsed.role;
+
+  if (role === "tool") {
+    const rawResult = parsed.content ?? parsed.result ?? parsed.output ?? parsed.error;
+    const formatted = formatToolResultForL2(rawResult, {
+      toolName: parsed.toolName || parsed.name || null,
+      isError: Boolean(parsed.isError || parsed.is_error || parsed.error),
+      exitCode: extractExplicitExitCode(parsed),
+      source: "alma",
+      stripPrivateTags: shouldStripPrivate,
+    });
+    if (!formatted) return { status: "skipped" };
+    return { status: "ok", messages: [{ role: "tool", content: formatted, model: null }] };
+  }
+
   if (role !== "user" && role !== "assistant") return { status: "skipped" };
 
   const parts = [];
+  const toolMessages = [];
   if (Array.isArray(parsed.parts)) {
     for (const p of parsed.parts) {
       if (p?.type === "text" && typeof p.text === "string" && p.text.trim()) {
         parts.push(p.text);
       } else if (p?.type === "tool-invocation" && p.toolInvocation?.toolName) {
-        const args = p.toolInvocation.args ? JSON.stringify(p.toolInvocation.args).slice(0, 300) : "";
-        parts.push(`[tool:${p.toolInvocation.toolName}] ${args}`);
+        const ti = p.toolInvocation;
+        const args = ti.args ? JSON.stringify(ti.args).slice(0, 300) : "";
+        parts.push(`[tool:${ti.toolName}] ${args}`);
+        const hasResult =
+          ti.state === "result" ||
+          ti.result !== undefined ||
+          ti.output !== undefined ||
+          ti.error !== undefined;
+        if (hasResult) {
+          const resultPayload = ti.result ?? ti.output ?? ti.error;
+          const formatted = formatToolResultForL2(resultPayload, {
+            toolName: ti.toolName,
+            isError: Boolean(ti.isError || ti.is_error || ti.error || (ti.result && typeof ti.result === "object" && (ti.result.isError || ti.result.is_error))),
+            exitCode: extractExplicitExitCode(ti) ?? extractExplicitExitCode(ti.result),
+            source: "alma",
+            stripPrivateTags: shouldStripPrivate,
+          });
+          if (formatted) {
+            toolMessages.push({
+              role: "tool",
+              content: formatted,
+              model: null,
+              suffix: ti.toolCallId ? `:tool:${ti.toolCallId}` : `:tool:${toolMessages.length}`,
+            });
+          }
+        }
+      } else if (p?.type === "tool-result" || p?.type === "tool_result") {
+        const formatted = formatToolResultForL2(p.result ?? p.output ?? p.content ?? p.error, {
+          toolName: p.toolName || p.name || null,
+          isError: Boolean(p.isError || p.is_error || p.error),
+          exitCode: extractExplicitExitCode(p),
+          source: "alma",
+          stripPrivateTags: shouldStripPrivate,
+        });
+        if (formatted) {
+          toolMessages.push({
+            role: "tool",
+            content: formatted,
+            model: null,
+            suffix: p.toolCallId || p.tool_use_id ? `:tool:${p.toolCallId || p.tool_use_id}` : `:tool:${toolMessages.length}`,
+          });
+        }
       }
     }
   } else if (typeof parsed.content === "string") {
@@ -69,16 +247,38 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
     for (const item of parsed.content) {
       if (typeof item?.text === "string" && item.text.trim()) {
         parts.push(item.text);
+      } else if (item?.type === "tool_result" || item?.type === "tool-result") {
+        const formatted = formatToolResultForL2(item.content ?? item.result ?? item.output ?? item.error, {
+          toolName: item.name || item.toolName || null,
+          isError: Boolean(item.is_error || item.isError || item.error),
+          exitCode: extractExplicitExitCode(item),
+          source: "alma",
+          stripPrivateTags: shouldStripPrivate,
+        });
+        if (formatted) {
+          toolMessages.push({
+            role: "tool",
+            content: formatted,
+            model: null,
+            suffix: item.tool_use_id ? `:tool:${item.tool_use_id}` : `:tool:${toolMessages.length}`,
+          });
+        }
       }
     }
   }
+
+  const out = [];
   const text = stripSystemWrappers(parts.join("\n"), {
     source: "alma",
     role,
     stripPrivateTags: shouldStripPrivate,
   });
-  if (!text) return { status: "skipped" };
-  return { status: "ok", message: { role, content: text, model: parsed.model || parsed.metadata?.model || null } };
+  if (text) {
+    out.push({ role, content: text, model: parsed.model || parsed.metadata?.model || null });
+  }
+  for (const tm of toolMessages) out.push(tm);
+  if (out.length === 0) return { status: "skipped" };
+  return { status: "ok", messages: out };
 }
 
 function statFingerprint(filePath, { optional = false } = {}) {
@@ -213,7 +413,7 @@ export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } =
           skippedRowCount += 1;
           continue;
         }
-        const msg = extracted.message;
+        const extractedMsgs = Array.isArray(extracted.messages) ? extracted.messages : [extracted.message];
         const ts = toIsoAndMs(r.created_at);
 
         if (!sessionMap.has(r.thread_id)) {
@@ -232,16 +432,18 @@ export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } =
           });
         }
 
-        outMsgs.push({
-          id: `alma:${r.id}`,
-          session_id: `alma:${r.thread_id}`,
-          source: "alma",
-          role: msg.role,
-          content: msg.content,
-          model: msg.model,
-          created_at: ts.iso,
-          created_at_ms: ts.ms,
-        });
+        for (const msg of extractedMsgs) {
+          outMsgs.push({
+            id: `alma:${r.id}${msg.suffix || ""}`,
+            session_id: `alma:${r.thread_id}`,
+            source: "alma",
+            role: msg.role,
+            content: msg.content,
+            model: msg.model,
+            created_at: ts.iso,
+            created_at_ms: ts.ms,
+          });
+        }
       }
 
       return {
@@ -354,6 +556,34 @@ function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPriva
       role: "assistant",
       content: text,
       model: obj.model || null,
+      created_at: ts.iso,
+      created_at_ms: ts.ms,
+    };
+  }
+
+  if (
+    obj.type === "TOOL_RESULT" ||
+    obj.type === "TOOL_RESPONSE" ||
+    obj.type === "COMMAND_OUTPUT" ||
+    obj.type === "RUN_COMMAND_OUTPUT" ||
+    obj.type === "tool_result"
+  ) {
+    const rawResult = obj.error ?? obj.output ?? obj.result ?? obj.content ?? obj.response;
+    const formatted = formatToolResultForL2(rawResult, {
+      toolName: obj.tool_name || obj.toolName || obj.name || null,
+      isError: Boolean(obj.is_error || obj.isError || obj.status === "error" || obj.status === "failed" || obj.error),
+      exitCode: extractExplicitExitCode(obj),
+      source: "antigravity",
+      stripPrivateTags: shouldStripPrivate,
+    });
+    if (!formatted) return null;
+    return {
+      id: `agy:${convId}:${step}`,
+      session_id: `agy:${convId}`,
+      source: "antigravity",
+      role: "tool",
+      content: formatted,
+      model: null,
       created_at: ts.iso,
       created_at_ms: ts.ms,
     };
@@ -758,9 +988,9 @@ function extractTextBlocks(content, { includeToolUse = true } = {}) {
   return parts;
 }
 
-function parseClaudeRecord(obj, { sessionId, lineSeq, stripPrivateTags: shouldStripPrivate = true } = {}) {
-  if (!obj || typeof obj !== "object") return null;
-  if (obj.isMeta === true) return null;
+function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldStripPrivate = true } = {}) {
+  if (!obj || typeof obj !== "object") return [];
+  if (obj.isMeta === true) return [];
 
   let role = null;
   if (obj.type === "user" || obj.type === "assistant") {
@@ -768,7 +998,7 @@ function parseClaudeRecord(obj, { sessionId, lineSeq, stripPrivateTags: shouldSt
   } else if (obj.role === "user" || obj.role === "assistant") {
     role = obj.role;
   } else {
-    return null;
+    return [];
   }
 
   const rawContent = obj.message?.content ?? obj.content;
@@ -778,7 +1008,6 @@ function parseClaudeRecord(obj, { sessionId, lineSeq, stripPrivateTags: shouldSt
     role,
     stripPrivateTags: shouldStripPrivate,
   });
-  if (!text) return null;
 
   const ts = toIsoAndMs(obj.timestamp ?? obj.created_at ?? obj.createdAt);
   const msgKey = typeof obj.uuid === "string" && obj.uuid.trim()
@@ -787,16 +1016,50 @@ function parseClaudeRecord(obj, { sessionId, lineSeq, stripPrivateTags: shouldSt
       ? obj.id.trim()
       : `line:${lineSeq}`;
 
-  return {
-    id: `claude:${sessionId}:${msgKey}`,
-    session_id: `claude:${sessionId}`,
-    source: "claude",
-    role,
-    content: text,
-    model: role === "assistant" ? (obj.message?.model || obj.model || null) : null,
-    created_at: ts.iso,
-    created_at_ms: ts.ms,
-  };
+  const out = [];
+  if (text) {
+    out.push({
+      id: `claude:${sessionId}:${msgKey}`,
+      session_id: `claude:${sessionId}`,
+      source: "claude",
+      role,
+      content: text,
+      model: role === "assistant" ? (obj.message?.model || obj.model || null) : null,
+      created_at: ts.iso,
+      created_at_ms: ts.ms,
+    });
+  }
+
+  if (Array.isArray(rawContent)) {
+    const toolResultMeta = obj.toolUseResult && typeof obj.toolUseResult === "object" ? obj.toolUseResult : null;
+    for (let i = 0; i < rawContent.length; i += 1) {
+      const item = rawContent[i];
+      if (!item || typeof item !== "object" || item.type !== "tool_result") continue;
+      const formatted = formatToolResultForL2(item.content ?? item.output ?? item.result ?? toolResultMeta, {
+        toolName: item.name || item.tool_name || toolResultMeta?.toolName || null,
+        isError: Boolean(item.is_error || item.isError || toolResultMeta?.isError || toolResultMeta?.is_error),
+        exitCode: extractExplicitExitCode(item) ?? extractExplicitExitCode(toolResultMeta),
+        source: "claude",
+        stripPrivateTags: shouldStripPrivate,
+      });
+      if (!formatted) continue;
+      const trKey = typeof item.tool_use_id === "string" && item.tool_use_id.trim()
+        ? item.tool_use_id.trim()
+        : String(i);
+      out.push({
+        id: `claude:${sessionId}:${msgKey}:tool:${trKey}`,
+        session_id: `claude:${sessionId}`,
+        source: "claude",
+        role: "tool",
+        content: formatted,
+        model: null,
+        created_at: ts.iso,
+        created_at_ms: ts.ms,
+      });
+    }
+  }
+
+  return out;
 }
 
 export function collectClaude(cfg, { full = false } = {}) {
@@ -923,19 +1186,21 @@ export function collectClaude(cfg, { full = false } = {}) {
           if (!project) {
             project = extractProjectFromContainers([obj, obj.metadata]);
           }
-          const msg = parseClaudeRecord(obj, {
+          const parsedMsgs = parseClaudeRecords(obj, {
             sessionId,
             lineSeq,
             stripPrivateTags: shouldStripPrivate,
           });
-          if (!msg) return;
-          if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
-          lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
-          if (!firstTitle && msg.role === "user") {
-            const cleanTitle = shouldStripPrivate ? stripPrivateTags(msg.content) : msg.content;
-            firstTitle = sanitizeSingleLine(cleanTitle).slice(0, 90);
+          if (parsedMsgs.length === 0) return;
+          for (const msg of parsedMsgs) {
+            if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
+            lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
+            if (!firstTitle && msg.role === "user") {
+              const cleanTitle = shouldStripPrivate ? stripPrivateTags(msg.content) : msg.content;
+              firstTitle = sanitizeSingleLine(cleanTitle).slice(0, 90);
+            }
+            messages.push(msg);
           }
-          messages.push(msg);
         },
         (err, lineIdx) => {
           lineSeq += 1;
@@ -1029,6 +1294,29 @@ function parseCodexRecord(
         : "";
       parts = [`[tool:${p.name}] ${args}`.trim()];
       model = p.model || null;
+    } else if (p.type === "function_call_output") {
+      const formatted = formatToolResultForL2(p.output ?? p.result ?? p.content, {
+        toolName: p.name || p.call_id || null,
+        isError: Boolean(p.is_error || p.isError),
+        exitCode: extractExplicitExitCode(p),
+        source: "codex",
+        stripPrivateTags: shouldStripPrivate,
+      });
+      if (!formatted) return null;
+      const ts = toIsoAndMs(obj.timestamp ?? p.timestamp ?? obj.created_at ?? obj.createdAt);
+      const rawId = p.call_id ?? p.id ?? obj.id;
+      const msgKey = typeof rawId === "string" && rawId.trim() ? `tool:${rawId.trim()}` : `line:${lineSeq}`;
+      return {
+        id: `codex:${sessionId}:${msgKey}`,
+        session_id: `codex:${sessionId}`,
+        source: "codex",
+        role: "tool",
+        content: formatted,
+        model: null,
+        created_at: ts.iso,
+        created_at_ms: ts.ms,
+        _isEventMsg: false,
+      };
     } else {
       return null;
     }
