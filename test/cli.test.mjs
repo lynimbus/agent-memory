@@ -71,7 +71,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore \| import \| export\n$/,
       );
     }
     assert.equal(failed, true);
@@ -830,6 +830,8 @@ test("formatOutput has an explicit TTY formatter case for every command in COMMA
     doctor: { ok: true, checks: [], summary: { pass: 0, warn: 0, fail: 0 } },
     backup: { action: "status", backupDir: "/tmp/backups", snapshotCount: 0, totalBytes: 0, preRestoreCount: 0 },
     restore: { snapshotId: "snap-1", restored: { archiveSqlite: true, gitHistory: false }, inject: true },
+    import: { format: "json", kind: "explicit", path: "/tmp/memories.json", dryRun: false, total: 2, inserted: 2, skipped: 0, invalid: 0, invalidItems: [], inject: { results: {} } },
+    export: { format: "json", out: "/tmp/memories.json", count: 2, bytes: 128, exportedAt: "2026-12-29T00:00:00.000Z" },
   };
 
   for (const cmd of COMMAND_ORDER) {

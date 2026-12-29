@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS explicit_memories (
   project TEXT,
   source TEXT NOT NULL DEFAULT 'explicit',
   status TEXT NOT NULL DEFAULT 'active',
+  source_fingerprint TEXT,
   created_at TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
@@ -73,6 +74,9 @@ CREATE INDEX IF NOT EXISTS idx_explicit_memories_category
   ON explicit_memories(category);
 CREATE INDEX IF NOT EXISTS idx_explicit_memories_project
   ON explicit_memories(project);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_explicit_memories_source_fingerprint
+  ON explicit_memories(source_fingerprint)
+  WHERE source_fingerprint IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
   memory_id UNINDEXED,
   category,
@@ -85,6 +89,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
 const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
 const MESSAGES_FTS_EXTERNAL_CONTENT_KEY = "migration:messages_fts_external_content_v1";
 const PROJECT_NORM_BACKFILL_KEY = "migration:sessions_project_norm_v1";
+const EXPLICIT_SOURCE_FINGERPRINT_KEY = "migration:explicit_memories_source_fingerprint_v1";
 const SESSION_ID_INLINE_THRESHOLD = 500;
 const SPARSE_SESSION_ROWID_SESSION_CAP = 5;
 const SPARSE_SESSION_ROWID_MSG_CAP = 200;
@@ -229,6 +234,7 @@ export function openArchiveDb(archiveDbPath) {
     setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
     setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
     setMeta(db, PROJECT_NORM_BACKFILL_KEY, { completed: true });
+    setMeta(db, EXPLICIT_SOURCE_FINGERPRINT_KEY, { completed: true });
     tightenSqlitePermissions(archiveDbPath);
     return db;
   }
@@ -248,6 +254,17 @@ export function openArchiveDb(archiveDbPath) {
       if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db);
     });
   }
+  const existingExplicitCols = db.prepare("PRAGMA table_info(explicit_memories)").all();
+  if (existingExplicitCols.length > 0 && !existingExplicitCols.some((col) => col.name === "source_fingerprint")) {
+    runImmediateTx(db, () => {
+      db.exec("CREATE TABLE IF NOT EXISTS ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+      const cols = db.prepare("PRAGMA table_info(explicit_memories)").all();
+      if (!cols.some((col) => col.name === "source_fingerprint")) {
+        db.exec("ALTER TABLE explicit_memories ADD COLUMN source_fingerprint TEXT;");
+      }
+      setMeta(db, EXPLICIT_SOURCE_FINGERPRINT_KEY, { completed: true });
+    });
+  }
   db.exec(SCHEMA_SQL);
   if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) {
     runImmediateTx(db, () => { if (!getMeta(db, LAST_USER_AT_MS_BACKFILL_KEY)) backfillLastUserAtMs(db); });
@@ -257,6 +274,11 @@ export function openArchiveDb(archiveDbPath) {
   }
   if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) {
     runImmediateTx(db, () => { if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) migrateMessagesFtsExternalContent(db); });
+  }
+  if (!getMeta(db, EXPLICIT_SOURCE_FINGERPRINT_KEY)) {
+    runImmediateTx(db, () => {
+      if (!getMeta(db, EXPLICIT_SOURCE_FINGERPRINT_KEY)) setMeta(db, EXPLICIT_SOURCE_FINGERPRINT_KEY, { completed: true });
+    });
   }
   tightenSqlitePermissions(archiveDbPath);
   return db;
@@ -1040,6 +1062,7 @@ export function saveExplicitMemory(
     project = null,
     source = "explicit",
     id = null,
+    sourceFingerprint = null,
     now = new Date(),
     stripPrivateTags = true,
   } = {},
@@ -1060,6 +1083,7 @@ export function saveExplicitMemory(
     shouldStripPrivate && project !== null && project !== undefined ? stripPrivateTagBlocks(project) : project;
   const cleanCategory = normalizeOptionalTag(rawCategory);
   const cleanProject = normalizeOptionalTag(rawProject);
+  const cleanFingerprint = normalizeOptionalTag(sourceFingerprint);
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
   const memId = id ? sanitizeSingleLine(id) : `mem_${crypto.randomBytes(6).toString("hex")}`;
   const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));
@@ -1067,9 +1091,9 @@ export function saveExplicitMemory(
   runImmediateTx(db, () => {
     db.prepare(
       `INSERT INTO explicit_memories
-        (id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL, NULL)`,
-    ).run(memId, cleanContent, searchText, cleanCategory, cleanProject, cleanSource, ts.iso, ts.ms, ts.iso, ts.ms);
+        (id, content, search_text, category, project, source, status, source_fingerprint, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL, NULL)`,
+    ).run(memId, cleanContent, searchText, cleanCategory, cleanProject, cleanSource, cleanFingerprint, ts.iso, ts.ms, ts.iso, ts.ms);
 
     db.prepare(
       `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
@@ -1079,6 +1103,148 @@ export function saveExplicitMemory(
 
   const row = db.prepare(`SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ?`).get(memId);
   return formatExplicitRow(row);
+}
+
+/**
+ * Bulk-import explicit memories inside a single SQLite transaction with
+ * deterministic `source_fingerprint` deduplication.
+ */
+export function importExplicitMemories(
+  db,
+  records = [],
+  { dryRun = false, stripPrivateTags = true, now = new Date() } = {},
+) {
+  const shouldStripPrivate = stripPrivateTags !== false;
+  const items = Array.isArray(records) ? records : [];
+  const defaultNowMs = now instanceof Date ? now.getTime() : Number(now) || Date.now();
+  const seenFingerprints = new Set();
+  const insertedIds = [];
+  let inserted = 0;
+  let skipped = 0;
+  const invalidItems = [];
+
+  const canCheckDb = Boolean(db && hasTable(db, "explicit_memories"));
+  const hasFingerprintCol =
+    canCheckDb &&
+    db.prepare("PRAGMA table_info(explicit_memories)").all().some((col) => col.name === "source_fingerprint");
+  const findByFingerprint = hasFingerprintCol
+    ? db.prepare("SELECT id FROM explicit_memories WHERE source_fingerprint = ? LIMIT 1")
+    : null;
+
+  const prepared = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const rec = items[i];
+    if (!rec || typeof rec !== "object") {
+      invalidItems.push({ index: i, reason: "Record must be an object" });
+      continue;
+    }
+    const cleanSource = normalizeOptionalTag(rec.source) || "import";
+    const cleanContent = stripSystemWrappers(String(rec.content ?? ""), {
+      source: cleanSource,
+      role: "explicit",
+      stripPrivateTags: shouldStripPrivate,
+    }).trim();
+    if (!cleanContent) {
+      invalidItems.push({ index: rec.index ?? i, reason: "Empty content after redaction" });
+      continue;
+    }
+    const rawCategory =
+      shouldStripPrivate && rec.category !== null && rec.category !== undefined
+        ? stripPrivateTagBlocks(rec.category)
+        : rec.category;
+    const rawProject =
+      shouldStripPrivate && rec.project !== null && rec.project !== undefined
+        ? stripPrivateTagBlocks(rec.project)
+        : rec.project;
+    const cleanCategory = normalizeOptionalTag(
+      rawCategory !== null && rawCategory !== undefined
+        ? stripSystemWrappers(String(rawCategory), { source: cleanSource, role: "explicit", stripPrivateTags: shouldStripPrivate })
+        : null,
+    );
+    const cleanProject = normalizeOptionalTag(
+      rawProject !== null && rawProject !== undefined
+        ? stripSystemWrappers(String(rawProject), { source: cleanSource, role: "explicit", stripPrivateTags: shouldStripPrivate })
+        : null,
+    );
+    const fingerprint = normalizeOptionalTag(rec.sourceFingerprint ?? rec.source_fingerprint);
+    if (fingerprint) {
+      if (seenFingerprints.has(fingerprint) || (findByFingerprint && findByFingerprint.get(fingerprint))) {
+        skipped += 1;
+        continue;
+      }
+      seenFingerprints.add(fingerprint);
+    }
+
+    const createdTs = toIsoAndMs(rec.createdAt ?? rec.created_at ?? defaultNowMs, new Date(defaultNowMs));
+    const updatedTs = toIsoAndMs(rec.updatedAt ?? rec.updated_at ?? createdTs.ms, new Date(createdTs.ms));
+    const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));
+    prepared.push({
+      content: cleanContent,
+      searchText,
+      category: cleanCategory,
+      project: cleanProject,
+      source: cleanSource,
+      fingerprint,
+      createdTs,
+      updatedTs,
+    });
+  }
+
+  if (dryRun) {
+    return {
+      inserted: prepared.length,
+      skipped,
+      invalid: invalidItems.length,
+      ids: [],
+      invalidItems,
+    };
+  }
+
+  if (prepared.length > 0) {
+    runImmediateTx(db, () => {
+      const checkFp = db.prepare("SELECT id FROM explicit_memories WHERE source_fingerprint = ? LIMIT 1");
+      const insertRow = db.prepare(
+        `INSERT INTO explicit_memories
+          (id, content, search_text, category, project, source, status, source_fingerprint, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL, NULL)`,
+      );
+      const insertFts = db.prepare(
+        `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const item of prepared) {
+        if (item.fingerprint && checkFp.get(item.fingerprint)) {
+          skipped += 1;
+          continue;
+        }
+        const memId = `mem_${crypto.randomBytes(6).toString("hex")}`;
+        insertRow.run(
+          memId,
+          item.content,
+          item.searchText,
+          item.category,
+          item.project,
+          item.source,
+          item.fingerprint,
+          item.createdTs.iso,
+          item.createdTs.ms,
+          item.updatedTs.iso,
+          item.updatedTs.ms,
+        );
+        insertFts.run(memId, item.category || "", item.project || "", item.content, item.searchText);
+        inserted += 1;
+        insertedIds.push(memId);
+      }
+    });
+  }
+
+  return {
+    inserted,
+    skipped,
+    invalid: invalidItems.length,
+    ids: insertedIds,
+    invalidItems,
+  };
 }
 
 export function listExplicitMemories(

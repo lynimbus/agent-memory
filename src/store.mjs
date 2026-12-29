@@ -11,6 +11,7 @@ export {
   editExplicitMemory,
   forgetExplicitMemory,
   getMeta,
+  importExplicitMemories,
   ingestBatch,
   listExplicitMemories,
   listRecentForgottenMemories,

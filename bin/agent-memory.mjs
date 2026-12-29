@@ -445,6 +445,61 @@ function formatTargetsCommandTty(cmd, data) {
   return `${lines.join("\n")}\n`;
 }
 
+function formatImportTty(data) {
+  const dryTag = data?.dryRun ? " preview (dry-run — no changes written)" : " complete";
+  const lines = [
+    `Import${dryTag}`,
+    `  Format: ${data?.format || "unknown"} (${data?.kind || "explicit"})`,
+  ];
+  if (data?.path) {
+    lines.push(`  Source: ${data.path}`);
+  }
+  if (data?.kind === "conversations") {
+    lines.push(`  Sessions: ${data?.sessionsUpserted ?? data?.sessions ?? 0}`);
+  }
+  lines.push(
+    `  ${data?.dryRun ? "Planned" : "Result"}: inserted=${data?.inserted ?? 0}, skipped=${data?.skipped ?? 0}, invalid=${data?.invalid ?? 0} (total=${data?.total ?? 0})`,
+  );
+  if (Array.isArray(data?.invalidItems) && data.invalidItems.length > 0) {
+    lines.push("  Invalid entries:");
+    for (const item of data.invalidItems.slice(0, 10)) {
+      lines.push(`    - [${item.index}] ${item.reason}`);
+    }
+    if (data.invalidItems.length > 10) {
+      lines.push(`    ... (${data.invalidItems.length - 10} more)`);
+    }
+  }
+  if (!data?.dryRun && data?.kind === "explicit") {
+    lines.push(data?.inject ? "  Targets refreshed." : "  Targets: skipped");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatExportTty(data) {
+  if (data?.out) {
+    const lines = [
+      "Export complete",
+      `  Format: ${data.format || "json"}`,
+      `  Output: ${data.out}`,
+      `  Memories: ${data.count ?? 0}`,
+      `  Bytes: ${data.bytes ?? 0}`,
+    ];
+    return `${lines.join("\n")}\n`;
+  }
+  if (data?.format === "markdown" && typeof data?.content === "string") {
+    return data.content.endsWith("\n") ? data.content : `${data.content}\n`;
+  }
+  const count = data?.count ?? (Array.isArray(data?.memories) ? data.memories.length : 0);
+  const lines = [
+    `Export (${data?.format || "json"})`,
+    `  Memories: ${count}`,
+  ];
+  if (data?.exportedAt) {
+    lines.push(`  Exported at: ${data.exportedAt}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY), json = false } = {}) {
   if (json || !isTTY) {
     return `${JSON.stringify(data, null, 2)}\n`;
@@ -479,6 +534,10 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatBackupTty(data);
     case "restore":
       return formatRestoreTty(data);
+    case "import":
+      return formatImportTty(data);
+    case "export":
+      return formatExportTty(data);
     case "recommend":
       return formatRecommendTty(data);
     case "search":
@@ -1218,6 +1277,31 @@ async function handleRestore({ cfg, positional, flags }) {
   });
 }
 
+async function handleImport({ cfg, positional, flags }) {
+  const { runImport } = await import("../src/import-export.mjs");
+  const format = positional[0];
+  const filePath = positional[1];
+  return runImport(cfg, {
+    format,
+    filePath,
+    dryRun: optBool(flags, "dry-run"),
+    project: parseProjectFlag(flags),
+    category: optStr(flags, "category"),
+    noInject: optBool(flags, "no-inject"),
+  });
+}
+
+async function handleExport({ cfg, flags }) {
+  const { runExport } = await import("../src/import-export.mjs");
+  return runExport(cfg, {
+    format: optStr(flags, "format", "json"),
+    out: optStr(flags, "out"),
+    category: optStr(flags, "category"),
+    project: parseProjectFlag(flags),
+    status: optStr(flags, "status", "active"),
+  });
+}
+
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
@@ -1243,6 +1327,8 @@ export const COMMAND_HANDLERS = Object.freeze({
   doctor: handleDoctor,
   backup: handleBackup,
   restore: handleRestore,
+  import: handleImport,
+  export: handleExport,
 });
 
 async function main() {
@@ -1274,7 +1360,12 @@ async function main() {
     throw new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);
   }
   emitConfigWarnings(cfg);
-  out(cmd, await handler({ cfg, positional, flags }), flags);
+  const result = await handler({ cfg, positional, flags });
+  if (cmd === "export" && !flags.out && !optBool(flags, "json") && result?.format === "markdown" && typeof result?.content === "string") {
+    process.stdout.write(result.content);
+    return;
+  }
+  out(cmd, result, flags);
 }
 
 function isMainModule() {

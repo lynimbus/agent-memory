@@ -33,6 +33,8 @@ export const COMMAND_ORDER = Object.freeze([
   "doctor",
   "backup",
   "restore",
+  "import",
+  "export",
 ]);
 
 /**
@@ -713,6 +715,75 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory restore latest --dry-run",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
+    ]),
+  }),
+  import: Object.freeze({
+    summary: "Import explicit memories or conversation history from external formats with deduplication",
+    usage: "<format> <path>",
+    flags: Object.freeze({
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview planned inserted, skipped, and invalid counts without modifying storage or targets",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Default project tag to apply when imported entries omit a project",
+      }),
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Default category to apply when imported explicit memories omit a category",
+      }),
+      "no-inject": Object.freeze({
+        type: "boolean",
+        description: "Skip refreshing configured agent targets after importing explicit memories",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory import json memories.json --dry-run",
+      "agent-memory import mem0 mem0-export.json --project my-app",
+      "agent-memory import markdown notes.md --category preference",
+      "agent-memory import claude-export conversations.json",
+      "agent-memory import chatgpt conversations.json",
+    ]),
+  }),
+  export: Object.freeze({
+    summary: "Export explicit memories to portable JSON or Markdown format",
+    usage: "",
+    flags: Object.freeze({
+      format: Object.freeze({
+        type: "string",
+        valueLabel: "<format>",
+        defaultLabel: "json",
+        description: "Output format (json or markdown)",
+      }),
+      out: Object.freeze({
+        type: "string",
+        valueLabel: "<path>",
+        description: "Write exported output atomically to a file (mode 0600) instead of stdout",
+      }),
+      category: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter exported explicit memories by category",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter exported explicit memories by project",
+      }),
+      status: Object.freeze({
+        type: "string",
+        valueLabel: "<status>",
+        defaultLabel: "active",
+        description: "Filter exported explicit memories by status (active, forgotten, all)",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory export --format json --out memories.json",
+      "agent-memory export --format markdown --out memories.md --project my-app",
+      "agent-memory export --format json --status all",
     ]),
   }),
 });
