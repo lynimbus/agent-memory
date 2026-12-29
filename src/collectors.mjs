@@ -72,23 +72,53 @@ function extractExplicitExitCode(obj) {
   return null;
 }
 
-function truncateUtf8HeadTail(text, maxBytes, { preferTail = false } = {}) {
-  const buf = Buffer.from(text, "utf8");
-  if (buf.length <= maxBytes) return text;
-  const marker = "\n… (truncated)\n";
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  if (maxBytes <= markerBytes + 32) {
-    return buf.subarray(0, Math.max(0, maxBytes)).toString("utf8").replace(/\uFFFD+$/, "");
+const TRUNCATE_MARKER = "\n… (truncated)\n";
+const TRUNCATE_MARKER_BYTES = Buffer.byteLength(TRUNCATE_MARKER, "utf8");
+
+function sliceUtf8Head(text, byteBudget) {
+  const n = Math.max(0, byteBudget);
+  if (n === 0 || !text) return "";
+  let end = Math.min(text.length, n);
+  if (end < text.length) {
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end += 1;
+    }
   }
-  const usable = maxBytes - markerBytes;
+  const buf = Buffer.from(text.slice(0, end), "utf8");
+  return buf.subarray(0, n).toString("utf8").replace(/\uFFFD+$/, "");
+}
+
+function sliceUtf8Tail(text, byteBudget) {
+  const n = Math.max(0, byteBudget);
+  if (n === 0 || !text) return "";
+  let start = Math.max(0, text.length - n);
+  if (start > 0) {
+    const firstCode = text.charCodeAt(start);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      start -= 1;
+    }
+  }
+  const buf = Buffer.from(text.slice(start), "utf8");
+  return buf.subarray(Math.max(0, buf.length - n)).toString("utf8").replace(/^\uFFFD+/, "");
+}
+
+export function truncateUtf8HeadTail(text, maxBytes, { preferTail = false } = {}) {
+  if (text.length <= maxBytes && Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  if (maxBytes <= TRUNCATE_MARKER_BYTES + 32) {
+    return sliceUtf8Head(text, maxBytes);
+  }
+  const usable = maxBytes - TRUNCATE_MARKER_BYTES;
   if (!preferTail) {
-    return `${buf.subarray(0, usable).toString("utf8").replace(/\uFFFD+$/, "").trimEnd()}\n… (truncated)`;
+    return `${sliceUtf8Head(text, usable).trimEnd()}\n… (truncated)`;
   }
   const headBytes = Math.floor(usable * 0.4);
   const tailBytes = usable - headBytes;
-  const head = buf.subarray(0, headBytes).toString("utf8").replace(/\uFFFD+$/, "").trimEnd();
-  const tail = buf.subarray(buf.length - tailBytes).toString("utf8").replace(/^\uFFFD+/, "").trimStart();
-  return `${head}${marker}${tail}`;
+  const head = sliceUtf8Head(text, headBytes).trimEnd();
+  const tail = sliceUtf8Tail(text, tailBytes).trimStart();
+  return `${head}${TRUNCATE_MARKER}${tail}`;
 }
 
 /**
@@ -116,11 +146,13 @@ export function formatToolResultForL2(
     stripPrivateTags: shouldStripPrivate,
   });
   const hasNonZeroExit = typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0;
-  const matchesNonZeroExit = cleanText ? TOOL_RESULT_NONZERO_EXIT_RE.test(cleanText) : false;
-  const matchesErrorSignal = cleanText ? TOOL_RESULT_ERROR_SIGNAL_RE.test(cleanText) : false;
-  const isFailure = Boolean(isError || hasNonZeroExit || matchesNonZeroExit || matchesErrorSignal);
-
   if (!cleanText && !isError && !hasNonZeroExit) return null;
+
+  const isFailure = Boolean(
+    isError ||
+      hasNonZeroExit ||
+      (cleanText && (TOOL_RESULT_NONZERO_EXIT_RE.test(cleanText) || TOOL_RESULT_ERROR_SIGNAL_RE.test(cleanText))),
+  );
 
   const isKeyCompact =
     !isFailure &&
