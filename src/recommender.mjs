@@ -17,7 +17,7 @@ import {
   normalizeProjectPath,
 } from "./config.mjs";
 import { scoreCandidates } from "./decision-model.mjs";
-import { readCurrentMemory } from "./dreaming.mjs";
+import { readCurrentMemory } from "./memory-repo.mjs";
 import {
   DEFAULT_LANGUAGE,
   formatHeuristicReason,

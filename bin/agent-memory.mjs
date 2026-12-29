@@ -732,7 +732,7 @@ export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
     throw new Error("commit ref is required. Run `agent-memory history` to list available commits.");
   }
   const [{ previewRollbackMemory, rollbackMemory }, { injectTargets }, utilsMod] = await Promise.all([
-    import("../src/dreaming.mjs"),
+    import("../src/memory-repo.mjs"),
     import("../src/targets.mjs"),
     dryRun ? null : import("../src/utils.mjs"),
   ]);
@@ -999,7 +999,7 @@ async function handleUninstallTargets({ cfg, flags }) {
 }
 
 async function handleHistory({ cfg, flags }) {
-  const { getHistory } = await import("../src/dreaming.mjs");
+  const { getHistory } = await import("../src/memory-repo.mjs");
   return getHistory(cfg.repoDir, { limit: optNum(flags, "limit", 15) });
 }
 
@@ -1102,7 +1102,7 @@ async function handleStatus({ cfg }) {
     { inspectTargets },
   ] = await Promise.all([
     import("../src/config.mjs"),
-    import("../src/dreaming.mjs"),
+    import("../src/memory-repo.mjs"),
     import("../src/recent.mjs"),
     import("../src/store.mjs"),
     import("../src/target-readiness.mjs"),

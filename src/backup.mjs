@@ -19,7 +19,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { expandHome } from "./config.mjs";
-import { getHeadCommit } from "./dreaming.mjs";
+import { getHeadCommit } from "./memory-repo.mjs";
 import { injectTargets } from "./targets.mjs";
 import { atomicWriteText, safeChmodSync, withLock } from "./utils.mjs";
 

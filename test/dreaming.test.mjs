@@ -3013,3 +3013,23 @@ test("Dreaming prompts split L0 into static vs volatile KV-overwrite state with 
   assert.match(packed.transcript, /排查构建报错/);
   assert.ok(!packed.transcript.includes("SECRET_TOOL_NOISE_999"));
 });
+
+test("src/dreaming.mjs re-exports all 7 Git memory repository functions from src/memory-repo.mjs", async () => {
+  const [memoryRepo, dreaming] = await Promise.all([
+    import("../src/memory-repo.mjs"),
+    import("../src/dreaming.mjs"),
+  ]);
+  const repoExports = [
+    "ensureMemoryRepo",
+    "commitMemoryRepo",
+    "getHeadCommit",
+    "getHistory",
+    "previewRollbackMemory",
+    "rollbackMemory",
+    "readCurrentMemory",
+  ];
+  for (const name of repoExports) {
+    assert.equal(typeof memoryRepo[name], "function", `src/memory-repo.mjs should export ${name}`);
+    assert.equal(dreaming[name], memoryRepo[name], `src/dreaming.mjs should re-export ${name} from src/memory-repo.mjs`);
+  }
+});

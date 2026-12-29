@@ -5,11 +5,8 @@
  *   - MEMORY.md (L0): Holistic evolving user profile, preferences, active projects/decisions,
  *                     and rolling 72h working state (contradictions reconciled, timelines updated).
  *   - INDEX.md  (L1): Compact topic/project directory with dates & session_id pointers to L2.
+ * Re-exports Git memory repository helpers from `./memory-repo.mjs` for backward compatibility.
  */
-
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
 
 import {
   buildDreamingUserPrompt,
@@ -18,264 +15,39 @@ import {
   getDreamingSystemPrompt,
 } from "./i18n.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
+import {
+  commitMemoryRepo,
+  ensureMemoryRepo,
+  getHeadCommit,
+  getLatestCommitTimestampMs,
+  readCurrentMemory,
+} from "./memory-repo.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
   isNoiseSession,
   isSyntheticUserMessage,
-  safeChmodSync,
   sanitizeSingleLine,
   truncateText,
 } from "./utils.mjs";
 
-function runGitRaw(repoDir, args) {
-  return execFileSync("git", ["-C", repoDir, ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
+const MS_PER_HOUR = 3_600_000;
+const MS_PER_DAY = 86_400_000;
+const DEFAULT_RECENT_MESSAGE_LIMIT = 400;
+const DEFAULT_MAX_ASSISTANT_CHARS = 450;
+const DEFAULT_EXPLICIT_MEMORY_LIMIT = 200;
+const DEFAULT_RECENT_FORGOTTEN_DAYS = 30;
+const DEFAULT_RECENT_FORGOTTEN_LIMIT = 25;
 
-function runGit(repoDir, args) {
-  return runGitRaw(repoDir, args).trim();
-}
-
-export function ensureMemoryRepo(repoDir) {
-  fs.mkdirSync(repoDir, { recursive: true, mode: 0o700 });
-  safeChmodSync(repoDir, 0o700);
-  const gitDir = path.join(repoDir, ".git");
-  if (!fs.existsSync(gitDir)) {
-    runGit(repoDir, ["init", "-q"]);
-    runGit(repoDir, ["config", "user.name", "agent-memory"]);
-    runGit(repoDir, ["config", "user.email", "agent-memory@local"]);
-  }
-  safeChmodSync(gitDir, 0o700);
-}
-
-export function commitMemoryRepo(repoDir, message) {
-  ensureMemoryRepo(repoDir);
-  const status = runGit(repoDir, ["status", "--porcelain"]);
-  if (!status) {
-    return { committed: false, head: getHeadCommit(repoDir) };
-  }
-  runGit(repoDir, ["add", "MEMORY.md", "INDEX.md"]);
-  runGit(repoDir, ["commit", "-q", "-m", sanitizeSingleLine(message || "memory(dream): update")]);
-  return { committed: true, head: getHeadCommit(repoDir) };
-}
-
-export function getHeadCommit(repoDir) {
-  if (!fs.existsSync(path.join(repoDir, ".git"))) return null;
-  try {
-    return runGit(repoDir, ["rev-parse", "HEAD"]);
-  } catch {
-    return null;
-  }
-}
-
-function getLatestCommitTimestampMs(repoDir) {
-  if (!fs.existsSync(path.join(repoDir, ".git"))) return null;
-  try {
-    const out = runGit(repoDir, ["log", "-1", "--format=%ct"]);
-    if (!out) return null;
-    const sec = Number(out);
-    return Number.isFinite(sec) ? sec * 1000 : null;
-  } catch {
-    return null;
-  }
-}
-
-export function getHistory(repoDir, { limit = 15 } = {}) {
-  if (!fs.existsSync(path.join(repoDir, ".git"))) return [];
-  try {
-    const out = runGit(repoDir, ["log", `-n`, String(limit), "--format=%H\t%h\t%aI\t%s"]);
-    if (!out) return [];
-    return out.split("\n").map((line) => {
-      const [hash, shortHash, date, subject] = line.split("\t");
-      return { hash, shortHash, date, subject };
-    });
-  } catch {
-    return [];
-  }
-}
-
-const ROLLBACK_MEMORY_FILES = ["MEMORY.md", "INDEX.md"];
-
-function resolveRollbackCommit(repoDir, commitRef) {
-  const ref = String(commitRef ?? "").trim();
-  if (!ref || ref.startsWith("-")) {
-    throw new Error(
-      `Invalid rollback commit reference${ref ? ` "${ref}"` : ""}. Run \`agent-memory history\` to list available commits.`,
-    );
-  }
-
-  const gitDir = path.join(repoDir, ".git");
-  if (!fs.existsSync(gitDir)) {
-    throw new Error(
-      `No memory history found (missing ${gitDir}); cannot rollback to "${ref}". Run \`agent-memory history\` to list available commits.`,
-    );
-  }
-
-  let resolvedHash;
-  try {
-    resolvedHash = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
-  } catch {
-    throw new Error(
-      `Invalid rollback commit reference "${ref}": commit not found in memory repository. Run \`agent-memory history\` to list available commits.`,
-    );
-  }
-
-  let files = [];
-  try {
-    const listed = runGit(repoDir, ["ls-tree", "--name-only", resolvedHash, "--", ...ROLLBACK_MEMORY_FILES]);
-    files = listed
-      .split("\n")
-      .map((s) => s.trim())
-      .filter((s) => ROLLBACK_MEMORY_FILES.includes(s));
-  } catch {
-    throw new Error(
-      `Unable to inspect commit "${ref}" in memory repository. Run \`agent-memory history\` to list available commits.`,
-    );
-  }
-
-  if (files.length === 0) {
-    throw new Error(
-      `Invalid rollback commit reference "${ref}": commit does not contain MEMORY.md or INDEX.md. Run \`agent-memory history\` to list available commits.`,
-    );
-  }
-
-  let commit = { hash: resolvedHash, shortHash: resolvedHash.slice(0, 7), date: null, subject: "" };
-  try {
-    const metaLine = runGit(repoDir, ["show", "-s", "--format=%H\t%h\t%aI\t%s", resolvedHash]);
-    const [hash, shortHash, date, subject] = metaLine.split("\t");
-    if (hash) {
-      commit = { hash, shortHash: shortHash || hash.slice(0, 7), date: date || null, subject: subject || "" };
-    }
-  } catch {
-    // Keep fallback commit metadata derived from resolvedHash
-  }
-
-  return { ref, commit, files };
-}
-
-function summarizeTextDiff(currentText, targetText) {
-  const cur = String(currentText ?? "");
-  const tgt = String(targetText ?? "");
-  const changed = cur !== tgt;
-  const curTrim = cur.trim();
-  const tgtTrim = tgt.trim();
-
-  if (!changed) {
-    return {
-      changed: false,
-      currentChars: curTrim.length,
-      targetChars: tgtTrim.length,
-      charDelta: 0,
-      addedLines: 0,
-      removedLines: 0,
-    };
-  }
-
-  const curLines = curTrim ? curTrim.split(/\r?\n/) : [];
-  const tgtLines = tgtTrim ? tgtTrim.split(/\r?\n/) : [];
-  const curCounts = new Map();
-  for (const line of curLines) {
-    curCounts.set(line, (curCounts.get(line) || 0) + 1);
-  }
-  let addedLines = 0;
-  for (const line of tgtLines) {
-    const remaining = curCounts.get(line) || 0;
-    if (remaining > 0) {
-      curCounts.set(line, remaining - 1);
-    } else {
-      addedLines += 1;
-    }
-  }
-  let removedLines = 0;
-  for (const remaining of curCounts.values()) {
-    removedLines += remaining;
-  }
-
-  return {
-    changed: true,
-    currentChars: curTrim.length,
-    targetChars: tgtTrim.length,
-    charDelta: tgtTrim.length - curTrim.length,
-    addedLines,
-    removedLines,
-  };
-}
-
-export function previewRollbackMemory(repoDir, commitRef) {
-  const resolved = resolveRollbackCommit(repoDir, commitRef);
-  const fileSummaries = {};
-  const restoredRaw = {};
-
-  for (const name of ROLLBACK_MEMORY_FILES) {
-    const diskPath = path.join(repoDir, name);
-    const currentRaw = fs.existsSync(diskPath) ? fs.readFileSync(diskPath, "utf8") : "";
-    const presentInCommit = resolved.files.includes(name);
-    let targetRaw = currentRaw;
-    if (presentInCommit) {
-      try {
-        targetRaw = runGitRaw(repoDir, ["show", `${resolved.commit.hash}:${name}`]);
-      } catch {
-        throw new Error(
-          `Failed to read ${name} from commit "${resolved.ref}". Run \`agent-memory history\` to choose a valid memory commit.`,
-        );
-      }
-    }
-    restoredRaw[name] = targetRaw;
-    fileSummaries[name] = {
-      presentInCommit,
-      ...summarizeTextDiff(currentRaw, targetRaw),
-    };
-  }
-
-  return {
-    dryRun: true,
-    ref: resolved.ref,
-    commit: resolved.commit,
-    files: resolved.files,
-    memory: {
-      changed: Object.values(fileSummaries).some((f) => f.changed),
-      files: fileSummaries,
-    },
-    restoredContent: {
-      memoryMd: restoredRaw["MEMORY.md"].trim(),
-      indexMd: restoredRaw["INDEX.md"].trim(),
-    },
-  };
-}
-
-export function rollbackMemory(repoDir, commitRef) {
-  const resolved = resolveRollbackCommit(repoDir, commitRef);
-  ensureMemoryRepo(repoDir);
-
-  try {
-    runGit(repoDir, ["checkout", resolved.commit.hash, "--", ...resolved.files]);
-  } catch {
-    throw new Error(
-      `Failed to restore ${resolved.files.join(" and ")} from commit "${resolved.ref}". Run \`agent-memory history\` to choose a valid memory commit.`,
-    );
-  }
-
-  for (const name of resolved.files) {
-    safeChmodSync(path.join(repoDir, name), 0o600);
-  }
-
-  try {
-    return commitMemoryRepo(repoDir, `memory(rollback): restore to ${resolved.ref}`);
-  } catch {
-    throw new Error(
-      `Failed to commit rollback to "${resolved.ref}". Run \`agent-memory history\` to inspect memory repository state.`,
-    );
-  }
-}
-
-export function readCurrentMemory(cfg) {
-  const memoryMd = fs.existsSync(cfg.memoryMdPath) ? fs.readFileSync(cfg.memoryMdPath, "utf8").trim() : "";
-  const indexMd = fs.existsSync(cfg.indexMdPath) ? fs.readFileSync(cfg.indexMdPath, "utf8").trim() : "";
-  return { memoryMd, indexMd };
-}
+export {
+  commitMemoryRepo,
+  ensureMemoryRepo,
+  getHeadCommit,
+  getHistory,
+  previewRollbackMemory,
+  readCurrentMemory,
+  rollbackMemory,
+} from "./memory-repo.mjs";
 
 function compactAssistantContent(content, maxChars) {
   const lines = String(content ?? "").split(/\r?\n/);
@@ -331,7 +103,7 @@ function trimSingleSessionBlockToBudget(header, turnLines, budget) {
 
 export function formatTranscriptForDreaming(
   messages,
-  { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = 450 } = {},
+  { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = DEFAULT_MAX_ASSISTANT_CHARS } = {},
 ) {
   const budget = Math.max(1, Number(maxInputChars) || 32_000);
   const bySession = new Map();
@@ -558,7 +330,7 @@ export async function callDreamingLlm(
   const systemPrompt = getDreamingSystemPrompt(language);
   const nowMs = Date.parse(String(nowIso ?? ""));
   const staleCutoffDate = Number.isFinite(nowMs)
-    ? new Date(nowMs - 7 * 86_400_000).toISOString().slice(0, 10)
+    ? new Date(nowMs - 7 * MS_PER_DAY).toISOString().slice(0, 10)
     : null;
   const userPrompt = buildDreamingUserPrompt(
     {
@@ -614,26 +386,26 @@ export function prepareDreaming(
   { lookbackHours = cfg.dreaming.lookbackHours, now = new Date() } = {},
 ) {
   const store = createStoreApi(cfg);
-  const sinceIso = new Date(now.getTime() - Math.max(1, lookbackHours) * 3_600_000).toISOString();
-  const recent = store.recentMessages({ sinceIso, limit: 400 });
+  const sinceIso = new Date(now.getTime() - Math.max(1, lookbackHours) * MS_PER_HOUR).toISOString();
+  const recent = store.recentMessages({ sinceIso, limit: DEFAULT_RECENT_MESSAGE_LIMIT });
 
   const formatted =
     recent.length > 0
       ? formatTranscriptForDreaming(recent, {
           maxInputChars: cfg.dreaming.maxInputChars,
           maxMsgChars: cfg.dreaming.maxMsgChars,
-          maxAssistantChars: cfg.dreaming.maxAssistantChars ?? 450,
+          maxAssistantChars: cfg.dreaming.maxAssistantChars ?? DEFAULT_MAX_ASSISTANT_CHARS,
         })
       : { transcript: "", includedSessionCount: 0, omittedSessionCount: 0, truncated: false };
 
   const current = readCurrentMemory(cfg);
   const baseHead = getHeadCommit(cfg.repoDir);
   const latestCommitMs = getLatestCommitTimestampMs(cfg.repoDir);
-  const explicitMemories = store.listExplicit({ status: "active", limit: 200 });
-  const forgottenDays = Math.max(1, Number(cfg.explicitMemories?.recentForgottenDays) || 30);
-  const forgottenLimit = Math.max(1, Number(cfg.explicitMemories?.recentForgottenLimit) || 25);
+  const explicitMemories = store.listExplicit({ status: "active", limit: DEFAULT_EXPLICIT_MEMORY_LIMIT });
+  const forgottenDays = Math.max(1, Number(cfg.explicitMemories?.recentForgottenDays) || DEFAULT_RECENT_FORGOTTEN_DAYS);
+  const forgottenLimit = Math.max(1, Number(cfg.explicitMemories?.recentForgottenLimit) || DEFAULT_RECENT_FORGOTTEN_LIMIT);
   const forgottenMemories = store.recentForgotten({
-    sinceMs: now.getTime() - forgottenDays * 86_400_000,
+    sinceMs: now.getTime() - forgottenDays * MS_PER_DAY,
     limit: forgottenLimit,
   });
 
@@ -702,6 +474,8 @@ export async function synthesizeDreaming(
 export function commitDreaming(cfg, prepared, result, { dryRun = false } = {}) {
   const prevMemoryMd = String(prepared?.memoryMd ?? "").trim();
   const prevIndexMd = String(prepared?.indexMd ?? "").trim();
+  // Defensive re-validation for direct callers or custom `callApi` implementations
+  // that bypass `callDreamingLlm`'s own `validateDreamingOutput` check.
   const validated = validateDreamingOutput(result, {
     prevMemoryMd,
     prevIndexMd,

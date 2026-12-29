@@ -3796,6 +3796,31 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
   assert.ok(!cliBinGraph.builtins.includes("node:sqlite"));
   assert.ok(!cliBinGraph.builtins.includes("node:worker_threads"));
 
+  // 4b. src/memory-repo.mjs keeps static import graph lightweight and non-synthesis callers stay decoupled from src/dreaming.mjs
+  const memoryRepoGraph = collectStaticGraph("src/memory-repo.mjs");
+  assert.deepEqual(memoryRepoGraph.localFiles, [
+    "src/message-clean.mjs",
+    "src/text-search.mjs",
+    "src/utils.mjs",
+  ]);
+  assert.deepEqual(memoryRepoGraph.builtins, [
+    "node:child_process",
+    "node:fs",
+    "node:os",
+    "node:path",
+  ]);
+  assert.ok(!memoryRepoGraph.localFiles.includes("src/dreaming.mjs"));
+  assert.ok(!memoryRepoGraph.localFiles.includes("src/i18n.mjs"));
+  assert.ok(!memoryRepoGraph.localFiles.includes("src/llm.mjs"));
+  assert.ok(!memoryRepoGraph.localFiles.includes("src/store.mjs"));
+  assert.ok(!memoryRepoGraph.builtins.includes("node:sqlite"));
+
+  for (const caller of ["src/backup.mjs", "src/recommender.mjs", "src/targets.mjs"]) {
+    const callerGraph = collectStaticGraph(caller);
+    assert.ok(callerGraph.localFiles.includes("src/memory-repo.mjs"), `${caller} should depend on src/memory-repo.mjs`);
+    assert.ok(!callerGraph.localFiles.includes("src/dreaming.mjs"), `${caller} must not depend on src/dreaming.mjs`);
+  }
+
   // 5. Runtime module-load check: --help, --version, agent-memory-mcp --version, and config do not load heavy modules
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lazy-load-"));
   try {

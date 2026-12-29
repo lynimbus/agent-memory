@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { getTargetMode, isEnabled } from "./config.mjs";
-import { readCurrentMemory } from "./dreaming.mjs";
+import { readCurrentMemory } from "./memory-repo.mjs";
 import { readExplicitMemoriesWithMeta } from "./explicit.mjs";
 import { formatMarkdownTruncationFooter, getTargetMemoryTemplates } from "./i18n.mjs";
 import { readRecentConversations } from "./recent.mjs";
