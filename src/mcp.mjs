@@ -28,7 +28,7 @@ import { parseTimeBoundMs } from "./utils.mjs";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export { SERVER_INFO };
 
-export const READ_ONLY_TOOL_ANNOTATIONS = Object.freeze({
+const READ_ONLY_TOOL_ANNOTATIONS = Object.freeze({
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,

@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 
 import { SERVER_INFO } from "./meta.mjs";
 
-export const CLI_NAME = SERVER_INFO.name;
+const CLI_NAME = SERVER_INFO.name;
 export const CLI_VERSION = SERVER_INFO.version;
 
 /**
@@ -38,7 +38,7 @@ export const COMMAND_ORDER = Object.freeze([
 /**
  * Global flags accepted before or after any subcommand.
  */
-export const GLOBAL_FLAGS = Object.freeze({
+const GLOBAL_FLAGS = Object.freeze({
   config: Object.freeze({
     type: "string",
     valueLabel: "<path>",

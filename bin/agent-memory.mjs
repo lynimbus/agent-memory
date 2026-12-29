@@ -778,7 +778,7 @@ export async function runRememberCommand(cfg, { content, category = null, projec
   return { id: memory.id, memory, inject };
 }
 
-export async function runEditCommand(
+async function runEditCommand(
   cfg,
   {
     id,
@@ -811,7 +811,7 @@ export async function runForgetCommand(
   return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project, dryRun });
 }
 
-export async function runRestoreCommand(cfg, { id = null, query = null, category = null, project = null } = {}) {
+async function runRestoreCommand(cfg, { id = null, query = null, category = null, project = null } = {}) {
   const { restoreExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
   return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }

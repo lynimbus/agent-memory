@@ -478,7 +478,7 @@ function resolveMarkerFilePath(name, targetCfg) {
   }
 }
 
-export function resolveTargetSet(cfg, { targets = null, detect = false, all = false } = {}) {
+function resolveTargetSet(cfg, { targets = null, detect = false, all = false } = {}) {
   const requested = normalizeTargetSelection(targets);
   if (all) {
     return {

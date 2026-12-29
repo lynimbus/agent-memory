@@ -1062,7 +1062,7 @@ function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldS
   return out;
 }
 
-export function collectClaude(cfg, { full = false } = {}) {
+function collectClaude(cfg, { full = false } = {}) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,
@@ -1365,7 +1365,7 @@ function parseCodexRecord(
   };
 }
 
-export function collectCodex(cfg, { full = false } = {}) {
+function collectCodex(cfg, { full = false } = {}) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,
@@ -1966,7 +1966,7 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
   };
 }
 
-export function collectCursor(cfg, { full = false } = {}) {
+function collectCursor(cfg, { full = false } = {}) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,

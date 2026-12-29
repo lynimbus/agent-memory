@@ -24,7 +24,7 @@ import {
   truncateText,
 } from "./utils.mjs";
 
-export const MESSAGE_DELIMITER = " |||| ";
+const MESSAGE_DELIMITER = " |||| ";
 
 function normalizeForTitleCompare(text) {
   return sanitizeSingleLine(text)

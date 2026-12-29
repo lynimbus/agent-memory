@@ -10,8 +10,6 @@ import path from "node:path";
 
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./i18n.mjs";
 
-export { normalizeLanguage };
-
 export function expandHome(p) {
   if (!p || typeof p !== "string") return p;
   if (p === "~") return os.homedir();
@@ -436,7 +434,7 @@ export const DEFAULT_CONFIG = {
   },
 };
 
-export function resolveXdgBaseDir(envValue, fallbackRelParts) {
+function resolveXdgBaseDir(envValue, fallbackRelParts) {
   if (typeof envValue === "string" && envValue.trim()) {
     const expanded = expandHome(envValue.trim());
     if (path.isAbsolute(expanded)) {
@@ -446,11 +444,11 @@ export function resolveXdgBaseDir(envValue, fallbackRelParts) {
   return path.join(os.homedir(), ...fallbackRelParts, "agent-memory");
 }
 
-export function getDefaultConfigDir() {
+function getDefaultConfigDir() {
   return resolveXdgBaseDir(process.env.XDG_CONFIG_HOME, [".config"]);
 }
 
-export function getDefaultDataDir() {
+function getDefaultDataDir() {
   return resolveXdgBaseDir(process.env.XDG_STATE_HOME, [".local", "state"]);
 }
 

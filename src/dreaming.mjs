@@ -51,7 +51,7 @@ export function ensureMemoryRepo(repoDir) {
   safeChmodSync(gitDir, 0o700);
 }
 
-export function commitMemoryRepo(repoDir, message) {
+function commitMemoryRepo(repoDir, message) {
   ensureMemoryRepo(repoDir);
   const status = runGit(repoDir, ["status", "--porcelain"]);
   if (!status) {
