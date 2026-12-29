@@ -1420,6 +1420,7 @@ export function searchExplicitMemoriesDb(
     source = null,
     project = null,
     allowAncestor = false,
+    includeGlobalExplicit = false,
     limit = 15,
     rawFts = false,
     excludedProjects = [],
@@ -1437,7 +1438,14 @@ export function searchExplicitMemoriesDb(
   if (sinceMs !== null) { where.push("e.updated_at_ms >= ?"); params.push(sinceMs); }
   if (untilMs !== null) { where.push("e.updated_at_ms <= ?"); params.push(untilMs); }
   const projectSql = buildProjectFilterSql("e.project", project, { allowAncestor });
-  if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
+  if (projectSql) {
+    where.push(
+      includeGlobalExplicit
+        ? `(e.project IS NULL OR TRIM(e.project) = '' OR ${projectSql.clause})`
+        : projectSql.clause,
+    );
+    params.push(...projectSql.params);
+  }
 
   const runRecent = () =>
     runFilteredOrLimitedQuery(

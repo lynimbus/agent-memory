@@ -499,6 +499,7 @@ async function retrieveCandidates(
     query: cleanPrompt,
     project: cleanCwd,
     allowAncestor: true,
+    includeGlobalExplicit: true,
     ...filterOpts,
     limit: candidateCap,
     includeObelisk: true,

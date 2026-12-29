@@ -2296,3 +2296,145 @@ test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions di
   assert.equal(customRes.protocol, "custom");
   assert.deepEqual(customRes.scores, [{ idx: 1, score: 0.77 }]);
 });
+
+test("recommendContext includes global explicit memories in CWD recall even with 3+ local sessions, while strict project filter excludes them", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cwd = "/work/mature-repo";
+    const otherProject = "/work/other-repo";
+    const now = Date.now();
+
+    // Seed 3+ matching local sessions in the active workspace so retrieveCandidates takes the early return
+    const sessions = [];
+    const messages = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const tsMs = now - i * 60_000;
+      const sessionId = `claude:mature-sess-${i}`;
+      sessions.push({
+        id: sessionId,
+        source: "claude",
+        title: `Workspace session ${i}`,
+        project: cwd,
+        created_at_ms: tsMs,
+        updated_at_ms: tsMs,
+      });
+      messages.push({
+        id: `m-mature-${i}`,
+        session_id: sessionId,
+        turn_index: 0,
+        source: "claude",
+        role: "user",
+        content: `Session ${i} notes on nixos deploy pipeline`,
+        created_at_ms: tsMs,
+      });
+    }
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, { sessions, messages });
+    });
+
+    const store = createStoreApi(cfg);
+    const globalMem = store.saveExplicit({
+      content: "Global pinned rule: always verify nixos deploy rollback checklist before switching generations",
+      category: "rule",
+      project: null,
+    });
+    const otherMem = store.saveExplicit({
+      content: "Other repo pinned rule: nixos deploy rollback uses separate staging flake",
+      category: "rule",
+      project: otherProject,
+    });
+
+    // Spy on store.search to verify CWD recall performs only 1 search call (no extra round-trip)
+    let searchCallCount = 0;
+    const spiedStore = {
+      ...store,
+      search: (opts) => {
+        searchCallCount += 1;
+        return store.search(opts);
+      },
+    };
+
+    // 1. CWD recall in heuristic mode returns global explicit memory alongside local hits in a single search pass
+    const heurCwd = await recommendContext(cfg, {
+      prompt: "nixos deploy rollback",
+      cwd,
+      mode: "heuristic",
+      limit: 3,
+      store: spiedStore,
+    });
+    assert.equal(searchCallCount, 1, "CWD recall with 3+ local sessions should not issue extra search round-trips");
+    assert.ok(
+      heurCwd.memories.some((m) => m.session_id === `explicit:${globalMem.id}`),
+      "heuristic CWD recall should include matching global explicit memory",
+    );
+    assert.equal(
+      heurCwd.memories.some((m) => m.session_id === `explicit:${otherMem.id}`),
+      false,
+      "heuristic CWD recall should omit unrelated project explicit memory",
+    );
+
+    // 2. CWD recall in raw mode also returns global explicit memory (ranked via RRF_EXPLICIT_WEIGHT)
+    searchCallCount = 0;
+    const rawCwd = await recommendContext(cfg, {
+      prompt: "nixos deploy rollback",
+      cwd,
+      mode: "raw",
+      limit: 3,
+      store: spiedStore,
+    });
+    assert.equal(searchCallCount, 1, "raw CWD recall with 3+ local sessions should only run 1 search call");
+    assert.ok(
+      rawCwd.memories.some((m) => m.session_id === `explicit:${globalMem.id}`),
+      "raw CWD recall should include matching global explicit memory",
+    );
+    assert.equal(
+      rawCwd.memories.some((m) => m.session_id === `explicit:${otherMem.id}`),
+      false,
+      "raw CWD recall should omit unrelated project explicit memory",
+    );
+
+    // 3. CWD recall via read worker (useReadWorker: true) also returns global explicit memory
+    const workerCwd = await recommendContext(cfg, {
+      prompt: "nixos deploy rollback",
+      cwd,
+      mode: "raw",
+      limit: 3,
+      store,
+      useReadWorker: true,
+    });
+    assert.ok(
+      workerCwd.memories.some((m) => m.session_id === `explicit:${globalMem.id}`),
+      "worker CWD recall should include matching global explicit memory",
+    );
+
+    // 4. Strict explicit project filter excludes global explicit memories in both heuristic and raw modes
+    const heurProject = await recommendContext(cfg, {
+      prompt: "nixos deploy rollback",
+      project: cwd,
+      mode: "heuristic",
+      limit: 5,
+      store,
+    });
+    assert.equal(
+      heurProject.memories.some((m) => m.session_id === `explicit:${globalMem.id}`),
+      false,
+      "strict project filter in heuristic mode must exclude global explicit memories",
+    );
+
+    const rawProject = await recommendContext(cfg, {
+      prompt: "nixos deploy rollback",
+      project: cwd,
+      mode: "raw",
+      limit: 5,
+      store,
+    });
+    assert.equal(
+      rawProject.memories.some((m) => m.session_id === `explicit:${globalMem.id}`),
+      false,
+      "strict project filter in raw mode must exclude global explicit memories",
+    );
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
