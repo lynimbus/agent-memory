@@ -12,12 +12,28 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { compileProjectMatcher, isEnabled, normalizeProjectPath } from "./config.mjs";
-import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
+import {
+  getCollectorDirStates,
+  getCollectorFileKeySet,
+  getCollectorFileStates,
+  getMeta,
+  getRecentCollectorFileKeys,
+  ingestBatch,
+  saveCollectorState,
+  setMeta,
+  upsertCollectorStateInTx,
+  withArchiveDb,
+  withReadonlyDb,
+} from "./store.mjs";
 import { sanitizeSingleLine, stripPrivateTags, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
 const ALMA_PROJECT_COLUMNS = ["project_path", "project", "workspace_path", "workspace", "working_directory", "cwd"];
 const ANTIGRAVITY_PROJECT_KEYS = ["project_path", "project", "cwd", "workspace_root", "workspace_path", "workspace", "working_directory"];
 const MAX_ERROR_SAMPLES = 10;
+const DEFAULT_ACTIVE_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_ACTIVE_FILE_LIMIT = 256;
+const DEFAULT_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CODEX_DATE_CUTOFF_DAYS = 14;
 
 export const TOOL_RESULT_MAX_BYTES = 1800;
 const TOOL_RESULT_COMPACT_MAX_CHARS = 600;
@@ -609,7 +625,100 @@ function readRangeSync(filePath, startOffset, length) {
   }
 }
 
-export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBatch } = {}) {
+function sameDirWatermark(prev, stat) {
+  return Boolean(
+    prev &&
+      stat &&
+      prev.mtimeMs === stat.mtimeMs &&
+      (prev.ino === null || prev.ino === undefined || prev.ino === stat.ino),
+  );
+}
+
+function needsReconciliation(archiveDb, source, dirStates, { full, nowMs, reconcileIntervalMs }) {
+  if (full) return true;
+  if (dirStates.size === 0) return true;
+  const meta = getMeta(archiveDb, `reconcile:${source}`);
+  if (!meta || typeof meta !== "object" || typeof meta.lastReconcileMs !== "number" || !Number.isFinite(meta.lastReconcileMs)) {
+    return true;
+  }
+  return nowMs - meta.lastReconcileMs >= reconcileIntervalMs;
+}
+
+function formatMinDatePath(nowMs, cutoffDays) {
+  const days = Math.max(1, Number(cutoffDays) || DEFAULT_CODEX_DATE_CUTOFF_DAYS);
+  const cutoffMs = nowMs - days * 86_400_000;
+  return new Date(cutoffMs).toISOString().slice(0, 10).replace(/-/g, "/");
+}
+
+function isDateDirOlderThanCutoff(dirKey, minDatePath) {
+  if (!minDatePath || !dirKey) return false;
+  if (/^\d{4}$/.test(dirKey)) return dirKey < minDatePath.slice(0, 4);
+  if (/^\d{4}\/\d{2}$/.test(dirKey)) return dirKey < minDatePath.slice(0, 7);
+  if (/^\d{4}\/\d{2}\/\d{2}$/.test(dirKey)) return dirKey < minDatePath;
+  if (/^\d{4}\/\d{2}\/\d{2}\//.test(dirKey)) return dirKey.slice(0, 10) < minDatePath;
+  return false;
+}
+
+function commitCollectorBatch(
+  archiveDb,
+  ingestBatchFn,
+  {
+    sessions,
+    messages,
+    ingestOpts,
+    source,
+    dirtyFileStates,
+    dirtyDirStates,
+    removedDirKeys = null,
+    clearSource = false,
+    metaUpdates = null,
+  },
+) {
+  const hasStateUpdates =
+    (dirtyFileStates && dirtyFileStates.size > 0) ||
+    (dirtyDirStates && dirtyDirStates.size > 0) ||
+    (removedDirKeys && removedDirKeys.size > 0) ||
+    Boolean(clearSource) ||
+    (Array.isArray(metaUpdates) && metaUpdates.length > 0);
+  const onBeforeCommit = hasStateUpdates
+    ? (txDb) =>
+        upsertCollectorStateInTx(txDb, {
+          source,
+          dirtyFileStates,
+          dirtyDirStates,
+          removedDirKeys,
+          clearSource,
+          metaUpdates,
+        })
+    : null;
+
+  if (sessions.length > 0 || messages.length > 0) {
+    return ingestBatchFn(archiveDb, { sessions, messages }, { ...ingestOpts, onBeforeCommit });
+  }
+  if (hasStateUpdates) {
+    saveCollectorState(archiveDb, {
+      source,
+      dirtyFileStates,
+      dirtyDirStates,
+      removedDirKeys,
+      clearSource,
+      metaUpdates,
+    });
+  }
+  return { sessionsUpserted: 0, messagesInserted: 0 };
+}
+
+export function collectAntigravity(
+  cfg,
+  {
+    full = false,
+    ingestBatchFn = ingestBatch,
+    nowMs = Date.now(),
+    activeLookbackMs = DEFAULT_ACTIVE_LOOKBACK_MS,
+    activeFileLimit = DEFAULT_ACTIVE_FILE_LIMIT,
+    reconcileIntervalMs = DEFAULT_RECONCILE_INTERVAL_MS,
+  } = {},
+) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,
@@ -630,9 +739,49 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
 
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
-    const fileStates = full ? {} : (getMeta(archiveDb, "cursor:antigravity") || {});
-    const nextFileStates = { ...fileStates };
-    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+    const dirStates = full ? new Map() : getCollectorDirStates(archiveDb, "antigravity");
+    const needsReconcile = needsReconciliation(archiveDb, "antigravity", dirStates, {
+      full,
+      nowMs,
+      reconcileIntervalMs,
+    });
+    const dirtyDirs = new Map();
+    const candidateConvIds = [];
+    const seenConvIds = new Set();
+    const addCandidate = (convId) => {
+      if (convId && !seenConvIds.has(convId)) {
+        seenConvIds.add(convId);
+        candidateConvIds.push(convId);
+      }
+    };
+
+    const brainStat = fs.statSync(brainDir);
+    const prevBrainDir = dirStates.get("");
+    const brainDirChanged = needsReconcile || !sameDirWatermark(prevBrainDir, brainStat);
+    if (brainDirChanged) {
+      if (full || !sameDirWatermark(prevBrainDir, brainStat)) {
+        dirtyDirs.set("", { mtimeMs: brainStat.mtimeMs, ino: brainStat.ino });
+      }
+      const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+      const knownKeys = needsReconcile ? null : getCollectorFileKeySet(archiveDb, "antigravity");
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (needsReconcile || !knownKeys.has(ent.name)) {
+          addCandidate(ent.name);
+        }
+      }
+    }
+    if (!needsReconcile) {
+      const recentKeys = getRecentCollectorFileKeys(archiveDb, "antigravity", {
+        sinceMs: nowMs - activeLookbackMs,
+        limit: activeFileLimit,
+        includeIncomplete: true,
+      });
+      for (const convId of recentKeys) addCandidate(convId);
+    }
+
+    const fileStates = full ? new Map() : getCollectorFileStates(archiveDb, "antigravity", candidateConvIds);
+    const dirtyFileStates = new Map();
     const pendingSessions = [];
     const pendingMessages = [];
     const errorSamples = [];
@@ -640,9 +789,7 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
     let ioErrors = 0;
     let parseErrors = 0;
 
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const convId = ent.name;
+    for (const convId of candidateConvIds) {
       const transcriptPath = path.join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
 
       let stat;
@@ -661,7 +808,7 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
         continue;
       }
 
-      const prev = fileStates[convId];
+      const prev = fileStates.get(convId);
       const hasValidPrevOffset =
         !full &&
         prev &&
@@ -796,7 +943,7 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
         }
       }
 
-      nextFileStates[convId] = {
+      dirtyFileStates.set(convId, {
         offset: nextOffset,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -804,21 +951,19 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
         firstTitle,
         firstTs,
         ...(project ? { project } : {}),
-      };
+      });
     }
 
-    const stats =
-      pendingSessions.length > 0 || pendingMessages.length > 0
-        ? ingestBatchFn(
-            archiveDb,
-            { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
-          )
-        : { sessionsUpserted: 0, messagesInserted: 0 };
-
-    if (full || filesScanned > 0) {
-      setMeta(archiveDb, "cursor:antigravity", nextFileStates);
-    }
+    const stats = commitCollectorBatch(archiveDb, ingestBatchFn, {
+      sessions: pendingSessions,
+      messages: pendingMessages,
+      ingestOpts: { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
+      source: "antigravity",
+      dirtyFileStates,
+      dirtyDirStates: dirtyDirs,
+      clearSource: full && ioErrors === 0,
+      metaUpdates: needsReconcile ? [["reconcile:antigravity", { lastReconcileMs: nowMs }]] : null,
+    });
 
     return {
       ok: true,
@@ -834,11 +979,203 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
   });
 }
 
-function listJsonlFilesRecursive(rootDir, { errorSamples = [], ioErrorsRef = { count: 0 } } = {}) {
+function listJsonlFilesRecursive(
+  rootDir,
+  {
+    errorSamples = [],
+    ioErrorsRef = { count: 0 },
+    dirStates = null,
+    existingDirStates = null,
+    minDatePath = null,
+    dirtyDirs = null,
+    removedDirKeys = null,
+  } = {},
+) {
   const files = [];
+  const seenFiles = new Set();
   const visitedDirs = new Set();
+  const pushFile = (fp) => {
+    if (!seenFiles.has(fp)) {
+      seenFiles.add(fp);
+      files.push(fp);
+    }
+  };
 
-  const walk = (dir) => {
+  if (dirStates instanceof Map && dirStates.size > 0) {
+    const walkNewSubtree = (dir, dirKey) => {
+      if (minDatePath && isDateDirOlderThanCutoff(dirKey, minDatePath)) return;
+      let stat;
+      try {
+        stat = fs.statSync(dir);
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return;
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "stat",
+          path: dir,
+          error: formatErrorMessage(err, "statSync failed"),
+        });
+        return;
+      }
+      let realDir;
+      try {
+        realDir = fs.realpathSync(dir);
+      } catch (err) {
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "realpath",
+          path: dir,
+          error: formatErrorMessage(err, "realpathSync failed"),
+        });
+        return;
+      }
+      if (visitedDirs.has(realDir)) return;
+      visitedDirs.add(realDir);
+      if (dirtyDirs) dirtyDirs.set(dirKey, { mtimeMs: stat.mtimeMs, ino: stat.ino });
+
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch (err) {
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "readdir",
+          path: dir,
+          error: formatErrorMessage(err, "readdirSync failed"),
+        });
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        const fullPath = path.join(dir, ent.name);
+        const childDirKey = dirKey ? `${dirKey}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          if (!dirStates.has(childDirKey)) walkNewSubtree(fullPath, childDirKey);
+        } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+          pushFile(fullPath);
+        } else if (ent.isSymbolicLink()) {
+          try {
+            const st = fs.statSync(fullPath);
+            if (st.isDirectory()) {
+              if (!dirStates.has(childDirKey)) walkNewSubtree(fullPath, childDirKey);
+            } else if (st.isFile() && ent.name.endsWith(".jsonl")) {
+              pushFile(fullPath);
+            }
+          } catch (err) {
+            ioErrorsRef.count += 1;
+            pushErrorSample(errorSamples, {
+              type: "io_error",
+              op: "stat",
+              path: fullPath,
+              error: formatErrorMessage(err, "statSync failed"),
+            });
+          }
+        }
+      }
+    };
+
+    for (const [dirKey, prev] of dirStates.entries()) {
+      if (minDatePath && isDateDirOlderThanCutoff(dirKey, minDatePath)) continue;
+      const fullDir = dirKey ? path.join(rootDir, dirKey) : rootDir;
+      let stat;
+      try {
+        stat = fs.statSync(fullDir);
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+          removedDirKeys?.add(dirKey);
+          continue;
+        }
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "stat",
+          path: fullDir,
+          error: formatErrorMessage(err, "statSync failed"),
+        });
+        continue;
+      }
+      if (sameDirWatermark(prev, stat)) continue;
+
+      let realDir;
+      try {
+        realDir = fs.realpathSync(fullDir);
+      } catch (err) {
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "realpath",
+          path: fullDir,
+          error: formatErrorMessage(err, "realpathSync failed"),
+        });
+        continue;
+      }
+      if (visitedDirs.has(realDir)) continue;
+      visitedDirs.add(realDir);
+      if (dirtyDirs) dirtyDirs.set(dirKey, { mtimeMs: stat.mtimeMs, ino: stat.ino });
+
+      let entries;
+      try {
+        entries = fs.readdirSync(fullDir, { withFileTypes: true });
+      } catch (err) {
+        ioErrorsRef.count += 1;
+        pushErrorSample(errorSamples, {
+          type: "io_error",
+          op: "readdir",
+          path: fullDir,
+          error: formatErrorMessage(err, "readdirSync failed"),
+        });
+        continue;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        const fullPath = path.join(fullDir, ent.name);
+        const childDirKey = dirKey ? `${dirKey}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          if (!dirStates.has(childDirKey)) walkNewSubtree(fullPath, childDirKey);
+        } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+          pushFile(fullPath);
+        } else if (ent.isSymbolicLink()) {
+          try {
+            const st = fs.statSync(fullPath);
+            if (st.isDirectory()) {
+              if (!dirStates.has(childDirKey)) walkNewSubtree(fullPath, childDirKey);
+            } else if (st.isFile() && ent.name.endsWith(".jsonl")) {
+              pushFile(fullPath);
+            }
+          } catch (err) {
+            ioErrorsRef.count += 1;
+            pushErrorSample(errorSamples, {
+              type: "io_error",
+              op: "stat",
+              path: fullPath,
+              error: formatErrorMessage(err, "statSync failed"),
+            });
+          }
+        }
+      }
+    }
+    return files;
+  }
+
+  const seenDirKeys = removedDirKeys ? new Set() : null;
+  const walk = (dir, dirKey) => {
+    let stat;
+    try {
+      stat = fs.statSync(dir);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return;
+      ioErrorsRef.count += 1;
+      pushErrorSample(errorSamples, {
+        type: "io_error",
+        op: "stat",
+        path: dir,
+        error: formatErrorMessage(err, "statSync failed"),
+      });
+      return;
+    }
     let realDir;
     try {
       realDir = fs.realpathSync(dir);
@@ -854,6 +1191,10 @@ function listJsonlFilesRecursive(rootDir, { errorSamples = [], ioErrorsRef = { c
     }
     if (visitedDirs.has(realDir)) return;
     visitedDirs.add(realDir);
+    seenDirKeys?.add(dirKey);
+    if (dirtyDirs && (!existingDirStates || !sameDirWatermark(existingDirStates.get(dirKey), stat))) {
+      dirtyDirs.set(dirKey, { mtimeMs: stat.mtimeMs, ino: stat.ino });
+    }
 
     let entries;
     try {
@@ -871,15 +1212,16 @@ function listJsonlFilesRecursive(rootDir, { errorSamples = [], ioErrorsRef = { c
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
       const fullPath = path.join(dir, ent.name);
+      const childDirKey = dirKey ? `${dirKey}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
-        walk(fullPath);
+        walk(fullPath, childDirKey);
       } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
-        files.push(fullPath);
+        pushFile(fullPath);
       } else if (ent.isSymbolicLink()) {
         try {
           const st = fs.statSync(fullPath);
-          if (st.isDirectory()) walk(fullPath);
-          else if (st.isFile() && ent.name.endsWith(".jsonl")) files.push(fullPath);
+          if (st.isDirectory()) walk(fullPath, childDirKey);
+          else if (st.isFile() && ent.name.endsWith(".jsonl")) pushFile(fullPath);
         } catch (err) {
           ioErrorsRef.count += 1;
           pushErrorSample(errorSamples, {
@@ -893,7 +1235,12 @@ function listJsonlFilesRecursive(rootDir, { errorSamples = [], ioErrorsRef = { c
     }
   };
 
-  walk(rootDir);
+  walk(rootDir, "");
+  if (removedDirKeys && existingDirStates) {
+    for (const dirKey of existingDirStates.keys()) {
+      if (!seenDirKeys.has(dirKey)) removedDirKeys.add(dirKey);
+    }
+  }
   return files;
 }
 
@@ -1062,7 +1409,17 @@ function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldS
   return out;
 }
 
-export function collectClaude(cfg, { full = false } = {}) {
+export function collectClaude(
+  cfg,
+  {
+    full = false,
+    ingestBatchFn = ingestBatch,
+    nowMs = Date.now(),
+    activeLookbackMs = DEFAULT_ACTIVE_LOOKBACK_MS,
+    activeFileLimit = DEFAULT_ACTIVE_FILE_LIMIT,
+    reconcileIntervalMs = DEFAULT_RECONCILE_INTERVAL_MS,
+  } = {},
+) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,
@@ -1083,18 +1440,54 @@ export function collectClaude(cfg, { full = false } = {}) {
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
 
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
-    const fileStates = full ? {} : (getMeta(archiveDb, "cursor:claude") || {});
-    const nextFileStates = { ...fileStates };
+    const dirStates = full ? new Map() : getCollectorDirStates(archiveDb, "claude");
+    const needsReconcile = needsReconciliation(archiveDb, "claude", dirStates, {
+      full,
+      nowMs,
+      reconcileIntervalMs,
+    });
+    const dirtyDirs = new Map();
+    const removedDirKeys = new Set();
     const errorSamples = [];
     const ioErrorsRef = { count: 0 };
-    const jsonlFiles = listJsonlFilesRecursive(projectsDir, { errorSamples, ioErrorsRef });
+    const walkedFiles = listJsonlFilesRecursive(projectsDir, {
+      errorSamples,
+      ioErrorsRef,
+      dirStates: needsReconcile ? null : dirStates,
+      existingDirStates: full ? null : dirStates,
+      dirtyDirs,
+      removedDirKeys,
+    });
+
+    const candidateRelKeys = [];
+    const seenRelKeys = new Set();
+    const addRelKey = (relKey) => {
+      if (relKey && !seenRelKeys.has(relKey)) {
+        seenRelKeys.add(relKey);
+        candidateRelKeys.push(relKey);
+      }
+    };
+    for (const filePath of walkedFiles) {
+      addRelKey(path.relative(projectsDir, filePath).replace(/\\/g, "/"));
+    }
+    if (!needsReconcile) {
+      const recentKeys = getRecentCollectorFileKeys(archiveDb, "claude", {
+        sinceMs: nowMs - activeLookbackMs,
+        limit: activeFileLimit,
+        includeIncomplete: true,
+      });
+      for (const relKey of recentKeys) addRelKey(relKey);
+    }
+
+    const fileStates = full ? new Map() : getCollectorFileStates(archiveDb, "claude", candidateRelKeys);
+    const dirtyFileStates = new Map();
     const pendingSessions = [];
     const pendingMessages = [];
     let filesScanned = 0;
     let parseErrors = 0;
 
-    for (const filePath of jsonlFiles) {
-      const relKey = path.relative(projectsDir, filePath).replace(/\\/g, "/");
+    for (const relKey of candidateRelKeys) {
+      const filePath = path.join(projectsDir, relKey);
       let stat;
       try {
         stat = fs.statSync(filePath);
@@ -1110,7 +1503,7 @@ export function collectClaude(cfg, { full = false } = {}) {
         continue;
       }
 
-      const prev = fileStates[relKey];
+      const prev = fileStates.get(relKey);
       const hasValidPrevOffset =
         !full &&
         prev &&
@@ -1120,6 +1513,7 @@ export function collectClaude(cfg, { full = false } = {}) {
 
       if (
         hasValidPrevOffset &&
+        prev.offset === stat.size &&
         prev.ino === stat.ino &&
         prev.size === stat.size &&
         prev.mtimeMs === stat.mtimeMs
@@ -1230,7 +1624,7 @@ export function collectClaude(cfg, { full = false } = {}) {
         }
       }
 
-      nextFileStates[relKey] = {
+      dirtyFileStates.set(relKey, {
         offset: nextOffset,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -1240,21 +1634,20 @@ export function collectClaude(cfg, { full = false } = {}) {
         firstTitle,
         firstTs,
         ...(project ? { project } : {}),
-      };
+      });
     }
 
-    const stats =
-      pendingSessions.length > 0 || pendingMessages.length > 0
-        ? ingestBatch(
-            archiveDb,
-            { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
-          )
-        : { sessionsUpserted: 0, messagesInserted: 0 };
-
-    if (full || filesScanned > 0) {
-      setMeta(archiveDb, "cursor:claude", nextFileStates);
-    }
+    const stats = commitCollectorBatch(archiveDb, ingestBatchFn, {
+      sessions: pendingSessions,
+      messages: pendingMessages,
+      ingestOpts: { stripPrivateTags: shouldStripPrivate },
+      source: "claude",
+      dirtyFileStates,
+      dirtyDirStates: dirtyDirs,
+      removedDirKeys,
+      clearSource: full && ioErrorsRef.count === 0,
+      metaUpdates: needsReconcile ? [["reconcile:claude", { lastReconcileMs: nowMs }]] : null,
+    });
 
     return {
       ok: true,
@@ -1365,7 +1758,18 @@ function parseCodexRecord(
   };
 }
 
-export function collectCodex(cfg, { full = false } = {}) {
+export function collectCodex(
+  cfg,
+  {
+    full = false,
+    ingestBatchFn = ingestBatch,
+    nowMs = Date.now(),
+    activeLookbackMs = DEFAULT_ACTIVE_LOOKBACK_MS,
+    activeFileLimit = DEFAULT_ACTIVE_FILE_LIMIT,
+    reconcileIntervalMs = DEFAULT_RECONCILE_INTERVAL_MS,
+    dateCutoffDays = DEFAULT_CODEX_DATE_CUTOFF_DAYS,
+  } = {},
+) {
   const emptyTelemetry = {
     filesScanned: 0,
     sessionsUpserted: 0,
@@ -1386,18 +1790,56 @@ export function collectCodex(cfg, { full = false } = {}) {
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
 
   return withArchiveDb(cfg.archiveDbPath, (archiveDb) => {
-    const fileStates = full ? {} : (getMeta(archiveDb, "cursor:codex") || {});
-    const nextFileStates = { ...fileStates };
+    const dirStates = full ? new Map() : getCollectorDirStates(archiveDb, "codex");
+    const needsReconcile = needsReconciliation(archiveDb, "codex", dirStates, {
+      full,
+      nowMs,
+      reconcileIntervalMs,
+    });
+    const dirtyDirs = new Map();
+    const removedDirKeys = new Set();
     const errorSamples = [];
     const ioErrorsRef = { count: 0 };
-    const jsonlFiles = listJsonlFilesRecursive(sessionsDir, { errorSamples, ioErrorsRef });
+    const minDatePath = needsReconcile ? null : formatMinDatePath(nowMs, dateCutoffDays);
+    const walkedFiles = listJsonlFilesRecursive(sessionsDir, {
+      errorSamples,
+      ioErrorsRef,
+      dirStates: needsReconcile ? null : dirStates,
+      existingDirStates: full ? null : dirStates,
+      minDatePath,
+      dirtyDirs,
+      removedDirKeys,
+    });
+
+    const candidateRelKeys = [];
+    const seenRelKeys = new Set();
+    const addRelKey = (relKey) => {
+      if (relKey && !seenRelKeys.has(relKey)) {
+        seenRelKeys.add(relKey);
+        candidateRelKeys.push(relKey);
+      }
+    };
+    for (const filePath of walkedFiles) {
+      addRelKey(path.relative(sessionsDir, filePath).replace(/\\/g, "/"));
+    }
+    if (!needsReconcile) {
+      const recentKeys = getRecentCollectorFileKeys(archiveDb, "codex", {
+        sinceMs: nowMs - activeLookbackMs,
+        limit: activeFileLimit,
+        includeIncomplete: true,
+      });
+      for (const relKey of recentKeys) addRelKey(relKey);
+    }
+
+    const fileStates = full ? new Map() : getCollectorFileStates(archiveDb, "codex", candidateRelKeys);
+    const dirtyFileStates = new Map();
     const pendingSessions = [];
     const pendingMessages = [];
     let filesScanned = 0;
     let parseErrors = 0;
 
-    for (const filePath of jsonlFiles) {
-      const relKey = path.relative(sessionsDir, filePath).replace(/\\/g, "/");
+    for (const relKey of candidateRelKeys) {
+      const filePath = path.join(sessionsDir, relKey);
       let stat;
       try {
         stat = fs.statSync(filePath);
@@ -1413,7 +1855,7 @@ export function collectCodex(cfg, { full = false } = {}) {
         continue;
       }
 
-      const prev = fileStates[relKey];
+      const prev = fileStates.get(relKey);
       const hasValidPrevOffset =
         !full &&
         prev &&
@@ -1423,6 +1865,7 @@ export function collectCodex(cfg, { full = false } = {}) {
 
       if (
         hasValidPrevOffset &&
+        prev.offset === stat.size &&
         prev.ino === stat.ino &&
         prev.size === stat.size &&
         prev.mtimeMs === stat.mtimeMs
@@ -1554,7 +1997,7 @@ export function collectCodex(cfg, { full = false } = {}) {
         }
       }
 
-      nextFileStates[relKey] = {
+      dirtyFileStates.set(relKey, {
         offset: nextOffset,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -1565,21 +2008,20 @@ export function collectCodex(cfg, { full = false } = {}) {
         firstTs,
         ...(project ? { project } : {}),
         ...(model ? { model } : {}),
-      };
+      });
     }
 
-    const stats =
-      pendingSessions.length > 0 || pendingMessages.length > 0
-        ? ingestBatch(
-            archiveDb,
-            { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
-          )
-        : { sessionsUpserted: 0, messagesInserted: 0 };
-
-    if (full || filesScanned > 0) {
-      setMeta(archiveDb, "cursor:codex", nextFileStates);
-    }
+    const stats = commitCollectorBatch(archiveDb, ingestBatchFn, {
+      sessions: pendingSessions,
+      messages: pendingMessages,
+      ingestOpts: { stripPrivateTags: shouldStripPrivate },
+      source: "codex",
+      dirtyFileStates,
+      dirtyDirStates: dirtyDirs,
+      removedDirKeys,
+      clearSource: full && ioErrorsRef.count === 0,
+      metaUpdates: needsReconcile ? [["reconcile:codex", { lastReconcileMs: nowMs }]] : null,
+    });
 
     return {
       ok: true,

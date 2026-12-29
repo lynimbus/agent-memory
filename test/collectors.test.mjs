@@ -4,16 +4,27 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { collectAll, collectAlma, collectAntigravity, formatToolResultForL2, TOOL_RESULT_MAX_BYTES } from "../src/collectors.mjs";
+import {
+  collectAll,
+  collectAlma,
+  collectAntigravity,
+  collectClaude,
+  collectCodex,
+  formatToolResultForL2,
+  TOOL_RESULT_MAX_BYTES,
+} from "../src/collectors.mjs";
 import { formatTranscriptForDreaming } from "../src/dreaming.mjs";
 import { loadConfig } from "../src/config.mjs";
 import * as messageClean from "../src/message-clean.mjs";
 import { buildRecentConversations } from "../src/recent.mjs";
 import {
   createStoreApi,
+  getCollectorDirStates,
+  getCollectorFileStates,
   getMeta,
   ingestBatch,
   openArchiveDb,
+  saveCollectorState,
   setMeta,
   withArchiveDb,
   withReadonlyDb,
@@ -143,7 +154,7 @@ test("collectAntigravity incremental append tails from byte offset and preserves
     });
 
     const stat1 = fs.statSync(fp);
-    const cursor1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cursor1 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cursor1["conv-inc"].offset, stat1.size);
     assert.equal(cursor1["conv-inc"].size, stat1.size);
     assert.equal(cursor1["conv-inc"].ino, stat1.ino);
@@ -195,7 +206,7 @@ test("collectAntigravity incremental append tails from byte offset and preserves
     const stat2 = fs.statSync(fp);
     const { session, cursor2, ftsHits } = withArchiveDb(cfg.archiveDbPath, (db) => {
       const s = db.prepare("SELECT * FROM sessions WHERE id = ?").get("agy:conv-inc");
-      const c = getMeta(db, "cursor:antigravity");
+      const c = Object.fromEntries(getCollectorFileStates(db, "antigravity"));
       const hits = db
         .prepare(
           `SELECT m.id AS message_id, s.title
@@ -242,14 +253,17 @@ test("collectAntigravity falls back to byte 0 on truncation, inode replacement, 
     // 1. Legacy cursor { size, mtimeMs } without offset/ino
     const statInitial = fs.statSync(fp);
     withArchiveDb(cfg.archiveDbPath, (db) => {
-      setMeta(db, "cursor:antigravity", {
-        "conv-fb": { size: statInitial.size, mtimeMs: statInitial.mtimeMs },
+      saveCollectorState(db, {
+        source: "antigravity",
+        dirtyFileStates: new Map([
+          ["conv-fb", { size: statInitial.size, mtimeMs: statInitial.mtimeMs }],
+        ]),
       });
     });
     const rLegacy = collectAntigravity(cfg);
     assert.equal(rLegacy.filesScanned, 1);
     assert.equal(rLegacy.messagesInserted, 0);
-    const cLegacy = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cLegacy = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cLegacy["conv-fb"].offset, statInitial.size);
     assert.equal(cLegacy["conv-fb"].ino, statInitial.ino);
 
@@ -266,7 +280,7 @@ test("collectAntigravity falls back to byte 0 on truncation, inode replacement, 
     const rTrunc = collectAntigravity(cfg);
     assert.equal(rTrunc.filesScanned, 1);
     assert.equal(rTrunc.messagesInserted, 1);
-    const cTrunc = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cTrunc = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cTrunc["conv-fb"].offset, statTrunc.size);
 
     // 3. Inode replacement via temp file + rename (larger file, new inode)
@@ -284,7 +298,7 @@ test("collectAntigravity falls back to byte 0 on truncation, inode replacement, 
     const rIno = collectAntigravity(cfg);
     assert.equal(rIno.filesScanned, 1);
     assert.equal(rIno.messagesInserted, 1);
-    const cIno = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cIno = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cIno["conv-fb"].ino, statIno.ino);
     assert.equal(cIno["conv-fb"].offset, statIno.size);
 
@@ -316,7 +330,7 @@ test("collectAntigravity handles missing trailing newline and half-written multi
     fs.writeFileSync(fp, line0);
     const r0 = collectAntigravity(cfg);
     assert.equal(r0.messagesInserted, 1);
-    const c0 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const c0 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(c0["conv-partial"].offset, Buffer.byteLength(line0, "utf8"));
 
     // 2. Append newline + half-written JSON line split in the middle of a 3-byte UTF-8 CJK character
@@ -338,7 +352,7 @@ test("collectAntigravity handles missing trailing newline and half-written multi
     const rPartial1 = collectAntigravity(cfg);
     assert.equal(rPartial1.filesScanned, 1);
     assert.equal(rPartial1.messagesInserted, 0);
-    const cPartial1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cPartial1 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     // Offset advanced only through the "\n" byte, leaving partA unconsumed
     assert.equal(cPartial1["conv-partial"].offset, Buffer.byteLength(line0, "utf8") + 1);
 
@@ -347,7 +361,7 @@ test("collectAntigravity handles missing trailing newline and half-written multi
     const rPartial2 = collectAntigravity(cfg);
     assert.equal(rPartial2.filesScanned, 1);
     assert.equal(rPartial2.messagesInserted, 0);
-    const cPartial2 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cPartial2 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cPartial2["conv-partial"].offset, Buffer.byteLength(line0, "utf8") + 1);
 
     // Append remaining bytes including trailing newline
@@ -355,7 +369,7 @@ test("collectAntigravity handles missing trailing newline and half-written multi
     const rComplete = collectAntigravity(cfg);
     assert.equal(rComplete.filesScanned, 1);
     assert.equal(rComplete.messagesInserted, 1);
-    const cComplete = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cComplete = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cComplete["conv-partial"].offset, fs.statSync(fp).size);
 
     const store = createStoreApi(cfg);
@@ -390,7 +404,7 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
       errorSamples: [],
     });
 
-    const cursorBefore = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cursorBefore = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
 
     // Append a new message to all 3 transcripts
     fs.appendFileSync(transcriptPaths["conv-a"], mkLine(1, "new A", "2026-12-20T13:05:00.000Z"));
@@ -414,7 +428,7 @@ test("collectAntigravity commits multiple transcripts in one transaction and pre
     // None of conv-a:1, conv-b:1, conv-c:1 should be committed, and cursor must be unchanged
     const { msgCount, cursorAfterFail } = withArchiveDb(cfg.archiveDbPath, (db) => ({
       msgCount: Number(db.prepare("SELECT COUNT(*) AS c FROM messages").get().c),
-      cursorAfterFail: getMeta(db, "cursor:antigravity"),
+      cursorAfterFail: Object.fromEntries(getCollectorFileStates(db, "antigravity")),
     }));
     assert.equal(msgCount, 3);
     assert.deepEqual(cursorAfterFail, cursorBefore);
@@ -631,7 +645,7 @@ test("collectAntigravity reports parseErrors and ioErrors with bounded samples a
     assert.equal(r1.errorSamples[0].convId, "conv-corrupt");
     assert.equal(r1.messagesInserted, 3);
 
-    const cursorBeforeIoErr = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cursorBeforeIoErr = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     const expectedReadErrOffset = cursorBeforeIoErr["conv-read-err"].offset;
     const expectedStatErrOffset = cursorBeforeIoErr["conv-stat-err"].offset;
 
@@ -658,7 +672,7 @@ test("collectAntigravity reports parseErrors and ioErrors with bounded samples a
     );
 
     // Offsets must remain unadvanced after IO errors
-    const cursorAfterIoErr = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cursorAfterIoErr = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cursorAfterIoErr["conv-read-err"].offset, expectedReadErrOffset);
     assert.equal(cursorAfterIoErr["conv-stat-err"].offset, expectedStatErrOffset);
 
@@ -2113,7 +2127,7 @@ test("collectAntigravity parses multi-line trailing JSONL records without traili
     assert.equal(r1.messagesInserted, 2);
     assert.equal(r1.parseErrors, 0);
 
-    const c1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const c1 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(c1["conv-multiline-tail"].offset, stat1.size);
 
     // Unchanged file with offset === size is skipped on fast path
@@ -2135,7 +2149,7 @@ test("collectAntigravity parses multi-line trailing JSONL records without traili
     assert.equal(r2.messagesInserted, 1);
     assert.equal(r2.parseErrors, 0);
 
-    const c2 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const c2 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(c2["conv-multiline-tail"].offset, stat2.size);
 
     // 3. Another follow-up append with trailing newline
@@ -2152,7 +2166,7 @@ test("collectAntigravity parses multi-line trailing JSONL records without traili
     assert.equal(r3.messagesInserted, 1);
     assert.equal(r3.parseErrors, 0);
 
-    const c3 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const c3 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(c3["conv-multiline-tail"].offset, stat3.size);
 
     const store = createStoreApi(cfg);
@@ -2204,7 +2218,7 @@ test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written mul
     assert.equal(rHalf1.messagesInserted, 1);
     assert.equal(rHalf1.parseErrors, 0);
 
-    const cHalf1 = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cHalf1 = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cHalf1["conv-half-tail"].offset, headBuf.length);
 
     // Re-running while tail is still incomplete leaves offset at lastNewlineIdx + 1 with 0 parseErrors
@@ -2212,7 +2226,7 @@ test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written mul
     assert.equal(rHalfRepeat.filesScanned, 1);
     assert.equal(rHalfRepeat.messagesInserted, 0);
     assert.equal(rHalfRepeat.parseErrors, 0);
-    const cHalfRepeat = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cHalfRepeat = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cHalfRepeat["conv-half-tail"].offset, headBuf.length);
 
     // Completing the trailing line (even without a trailing newline) ingests it and advances offset to EOF
@@ -2222,7 +2236,7 @@ test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written mul
     assert.equal(rHalfDone.filesScanned, 1);
     assert.equal(rHalfDone.messagesInserted, 1);
     assert.equal(rHalfDone.parseErrors, 0);
-    const cHalfDone = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cHalfDone = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cHalfDone["conv-half-tail"].offset, statHalfDone.size);
 
     // 2. Stranded cursor recovery: cursor has matching ino/size/mtimeMs but offset < size
@@ -2247,17 +2261,21 @@ test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written mul
     // Seed archive with line0 ingested and a stranded cursor where offset < size,
     // while ino, size, and mtimeMs match statStranded (simulating the pre-fix bug).
     withArchiveDb(cfg.archiveDbPath, (db) => {
-      const existing = getMeta(db, "cursor:antigravity") || {};
-      setMeta(db, "cursor:antigravity", {
-        ...existing,
-        "conv-stranded": {
-          offset: strandedOffset,
-          size: statStranded.size,
-          mtimeMs: statStranded.mtimeMs,
-          ino: statStranded.ino,
-          firstTitle: "Already ingested line",
-          firstTs: { iso: "2026-12-20T12:30:00.000Z", ms: Date.parse("2026-12-20T12:30:00.000Z") },
-        },
+      saveCollectorState(db, {
+        source: "antigravity",
+        dirtyFileStates: new Map([
+          [
+            "conv-stranded",
+            {
+              offset: strandedOffset,
+              size: statStranded.size,
+              mtimeMs: statStranded.mtimeMs,
+              ino: statStranded.ino,
+              firstTitle: "Already ingested line",
+              firstTs: { iso: "2026-12-20T12:30:00.000Z", ms: Date.parse("2026-12-20T12:30:00.000Z") },
+            },
+          ],
+        ]),
       });
     });
 
@@ -2266,7 +2284,7 @@ test("collectAntigravity keeps offset at lastNewlineIdx + 1 for half-written mul
     assert.equal(rRecover.messagesInserted, 1);
     assert.equal(rRecover.parseErrors, 0);
 
-    const cRecover = withArchiveDb(cfg.archiveDbPath, (db) => getMeta(db, "cursor:antigravity"));
+    const cRecover = withArchiveDb(cfg.archiveDbPath, (db) => Object.fromEntries(getCollectorFileStates(db, "antigravity")));
     assert.equal(cRecover["conv-stranded"].offset, statStranded.size);
 
     // Subsequent incremental run now hits the fast-path skip since offset === size
@@ -2494,6 +2512,452 @@ test("L2 collectors store high-signal tool_result as role='tool' searchable in L
       },
     ]);
     assert.ok(!formatted.transcript.includes("DIRECT_TOOL_LEAK_TOKEN"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("openArchiveDb migrates legacy cursor:claude, cursor:codex, and cursor:antigravity blobs into collector_file_state idempotently with zero duplicate messages", () => {
+  const root = makeTempDir("agent-memory-cursor-migration-");
+  try {
+    const dataDir = path.join(root, "state");
+    const brainDir = path.join(root, "brain");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    const agyLogsDir = path.join(brainDir, "conv-mig", ".system_generated", "logs");
+    const claudeProjDir = path.join(claudeDir, "proj-a");
+    const codexDayDir = path.join(codexDir, "2026", "12", "28");
+    fs.mkdirSync(agyLogsDir, { recursive: true });
+    fs.mkdirSync(claudeProjDir, { recursive: true });
+    fs.mkdirSync(codexDayDir, { recursive: true });
+
+    const agyPath = path.join(agyLogsDir, "transcript.jsonl");
+    const claudePath = path.join(claudeProjDir, "s1.jsonl");
+    const codexPath = path.join(codexDayDir, "rollout-1.jsonl");
+
+    const t0 = "2026-12-28T10:00:00.000Z";
+    const t0Ms = Date.parse(t0);
+    fs.writeFileSync(
+      agyPath,
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: t0, content: "Legacy agy turn" }) + "\n",
+    );
+    fs.writeFileSync(
+      claudePath,
+      JSON.stringify({
+        type: "user",
+        uuid: "cm-1",
+        sessionId: "cs-1",
+        cwd: "/repo/claude-mig",
+        timestamp: t0,
+        message: { role: "user", content: "Legacy claude turn" },
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      codexPath,
+      JSON.stringify({
+        type: "response_item",
+        timestamp: t0,
+        payload: {
+          type: "message",
+          id: "xm-1",
+          role: "user",
+          model: "gpt-5",
+          content: [{ type: "input_text", text: "Legacy codex turn" }],
+        },
+        cwd: "/repo/codex-mig",
+      }) + "\n",
+    );
+
+    const agyStat = fs.statSync(agyPath);
+    const claudeStat = fs.statSync(claudePath);
+    const codexStat = fs.statSync(codexPath);
+
+    const cfg = loadConfig({
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        cursor: { enable: false },
+        antigravity: { enable: true, brainDir },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+      },
+    });
+
+    // Build a pre-migration database without collector_file_state / collector_dir_state
+    fs.mkdirSync(path.dirname(cfg.archiveDbPath), { recursive: true });
+    const legacyDb = new DatabaseSync(cfg.archiveDbPath);
+    legacyDb.exec(`
+      CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT, project_norm TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+        role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+        created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+      );
+    `);
+    const putLegacyMeta = legacyDb.prepare("INSERT OR REPLACE INTO ingest_meta (key, value) VALUES (?, ?)");
+    putLegacyMeta.run("migration:sessions_last_user_at_ms_v1", JSON.stringify({ completed: true }));
+    putLegacyMeta.run("migration:messages_fts_external_content_v1", JSON.stringify({ completed: true }));
+    putLegacyMeta.run("migration:sessions_project_norm_v1", JSON.stringify({ completed: true }));
+    putLegacyMeta.run(
+      "cursor:antigravity",
+      JSON.stringify({
+        "conv-mig": {
+          offset: agyStat.size,
+          size: agyStat.size,
+          mtimeMs: agyStat.mtimeMs,
+          ino: agyStat.ino,
+          firstTitle: "Legacy agy turn",
+          firstTs: { iso: t0, ms: t0Ms },
+          project: "/repo/agy-mig",
+        },
+      }),
+    );
+    putLegacyMeta.run(
+      "cursor:claude",
+      JSON.stringify({
+        "proj-a/s1.jsonl": {
+          offset: claudeStat.size,
+          size: claudeStat.size,
+          mtimeMs: claudeStat.mtimeMs,
+          ino: claudeStat.ino,
+          lineSeq: 1,
+          sessionId: "cs-1",
+          firstTitle: "Legacy claude turn",
+          firstTs: { iso: t0, ms: t0Ms },
+          project: "/repo/claude-mig",
+        },
+      }),
+    );
+    putLegacyMeta.run(
+      "cursor:codex",
+      JSON.stringify({
+        "2026/12/28/rollout-1.jsonl": {
+          offset: codexStat.size,
+          size: codexStat.size,
+          mtimeMs: codexStat.mtimeMs,
+          ino: codexStat.ino,
+          lineSeq: 1,
+          sessionId: "rollout-1",
+          firstTitle: "Legacy codex turn",
+          firstTs: { iso: t0, ms: t0Ms },
+          project: "/repo/codex-mig",
+          model: "gpt-5",
+        },
+      }),
+    );
+    legacyDb.close();
+
+    // First open triggers one-time migration
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      assert.deepEqual(getMeta(db, "migration:collector_file_state_v1"), { completed: true });
+      const agyMap = getCollectorFileStates(db, "antigravity");
+      const claudeMap = getCollectorFileStates(db, "claude");
+      const codexMap = getCollectorFileStates(db, "codex");
+      assert.equal(agyMap.get("conv-mig").offset, agyStat.size);
+      assert.equal(agyMap.get("conv-mig").project, "/repo/agy-mig");
+      assert.equal(claudeMap.get("proj-a/s1.jsonl").sessionId, "cs-1");
+      assert.equal(claudeMap.get("proj-a/s1.jsonl").lineSeq, 1);
+      assert.equal(codexMap.get("2026/12/28/rollout-1.jsonl").model, "gpt-5");
+      assert.equal(codexMap.get("2026/12/28/rollout-1.jsonl").firstTs.iso, t0);
+    });
+
+    // Running collectors after migration skips already-ingested bytes (0 filesScanned, 0 messagesInserted)
+    const rAgy = collectAntigravity(cfg);
+    const rClaude = collectClaude(cfg);
+    const rCodex = collectCodex(cfg);
+    assert.equal(rAgy.filesScanned, 0);
+    assert.equal(rClaude.filesScanned, 0);
+    assert.equal(rCodex.filesScanned, 0);
+
+    // Appending a new line resumes cleanly from migrated offset with preserved metadata
+    fs.appendFileSync(
+      claudePath,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "cm-2",
+        sessionId: "cs-1",
+        timestamp: "2026-12-28T10:05:00.000Z",
+        message: { role: "assistant", content: "Appended after migration" },
+      }) + "\n",
+    );
+    const rClaude2 = collectClaude(cfg);
+    assert.equal(rClaude2.filesScanned, 1);
+    assert.equal(rClaude2.messagesInserted, 1);
+    const store = createStoreApi(cfg);
+    const sessions = store.sessions({ source: "claude" });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].title, "Legacy claude turn");
+    assert.equal(sessions[0].project, "/repo/claude-mig");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("JSONL collectors write only dirty cursor rows, prune unchanged directories, detect active appends and symlinks, and catch old resumed sessions on reconcile", () => {
+  const root = makeTempDir("agent-memory-cursor-prune-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    const brainDir = path.join(root, "brain");
+    const externalLinkedDir = path.join(root, "external-claude-proj");
+    fs.mkdirSync(path.join(claudeDir, "proj-old"), { recursive: true });
+    fs.mkdirSync(path.join(claudeDir, "proj-active"), { recursive: true });
+    fs.mkdirSync(externalLinkedDir, { recursive: true });
+    fs.mkdirSync(path.join(codexDir, "2025", "01", "10"), { recursive: true });
+    fs.mkdirSync(path.join(codexDir, "2026", "12", "29"), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "conv-old", ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, "conv-active", ".system_generated", "logs"), { recursive: true });
+
+    // Symlinked directory + symlink loop inside claudeDir
+    fs.symlinkSync(externalLinkedDir, path.join(claudeDir, "proj-linked"), "dir");
+    fs.symlinkSync(claudeDir, path.join(externalLinkedDir, "loop-back"), "dir");
+
+    const nowMs = Date.parse("2026-12-29T12:00:00.000Z");
+    const oldMs = nowMs - 60 * 86_400_000; // 60 days old (outside 7d lookback & 14d Codex cutoff)
+    const oldSec = oldMs / 1000;
+
+    const claudeOld = path.join(claudeDir, "proj-old", "old.jsonl");
+    const claudeActive = path.join(claudeDir, "proj-active", "active.jsonl");
+    const claudeLinked = path.join(externalLinkedDir, "linked.jsonl");
+    const codexOld = path.join(codexDir, "2025", "01", "10", "rollout-old.jsonl");
+    const codexActive = path.join(codexDir, "2026", "12", "29", "rollout-active.jsonl");
+    const agyOld = path.join(brainDir, "conv-old", ".system_generated", "logs", "transcript.jsonl");
+    const agyActive = path.join(brainDir, "conv-active", ".system_generated", "logs", "transcript.jsonl");
+
+    const mkClaude = (uuid, sid, text, ts) =>
+      JSON.stringify({ type: "user", uuid, sessionId: sid, timestamp: ts, message: { role: "user", content: text } }) + "\n";
+    const mkCodex = (id, text, ts) =>
+      JSON.stringify({
+        type: "response_item",
+        timestamp: ts,
+        payload: { type: "message", id, role: "user", content: [{ type: "input_text", text }] },
+      }) + "\n";
+    const mkAgy = (step, text, ts) =>
+      JSON.stringify({ step_index: step, type: "USER_INPUT", created_at: ts, content: text }) + "\n";
+
+    fs.writeFileSync(claudeOld, mkClaude("co-1", "s-old", "Old claude", "2026-10-30T00:00:00.000Z"));
+    fs.writeFileSync(claudeActive, mkClaude("ca-1", "s-active", "Active claude", "2026-12-29T11:00:00.000Z"));
+    fs.writeFileSync(claudeLinked, mkClaude("cl-1", "s-linked", "Linked claude", "2026-12-29T11:00:00.000Z"));
+    fs.writeFileSync(codexOld, mkCodex("xo-1", "Old codex", "2025-01-10T00:00:00.000Z"));
+    fs.writeFileSync(codexActive, mkCodex("xa-1", "Active codex", "2026-12-29T11:00:00.000Z"));
+    fs.writeFileSync(agyOld, mkAgy(0, "Old agy", "2026-10-30T00:00:00.000Z"));
+    fs.writeFileSync(agyActive, mkAgy(0, "Active agy", "2026-12-29T11:00:00.000Z"));
+
+    // Backdate old files so they fall outside the 7-day active lookback window
+    fs.utimesSync(claudeOld, oldSec, oldSec);
+    fs.utimesSync(codexOld, oldSec, oldSec);
+    fs.utimesSync(agyOld, oldSec, oldSec);
+
+    const cfg = loadConfig({
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        cursor: { enable: false },
+        antigravity: { enable: true, brainDir },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+      },
+    });
+
+    // 1. Initial full walk (including symlinked dir + symlink loop without hanging)
+    assert.equal(collectClaude(cfg, { nowMs }).messagesInserted, 3);
+    assert.equal(collectCodex(cfg, { nowMs }).messagesInserted, 2);
+    assert.equal(collectAntigravity(cfg, { nowMs }).messagesInserted, 2);
+
+    // Install write-tracking triggers on collector_file_state and ingest_meta
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec(`
+        CREATE TABLE test_file_writes (source TEXT, file_key TEXT);
+        CREATE TABLE test_meta_writes (meta_key TEXT);
+        CREATE TRIGGER trg_file_ins AFTER INSERT ON collector_file_state BEGIN
+          INSERT INTO test_file_writes VALUES (NEW.source, NEW.file_key);
+        END;
+        CREATE TRIGGER trg_file_upd AFTER UPDATE ON collector_file_state BEGIN
+          INSERT INTO test_file_writes VALUES (NEW.source, NEW.file_key);
+        END;
+        CREATE TRIGGER trg_meta_ins AFTER INSERT ON ingest_meta BEGIN
+          INSERT INTO test_meta_writes VALUES (NEW.key);
+        END;
+        CREATE TRIGGER trg_meta_upd AFTER UPDATE ON ingest_meta BEGIN
+          INSERT INTO test_meta_writes VALUES (NEW.key);
+        END;
+      `);
+    });
+
+    // 2. Append to active files (and symlinked file) WITHOUT changing parent directory mtime
+    const claudeProjMtimeBefore = fs.statSync(path.join(claudeDir, "proj-active")).mtimeMs;
+    const codexDayMtimeBefore = fs.statSync(path.join(codexDir, "2026", "12", "29")).mtimeMs;
+    fs.appendFileSync(claudeActive, mkClaude("ca-2", "s-active", "Active claude delta", "2026-12-29T12:05:00.000Z"));
+    fs.appendFileSync(claudeLinked, mkClaude("cl-2", "s-linked", "Linked claude delta", "2026-12-29T12:05:00.000Z"));
+    fs.appendFileSync(codexActive, mkCodex("xa-2", "Active codex delta", "2026-12-29T12:05:00.000Z"));
+    fs.appendFileSync(agyActive, mkAgy(1, "Active agy delta", "2026-12-29T12:05:00.000Z"));
+
+    assert.equal(fs.statSync(path.join(claudeDir, "proj-active")).mtimeMs, claudeProjMtimeBefore);
+    assert.equal(fs.statSync(path.join(codexDir, "2026", "12", "29")).mtimeMs, codexDayMtimeBefore);
+
+    const rClaudeInc = collectClaude(cfg, { nowMs: nowMs + 60_000 });
+    const rCodexInc = collectCodex(cfg, { nowMs: nowMs + 60_000 });
+    const rAgyInc = collectAntigravity(cfg, { nowMs: nowMs + 60_000 });
+    assert.equal(rClaudeInc.filesScanned, 2);
+    assert.equal(rClaudeInc.messagesInserted, 2);
+    assert.equal(rCodexInc.filesScanned, 1);
+    assert.equal(rCodexInc.messagesInserted, 1);
+    assert.equal(rAgyInc.filesScanned, 1);
+    assert.equal(rAgyInc.messagesInserted, 1);
+
+    // Verify dirty-only cursor writes and zero legacy cursor:* writes to ingest_meta
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const fileWrites = db.prepare("SELECT source, file_key FROM test_file_writes ORDER BY source, file_key").all();
+      assert.deepEqual(
+        fileWrites.map((r) => `${r.source}:${r.file_key}`),
+        [
+          "antigravity:conv-active",
+          "claude:proj-active/active.jsonl",
+          "claude:proj-linked/linked.jsonl",
+          "codex:2026/12/29/rollout-active.jsonl",
+        ],
+      );
+      const metaWrites = db.prepare("SELECT meta_key FROM test_meta_writes").all();
+      assert.equal(metaWrites.length, 0, "incremental tick must not rewrite ingest_meta blobs");
+    });
+
+    // 3. Append to old historical files (outside lookback window & Codex YYYY/MM/DD cutoff)
+    fs.appendFileSync(claudeOld, mkClaude("co-2", "s-old", "Resumed old claude", "2026-12-29T12:10:00.000Z"));
+    fs.appendFileSync(codexOld, mkCodex("xo-2", "Resumed old codex", "2026-12-29T12:10:00.000Z"));
+    fs.appendFileSync(agyOld, mkAgy(1, "Resumed old agy", "2026-12-29T12:10:00.000Z"));
+
+    // Immediate incremental tick prunes old files/dirs
+    assert.equal(collectClaude(cfg, { nowMs: nowMs + 120_000 }).messagesInserted, 0);
+    assert.equal(collectCodex(cfg, { nowMs: nowMs + 120_000 }).messagesInserted, 0);
+    assert.equal(collectAntigravity(cfg, { nowMs: nowMs + 120_000 }).messagesInserted, 0);
+
+    // Periodic reconciliation sweep (24h later) discovers and ingests all old resumed sessions without duplicates
+    const afterReconcileMs = nowMs + 25 * 3_600_000;
+    const rClaudeRec = collectClaude(cfg, { nowMs: afterReconcileMs });
+    const rCodexRec = collectCodex(cfg, { nowMs: afterReconcileMs });
+    const rAgyRec = collectAntigravity(cfg, { nowMs: afterReconcileMs });
+    assert.equal(rClaudeRec.filesScanned, 1);
+    assert.equal(rClaudeRec.messagesInserted, 1);
+    assert.equal(rCodexRec.filesScanned, 1);
+    assert.equal(rCodexRec.messagesInserted, 1);
+    assert.equal(rAgyRec.filesScanned, 1);
+    assert.equal(rAgyRec.messagesInserted, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectClaude and collectCodex roll back collector_file_state and collector_dir_state atomically when ingestBatch throws", () => {
+  const root = makeTempDir("agent-memory-cursor-rollback-");
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    fs.mkdirSync(path.join(claudeDir, "proj-1"), { recursive: true });
+    fs.mkdirSync(path.join(codexDir, "2026", "12", "29"), { recursive: true });
+
+    const claudeFile = path.join(claudeDir, "proj-1", "s1.jsonl");
+    const codexFile = path.join(codexDir, "2026", "12", "29", "rollout-1.jsonl");
+    fs.writeFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: "user",
+        uuid: "c1",
+        sessionId: "cs1",
+        timestamp: "2026-12-29T10:00:00.000Z",
+        message: { role: "user", content: "Claude init" },
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      codexFile,
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-12-29T10:00:00.000Z",
+        payload: { type: "message", id: "x1", role: "user", content: [{ type: "input_text", text: "Codex init" }] },
+      }) + "\n",
+    );
+
+    const cfg = loadConfig({
+      dataDir,
+      sources: {
+        alma: { enable: false },
+        obelisk: { enable: false },
+        antigravity: { enable: false },
+        cursor: { enable: false },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+      },
+    });
+
+    assert.equal(collectClaude(cfg).messagesInserted, 1);
+    assert.equal(collectCodex(cfg).messagesInserted, 1);
+
+    const before = withArchiveDb(cfg.archiveDbPath, (db) => ({
+      claudeFiles: Object.fromEntries(getCollectorFileStates(db, "claude")),
+      claudeDirs: Object.fromEntries(getCollectorDirStates(db, "claude")),
+      codexFiles: Object.fromEntries(getCollectorFileStates(db, "codex")),
+      codexDirs: Object.fromEntries(getCollectorDirStates(db, "codex")),
+    }));
+
+    // Create a brand-new dir + file AND append to existing file, then abort inside ingestBatch transaction
+    fs.mkdirSync(path.join(claudeDir, "proj-new"), { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, "proj-new", "s2.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "c-fail",
+        sessionId: "cs2",
+        timestamp: "2026-12-29T10:05:00.000Z",
+        message: { role: "user", content: "Claude boom" },
+      }) + "\n",
+    );
+    fs.mkdirSync(path.join(codexDir, "2026", "12", "30"), { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, "2026", "12", "30", "rollout-2.jsonl"),
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-12-29T10:05:00.000Z",
+        payload: { type: "message", id: "x-fail", role: "user", content: [{ type: "input_text", text: "Codex boom" }] },
+      }) + "\n",
+    );
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec(`
+        CREATE TRIGGER trg_abort_collector_tx
+        BEFORE INSERT ON messages
+        WHEN NEW.id IN ('claude:cs2:c-fail', 'codex:rollout-2:x-fail')
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated collector ingest failure');
+        END;
+      `);
+    });
+
+    assert.throws(() => collectClaude(cfg), /simulated collector ingest failure/);
+    assert.throws(() => collectCodex(cfg), /simulated collector ingest failure/);
+
+    const afterFail = withArchiveDb(cfg.archiveDbPath, (db) => ({
+      claudeFiles: Object.fromEntries(getCollectorFileStates(db, "claude")),
+      claudeDirs: Object.fromEntries(getCollectorDirStates(db, "claude")),
+      codexFiles: Object.fromEntries(getCollectorFileStates(db, "codex")),
+      codexDirs: Object.fromEntries(getCollectorDirStates(db, "codex")),
+    }));
+    assert.deepEqual(afterFail, before);
+
+    // Drop trigger and retry: both new files and dirs commit cleanly
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.exec("DROP TRIGGER trg_abort_collector_tx;");
+    });
+    assert.equal(collectClaude(cfg).messagesInserted, 1);
+    assert.equal(collectCodex(cfg).messagesInserted, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

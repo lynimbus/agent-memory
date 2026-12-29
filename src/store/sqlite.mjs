@@ -80,11 +80,46 @@ CREATE VIRTUAL TABLE IF NOT EXISTS explicit_memories_fts USING fts5(
   content,
   search_text,
   tokenize = 'unicode61'
+);
+CREATE TABLE IF NOT EXISTS collector_file_state (
+  source TEXT NOT NULL,
+  file_key TEXT NOT NULL,
+  offset INTEGER,
+  size INTEGER,
+  mtime_ms REAL,
+  ino INTEGER,
+  line_seq INTEGER,
+  session_id TEXT,
+  first_title TEXT,
+  first_ts_iso TEXT,
+  first_ts_ms INTEGER,
+  project TEXT,
+  model TEXT,
+  PRIMARY KEY (source, file_key)
+);
+CREATE INDEX IF NOT EXISTS idx_collector_file_state_source_mtime
+  ON collector_file_state(source, mtime_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_collector_file_state_incomplete
+  ON collector_file_state(source, file_key)
+  WHERE offset IS NULL OR size IS NULL OR offset < size;
+CREATE TABLE IF NOT EXISTS collector_dir_state (
+  source TEXT NOT NULL,
+  dir_key TEXT NOT NULL,
+  mtime_ms REAL NOT NULL,
+  ino INTEGER,
+  PRIMARY KEY (source, dir_key)
 );`;
 
 const LAST_USER_AT_MS_BACKFILL_KEY = "migration:sessions_last_user_at_ms_v1";
 const MESSAGES_FTS_EXTERNAL_CONTENT_KEY = "migration:messages_fts_external_content_v1";
 const PROJECT_NORM_BACKFILL_KEY = "migration:sessions_project_norm_v1";
+const COLLECTOR_STATE_MIGRATION_KEY = "migration:collector_file_state_v1";
+const LEGACY_CURSOR_SOURCES = [
+  ["antigravity", "cursor:antigravity"],
+  ["claude", "cursor:claude"],
+  ["codex", "cursor:codex"],
+];
+const COLLECTOR_KEY_CHUNK_SIZE = 500;
 const SESSION_ID_INLINE_THRESHOLD = 500;
 const SPARSE_SESSION_ROWID_SESSION_CAP = 5;
 const SPARSE_SESSION_ROWID_MSG_CAP = 200;
@@ -204,6 +239,44 @@ function migrateMessagesFtsExternalContent(db) {
   setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
 }
 
+function toFiniteNumberOrNull(val) {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function migrateLegacyCollectorCursors(db) {
+  const insertStmt = db.prepare(`
+    INSERT OR IGNORE INTO collector_file_state (
+      source, file_key, offset, size, mtime_ms, ino,
+      line_seq, session_id, first_title, first_ts_iso, first_ts_ms, project, model
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const [source, metaKey] of LEGACY_CURSOR_SOURCES) {
+    const blob = getMeta(db, metaKey);
+    if (!blob || typeof blob !== "object" || Array.isArray(blob)) continue;
+    for (const [fileKey, entry] of Object.entries(blob)) {
+      if (!fileKey || !entry || typeof entry !== "object") continue;
+      const firstTsIso = entry.firstTs && typeof entry.firstTs.iso === "string" ? entry.firstTs.iso : null;
+      const firstTsMs = entry.firstTs ? toFiniteNumberOrNull(entry.firstTs.ms) : null;
+      insertStmt.run(
+        source,
+        fileKey,
+        toFiniteNumberOrNull(entry.offset),
+        toFiniteNumberOrNull(entry.size),
+        toFiniteNumberOrNull(entry.mtimeMs),
+        toFiniteNumberOrNull(entry.ino),
+        Number.isInteger(entry.lineSeq) ? entry.lineSeq : null,
+        typeof entry.sessionId === "string" && entry.sessionId ? entry.sessionId : null,
+        typeof entry.firstTitle === "string" ? entry.firstTitle : null,
+        firstTsIso,
+        firstTsMs,
+        typeof entry.project === "string" && entry.project ? entry.project : null,
+        typeof entry.model === "string" && entry.model ? entry.model : null,
+      );
+    }
+  }
+  setMeta(db, COLLECTOR_STATE_MIGRATION_KEY, { completed: true });
+}
+
 function runImmediateTx(db, fn) {
   db.exec("BEGIN IMMEDIATE;");
   try {
@@ -229,6 +302,7 @@ export function openArchiveDb(archiveDbPath) {
     setMeta(db, LAST_USER_AT_MS_BACKFILL_KEY, { completed: true });
     setMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY, { completed: true });
     setMeta(db, PROJECT_NORM_BACKFILL_KEY, { completed: true });
+    setMeta(db, COLLECTOR_STATE_MIGRATION_KEY, { completed: true });
     tightenSqlitePermissions(archiveDbPath);
     return db;
   }
@@ -257,6 +331,9 @@ export function openArchiveDb(archiveDbPath) {
   }
   if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) {
     runImmediateTx(db, () => { if (!getMeta(db, MESSAGES_FTS_EXTERNAL_CONTENT_KEY)) migrateMessagesFtsExternalContent(db); });
+  }
+  if (!getMeta(db, COLLECTOR_STATE_MIGRATION_KEY)) {
+    runImmediateTx(db, () => { if (!getMeta(db, COLLECTOR_STATE_MIGRATION_KEY)) migrateLegacyCollectorCursors(db); });
   }
   tightenSqlitePermissions(archiveDbPath);
   return db;
@@ -315,6 +392,235 @@ export function getMeta(db, key) {
 export function setMeta(db, key, value) {
   const raw = typeof value === "string" ? value : JSON.stringify(value);
   db.prepare("INSERT OR REPLACE INTO ingest_meta (key, value) VALUES (?, ?)").run(key, raw);
+}
+
+function rowToCollectorFileState(row) {
+  if (!row) return null;
+  const hasFirstTs =
+    typeof row.first_ts_iso === "string" &&
+    typeof row.first_ts_ms === "number" &&
+    Number.isFinite(row.first_ts_ms);
+  return {
+    ...(row.offset !== null && row.offset !== undefined ? { offset: row.offset } : {}),
+    ...(row.size !== null && row.size !== undefined ? { size: row.size } : {}),
+    ...(row.mtime_ms !== null && row.mtime_ms !== undefined ? { mtimeMs: row.mtime_ms } : {}),
+    ...(row.ino !== null && row.ino !== undefined ? { ino: row.ino } : {}),
+    ...(row.line_seq !== null && row.line_seq !== undefined ? { lineSeq: row.line_seq } : {}),
+    ...(row.session_id ? { sessionId: row.session_id } : {}),
+    firstTitle: typeof row.first_title === "string" ? row.first_title : "",
+    firstTs: hasFirstTs ? { iso: row.first_ts_iso, ms: row.first_ts_ms } : null,
+    ...(row.project ? { project: row.project } : {}),
+    ...(row.model ? { model: row.model } : {}),
+  };
+}
+
+export function getCollectorFileStates(db, source, fileKeys = null) {
+  const map = new Map();
+  if (fileKeys === null) {
+    const rows = db
+      .prepare(
+        `SELECT file_key, offset, size, mtime_ms, ino, line_seq, session_id,
+                first_title, first_ts_iso, first_ts_ms, project, model
+         FROM collector_file_state
+         WHERE source = ?`,
+      )
+      .all(source);
+    for (const row of rows) map.set(row.file_key, rowToCollectorFileState(row));
+    return map;
+  }
+  const keys = Array.isArray(fileKeys) ? fileKeys : [...fileKeys];
+  if (keys.length === 0) return map;
+  for (let i = 0; i < keys.length; i += COLLECTOR_KEY_CHUNK_SIZE) {
+    const chunk = keys.slice(i, i + COLLECTOR_KEY_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = db
+      .prepare(
+        `SELECT file_key, offset, size, mtime_ms, ino, line_seq, session_id,
+                first_title, first_ts_iso, first_ts_ms, project, model
+         FROM collector_file_state
+         WHERE source = ? AND file_key IN (${placeholders})`,
+      )
+      .all(source, ...chunk);
+    for (const row of rows) map.set(row.file_key, rowToCollectorFileState(row));
+  }
+  return map;
+}
+
+export function getCollectorFileKeySet(db, source) {
+  const rows = db
+    .prepare("SELECT file_key FROM collector_file_state WHERE source = ?")
+    .all(source);
+  const keys = new Set();
+  for (const row of rows) keys.add(row.file_key);
+  return keys;
+}
+
+export function getRecentCollectorFileKeys(
+  db,
+  source,
+  { sinceMs = 0, limit = 256, includeIncomplete = true } = {},
+) {
+  const seen = new Set();
+  const out = [];
+  const safeLimit = Math.max(0, Math.trunc(Number(limit) || 0));
+  if (safeLimit > 0) {
+    const recentRows = db
+      .prepare(
+        `SELECT file_key
+         FROM collector_file_state
+         WHERE source = ? AND mtime_ms >= ?
+         ORDER BY mtime_ms DESC
+         LIMIT ?`,
+      )
+      .all(source, sinceMs, safeLimit);
+    for (const row of recentRows) {
+      if (!seen.has(row.file_key)) {
+        seen.add(row.file_key);
+        out.push(row.file_key);
+      }
+    }
+  }
+  if (includeIncomplete) {
+    const incompleteRows = db
+      .prepare(
+        `SELECT file_key
+         FROM collector_file_state
+         WHERE source = ? AND (offset IS NULL OR size IS NULL OR offset < size)`,
+      )
+      .all(source);
+    for (const row of incompleteRows) {
+      if (!seen.has(row.file_key)) {
+        seen.add(row.file_key);
+        out.push(row.file_key);
+      }
+    }
+  }
+  return out;
+}
+
+export function getCollectorDirStates(db, source) {
+  const rows = db
+    .prepare("SELECT dir_key, mtime_ms, ino FROM collector_dir_state WHERE source = ?")
+    .all(source);
+  const map = new Map();
+  for (const row of rows) {
+    map.set(row.dir_key, {
+      mtimeMs: row.mtime_ms,
+      ino: row.ino !== null && row.ino !== undefined ? row.ino : null,
+    });
+  }
+  return map;
+}
+
+export function upsertCollectorStateInTx(
+  db,
+  {
+    source,
+    dirtyFileStates = null,
+    dirtyDirStates = null,
+    removedDirKeys = null,
+    clearSource = false,
+    metaUpdates = null,
+  },
+) {
+  if (clearSource) {
+    db.prepare("DELETE FROM collector_file_state WHERE source = ?").run(source);
+    db.prepare("DELETE FROM collector_dir_state WHERE source = ?").run(source);
+  }
+
+  const fileEntries =
+    dirtyFileStates instanceof Map
+      ? [...dirtyFileStates.entries()]
+      : Array.isArray(dirtyFileStates)
+        ? dirtyFileStates
+        : [];
+  if (fileEntries.length > 0) {
+    const upsertFile = db.prepare(`
+      INSERT INTO collector_file_state (
+        source, file_key, offset, size, mtime_ms, ino,
+        line_seq, session_id, first_title, first_ts_iso, first_ts_ms, project, model
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source, file_key) DO UPDATE SET
+        offset = excluded.offset,
+        size = excluded.size,
+        mtime_ms = excluded.mtime_ms,
+        ino = excluded.ino,
+        line_seq = excluded.line_seq,
+        session_id = excluded.session_id,
+        first_title = excluded.first_title,
+        first_ts_iso = excluded.first_ts_iso,
+        first_ts_ms = excluded.first_ts_ms,
+        project = excluded.project,
+        model = excluded.model
+    `);
+    for (const [fileKey, state] of fileEntries) {
+      if (!fileKey || !state || typeof state !== "object") continue;
+      const firstTsIso = state.firstTs && typeof state.firstTs.iso === "string" ? state.firstTs.iso : null;
+      const firstTsMs = state.firstTs ? toFiniteNumberOrNull(state.firstTs.ms) : null;
+      upsertFile.run(
+        source,
+        fileKey,
+        toFiniteNumberOrNull(state.offset),
+        toFiniteNumberOrNull(state.size),
+        toFiniteNumberOrNull(state.mtimeMs),
+        toFiniteNumberOrNull(state.ino),
+        Number.isInteger(state.lineSeq) ? state.lineSeq : null,
+        typeof state.sessionId === "string" && state.sessionId ? state.sessionId : null,
+        typeof state.firstTitle === "string" ? state.firstTitle : null,
+        firstTsIso,
+        firstTsMs,
+        typeof state.project === "string" && state.project ? state.project : null,
+        typeof state.model === "string" && state.model ? state.model : null,
+      );
+    }
+  }
+
+  const dirEntries =
+    dirtyDirStates instanceof Map
+      ? [...dirtyDirStates.entries()]
+      : Array.isArray(dirtyDirStates)
+        ? dirtyDirStates
+        : [];
+  if (dirEntries.length > 0) {
+    const upsertDir = db.prepare(`
+      INSERT INTO collector_dir_state (source, dir_key, mtime_ms, ino)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(source, dir_key) DO UPDATE SET
+        mtime_ms = excluded.mtime_ms,
+        ino = excluded.ino
+    `);
+    for (const [dirKey, state] of dirEntries) {
+      if (typeof dirKey !== "string" || !state || typeof state !== "object") continue;
+      const mtimeMs = toFiniteNumberOrNull(state.mtimeMs);
+      if (mtimeMs === null) continue;
+      upsertDir.run(source, dirKey, mtimeMs, toFiniteNumberOrNull(state.ino));
+    }
+  }
+
+  const removedDirs =
+    removedDirKeys instanceof Set
+      ? [...removedDirKeys]
+      : Array.isArray(removedDirKeys)
+        ? removedDirKeys
+        : [];
+  if (!clearSource && removedDirs.length > 0) {
+    const deleteDir = db.prepare("DELETE FROM collector_dir_state WHERE source = ? AND dir_key = ?");
+    for (const dirKey of removedDirs) {
+      if (typeof dirKey === "string") deleteDir.run(source, dirKey);
+    }
+  }
+
+  if (Array.isArray(metaUpdates)) {
+    for (const [key, value] of metaUpdates) {
+      setMeta(db, key, value);
+    }
+  }
+}
+
+export function saveCollectorState(db, opts) {
+  runImmediateTx(db, () => {
+    upsertCollectorStateInTx(db, opts);
+  });
 }
 
 function prepareIngestStatements(db) {
@@ -383,9 +689,14 @@ function ingestMessage(m, stmts, state, { stripPrivateTags = true, alreadyCleane
 export function ingestBatch(
   db,
   { sessions = [], messages = [] },
-  { stripPrivateTags = true, alreadyCleaned = false } = {},
+  { stripPrivateTags = true, alreadyCleaned = false, onBeforeCommit = null } = {},
 ) {
-  if (sessions.length === 0 && messages.length === 0) return { sessionsUpserted: 0, messagesInserted: 0 };
+  if (sessions.length === 0 && messages.length === 0) {
+    if (typeof onBeforeCommit === "function") {
+      runImmediateTx(db, () => onBeforeCommit(db));
+    }
+    return { sessionsUpserted: 0, messagesInserted: 0 };
+  }
   const stmts = prepareIngestStatements(db);
   const state = {
     sessionsUpserted: 0, messagesInserted: 0, touched: new Set(),
@@ -406,6 +717,7 @@ export function ingestBatch(
     for (const m of messages) ingestMessage(m, stmts, state, { stripPrivateTags, alreadyCleaned });
     for (const sid of state.touched) stmts.refreshCount.run(sid);
     for (const [sid, ms] of state.lastUserMsBySession) stmts.updateLastUserAt.run(ms, ms, sid);
+    if (typeof onBeforeCommit === "function") onBeforeCommit(db);
   });
   return { sessionsUpserted: state.sessionsUpserted, messagesInserted: state.messagesInserted };
 }
