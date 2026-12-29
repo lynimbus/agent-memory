@@ -33,6 +33,7 @@ export const COMMAND_ORDER = Object.freeze([
   "doctor",
   "backup",
   "restore",
+  "prune",
 ]);
 
 /**
@@ -245,6 +246,10 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<n>",
         defaultLabel: "15",
         description: "Maximum number of search results",
+      }),
+      "include-expired": Object.freeze({
+        type: "boolean",
+        description: "Include expired explicit memories in search results",
       }),
     }),
     examples: Object.freeze([
@@ -498,9 +503,20 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<name>",
         description: "Optional project scope",
       }),
+      expires: Object.freeze({
+        type: "string",
+        valueLabel: "<date>",
+        description: "Optional expiration date (YYYY-MM-DD, end-of-day UTC) or ISO-8601 UTC timestamp",
+      }),
+      ttl: Object.freeze({
+        type: "string",
+        valueLabel: "<duration>",
+        description: "Optional relative expiration duration from now (e.g. 24h, 7d, 2w)",
+      }),
     }),
     examples: Object.freeze([
       'agent-memory remember "Use Nix flakes for reproducible dev shells" --category=tooling',
+      'agent-memory remember "Sprint freeze until Friday" --ttl 7d',
     ]),
   }),
   edit: Object.freeze({
@@ -527,6 +543,16 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<name>",
         description: "Updated project scope (pass empty string to clear)",
       }),
+      expires: Object.freeze({
+        type: "string",
+        valueLabel: "<date>",
+        description: "Updated expiration date (YYYY-MM-DD or ISO-8601 timestamp; pass empty string to clear)",
+      }),
+      ttl: Object.freeze({
+        type: "string",
+        valueLabel: "<duration>",
+        description: "Updated relative expiration duration from now (e.g. 24h, 7d, 2w)",
+      }),
       "clear-category": Object.freeze({
         type: "boolean",
         description: "Clear the memory's category metadata",
@@ -534,6 +560,10 @@ export const COMMAND_REGISTRY = Object.freeze({
       "clear-project": Object.freeze({
         type: "boolean",
         description: "Clear the memory's project metadata",
+      }),
+      "clear-expires": Object.freeze({
+        type: "boolean",
+        description: "Clear the memory's expiration date so it stays pinned indefinitely",
       }),
       "expected-updated-at": Object.freeze({
         type: "string",
@@ -625,7 +655,11 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "string",
         valueLabel: "<status>",
         defaultLabel: "active",
-        description: "Filter by status (active, forgotten, all)",
+        description: "Filter by status (active, forgotten, expired, all)",
+      }),
+      "include-expired": Object.freeze({
+        type: "boolean",
+        description: "Include expired explicit memories in listing",
       }),
       limit: Object.freeze({
         type: "number",
@@ -713,6 +747,51 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory restore latest --dry-run",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
+    ]),
+  }),
+  prune: Object.freeze({
+    summary: "Preview or delete expired/forgotten explicit memories and old or specific local archive sessions",
+    usage: "",
+    flags: Object.freeze({
+      expired: Object.freeze({
+        type: "boolean",
+        description: "Hard-delete expired explicit memories",
+      }),
+      "forgotten-older-than": Object.freeze({
+        type: "number",
+        valueLabel: "<days>",
+        description: "Hard-delete forgotten explicit memories older than N days",
+      }),
+      "older-than": Object.freeze({
+        type: "number",
+        valueLabel: "<days>",
+        description: "Delete archived local sessions older than N days (cascades to messages and FTS5)",
+      }),
+      session: Object.freeze({
+        type: "string",
+        multiple: true,
+        valueLabel: "<id>",
+        description: "Delete specific archived local session ID(s) (repeatable)",
+      }),
+      source: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Optional source filter scoping prune selection",
+      }),
+      project: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Optional project path or name scoping prune selection",
+      }),
+      "dry-run": Object.freeze({
+        type: "boolean",
+        description: "Preview matching sessions, messages, and explicit memories without modifying disk",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory prune --older-than 90 --expired --dry-run",
+      "agent-memory prune --expired",
+      "agent-memory prune --session alma:sess_123 --dry-run",
     ]),
   }),
 });

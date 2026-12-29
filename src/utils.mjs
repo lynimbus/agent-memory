@@ -284,6 +284,134 @@ export function parseTimeBoundMs(raw, { isEnd = false } = {}) {
   return Number.isNaN(dt.getTime()) ? null : dt.getTime();
 }
 
+const TTL_UNIT_MS = Object.freeze({
+  s: 1000,
+  m: 60 * 1000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 7 * 86_400_000,
+});
+
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const TTL_DURATION_RE = /^(\d+)\s*([smhdw])$/i;
+
+export function parseTtlMs(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("Invalid ttl: expected a positive duration such as '24h', '7d', or '2w'");
+  }
+  const trimmed = raw.trim();
+  const match = TTL_DURATION_RE.exec(trimmed);
+  if (!match) {
+    throw new Error(
+      `Invalid ttl '${trimmed}': expected a positive integer followed by s, m, h, d, or w (e.g. '24h', '7d', '2w')`,
+    );
+  }
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error(`Invalid ttl '${trimmed}': duration must be greater than 0`);
+  }
+  const ms = amount * TTL_UNIT_MS[unit];
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`Invalid ttl '${trimmed}': duration out of range`);
+  }
+  return ms;
+}
+
+export function parseExpirationInput({
+  expiresAt = undefined,
+  ttl = undefined,
+  clearExpires = false,
+  now = new Date(),
+  allowClear = false,
+} = {}) {
+  const nowMs = now instanceof Date ? now.getTime() : toIsoAndMs(now).ms;
+  const hasExpires = expiresAt !== undefined;
+  const hasTtl = ttl !== undefined;
+  const isClearingByNullOrEmpty =
+    allowClear &&
+    ((hasExpires && (expiresAt === null || (typeof expiresAt === "string" && !expiresAt.trim()))) ||
+      (hasTtl && (ttl === null || (typeof ttl === "string" && !ttl.trim()))));
+
+  const hasNonEmptyExpires = hasExpires && expiresAt !== null && String(expiresAt).trim() !== "";
+  const hasNonEmptyTtl = hasTtl && ttl !== null && String(ttl).trim() !== "";
+
+  if (clearExpires && (hasNonEmptyExpires || hasNonEmptyTtl)) {
+    throw new Error("Cannot combine '--clear-expires' with 'expires_at' or 'ttl'");
+  }
+  if (hasNonEmptyExpires && hasNonEmptyTtl) {
+    throw new Error("Cannot specify both 'expires_at' and 'ttl'");
+  }
+
+  if (clearExpires || isClearingByNullOrEmpty) {
+    return { specified: true, expiresAt: null, expiresAtMs: null };
+  }
+
+  if (!hasExpires && !hasTtl) {
+    return { specified: false, expiresAt: null, expiresAtMs: null };
+  }
+
+  if (hasTtl) {
+    if (ttl === null) {
+      return { specified: false, expiresAt: null, expiresAtMs: null };
+    }
+    const ttlMs = parseTtlMs(ttl);
+    const targetMs = nowMs + ttlMs;
+    return {
+      specified: true,
+      expiresAt: new Date(targetMs).toISOString(),
+      expiresAtMs: targetMs,
+    };
+  }
+
+  // hasExpires
+  if (expiresAt === null) {
+    return { specified: false, expiresAt: null, expiresAtMs: null };
+  }
+  if (typeof expiresAt !== "string" || !expiresAt.trim()) {
+    throw new Error("Invalid expires_at: expected YYYY-MM-DD or an ISO-8601 UTC timestamp");
+  }
+  const s = expiresAt.trim();
+  let targetMs = null;
+
+  const dateMatch = DATE_ONLY_RE.exec(s);
+  if (dateMatch) {
+    const iso = `${s}T23:59:59.999Z`;
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime()) || dt.toISOString().slice(0, 10) !== s) {
+      throw new Error(`Invalid expires_at '${s}': not a valid calendar date (expected YYYY-MM-DD)`);
+    }
+    targetMs = dt.getTime();
+  } else if (ISO_TIMESTAMP_RE.test(s)) {
+    const dt = new Date(s);
+    if (Number.isNaN(dt.getTime())) {
+      throw new Error(`Invalid expires_at '${s}': not a valid ISO-8601 timestamp`);
+    }
+    // Guard against rolled-over calendar dates like 2027-02-30T12:00:00Z
+    const datePart = s.slice(0, 10);
+    const parsedCheck = new Date(`${datePart}T00:00:00.000Z`);
+    if (Number.isNaN(parsedCheck.getTime()) || parsedCheck.toISOString().slice(0, 10) !== datePart) {
+      throw new Error(`Invalid expires_at '${s}': not a valid calendar date`);
+    }
+    targetMs = dt.getTime();
+  } else {
+    throw new Error(
+      `Invalid expires_at '${s}': expected YYYY-MM-DD or an ISO-8601 timestamp with timezone (e.g. '2027-01-15' or '2027-01-15T23:59:59Z')`,
+    );
+  }
+
+  if (targetMs <= nowMs) {
+    throw new Error(`Invalid expires_at '${s}': expiration time must be in the future`);
+  }
+
+  return {
+    specified: true,
+    expiresAt: new Date(targetMs).toISOString(),
+    expiresAtMs: targetMs,
+  };
+}
+
 /**
  * Inspect a text document for `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->`
  * markers using the canonical marker regexes.

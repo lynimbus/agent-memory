@@ -17,9 +17,9 @@ import {
 } from "../config.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractFtsSubTokens, extractQueryTerms, formatFtsTerms,
-  hasSymbolBearingTerms, hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs,
-  safeChmodSync, sanitizeSingleLine, segmentForFts, stripPrivateTags as stripPrivateTagBlocks,
-  stripSystemWrappers, toIsoAndMs,
+  hasSymbolBearingTerms, hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseExpirationInput,
+  parseTimeBoundMs, safeChmodSync, sanitizeSingleLine, segmentForFts,
+  stripPrivateTags as stripPrivateTagBlocks, stripSystemWrappers, toIsoAndMs,
 } from "../utils.mjs";
 
 const SCHEMA_SQL = `
@@ -65,10 +65,14 @@ CREATE TABLE IF NOT EXISTS explicit_memories (
   updated_at TEXT NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   forgotten_at TEXT,
-  forgotten_at_ms INTEGER
+  forgotten_at_ms INTEGER,
+  expires_at TEXT,
+  expires_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_explicit_memories_status_updated
   ON explicit_memories(status, updated_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_explicit_memories_status_expires
+  ON explicit_memories(status, expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_explicit_memories_category
   ON explicit_memories(category);
 CREATE INDEX IF NOT EXISTS idx_explicit_memories_project
@@ -246,6 +250,22 @@ export function openArchiveDb(archiveDbPath) {
       const cols = db.prepare("PRAGMA table_info(sessions)").all();
       if (!cols.some((col) => col.name === "project_norm")) db.exec("ALTER TABLE sessions ADD COLUMN project_norm TEXT;");
       if (!getMeta(db, PROJECT_NORM_BACKFILL_KEY)) backfillProjectNorm(db);
+    });
+  }
+  const existingExplicitCols = db.prepare("PRAGMA table_info(explicit_memories)").all();
+  if (
+    existingExplicitCols.length > 0 &&
+    (!existingExplicitCols.some((col) => col.name === "expires_at") ||
+      !existingExplicitCols.some((col) => col.name === "expires_at_ms"))
+  ) {
+    runImmediateTx(db, () => {
+      const cols = db.prepare("PRAGMA table_info(explicit_memories)").all();
+      if (!cols.some((col) => col.name === "expires_at")) {
+        db.exec("ALTER TABLE explicit_memories ADD COLUMN expires_at TEXT;");
+      }
+      if (!cols.some((col) => col.name === "expires_at_ms")) {
+        db.exec("ALTER TABLE explicit_memories ADD COLUMN expires_at_ms INTEGER;");
+      }
     });
   }
   db.exec(SCHEMA_SQL);
@@ -1026,11 +1046,15 @@ function formatExplicitRow(r) {
     updated_at_ms: Number(r.updated_at_ms),
     forgotten_at: r.forgotten_at || null,
     forgotten_at_ms: r.forgotten_at_ms !== null && r.forgotten_at_ms !== undefined ? Number(r.forgotten_at_ms) : null,
+    expires_at: r.expires_at || null,
+    expires_at_ms: r.expires_at_ms !== null && r.expires_at_ms !== undefined ? Number(r.expires_at_ms) : null,
   };
 }
 
 const EXPLICIT_COLS =
-  "id, content, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms";
+  "id, content, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms, expires_at, expires_at_ms";
+const EXPLICIT_COLS_LEGACY =
+  "id, content, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms, NULL AS expires_at, NULL AS expires_at_ms";
 
 export function saveExplicitMemory(
   db,
@@ -1040,6 +1064,8 @@ export function saveExplicitMemory(
     project = null,
     source = "explicit",
     id = null,
+    expiresAt = undefined,
+    ttl = undefined,
     now = new Date(),
     stripPrivateTags = true,
   } = {},
@@ -1054,22 +1080,36 @@ export function saveExplicitMemory(
   if (!cleanContent) {
     throw new Error("Explicit memory content must be a non-empty string");
   }
+  const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
+  const expiration = parseExpirationInput({ expiresAt, ttl, now: new Date(ts.ms), allowClear: false });
   const rawCategory =
     shouldStripPrivate && category !== null && category !== undefined ? stripPrivateTagBlocks(category) : category;
   const rawProject =
     shouldStripPrivate && project !== null && project !== undefined ? stripPrivateTagBlocks(project) : project;
   const cleanCategory = normalizeOptionalTag(rawCategory);
   const cleanProject = normalizeOptionalTag(rawProject);
-  const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
   const memId = id ? sanitizeSingleLine(id) : `mem_${crypto.randomBytes(6).toString("hex")}`;
   const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));
 
   runImmediateTx(db, () => {
     db.prepare(
       `INSERT INTO explicit_memories
-        (id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL, NULL)`,
-    ).run(memId, cleanContent, searchText, cleanCategory, cleanProject, cleanSource, ts.iso, ts.ms, ts.iso, ts.ms);
+        (id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms, expires_at, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+    ).run(
+      memId,
+      cleanContent,
+      searchText,
+      cleanCategory,
+      cleanProject,
+      cleanSource,
+      ts.iso,
+      ts.ms,
+      ts.iso,
+      ts.ms,
+      expiration.expiresAt,
+      expiration.expiresAtMs,
+    );
 
     db.prepare(
       `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
@@ -1083,20 +1123,47 @@ export function saveExplicitMemory(
 
 export function listExplicitMemories(
   db,
-  { status = "active", category = null, project = null, limit = 100, offset = 0, excludedProjects = [] } = {},
+  {
+    status = "active",
+    category = null,
+    project = null,
+    includeExpired = false,
+    now = new Date(),
+    limit = 100,
+    offset = 0,
+    excludedProjects = [],
+  } = {},
 ) {
   if (!hasTable(db, "explicit_memories")) return [];
-  const safeStatus = status === "forgotten" || status === "all" ? status : "active";
+  const safeStatus =
+    status === "forgotten" || status === "expired" || status === "all" ? status : "active";
   const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offset) || 0);
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const hasExpiresCols = hasColumn(db, "explicit_memories", "expires_at_ms");
+  const nowMs = now instanceof Date ? now.getTime() : toIsoAndMs(now).ms;
   const where = [];
   const params = [];
 
-  if (safeStatus !== "all") {
-    where.push("status = ?");
-    params.push(safeStatus);
+  if (safeStatus === "expired") {
+    if (!hasExpiresCols) return [];
+    where.push("status = 'active'");
+    where.push("expires_at_ms IS NOT NULL");
+    where.push("expires_at_ms <= ?");
+    params.push(nowMs);
+  } else if (safeStatus === "active") {
+    where.push("status = 'active'");
+    if (!includeExpired && hasExpiresCols) {
+      where.push("(expires_at_ms IS NULL OR expires_at_ms > ?)");
+      params.push(nowMs);
+    }
+  } else if (safeStatus === "forgotten") {
+    where.push("status = 'forgotten'");
+  } else if (!includeExpired && hasExpiresCols) {
+    where.push("(status != 'active' OR expires_at_ms IS NULL OR expires_at_ms > ?)");
+    params.push(nowMs);
   }
+
   const cleanCategory = normalizeOptionalTag(category);
   if (cleanCategory) {
     where.push("LOWER(category) = LOWER(?)");
@@ -1108,8 +1175,9 @@ export function listExplicitMemories(
     params.push(cleanProject);
   }
 
+  const cols = hasExpiresCols ? EXPLICIT_COLS : EXPLICIT_COLS_LEGACY;
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const baseSql = `SELECT ${EXPLICIT_COLS} FROM explicit_memories ${clause}
+  const baseSql = `SELECT ${cols} FROM explicit_memories ${clause}
      ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC`;
   return runFilteredOrLimitedQuery(db, baseSql, params, safeLimit, isExcluded, safeOffset).map(formatExplicitRow);
 }
@@ -1170,7 +1238,7 @@ function matchExplicitRowsByCriteria(
         matchedRows = db.prepare(
           `SELECT e.id, e.content, e.category, e.project, e.source, e.status,
                   e.created_at, e.created_at_ms, e.updated_at, e.updated_at_ms,
-                  e.forgotten_at, e.forgotten_at_ms
+                  e.forgotten_at, e.forgotten_at_ms, e.expires_at, e.expires_at_ms
            FROM explicit_memories_fts f
            JOIN explicit_memories e ON e.id = f.memory_id
            WHERE explicit_memories_fts MATCH ? AND ${extraWhere.join(" AND ")}
@@ -1205,8 +1273,11 @@ export function editExplicitMemory(
     content = undefined,
     category = undefined,
     project = undefined,
+    expiresAt = undefined,
+    ttl = undefined,
     clearCategory = false,
     clearProject = false,
+    clearExpires = false,
     expectedUpdatedAt = null,
     now = new Date(),
   } = {},
@@ -1218,13 +1289,19 @@ export function editExplicitMemory(
   const hasContent = content !== undefined;
   const hasCategory = Boolean(clearCategory) || category !== undefined;
   const hasProject = Boolean(clearProject) || project !== undefined;
-  if (!hasContent && !hasCategory && !hasProject) {
-    throw new Error("At least one of 'content', 'category', or 'project' must be provided to edit a memory");
+  const hasExpires = Boolean(clearExpires) || expiresAt !== undefined || ttl !== undefined;
+  if (!hasContent && !hasCategory && !hasProject && !hasExpires) {
+    throw new Error(
+      "At least one of 'content', 'category', 'project', 'expires_at', or 'ttl' must be provided to edit a memory",
+    );
   }
   const cleanExpected = expectedUpdatedAt !== null && expectedUpdatedAt !== undefined
     ? String(expectedUpdatedAt).trim()
     : "";
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
+  const expiration = hasExpires
+    ? parseExpirationInput({ expiresAt, ttl, clearExpires, now: new Date(ts.ms), allowClear: true })
+    : { specified: false, expiresAt: null, expiresAtMs: null };
 
   let updatedRow = null;
   runImmediateTx(db, () => {
@@ -1255,13 +1332,28 @@ export function editExplicitMemory(
     const nextProject = hasProject
       ? (clearProject || project === null ? null : normalizeOptionalTag(project))
       : (existing.project || null);
+    const nextExpiresAt = expiration.specified ? expiration.expiresAt : (existing.expires_at || null);
+    const nextExpiresAtMs = expiration.specified
+      ? expiration.expiresAtMs
+      : (existing.expires_at_ms !== null && existing.expires_at_ms !== undefined ? Number(existing.expires_at_ms) : null);
     const searchText = segmentForFts([nextContent, nextCategory, nextProject].filter(Boolean).join(" "));
 
     db.prepare(
       `UPDATE explicit_memories
-       SET content = ?, search_text = ?, category = ?, project = ?, updated_at = ?, updated_at_ms = ?
+       SET content = ?, search_text = ?, category = ?, project = ?,
+           expires_at = ?, expires_at_ms = ?, updated_at = ?, updated_at_ms = ?
        WHERE id = ?`,
-    ).run(nextContent, searchText, nextCategory, nextProject, ts.iso, ts.ms, cleanId);
+    ).run(
+      nextContent,
+      searchText,
+      nextCategory,
+      nextProject,
+      nextExpiresAt,
+      nextExpiresAtMs,
+      ts.iso,
+      ts.ms,
+      cleanId,
+    );
 
     db.prepare("DELETE FROM explicit_memories_fts WHERE memory_id = ?").run(cleanId);
     db.prepare(
@@ -1422,6 +1514,8 @@ export function searchExplicitMemoriesDb(
     allowAncestor = false,
     limit = 15,
     rawFts = false,
+    includeExpired = false,
+    now = new Date(),
     excludedProjects = [],
   } = {},
 ) {
@@ -1430,8 +1524,14 @@ export function searchExplicitMemoriesDb(
 
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const hasExpiresCols = hasColumn(db, "explicit_memories", "expires_at_ms");
+  const nowMs = now instanceof Date ? now.getTime() : toIsoAndMs(now).ms;
   const where = ["e.status = 'active'"];
   const params = [];
+  if (!includeExpired && hasExpiresCols) {
+    where.push("(e.expires_at_ms IS NULL OR e.expires_at_ms > ?)");
+    params.push(nowMs);
+  }
   const sinceMs = parseTimeBoundMs(since, { isEnd: false });
   const untilMs = parseTimeBoundMs(until, { isEnd: true });
   if (sinceMs !== null) { where.push("e.updated_at_ms >= ?"); params.push(sinceMs); }
@@ -1439,11 +1539,15 @@ export function searchExplicitMemoriesDb(
   const projectSql = buildProjectFilterSql("e.project", project, { allowAncestor });
   if (projectSql) { where.push(projectSql.clause); params.push(...projectSql.params); }
 
+  const expiresSelect = hasExpiresCols
+    ? "e.expires_at, e.expires_at_ms"
+    : "NULL AS expires_at, NULL AS expires_at_ms";
+
   const runRecent = () =>
     runFilteredOrLimitedQuery(
       db,
       `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
-              e.updated_at, e.updated_at_ms, 0 AS rank
+              e.updated_at, e.updated_at_ms, ${expiresSelect}, 0 AS rank
        FROM explicit_memories e
        WHERE ${where.join(" AND ")}
        ORDER BY e.updated_at_ms DESC, e.id DESC`,
@@ -1456,7 +1560,7 @@ export function searchExplicitMemoriesDb(
     runFilteredOrLimitedQuery(
       db,
       `SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
-              e.updated_at, e.updated_at_ms, bm25(explicit_memories_fts) AS rank
+              e.updated_at, e.updated_at_ms, ${expiresSelect}, bm25(explicit_memories_fts) AS rank
        FROM explicit_memories_fts
        JOIN explicit_memories e ON e.id = explicit_memories_fts.memory_id
        WHERE explicit_memories_fts MATCH ? AND ${where.join(" AND ")}
@@ -1476,7 +1580,7 @@ export function searchExplicitMemoriesDb(
       db,
       `WITH recent_window AS (
          SELECT e.id, e.content, e.category, e.project, e.source, e.created_at, e.created_at_ms,
-                e.updated_at, e.updated_at_ms
+                e.updated_at, e.updated_at_ms, ${expiresSelect}
          FROM explicit_memories e
          WHERE ${where.join(" AND ")}
          ORDER BY e.updated_at_ms DESC, e.id DESC LIMIT ?
@@ -1525,7 +1629,235 @@ export function searchExplicitMemoriesDb(
     created_at_ms: Number(r.created_at_ms),
     updated_at: r.updated_at,
     updated_at_ms: Number(r.updated_at_ms),
+    expires_at: r.expires_at || null,
+    expires_at_ms: r.expires_at_ms !== null && r.expires_at_ms !== undefined ? Number(r.expires_at_ms) : null,
     rank: Number(r.rank ?? 0),
     explicit: true,
   }));
+}
+
+const MS_PER_DAY = 86_400_000;
+
+export function normalizePruneOptions({
+  expired = false,
+  forgottenOlderThanDays = null,
+  olderThanDays = null,
+  sessionIds = [],
+  source = null,
+  project = null,
+  dryRun = false,
+  now = new Date(),
+} = {}) {
+  const cleanExpired = Boolean(expired);
+  let cleanForgottenDays = null;
+  if (forgottenOlderThanDays !== null && forgottenOlderThanDays !== undefined) {
+    const n = Number(forgottenOlderThanDays);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error("Invalid '--forgotten-older-than': expected a non-negative number of days");
+    }
+    cleanForgottenDays = n;
+  }
+  let cleanOlderThanDays = null;
+  if (olderThanDays !== null && olderThanDays !== undefined) {
+    const n = Number(olderThanDays);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error("Invalid '--older-than': expected a non-negative number of days");
+    }
+    cleanOlderThanDays = n;
+  }
+  const rawSessions = Array.isArray(sessionIds)
+    ? sessionIds
+    : sessionIds
+      ? [sessionIds]
+      : [];
+  const cleanSessionIds = [];
+  const seenSessions = new Set();
+  for (const rawId of rawSessions) {
+    const s = String(rawId ?? "").trim();
+    if (!s) {
+      throw new Error("Invalid '--session': expected a non-empty session ID");
+    }
+    if (!seenSessions.has(s)) {
+      seenSessions.add(s);
+      cleanSessionIds.push(s);
+    }
+  }
+  if (!cleanExpired && cleanForgottenDays === null && cleanOlderThanDays === null && cleanSessionIds.length === 0) {
+    throw new Error(
+      "At least one selector is required for prune: --expired, --forgotten-older-than <days>, --older-than <days>, or --session <id>",
+    );
+  }
+  const cleanSource = source !== null && source !== undefined && String(source).trim() ? String(source).trim() : null;
+  const cleanProject =
+    project !== null && project !== undefined && String(project).trim() ? String(project).trim() : null;
+  const nowMs = now instanceof Date ? now.getTime() : toIsoAndMs(now).ms;
+  return {
+    expired: cleanExpired,
+    forgottenOlderThanDays: cleanForgottenDays,
+    olderThanDays: cleanOlderThanDays,
+    sessionIds: cleanSessionIds,
+    source: cleanSource,
+    project: cleanProject,
+    dryRun: Boolean(dryRun),
+    nowMs,
+  };
+}
+
+function selectSessionsForPrune(db, opts) {
+  if (!hasTable(db, "sessions")) return [];
+  if (opts.olderThanDays === null && opts.sessionIds.length === 0) return [];
+
+  const selectorClauses = [];
+  const selectorParams = [];
+  if (opts.olderThanDays !== null) {
+    const cutoffMs = opts.nowMs - opts.olderThanDays * MS_PER_DAY;
+    selectorClauses.push("updated_at_ms <= ?");
+    selectorParams.push(cutoffMs);
+  }
+  if (opts.sessionIds.length > 0) {
+    selectorClauses.push(`id IN (${opts.sessionIds.map(() => "?").join(", ")})`);
+    selectorParams.push(...opts.sessionIds);
+  }
+
+  const where = [`(${selectorClauses.join(" OR ")})`];
+  const params = [...selectorParams];
+
+  if (opts.source) {
+    const filter = resolveSourceFilter(opts.source);
+    if (!filter.queryLocal) return [];
+    if (filter.localSource) {
+      where.push("LOWER(source) = LOWER(?)");
+      params.push(filter.localSource);
+    }
+  }
+  if (opts.project) {
+    const projectSql = hasColumn(db, "sessions", "project_norm")
+      ? buildNormalizedProjectFilterSql("project_norm", "project", opts.project)
+      : buildProjectFilterSql("project", opts.project);
+    if (projectSql) {
+      where.push(projectSql.clause);
+      params.push(...projectSql.params);
+    }
+  }
+
+  return db
+    .prepare(`SELECT id FROM sessions WHERE ${where.join(" AND ")} ORDER BY updated_at_ms ASC, id ASC`)
+    .all(...params)
+    .map((r) => String(r.id));
+}
+
+function countMessagesForSessions(db, sessionIds) {
+  if (!hasTable(db, "messages") || sessionIds.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < sessionIds.length; i += SESSION_ID_INLINE_THRESHOLD) {
+    const chunk = sessionIds.slice(i, i + SESSION_ID_INLINE_THRESHOLD);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const row = db
+      .prepare(`SELECT COUNT(*) AS c FROM messages WHERE session_id IN (${placeholders})`)
+      .get(...chunk);
+    total += Number(row?.c ?? 0);
+  }
+  return total;
+}
+
+function selectExplicitMemoriesForPrune(db, opts) {
+  if (!hasTable(db, "explicit_memories")) return [];
+  if (!opts.expired && opts.forgottenOlderThanDays === null) return [];
+
+  const hasExpiresCols = hasColumn(db, "explicit_memories", "expires_at_ms");
+  const selectorClauses = [];
+  const selectorParams = [];
+  if (opts.expired && hasExpiresCols) {
+    selectorClauses.push("(status = 'active' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?)");
+    selectorParams.push(opts.nowMs);
+  }
+  if (opts.forgottenOlderThanDays !== null) {
+    const cutoffMs = opts.nowMs - opts.forgottenOlderThanDays * MS_PER_DAY;
+    selectorClauses.push("(status = 'forgotten' AND forgotten_at_ms IS NOT NULL AND forgotten_at_ms <= ?)");
+    selectorParams.push(cutoffMs);
+  }
+  if (selectorClauses.length === 0) return [];
+
+  const where = [`(${selectorClauses.join(" OR ")})`];
+  const params = [...selectorParams];
+
+  if (opts.source) {
+    const lowerSource = opts.source.toLowerCase();
+    if (lowerSource !== "explicit") {
+      where.push("LOWER(source) = LOWER(?)");
+      params.push(opts.source);
+    }
+  }
+  if (opts.project) {
+    const projectSql = buildProjectFilterSql("project", opts.project);
+    if (projectSql) {
+      where.push(projectSql.clause);
+      params.push(...projectSql.params);
+    }
+  }
+
+  return db
+    .prepare(`SELECT id FROM explicit_memories WHERE ${where.join(" AND ")} ORDER BY updated_at_ms ASC, id ASC`)
+    .all(...params)
+    .map((r) => String(r.id));
+}
+
+export function pruneArchiveDb(db, rawOpts = {}) {
+  const opts = normalizePruneOptions(rawOpts);
+
+  if (opts.dryRun) {
+    const sessionIds = selectSessionsForPrune(db, opts);
+    const messagesCount = countMessagesForSessions(db, sessionIds);
+    const explicitMemoryIds = selectExplicitMemoriesForPrune(db, opts);
+    return {
+      dryRun: true,
+      deleted: false,
+      sessionsCount: sessionIds.length,
+      messagesCount,
+      explicitMemoriesCount: explicitMemoryIds.length,
+      sessionIds,
+      explicitMemoryIds,
+    };
+  }
+
+  db.exec("PRAGMA foreign_keys = ON;");
+
+  let sessionIds = [];
+  let messagesCount = 0;
+  let explicitMemoryIds = [];
+
+  runImmediateTx(db, () => {
+    sessionIds = selectSessionsForPrune(db, opts);
+    messagesCount = countMessagesForSessions(db, sessionIds);
+    explicitMemoryIds = selectExplicitMemoriesForPrune(db, opts);
+
+    if (sessionIds.length > 0) {
+      const delSessionStmt = db.prepare("DELETE FROM sessions WHERE id = ?");
+      for (const sid of sessionIds) {
+        delSessionStmt.run(sid);
+      }
+    }
+
+    if (explicitMemoryIds.length > 0) {
+      const delExplicitStmt = db.prepare("DELETE FROM explicit_memories WHERE id = ?");
+      const hasExplicitFts = hasTable(db, "explicit_memories_fts");
+      const delExplicitFtsStmt = hasExplicitFts
+        ? db.prepare("DELETE FROM explicit_memories_fts WHERE memory_id = ?")
+        : null;
+      for (const mid of explicitMemoryIds) {
+        delExplicitStmt.run(mid);
+        if (delExplicitFtsStmt) delExplicitFtsStmt.run(mid);
+      }
+    }
+  });
+
+  return {
+    dryRun: false,
+    deleted: sessionIds.length > 0 || explicitMemoryIds.length > 0,
+    sessionsCount: sessionIds.length,
+    messagesCount,
+    explicitMemoriesCount: explicitMemoryIds.length,
+    sessionIds,
+    explicitMemoryIds,
+  };
 }

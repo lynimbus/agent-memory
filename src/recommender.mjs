@@ -467,6 +467,7 @@ async function retrieveCandidates(
     since = null,
     until = null,
     source = null,
+    includeExpired = false,
     safeLimit,
     candidateCap,
     rawMode = false,
@@ -476,6 +477,7 @@ async function retrieveCandidates(
     ...(since ? { since } : {}),
     ...(until ? { until } : {}),
     ...(source ? { source } : {}),
+    ...(includeExpired ? { includeExpired: true } : {}),
   };
   if (cleanProject) {
     return await searchFn({
@@ -654,6 +656,7 @@ export async function recommendContext(
     source = null,
     since = null,
     until = null,
+    includeExpired = false,
     limit = cfg.recommender.maxSelected,
     mode = cfg.recommender.mode,
     timeoutMs = cfg.recommender.timeoutMs,
@@ -721,6 +724,7 @@ export async function recommendContext(
     since: cleanSince,
     until: cleanUntil,
     source: cleanSource,
+    includeExpired: Boolean(includeExpired),
     safeLimit,
     candidateCap,
     rawMode: isRawMode,

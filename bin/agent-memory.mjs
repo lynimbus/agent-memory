@@ -372,10 +372,12 @@ function formatSyncLikeTty(cmd, data) {
 
 function formatExplicitTty(cmd, data) {
   if (cmd === "remember") {
-    return `Saved explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`;
+    const exp = data?.memory?.expires_at ? ` (expires ${String(data.memory.expires_at).slice(0, 10)})` : "";
+    return `Saved explicit memory ${data?.id || ""}${exp}: ${data?.memory?.content || ""}\n`;
   }
   if (cmd === "edit") {
-    return `Updated explicit memory ${data?.id || ""}: ${data?.memory?.content || ""}\n`;
+    const exp = data?.memory?.expires_at ? ` (expires ${String(data.memory.expires_at).slice(0, 10)})` : "";
+    return `Updated explicit memory ${data?.id || ""}${exp}: ${data?.memory?.content || ""}\n`;
   }
   if (cmd === "forget") {
     const count = data?.count ?? data?.forgottenCount ?? data?.ids?.length ?? 0;
@@ -403,7 +405,8 @@ function formatExplicitTty(cmd, data) {
     const lines = [`Explicit memories (${items.length})`];
     for (const m of items) {
       const statusTag = m.status && (showStatusForAll || m.status !== "active") ? m.status : null;
-      const meta = [m.id, statusTag, m.category, m.project ? `project:${m.project}` : null]
+      const expiresTag = m.expires_at ? `expires:${String(m.expires_at).slice(0, 10)}` : null;
+      const meta = [m.id, statusTag, m.category, m.project ? `project:${m.project}` : null, expiresTag]
         .filter(Boolean)
         .join(" | ");
       lines.push(`  - [${meta}] ${m.content}`);
@@ -411,6 +414,40 @@ function formatExplicitTty(cmd, data) {
     return `${lines.join("\n")}\n`;
   }
   return `${JSON.stringify(data, null, 2)}\n`;
+}
+
+function formatPruneTty(data) {
+  const isDryRun = Boolean(data?.dryRun);
+  const title = isDryRun ? "Prune preview (dry-run — no changes made)" : "Prune complete";
+  const sessionsCount = data?.sessionsCount ?? 0;
+  const messagesCount = data?.messagesCount ?? 0;
+  const explicitCount = data?.explicitMemoriesCount ?? 0;
+  const lines = [
+    title,
+    `  Sessions: ${sessionsCount} (${messagesCount} message${messagesCount === 1 ? "" : "s"})`,
+    `  Explicit memories: ${explicitCount}`,
+  ];
+  const explicitIds = Array.isArray(data?.explicitMemoryIds) ? data.explicitMemoryIds : [];
+  if (explicitIds.length > 0) {
+    lines.push(`  Explicit memory IDs: ${explicitIds.join(", ")}`);
+  }
+  if (!isDryRun && data?.recent && typeof data.recent === "object") {
+    lines.push(
+      `  Recent conversations: ${data.recent.sessionCount ?? 0} sessions${data.recent.changed ? " (updated)" : " (unchanged)"}`,
+    );
+  }
+  if (!isDryRun && data?.inject && typeof data.inject === "object") {
+    lines.push("  Targets:");
+    lines.push(...formatTargetResultsTty(data.inject.results));
+  }
+  const notices = Array.isArray(data?.notices) ? data.notices : [];
+  if (notices.length > 0) {
+    lines.push("  Notices:");
+    for (const notice of notices) {
+      lines.push(`  - ${notice}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 function formatTargetsCommandTty(cmd, data) {
@@ -479,6 +516,8 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatBackupTty(data);
     case "restore":
       return formatRestoreTty(data);
+    case "prune":
+      return formatPruneTty(data);
     case "recommend":
       return formatRecommendTty(data);
     case "search":
@@ -765,7 +804,10 @@ export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
   });
 }
 
-export async function runRememberCommand(cfg, { content, category = null, project = null } = {}) {
+export async function runRememberCommand(
+  cfg,
+  { content, category = null, project = null, expiresAt = undefined, ttl = undefined } = {},
+) {
   const text = String(content ?? "").trim();
   if (!text) throw new Error("memory content is required");
   const { saveExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
@@ -773,6 +815,8 @@ export async function runRememberCommand(cfg, { content, category = null, projec
     content: text,
     category,
     project,
+    expiresAt,
+    ttl,
     source: "cli",
   });
   return { id: memory.id, memory, inject };
@@ -785,9 +829,12 @@ export async function runEditCommand(
     content = undefined,
     category = undefined,
     project = undefined,
+    expiresAt = undefined,
+    ttl = undefined,
     expectedUpdatedAt = null,
     clearCategory = false,
     clearProject = false,
+    clearExpires = false,
   } = {},
 ) {
   const { editExplicitMemoryAndRefresh } = await import("../src/explicit.mjs");
@@ -796,9 +843,12 @@ export async function runEditCommand(
     content,
     category,
     project,
+    expiresAt,
+    ttl,
     expectedUpdatedAt,
     clearCategory,
     clearProject,
+    clearExpires,
   });
   return { id: memory.id, memory, inject };
 }
@@ -816,11 +866,98 @@ export async function runRestoreCommand(cfg, { id = null, query = null, category
   return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }
 
-export function runListCommand(cfg, { category = null, project = null, status = "active", limit = 100, offset = 0 } = {}) {
+export function runListCommand(
+  cfg,
+  { category = null, project = null, status = "active", includeExpired = false, limit = 100, offset = 0 } = {},
+) {
   const { createStoreApi } = createRequire(import.meta.url)("../src/store.mjs");
   const store = createStoreApi(cfg);
-  const memories = store.listExplicit({ category, project, status, limit, offset });
+  const memories = store.listExplicit({ category, project, status, includeExpired, limit, offset });
   return { count: memories.length, memories };
+}
+
+export async function runPruneCommand(
+  cfg,
+  {
+    expired = false,
+    forgottenOlderThanDays = null,
+    olderThanDays = null,
+    sessionIds = [],
+    source = null,
+    project = null,
+    dryRun = false,
+    now = new Date(),
+  } = {},
+) {
+  const [{ createStoreApi, normalizePruneOptions }, { isEnabled }] = await Promise.all([
+    import("../src/store.mjs"),
+    import("../src/config.mjs"),
+  ]);
+  const normalized = normalizePruneOptions({
+    expired,
+    forgottenOlderThanDays,
+    olderThanDays,
+    sessionIds,
+    source,
+    project,
+    dryRun,
+    now,
+  });
+
+  const notices = [];
+  const hasSessionSelector = normalized.olderThanDays !== null || normalized.sessionIds.length > 0;
+  if (hasSessionSelector) {
+    notices.push(
+      "Collector cursors in ingest_meta are preserved; running 'agent-memory archive --full' will re-ingest deleted sessions if their upstream source files still exist.",
+    );
+  }
+  const obeliskEnabled = isEnabled(cfg.sources?.obelisk, false);
+  const sourceMentionsObelisk = Boolean(
+    normalized.source && normalized.source.toLowerCase().startsWith("obelisk"),
+  );
+  if (obeliskEnabled || sourceMentionsObelisk) {
+    notices.push(
+      "Prune applies only to the local SQLite archive; external read-only Obelisk databases are not modified.",
+    );
+  }
+
+  if (normalized.dryRun) {
+    const store = createStoreApi(cfg);
+    const result = store.pruneArchive({
+      expired: normalized.expired,
+      forgottenOlderThanDays: normalized.forgottenOlderThanDays,
+      olderThanDays: normalized.olderThanDays,
+      sessionIds: normalized.sessionIds,
+      source: normalized.source,
+      project: normalized.project,
+      dryRun: true,
+      now: new Date(normalized.nowMs),
+    });
+    return { ...result, recent: null, inject: null, notices };
+  }
+
+  const [{ withLock }, { refreshRecentConversations }, { injectTargets }] = await Promise.all([
+    import("../src/utils.mjs"),
+    import("../src/recent.mjs"),
+    import("../src/targets.mjs"),
+  ]);
+
+  return await withLock(cfg.lockPath, () => {
+    const store = createStoreApi(cfg);
+    const result = store.pruneArchive({
+      expired: normalized.expired,
+      forgottenOlderThanDays: normalized.forgottenOlderThanDays,
+      olderThanDays: normalized.olderThanDays,
+      sessionIds: normalized.sessionIds,
+      source: normalized.source,
+      project: normalized.project,
+      dryRun: false,
+      now: new Date(normalized.nowMs),
+    });
+    const recent = result.sessionsCount > 0 ? refreshRecentConversations(cfg) : null;
+    const inject = result.deleted ? injectTargets(cfg, { clearIfEmpty: true }) : null;
+    return { ...result, recent, inject, notices };
+  });
 }
 
 function handleArchive({ cfg, flags }) {
@@ -881,6 +1018,7 @@ async function handleSearch({ cfg, positional, flags }) {
     since: optStr(flags, "since"),
     until: optStr(flags, "until"),
     limit: optNum(flags, "limit", 15),
+    includeExpired: optBool(flags, "include-expired"),
   });
 }
 
@@ -1015,6 +1153,8 @@ function handleRemember({ cfg, positional, flags }) {
     content,
     category: optStr(flags, "category"),
     project: optStr(flags, "project"),
+    expiresAt: Object.hasOwn(flags, "expires") ? String(flags.expires) : undefined,
+    ttl: Object.hasOwn(flags, "ttl") ? String(flags.ttl) : undefined,
   });
 }
 
@@ -1025,8 +1165,11 @@ function handleEdit({ cfg, positional, flags }) {
     content: Object.hasOwn(flags, "content") ? String(flags.content) : undefined,
     category: Object.hasOwn(flags, "category") ? String(flags.category) : undefined,
     project: Object.hasOwn(flags, "project") ? String(flags.project) : undefined,
+    expiresAt: Object.hasOwn(flags, "expires") ? String(flags.expires) : undefined,
+    ttl: Object.hasOwn(flags, "ttl") ? String(flags.ttl) : undefined,
     clearCategory: optBool(flags, "clear-category"),
     clearProject: optBool(flags, "clear-project"),
+    clearExpires: optBool(flags, "clear-expires"),
     expectedUpdatedAt: optStr(flags, "expected-updated-at"),
   });
 }
@@ -1077,6 +1220,7 @@ async function handleList({ cfg, flags }) {
     category: optStr(flags, "category"),
     project: optStr(flags, "project"),
     status: optStr(flags, "status", "active"),
+    includeExpired: optBool(flags, "include-expired"),
     limit: optNum(flags, "limit", 100),
     offset: optNum(flags, "offset", 0),
   });
@@ -1218,6 +1362,23 @@ async function handleRestore({ cfg, positional, flags }) {
   });
 }
 
+function handlePrune({ cfg, flags }) {
+  const rawSessions = flags.session === undefined
+    ? []
+    : Array.isArray(flags.session)
+      ? flags.session
+      : [flags.session];
+  return runPruneCommand(cfg, {
+    expired: optBool(flags, "expired"),
+    forgottenOlderThanDays: flags["forgotten-older-than"] !== undefined ? optNum(flags, "forgotten-older-than", null) : null,
+    olderThanDays: flags["older-than"] !== undefined ? optNum(flags, "older-than", null) : null,
+    sessionIds: rawSessions,
+    source: optStr(flags, "source"),
+    project: parseProjectFlag(flags),
+    dryRun: optBool(flags, "dry-run"),
+  });
+}
+
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
@@ -1243,6 +1404,7 @@ export const COMMAND_HANDLERS = Object.freeze({
   doctor: handleDoctor,
   backup: handleBackup,
   restore: handleRestore,
+  prune: handlePrune,
 });
 
 async function main() {

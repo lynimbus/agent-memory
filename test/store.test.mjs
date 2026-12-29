@@ -3427,3 +3427,89 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("openArchiveDb lazily migrates legacy explicit_memories without expires_at/expires_at_ms and read-only queries degrade cleanly", async () => {
+  const root = makeTempDir("agent-memory-legacy-expires-");
+  try {
+    const dbPath = path.join(root, "archive.sqlite");
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      legacy.exec(`
+        CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', project TEXT, project_norm TEXT,
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+          message_count INTEGER NOT NULL DEFAULT 0, last_user_at_ms INTEGER
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL, source TEXT NOT NULL,
+          role TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, model TEXT,
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE TABLE explicit_memories (
+          id TEXT PRIMARY KEY, content TEXT NOT NULL, search_text TEXT NOT NULL,
+          category TEXT, project TEXT, source TEXT NOT NULL DEFAULT 'explicit',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+          updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+          forgotten_at TEXT, forgotten_at_ms INTEGER
+        );
+        CREATE VIRTUAL TABLE explicit_memories_fts USING fts5(
+          memory_id UNINDEXED, category, project, content, search_text, tokenize = 'unicode61'
+        );
+      `);
+      const nowIso = "2026-06-01T00:00:00.000Z";
+      const nowMs = Date.parse(nowIso);
+      legacy.prepare(
+        `INSERT INTO explicit_memories (id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms)
+         VALUES ('mem_legacy_1', 'Legacy permanent fact', 'legacy permanent fact', 'ops', 'core', 'explicit', 'active', ?, ?, ?, ?)`,
+      ).run(nowIso, nowMs, nowIso, nowMs);
+      legacy.prepare(
+        `INSERT INTO explicit_memories_fts (memory_id, category, project, content, search_text)
+         VALUES ('mem_legacy_1', 'ops', 'core', 'Legacy permanent fact', 'legacy permanent fact')`,
+      ).run();
+    } finally {
+      legacy.close();
+    }
+
+    // Read-only queries against unmigrated DB succeed without throwing "no such column: expires_at_ms"
+    const { listExplicitMemories, searchExplicitMemoriesDb, pruneArchiveDb } = await import("../src/store.mjs");
+    withReadonlyDb(dbPath, (roDb) => {
+      const listed = listExplicitMemories(roDb, { status: "active" });
+      assert.equal(listed.length, 1);
+      assert.equal(listed[0].id, "mem_legacy_1");
+      assert.equal(listed[0].expires_at, null);
+      assert.equal(listed[0].expires_at_ms, null);
+      assert.deepEqual(listExplicitMemories(roDb, { status: "expired" }), []);
+
+      const hits = searchExplicitMemoriesDb(roDb, { query: "Legacy permanent" });
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].expires_at, null);
+
+      const preview = pruneArchiveDb(roDb, { expired: true, dryRun: true });
+      assert.equal(preview.explicitMemoriesCount, 0);
+    });
+
+    // Opening via openArchiveDb automatically adds expires_at, expires_at_ms, and index without data loss
+    const migrated = openArchiveDb(dbPath);
+    try {
+      const cols = migrated.prepare("PRAGMA table_info(explicit_memories)").all().map((c) => c.name);
+      assert.ok(cols.includes("expires_at"));
+      assert.ok(cols.includes("expires_at_ms"));
+      const indexes = migrated
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'explicit_memories'")
+        .all()
+        .map((r) => r.name);
+      assert.ok(indexes.includes("idx_explicit_memories_status_expires"));
+      const rows = listExplicitMemories(migrated, { status: "active" });
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].content, "Legacy permanent fact");
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

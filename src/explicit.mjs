@@ -167,11 +167,11 @@ export async function readExplicitMemoriesMarkdownAsync(cfg, { store = null } = 
 
 export async function saveExplicitMemoryAndRefresh(
   cfg,
-  { content, category = null, project = null, source = "explicit", now = new Date() } = {},
+  { content, category = null, project = null, source = "explicit", expiresAt = undefined, ttl = undefined, now = new Date() } = {},
 ) {
   return await withLock(cfg.lockPath, () => {
     const store = createStoreApi(cfg);
-    const memory = store.saveExplicit({ content, category, project, source, now });
+    const memory = store.saveExplicit({ content, category, project, source, expiresAt, ttl, now });
     const inject = injectTargets(cfg);
     return { memory, inject };
   });
@@ -184,8 +184,11 @@ export async function editExplicitMemoryAndRefresh(
     content = undefined,
     category = undefined,
     project = undefined,
+    expiresAt = undefined,
+    ttl = undefined,
     clearCategory = false,
     clearProject = false,
+    clearExpires = false,
     expectedUpdatedAt = null,
     now = new Date(),
   } = {},
@@ -197,8 +200,11 @@ export async function editExplicitMemoryAndRefresh(
       content,
       category,
       project,
+      expiresAt,
+      ttl,
       clearCategory,
       clearProject,
+      clearExpires,
       expectedUpdatedAt,
       now,
     });

@@ -4035,3 +4035,96 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
 });
+
+test("MCP memory_save, memory_edit, memory_list, memory_search, and memory_read support expires_at, ttl, and include_expired", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const callTool = async (name, args) => {
+      const resp = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+        { cfg },
+      );
+      assert.ok(resp?.result, `expected MCP result for ${name}`);
+      return resp.result;
+    };
+
+    // 1. memory_save with expires_at (YYYY-MM-DD normalized to end-of-day UTC)
+    const saveDate = await callTool("memory_save", {
+      content: "MCP temporary deadline note",
+      category: "ops",
+      expires_at: "2030-06-15",
+    });
+    assert.equal(saveDate.isError, undefined);
+    assert.equal(saveDate.structuredContent.memory.expires_at, "2030-06-15T23:59:59.999Z");
+    const savedId = saveDate.structuredContent.id;
+
+    // 2. memory_save with ttl
+    const saveTtl = await callTool("memory_save", {
+      content: "MCP short ttl note",
+      ttl: "7d",
+    });
+    assert.equal(saveTtl.isError, undefined);
+    assert.ok(saveTtl.structuredContent.memory.expires_at);
+
+    // 3. memory_save rejects both expires_at and ttl
+    const saveConflict = await callTool("memory_save", {
+      content: "Conflicting expiration",
+      expires_at: "2030-06-15",
+      ttl: "7d",
+    });
+    assert.equal(saveConflict.isError, true);
+
+    // 4. memory_edit clears expiration with expires_at: null
+    const cleared = await callTool("memory_edit", {
+      id: savedId,
+      expires_at: null,
+    });
+    assert.equal(cleared.isError, undefined);
+    assert.equal(cleared.structuredContent.memory.expires_at, null);
+    assert.equal(cleared.structuredContent.memory.expires_at_ms, null);
+
+    // 5. Seed an already-expired explicit memory and verify default exclusion vs include_expired
+    const store = createStoreApi(cfg);
+    const expiredMem = store.saveExplicit({
+      content: "Expired mcp cobalt alert",
+      category: "ops",
+      ttl: "1h",
+      now: new Date(Date.now() - 48 * 3_600_000),
+    });
+
+    const readRes = await callTool("memory_read", {});
+    assert.ok(!readRes.structuredContent.explicitMemories.some((m) => m.id === expiredMem.id));
+    assert.doesNotMatch(readRes.structuredContent.explicitMd, /Expired mcp cobalt alert/);
+
+    const listDefault = await callTool("memory_list", {});
+    assert.ok(!listDefault.structuredContent.memories.some((m) => m.id === expiredMem.id));
+
+    const listIncluded = await callTool("memory_list", { include_expired: true });
+    assert.ok(listIncluded.structuredContent.memories.some((m) => m.id === expiredMem.id));
+
+    const listExpired = await callTool("memory_list", { status: "expired" });
+    assert.deepEqual(
+      listExpired.structuredContent.memories.map((m) => m.id),
+      [expiredMem.id],
+    );
+
+    const searchDefault = await callTool("memory_search", {
+      query: "cobalt",
+      source: "explicit",
+      mode: "raw",
+    });
+    assert.equal(searchDefault.structuredContent.memories.length, 0);
+
+    const searchIncluded = await callTool("memory_search", {
+      query: "cobalt",
+      source: "explicit",
+      mode: "raw",
+      include_expired: true,
+    });
+    assert.equal(searchIncluded.structuredContent.memories.length, 1);
+    assert.equal(searchIncluded.structuredContent.memories[0].message_id, expiredMem.id);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

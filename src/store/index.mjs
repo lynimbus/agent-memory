@@ -36,6 +36,8 @@ import {
   forgetExplicitMemory,
   listExplicitMemories,
   listRecentForgottenMemories,
+  normalizePruneOptions,
+  pruneArchiveDb,
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessionsDb,
@@ -47,6 +49,7 @@ import {
   searchExplicitMemoriesDb,
   searchLocalDb,
   withArchiveDb,
+  withReadonlyDb,
 } from "./sqlite.mjs";
 
 function dedupeSessionsPreferLocal(sessions, limit) {
@@ -340,6 +343,8 @@ export function searchArchiveWithProviders(
     allowAncestor = false,
     limit = 15,
     includeObelisk = true,
+    includeExpired = false,
+    now = undefined,
     rawFts = false,
     onWarning = null,
   } = {},
@@ -363,6 +368,8 @@ export function searchArchiveWithProviders(
                 allowAncestor,
                 limit: safeLimit,
                 rawFts,
+                includeExpired,
+                ...(now !== undefined ? { now } : {}),
                 excludedProjects,
               })
             : [],
@@ -451,15 +458,39 @@ function editExplicit({ archiveDbPath }, opts = {}) {
     opts?.content !== undefined ||
     opts?.category !== undefined ||
     opts?.project !== undefined ||
+    opts?.expiresAt !== undefined ||
+    opts?.ttl !== undefined ||
     Boolean(opts?.clearCategory) ||
-    Boolean(opts?.clearProject);
+    Boolean(opts?.clearProject) ||
+    Boolean(opts?.clearExpires);
   if (!hasUpdate) {
-    throw new Error("At least one of 'content', 'category', or 'project' must be provided to edit a memory");
+    throw new Error(
+      "At least one of 'content', 'category', 'project', 'expires_at', or 'ttl' must be provided to edit a memory",
+    );
   }
   if (!fs.existsSync(archiveDbPath)) {
     throw new Error(`Explicit memory not found: ${cleanId}`);
   }
   return withArchiveDb(archiveDbPath, (db) => editExplicitMemory(db, opts));
+}
+
+function pruneArchive({ archiveDbPath }, opts = {}) {
+  const normalized = normalizePruneOptions(opts);
+  if (!archiveDbPath || !fs.existsSync(archiveDbPath)) {
+    return {
+      dryRun: normalized.dryRun,
+      deleted: false,
+      sessionsCount: 0,
+      messagesCount: 0,
+      explicitMemoriesCount: 0,
+      sessionIds: [],
+      explicitMemoryIds: [],
+    };
+  }
+  if (normalized.dryRun) {
+    return withReadonlyDb(archiveDbPath, (db) => pruneArchiveDb(db, opts));
+  }
+  return withArchiveDb(archiveDbPath, (db) => pruneArchiveDb(db, opts));
 }
 
 function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
@@ -646,6 +677,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     forgetExplicit: (opts) => forgetExplicit(ctx, opts),
     restoreExplicit: (opts) => restoreExplicit(ctx, opts),
     recentForgotten: (opts) => recentForgotten(ctx, opts),
+    pruneArchive: (opts) => pruneArchive(ctx, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),
     sqlAsync: (statement, params, opts) => runReadonlySqlAsync(ctx, statement, params, opts),
   };

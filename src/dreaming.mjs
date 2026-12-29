@@ -629,7 +629,7 @@ export function prepareDreaming(
   const current = readCurrentMemory(cfg);
   const baseHead = getHeadCommit(cfg.repoDir);
   const latestCommitMs = getLatestCommitTimestampMs(cfg.repoDir);
-  const explicitMemories = store.listExplicit({ status: "active", limit: 200 });
+  const explicitMemories = store.listExplicit({ status: "active", limit: 200, now });
   const forgottenDays = Math.max(1, Number(cfg.explicitMemories?.recentForgottenDays) || 30);
   const forgottenLimit = Math.max(1, Number(cfg.explicitMemories?.recentForgottenLimit) || 25);
   const forgottenMemories = store.recentForgotten({

@@ -84,6 +84,10 @@ export const MCP_TOOLS = [
           maximum: 100,
           description: "Maximum number of results (1-20 for recommender modes; 1-100 for mode 'raw').",
         },
+        include_expired: {
+          type: "boolean",
+          description: "When true, include expired explicit memories in search results (default: false).",
+        },
         mode: { type: "string", enum: ["auto", "llm", "heuristic", "off", "raw"] },
       },
       additionalProperties: false,
@@ -159,7 +163,7 @@ export const MCP_TOOLS = [
       "Local tables: sessions(id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms); " +
       "messages(id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms); " +
       "messages_fts(rowid, search_text); " +
-      "ingest_meta(key, value); explicit_memories(id, content, category, project, status, created_at, updated_at). " +
+      "ingest_meta(key, value); explicit_memories(id, content, category, project, status, created_at, updated_at, expires_at, expires_at_ms). " +
       "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
       "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
       "Discover full schemas via SELECT name FROM sqlite_master WHERE type='table' or PRAGMA table_info(<table>).",
@@ -207,6 +211,16 @@ export const MCP_TOOLS = [
         content: { type: "string", maxLength: 4000, description: "The fact, preference, decision, or rule to remember." },
         category: { type: "string", maxLength: 100, description: "Optional category tag (e.g. preference, decision, convention)." },
         project: { type: "string", maxLength: 200, description: "Optional project name or scope." },
+        expires_at: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional expiration date (YYYY-MM-DD, normalized to 23:59:59.999Z) or ISO-8601 UTC timestamp.",
+        },
+        ttl: {
+          type: "string",
+          maxLength: 32,
+          description: "Optional relative expiration duration from now (e.g. '24h', '7d', '2w'). Mutually exclusive with expires_at.",
+        },
       },
       additionalProperties: false,
     },
@@ -214,7 +228,7 @@ export const MCP_TOOLS = [
   {
     name: "memory_edit",
     description:
-      "Edit an active explicit memory in place by ID (updating content, category, and/or project while preserving id and created_at), refreshing full-text search and target prompt files without calling an LLM.",
+      "Edit an active explicit memory in place by ID (updating content, category, project, and/or expiration while preserving id and created_at), refreshing full-text search and target prompt files without calling an LLM.",
     annotations: WRITE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -231,6 +245,16 @@ export const MCP_TOOLS = [
           type: ["string", "null"],
           maxLength: 200,
           description: "Updated project name or scope (pass empty string or null to clear).",
+        },
+        expires_at: {
+          type: ["string", "null"],
+          maxLength: 64,
+          description: "Updated expiration date (YYYY-MM-DD or ISO-8601 timestamp; pass null or empty string to clear).",
+        },
+        ttl: {
+          type: ["string", "null"],
+          maxLength: 32,
+          description: "Updated relative expiration duration from now (e.g. '7d'; pass null or empty string to clear).",
         },
         expected_updated_at: {
           type: "string",
@@ -287,7 +311,15 @@ export const MCP_TOOLS = [
       properties: {
         category: { type: "string", maxLength: 100, description: "Optional category filter." },
         project: { type: "string", maxLength: 200, description: "Optional project filter." },
-        status: { type: "string", enum: ["active", "forgotten", "all"], description: "Filter by status (default: active)." },
+        status: {
+          type: "string",
+          enum: ["active", "forgotten", "expired", "all"],
+          description: "Filter by status (default: active).",
+        },
+        include_expired: {
+          type: "boolean",
+          description: "When true, include expired explicit memories in results (default: false).",
+        },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 },
       },
@@ -451,12 +483,16 @@ function parseDateRangeArgs(args) {
 }
 
 function handleMemorySearch({ cfg, store, args, fetchImpl }) {
-  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "source", "since", "until", "limit", "mode"]));
+  rejectUnknownKeys(
+    args,
+    new Set(["query", "cwd", "project", "source", "since", "until", "limit", "include_expired", "mode"]),
+  );
   const mode = parseStringArg(args.mode, "mode", {
     defaultValue: cfg.recommender.mode,
     enumValues: ["auto", "llm", "heuristic", "off", "raw"],
   });
   const { since, until } = parseDateRangeArgs(args);
+  const includeExpired = parseBoolArg(args.include_expired, "include_expired", { defaultValue: false });
   const prompt =
     mode === "raw"
       ? parseStringArg(args.query, "query", { defaultValue: "" })
@@ -468,6 +504,7 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
     source: parseStringArg(args.source, "source", { defaultValue: null }),
     since,
     until,
+    includeExpired,
     limit: parseIntArg(args.limit, "limit", {
       defaultValue: cfg.recommender.maxSelected,
       min: 1,
@@ -574,21 +611,31 @@ async function handleMemoryRead({ cfg, store, args }) {
 }
 
 async function handleMemorySave({ cfg, args }) {
-  rejectUnknownKeys(args, new Set(["content", "category", "project"]));
+  rejectUnknownKeys(args, new Set(["content", "category", "project", "expires_at", "ttl"]));
   const content = parseStringArg(args.content, "content", { required: true, maxLength: 4000 });
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  const expiresAt =
+    args.expires_at !== undefined
+      ? parseStringArg(args.expires_at, "expires_at", { required: true, maxLength: 64 })
+      : undefined;
+  const ttl =
+    args.ttl !== undefined
+      ? parseStringArg(args.ttl, "ttl", { required: true, maxLength: 32 })
+      : undefined;
   const { memory, inject } = await saveExplicitMemoryAndRefresh(cfg, {
     content,
     category,
     project,
+    expiresAt,
+    ttl,
     source: "mcp",
   });
   return { id: memory.id, memory, inject };
 }
 
 async function handleMemoryEdit({ cfg, args }) {
-  rejectUnknownKeys(args, new Set(["id", "content", "category", "project", "expected_updated_at"]));
+  rejectUnknownKeys(args, new Set(["id", "content", "category", "project", "expires_at", "ttl", "expected_updated_at"]));
   const id = parseStringArg(args.id, "id", { required: true, maxLength: 128 });
   const content = args.content !== undefined
     ? parseStringArg(args.content, "content", { required: true, maxLength: 4000 })
@@ -603,17 +650,35 @@ async function handleMemoryEdit({ cfg, args }) {
     : args.project === null
       ? null
       : parseStringArg(args.project, "project", { maxLength: 200 });
+  const expiresAt = args.expires_at === undefined
+    ? undefined
+    : args.expires_at === null
+      ? null
+      : parseStringArg(args.expires_at, "expires_at", { maxLength: 64 });
+  const ttl = args.ttl === undefined
+    ? undefined
+    : args.ttl === null
+      ? null
+      : parseStringArg(args.ttl, "ttl", { maxLength: 32 });
   const expectedUpdatedAt = args.expected_updated_at !== undefined
     ? parseStringArg(args.expected_updated_at, "expected_updated_at", { required: true, maxLength: 64 })
     : null;
-  if (content === undefined && category === undefined && project === undefined) {
-    throw new Error("At least one of 'content', 'category', or 'project' is required");
+  if (
+    content === undefined &&
+    category === undefined &&
+    project === undefined &&
+    expiresAt === undefined &&
+    ttl === undefined
+  ) {
+    throw new Error("At least one of 'content', 'category', 'project', 'expires_at', or 'ttl' is required");
   }
   const { memory, inject } = await editExplicitMemoryAndRefresh(cfg, {
     id,
     content,
     category,
     project,
+    expiresAt,
+    ttl,
     expectedUpdatedAt,
   });
   return { id: memory.id, memory, inject };
@@ -645,16 +710,17 @@ async function handleMemoryRestore({ cfg, args }) {
 }
 
 async function handleMemoryList({ store, args }) {
-  rejectUnknownKeys(args, new Set(["category", "project", "status", "limit", "offset"]));
+  rejectUnknownKeys(args, new Set(["category", "project", "status", "include_expired", "limit", "offset"]));
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
   const status = parseStringArg(args.status, "status", {
     defaultValue: "active",
-    enumValues: ["active", "forgotten", "all"],
+    enumValues: ["active", "forgotten", "expired", "all"],
   });
+  const includeExpired = parseBoolArg(args.include_expired, "include_expired", { defaultValue: false });
   const limit = parseIntArg(args.limit, "limit", { defaultValue: 100, min: 1, max: 200 });
   const offset = parseIntArg(args.offset, "offset", { defaultValue: 0, min: 0 });
-  const memories = await store.listExplicitAsync({ category, project, status, limit, offset });
+  const memories = await store.listExplicitAsync({ category, project, status, includeExpired, limit, offset });
   return { count: memories.length, memories };
 }
 

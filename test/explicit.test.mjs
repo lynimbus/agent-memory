@@ -9,6 +9,7 @@ import test, { mock } from "node:test";
 import {
   formatOutput,
   runDreamCommand,
+  runEditCommand,
   runForgetCommand,
   runListCommand,
   runRememberCommand,
@@ -1339,6 +1340,158 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     assert.match(formatOutput("forget", dryForgetJson, { isTTY: true }), /Dry-run: would forget 1 explicit memory/);
     assert.match(formatOutput("forget", JSON.parse(forgetRes.stdout), { isTTY: true }), /Forgot 1 explicit memory/);
     assert.match(formatOutput("unforget", restoreJson, { isTTY: true }), /Restored 1 explicit memory/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Explicit memory expiration: date/TTL normalization, validation, CLI flags, filtering, and Dreaming exclusion", async () => {
+  const { parseExpirationInput, parseTtlMs } = await import("../src/utils.mjs");
+  const baseNow = new Date("2027-01-01T12:00:00.000Z");
+
+  // 1. Parsing & normalization
+  assert.equal(parseTtlMs("24h"), 24 * 3_600_000);
+  assert.equal(parseTtlMs("7d"), 7 * 86_400_000);
+  assert.equal(parseTtlMs("2w"), 14 * 86_400_000);
+  assert.throws(() => parseTtlMs("0d"), /greater than 0/i);
+  assert.throws(() => parseTtlMs("-7d"), /Invalid ttl/i);
+  assert.throws(() => parseTtlMs("abc"), /Invalid ttl/i);
+
+  const dateOnly = parseExpirationInput({ expiresAt: "2027-01-15", now: baseNow });
+  assert.equal(dateOnly.specified, true);
+  assert.equal(dateOnly.expiresAt, "2027-01-15T23:59:59.999Z");
+  assert.equal(dateOnly.expiresAtMs, Date.parse("2027-01-15T23:59:59.999Z"));
+
+  const fullIso = parseExpirationInput({ expiresAt: "2027-01-10T08:30:00+02:00", now: baseNow });
+  assert.equal(fullIso.expiresAt, "2027-01-10T06:30:00.000Z");
+
+  const relTtl = parseExpirationInput({ ttl: "7d", now: baseNow });
+  assert.equal(relTtl.expiresAt, "2027-01-08T12:00:00.000Z");
+
+  assert.throws(() => parseExpirationInput({ expiresAt: "2027-02-30", now: baseNow }), /not a valid calendar date/i);
+  assert.throws(() => parseExpirationInput({ expiresAt: "not-a-date", now: baseNow }), /Invalid expires_at/i);
+  assert.throws(() => parseExpirationInput({ expiresAt: "2026-12-31", now: baseNow }), /must be in the future/i);
+  assert.throws(
+    () => parseExpirationInput({ expiresAt: "2027-01-15", ttl: "7d", now: baseNow }),
+    /Cannot specify both/i,
+  );
+  assert.throws(
+    () => parseExpirationInput({ expiresAt: "2027-01-15", clearExpires: true, now: baseNow, allowClear: true }),
+    /Cannot combine/i,
+  );
+
+  // 2. End-to-end CLI remember/edit/list/search & Dreaming exclusion
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-exp-cli-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const piAgentsPath = path.join(root, "pi", "AGENTS.md");
+    fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir,
+        targets: {
+          pi: { enable: true, agentsFile: piAgentsPath },
+          alma: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+    const cfg = loadConfig({ configPath: cfgPath });
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const runCli = (args) =>
+      spawnSync(process.execPath, [cliPath, "--config", cfgPath, ...args], { encoding: "utf8" });
+
+    // Remember with --expires YYYY-MM-DD
+    const remDate = runCli([
+      "remember",
+      "Sprint freeze until Jan 15",
+      "--category",
+      "ops",
+      "--expires",
+      "2030-01-15",
+      "--json",
+    ]);
+    assert.equal(remDate.status, 0, remDate.stderr);
+    const remDateJson = JSON.parse(remDate.stdout);
+    assert.equal(remDateJson.memory.expires_at, "2030-01-15T23:59:59.999Z");
+    assert.equal(remDateJson.memory.expires_at_ms, Date.parse("2030-01-15T23:59:59.999Z"));
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Sprint freeze until Jan 15/);
+
+    // Remember with --ttl 7d
+    const remTtl = runCli(["remember", "Temporary feature flag enabled", "--ttl", "7d", "--json"]);
+    assert.equal(remTtl.status, 0, remTtl.stderr);
+    const remTtlJson = JSON.parse(remTtl.stdout);
+    assert.ok(remTtlJson.memory.expires_at);
+    assert.ok(remTtlJson.memory.expires_at_ms > remTtlJson.memory.created_at_ms);
+
+    // Clear expiration via edit --clear-expires
+    const clearExp = runCli(["edit", remDateJson.id, "--clear-expires", "--json"]);
+    assert.equal(clearExp.status, 0, clearExp.stderr);
+    const clearExpJson = JSON.parse(clearExp.stdout);
+    assert.equal(clearExpJson.memory.expires_at, null);
+    assert.equal(clearExpJson.memory.expires_at_ms, null);
+
+    // Insert an already-expired memory directly via store API with past `now`
+    const pastNow = new Date(Date.now() - 48 * 3_600_000);
+    const store = createStoreApi(cfg);
+    const expiredMem = store.saveExplicit({
+      content: "Expired zeppelin deployment note",
+      category: "ops",
+      ttl: "1h",
+      now: pastNow,
+    });
+    assert.ok(expiredMem.expires_at_ms < Date.now());
+
+    // Excluded by default from readExplicitMemoriesMarkdown, list, search, and prepareDreaming
+    const md = readExplicitMemoriesMarkdown(cfg);
+    assert.doesNotMatch(md, /Expired zeppelin deployment note/);
+    assert.match(md, /Sprint freeze until Jan 15/);
+
+    const listDefault = JSON.parse(runCli(["list", "--json"]).stdout);
+    assert.ok(!listDefault.memories.some((m) => m.id === expiredMem.id));
+
+    const listInclude = JSON.parse(runCli(["list", "--include-expired", "--json"]).stdout);
+    assert.ok(listInclude.memories.some((m) => m.id === expiredMem.id));
+
+    const listExpiredOnly = JSON.parse(runCli(["list", "--status=expired", "--json"]).stdout);
+    assert.deepEqual(
+      listExpiredOnly.memories.map((m) => m.id),
+      [expiredMem.id],
+    );
+
+    const searchDefault = JSON.parse(runCli(["search", "zeppelin", "--source", "explicit", "--json"]).stdout);
+    assert.equal(searchDefault.length, 0);
+
+    const searchInclude = JSON.parse(
+      runCli(["search", "zeppelin", "--source", "explicit", "--include-expired", "--json"]).stdout,
+    );
+    assert.equal(searchInclude.length, 1);
+    assert.equal(searchInclude[0].id, expiredMem.id);
+
+    // prepareDreaming excludes expired explicit memories
+    const db = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const nowIso = new Date().toISOString();
+      ingestBatch(db, {
+        sessions: [
+          { id: "dream-sess", source: "claude", title: "Dream test", project: "/work/app", created_at: nowIso, updated_at: nowIso },
+        ],
+        messages: [
+          { id: "dm-1", session_id: "dream-sess", turn_index: 0, source: "claude", role: "user", content: "We decided to deploy v2 next week with strict rollback checks.", created_at: nowIso },
+        ],
+      });
+    } finally {
+      db.close();
+    }
+    const prepared = prepareDreaming(cfg, { lookbackHours: 24, now: new Date() });
+    assert.equal(prepared.skipped, false);
+    assert.ok(!prepared.explicitMemories.some((m) => m.id === expiredMem.id));
+    assert.ok(prepared.explicitMemories.some((m) => m.id === remDateJson.id));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -71,7 +71,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore \| prune\n$/,
       );
     }
     assert.equal(failed, true);
@@ -830,6 +830,7 @@ test("formatOutput has an explicit TTY formatter case for every command in COMMA
     doctor: { ok: true, checks: [], summary: { pass: 0, warn: 0, fail: 0 } },
     backup: { action: "status", backupDir: "/tmp/backups", snapshotCount: 0, totalBytes: 0, preRestoreCount: 0 },
     restore: { snapshotId: "snap-1", restored: { archiveSqlite: true, gitHistory: false }, inject: true },
+    prune: { dryRun: true, deleted: false, sessionsCount: 1, messagesCount: 3, explicitMemoriesCount: 1, sessionIds: ["s1"], explicitMemoryIds: ["mem_1"], notices: [] },
   };
 
   for (const cmd of COMMAND_ORDER) {
@@ -1537,6 +1538,208 @@ test("runSyncCommand dry-run skips archive ingestion, leaves archive.sqlite unto
     );
     assert.match(normalTty, /^Sync complete\n/);
     assert.match(normalTty, /  Archive: 1 new messages ingested \(alma=\+1\)\n/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI prune validates selectors, previews dry-run read-only without lock, deletes matching data, preserves cursors, and refreshes targets", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const cfgPath = path.join(root, "config.json");
+    const piAgentsPath = cfg.targets.pi.agentsFile;
+    fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        recentConversations: { enabled: true },
+        sources: {
+          obelisk: { enable: true, dbPath: path.join(root, "missing-obelisk.db") },
+        },
+        targets: {
+          pi: { enable: true, agentsFile: piAgentsPath },
+          alma: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    const runCli = (args) =>
+      spawnSync(process.execPath, [cliPath, "--config", cfgPath, ...args], {
+        encoding: "utf8",
+      });
+
+    // 1. Bare `agent-memory prune` without selectors exits non-zero
+    const noSelector = runCli(["prune", "--json"]);
+    assert.notEqual(noSelector.status, 0);
+    assert.match(noSelector.stderr, /At least one selector is required for prune/i);
+
+    // 2. Seed archive with old/new sessions, ingest_meta cursors, expired/active/forgotten explicit memories
+    const now = new Date();
+    const oldMs = now.getTime() - 120 * 86_400_000;
+    const recentMs = now.getTime() - 2 * 86_400_000;
+    const oldIso = new Date(oldMs).toISOString();
+    const recentIso = new Date(recentMs).toISOString();
+
+    const { ingestBatch, openArchiveDb, saveExplicitMemory, forgetExplicitMemory, setMeta, getMeta } = await import(
+      "../src/store.mjs"
+    );
+    const db = openArchiveDb(cfg.archiveDbPath);
+    try {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:old-sess",
+            source: "alma",
+            title: "Old session",
+            project: "/work/alpha",
+            created_at: oldIso,
+            updated_at: oldIso,
+          },
+          {
+            id: "alma:specific-sess",
+            source: "alma",
+            title: "Specific session",
+            project: "/work/beta",
+            created_at: recentIso,
+            updated_at: recentIso,
+          },
+          {
+            id: "claude:keep-sess",
+            source: "claude",
+            title: "Keep session",
+            project: "/work/alpha",
+            created_at: recentIso,
+            updated_at: recentIso,
+          },
+        ],
+        messages: [
+          { id: "m-old-1", session_id: "alma:old-sess", turn_index: 0, source: "alma", role: "user", content: "old question alpha", created_at: oldIso },
+          { id: "m-old-2", session_id: "alma:old-sess", turn_index: 1, source: "alma", role: "assistant", content: "old answer alpha", created_at: oldIso },
+          { id: "m-spec-1", session_id: "alma:specific-sess", turn_index: 0, source: "alma", role: "user", content: "sensitive token prompt", created_at: recentIso },
+          { id: "m-keep-1", session_id: "claude:keep-sess", turn_index: 0, source: "claude", role: "user", content: "keep this recent discussion", created_at: recentIso },
+        ],
+      });
+      setMeta(db, "cursor:alma", { lastUpdatedAt: recentIso });
+      setMeta(db, "cursor:antigravity", { files: { "a.json": 42 } });
+
+      // Save an already-expired explicit memory (created in the past with 1h TTL)
+      const pastCreated = new Date(now.getTime() - 48 * 3_600_000);
+      saveExplicitMemory(db, {
+        id: "mem_expired_1",
+        content: "Temporary sprint freeze",
+        category: "ops",
+        project: "alpha",
+        ttl: "1h",
+        now: pastCreated,
+      });
+      saveExplicitMemory(db, {
+        id: "mem_active_1",
+        content: "Permanent architecture rule",
+        category: "ops",
+        project: "alpha",
+        now,
+      });
+      saveExplicitMemory(db, {
+        id: "mem_old_forgotten",
+        content: "Ancient forgotten note",
+        category: "ops",
+        now: new Date(oldMs),
+      });
+      forgetExplicitMemory(db, { id: "mem_old_forgotten", now: new Date(oldMs + 1000) });
+    } finally {
+      db.close();
+    }
+
+    // 3. Dry-run succeeds even when write lock is held (strictly read-only, no lock acquired)
+    const beforeDryTarget = fs.existsSync(piAgentsPath) ? fs.readFileSync(piAgentsPath, "utf8") : null;
+    fs.writeFileSync(cfg.lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+    const dryRes = runCli([
+      "prune",
+      "--older-than",
+      "90",
+      "--session",
+      "alma:specific-sess",
+      "--expired",
+      "--forgotten-older-than",
+      "30",
+      "--dry-run",
+      "--json",
+    ]);
+    assert.equal(dryRes.status, 0, dryRes.stderr);
+    const dryJson = JSON.parse(dryRes.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.deleted, false);
+    assert.equal(dryJson.sessionsCount, 2);
+    assert.equal(dryJson.messagesCount, 3);
+    assert.equal(dryJson.explicitMemoriesCount, 2);
+    assert.deepEqual(dryJson.sessionIds.sort(), ["alma:old-sess", "alma:specific-sess"]);
+    assert.deepEqual(dryJson.explicitMemoryIds.sort(), ["mem_expired_1", "mem_old_forgotten"]);
+    assert.equal(dryJson.recent, null);
+    assert.equal(dryJson.inject, null);
+    assert.ok(dryJson.notices.some((n) => n.includes("archive --full")));
+    assert.ok(dryJson.notices.some((n) => n.includes("Obelisk")));
+    const afterDryTarget = fs.existsSync(piAgentsPath) ? fs.readFileSync(piAgentsPath, "utf8") : null;
+    assert.equal(afterDryTarget, beforeDryTarget, "dry-run must not modify target files");
+
+    // Release simulated lock and execute real prune
+    fs.unlinkSync(cfg.lockPath);
+    const pruneRes = runCli([
+      "prune",
+      "--older-than",
+      "90",
+      "--session",
+      "alma:specific-sess",
+      "--expired",
+      "--forgotten-older-than",
+      "30",
+      "--json",
+    ]);
+    assert.equal(pruneRes.status, 0, pruneRes.stderr);
+    const pruneJson = JSON.parse(pruneRes.stdout);
+    assert.equal(pruneJson.dryRun, false);
+    assert.equal(pruneJson.deleted, true);
+    assert.equal(pruneJson.sessionsCount, 2);
+    assert.equal(pruneJson.messagesCount, 3);
+    assert.equal(pruneJson.explicitMemoriesCount, 2);
+    assert.ok(pruneJson.recent !== null, "deleting sessions should refresh RECENT.md");
+    assert.ok(pruneJson.inject !== null, "deleting rows should refresh targets");
+    assert.ok(fs.existsSync(piAgentsPath), "target file should be refreshed");
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Permanent architecture rule/);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /Temporary sprint freeze/);
+
+    // Verify DB state, FTS5 integrity, and preserved ingest_meta cursors
+    const verifyDb = openArchiveDb(cfg.archiveDbPath);
+    try {
+      const remainingSessions = verifyDb.prepare("SELECT id FROM sessions ORDER BY id").all().map((r) => r.id);
+      assert.deepEqual(remainingSessions, ["claude:keep-sess"]);
+      const remainingMsgs = verifyDb.prepare("SELECT id FROM messages ORDER BY id").all().map((r) => r.id);
+      assert.deepEqual(remainingMsgs, ["m-keep-1"]);
+      const remainingExplicit = verifyDb.prepare("SELECT id FROM explicit_memories ORDER BY id").all().map((r) => r.id);
+      assert.deepEqual(remainingExplicit, ["mem_active_1"]);
+      const remainingExplicitFts = verifyDb
+        .prepare("SELECT memory_id FROM explicit_memories_fts ORDER BY memory_id")
+        .all()
+        .map((r) => r.memory_id);
+      assert.deepEqual(remainingExplicitFts, ["mem_active_1"]);
+      // FTS5 integrity check on messages_fts throws if orphaned entries exist
+      verifyDb.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');");
+      assert.deepEqual(getMeta(verifyDb, "cursor:alma"), { lastUpdatedAt: recentIso });
+      assert.deepEqual(getMeta(verifyDb, "cursor:antigravity"), { files: { "a.json": 42 } });
+    } finally {
+      verifyDb.close();
+    }
+
+    // TTY formatting sanity check
+    const ttyDry = formatOutput("prune", dryJson, { isTTY: true, json: false });
+    assert.match(ttyDry, /Prune preview \(dry-run/);
+    assert.match(ttyDry, /Sessions: 2 \(3 messages\)/);
+    assert.match(ttyDry, /Explicit memories: 2/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
