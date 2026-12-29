@@ -34,16 +34,44 @@ if (process.stdin.isTTY) {
   );
 }
 
-const { loadConfig } = await import("../src/config.mjs");
+const [{ loadConfig }, { appendLogEntry }] = await Promise.all([
+  import("../src/config.mjs"),
+  import("../src/logger.mjs"),
+]);
 
 let cfg;
 try {
   cfg = loadConfig();
 } catch (err) {
-  process.stderr.write(`agent-memory-mcp: ${err?.message || err}\n`);
+  const message = err?.message || String(err);
+  if (process.env.AGENT_MEMORY_DATA_DIR) {
+    appendLogEntry(
+      { dataDir: process.env.AGENT_MEMORY_DATA_DIR },
+      {
+        level: "error",
+        component: "mcp",
+        event: "mcp.startup_error",
+        message,
+      },
+    );
+  }
+  process.stderr.write(`agent-memory-mcp: ${message}\n`);
   process.exit(1);
 }
+appendLogEntry(cfg, {
+  level: "info",
+  component: "mcp",
+  event: "mcp.startup",
+  message: "MCP stdio server starting",
+  meta: { version: SERVER_INFO.version },
+});
 for (const w of cfg.configWarnings || []) {
+  appendLogEntry(cfg, {
+    level: "warn",
+    component: "mcp",
+    event: "mcp.config_warning",
+    message: w.message,
+  });
   process.stderr.write(`agent-memory-mcp: warning: ${w.message}\n`);
 }
 const { startMcpStdioServer } = await import("../src/mcp.mjs");

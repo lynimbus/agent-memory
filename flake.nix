@@ -170,8 +170,11 @@
           linuxTimers = hmLinuxEval.config.systemd.user.timers;
           linuxActivation = hmLinuxEval.config.home.activation.agentMemoryTargets;
           darwinAgents = hmDarwinEval.config.launchd.agents;
+          darwinArchiveCfg = darwinAgents.agent-memory-archive.config;
+          darwinDreamCfg = darwinAgents.agent-memory-dream.config;
           darwinBackupCfg = darwinAgents.agent-memory-backup.config;
           darwinBackupEnv = darwinBackupCfg.EnvironmentVariables;
+          darwinLogsDir = "/home/tester/.local/state/agent-memory/logs";
           linuxConfigJson = hmLinuxEval.config.xdg.configFile."agent-memory/config.json".text;
           emptyRepoErrors = failedAssertions hmEmptyBackupRepoEval;
           apiKeyErrors = failedAssertions hmRemovedApiKeyEval;
@@ -211,10 +214,16 @@
             assert linuxActivation.after == [ "writeBoundary" ];
             assert failedAssertions hmDarwinEval == [ ];
             assert darwinAgents.agent-memory-archive.enable;
+            assert darwinArchiveCfg.StandardOutPath == "${darwinLogsDir}/launchd-archive.out.log";
+            assert darwinArchiveCfg.StandardErrorPath == "${darwinLogsDir}/launchd-archive.err.log";
             assert darwinAgents.agent-memory-dream.enable;
+            assert darwinDreamCfg.StandardOutPath == "${darwinLogsDir}/launchd-dream.out.log";
+            assert darwinDreamCfg.StandardErrorPath == "${darwinLogsDir}/launchd-dream.err.log";
             assert darwinAgents.agent-memory-backup.enable;
             assert darwinBackupCfg.ProcessType == "Background";
             assert darwinBackupCfg.Umask == 63;
+            assert darwinBackupCfg.StandardOutPath == "${darwinLogsDir}/launchd-backup.out.log";
+            assert darwinBackupCfg.StandardErrorPath == "${darwinLogsDir}/launchd-backup.err.log";
             assert darwinBackupCfg.StartCalendarInterval == expectedBackupSchedule;
             assert darwinBackupEnv.AGENT_MEMORY_BACKUP_REPO == backupRepo;
             assert !(hmDarwinEval.config.systemd.user.services ? agent-memory-backup);

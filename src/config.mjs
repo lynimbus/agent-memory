@@ -350,6 +350,10 @@ export const DEFAULT_CONFIG = {
     dir: null,
     keep: null,
   },
+  logging: {
+    maxBytes: 1024 * 1024,
+    maxFiles: 3,
+  },
   sources: {
     alma: {
       enable: true,
@@ -849,10 +853,22 @@ export function loadConfig(overrides = {}) {
     indexMdPath: path.join(dataDir, "memory", "INDEX.md"),
     recentMdPath: path.join(dataDir, "RECENT.md"),
     statePath: path.join(dataDir, "state.json"),
+    logsDir: path.join(dataDir, "logs"),
+    logPath: path.join(dataDir, "logs", "agent-memory.jsonl"),
     almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
     backupsDir: cfg.backup?.dir ? expandHome(cfg.backup.dir) : path.join(dataDir, "backups"),
+    logging: {
+      maxBytes:
+        Number.isFinite(Number(cfg.logging?.maxBytes)) && Number(cfg.logging.maxBytes) > 0
+          ? Math.floor(Number(cfg.logging.maxBytes))
+          : DEFAULT_CONFIG.logging.maxBytes,
+      maxFiles:
+        Number.isFinite(Number(cfg.logging?.maxFiles)) && Number(cfg.logging.maxFiles) >= 0
+          ? Math.floor(Number(cfg.logging.maxFiles))
+          : DEFAULT_CONFIG.logging.maxFiles,
+    },
     dreaming: {
       ...cfg.dreaming,
       apiUrl: dreamingApiUrl,

@@ -74,7 +74,13 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
 
   const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
   assert.match(hmNix, /launchdStartCalendarInterval\s*=\s*lib\.mkOption/);
+  assert.match(hmNix, /agent-memory-archive\s*=\s*\{[\s\S]*StandardOutPath\s*=\s*"\$\{cfg\.dataDir\}\/logs\/launchd-archive\.out\.log";/);
+  assert.match(hmNix, /agent-memory-archive\s*=\s*\{[\s\S]*StandardErrorPath\s*=\s*"\$\{cfg\.dataDir\}\/logs\/launchd-archive\.err\.log";/);
+  assert.match(hmNix, /agent-memory-dream\s*=\s*\{[\s\S]*StandardOutPath\s*=\s*"\$\{cfg\.dataDir\}\/logs\/launchd-dream\.out\.log";/);
+  assert.match(hmNix, /agent-memory-dream\s*=\s*\{[\s\S]*StandardErrorPath\s*=\s*"\$\{cfg\.dataDir\}\/logs\/launchd-dream\.err\.log";/);
   assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
+  assert.match(hmNix, /StandardOutPath\s*=\s*"\$\{cfg\.dataDir\}\/logs\/launchd-backup\.out\.log";/);
+  assert.match(hmNix, /StandardErrorPath\s*=\s*"\$\{cfg\.dataDir\}\/logs\/launchd-backup\.err\.log";/);
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
 });

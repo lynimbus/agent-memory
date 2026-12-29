@@ -109,6 +109,9 @@ function formatStatusTty(data) {
     );
   }
   lines.push(`  Data directory: ${data.dataDir}`);
+  if (data.logPath) {
+    lines.push(`  Log file: ${data.logPath}`);
+  }
   if (data.language) {
     lines.push(`  Language: ${data.language}`);
   }
@@ -199,6 +202,26 @@ function formatStatusTty(data) {
           ? ` (${primary.path}, ${primary.exists ? "found" : "missing"})`
           : "";
         lines.push(`    ${label} ${readiness}${pathInfo}`);
+      }
+    }
+  }
+
+  if (data.lastRuns && typeof data.lastRuns === "object") {
+    const preferredOrder = ["archive", "dream", "sync", "backup"];
+    const extraKeys = Object.keys(data.lastRuns).filter((k) => !preferredOrder.includes(k));
+    const orderedKeys = [...preferredOrder, ...extraKeys].filter(
+      (k) => data.lastRuns[k] && typeof data.lastRuns[k] === "object",
+    );
+    if (orderedKeys.length > 0) {
+      lines.push("  Last runs:");
+      for (const name of orderedKeys) {
+        const run = data.lastRuns[name];
+        const label = `${name}:`.padEnd(12);
+        const status = run.status || "unknown";
+        const tsPart = run.ts ? ` ${run.ts}` : "";
+        const durPart = Number.isFinite(run.durationMs) ? ` (${run.durationMs}ms)` : "";
+        const errPart = run.error ? ` — ${run.error}` : "";
+        lines.push(`    ${label} ${status}${tsPart}${durPart}${errPart}`);
       }
     }
   }
@@ -445,6 +468,35 @@ function formatTargetsCommandTty(cmd, data) {
   return `${lines.join("\n")}\n`;
 }
 
+function formatLogsTty(data) {
+  const entries = Array.isArray(data?.entries) ? data.entries : [];
+  if (entries.length === 0) {
+    return `No matching log entries found${data?.logPath ? ` (${data.logPath})` : ""}.\n`;
+  }
+  const lines = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") {
+      lines.push(String(entry ?? ""));
+      continue;
+    }
+    const ts = entry.ts || "";
+    const level = String(entry.level || "info").toUpperCase();
+    const component = entry.component || "unknown";
+    const event = entry.event || "log";
+    const message = entry.message || "";
+    const extra = [];
+    for (const [k, v] of Object.entries(entry)) {
+      if (k === "ts" || k === "level" || k === "component" || k === "event" || k === "message" || v === undefined || v === null) {
+        continue;
+      }
+      extra.push(`${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
+    }
+    const extraPart = extra.length > 0 ? ` (${extra.join(", ")})` : "";
+    lines.push(`${ts} [${level}] ${component} ${event}: ${message}${extraPart}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY), json = false } = {}) {
   if (json || !isTTY) {
     return `${JSON.stringify(data, null, 2)}\n`;
@@ -489,6 +541,8 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatTurnsTty(data);
     case "sql":
       return formatSqlTty(data);
+    case "logs":
+      return formatLogsTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -528,19 +582,78 @@ function parseProjectFlag(flags) {
   return flags.project.trim();
 }
 
+const loggedCliErrors = new WeakSet();
+
+function markLoggedError(err) {
+  if (err && typeof err === "object") {
+    loggedCliErrors.add(err);
+  }
+}
+
+function collectArchiveSourceErrors(archive) {
+  const errors = [];
+  if (!archive || typeof archive !== "object") return errors;
+  for (const [source, res] of Object.entries(archive)) {
+    if (res && typeof res === "object" && typeof res.error === "string" && res.error.trim()) {
+      errors.push({ source, error: res.error.trim() });
+    }
+  }
+  return errors;
+}
+
 export async function runArchiveCommand(cfg, { full = false, noRecent = false, noInject = false } = {}) {
-  const [{ collectAll }, { withLock }, recentMod, targetsMod] = await Promise.all([
+  const startedAt = Date.now();
+  const [{ collectAll }, { withLock }, { appendLogEntry, recordLastRun }, recentMod, targetsMod] = await Promise.all([
     import("../src/collectors.mjs"),
     import("../src/utils.mjs"),
+    import("../src/logger.mjs"),
     noRecent ? null : import("../src/recent.mjs"),
     noInject ? null : import("../src/targets.mjs"),
   ]);
-  return await withLock(cfg.lockPath, () => {
-    const archive = collectAll(cfg, { full });
-    const recent = noRecent ? null : recentMod.refreshRecentConversations(cfg);
-    const inject = noInject ? null : targetsMod.injectTargets(cfg);
-    return { archive, recent, inject };
-  });
+  try {
+    const result = await withLock(cfg.lockPath, () => {
+      const archive = collectAll(cfg, { full });
+      const recent = noRecent ? null : recentMod.refreshRecentConversations(cfg);
+      const inject = noInject ? null : targetsMod.injectTargets(cfg);
+      return { archive, recent, inject };
+    });
+    const durationMs = Date.now() - startedAt;
+    const sourceErrors = collectArchiveSourceErrors(result.archive);
+    for (const se of sourceErrors) {
+      appendLogEntry(cfg, {
+        level: "warn",
+        component: "archive",
+        event: "archive.source_error",
+        message: `${se.source}: ${se.error}`,
+        meta: { source: se.source },
+      });
+    }
+    const status = sourceErrors.length > 0 ? "degraded" : "ok";
+    const errorSummary =
+      sourceErrors.length > 0 ? sourceErrors.map((se) => `${se.source}: ${se.error}`).join("; ") : null;
+    appendLogEntry(cfg, {
+      level: sourceErrors.length > 0 ? "warn" : "info",
+      component: "archive",
+      event: "archive.completed",
+      message: sourceErrors.length > 0 ? `Archive completed with source errors: ${errorSummary}` : "Archive completed",
+      meta: { status, durationMs, full },
+    });
+    recordLastRun(cfg, "archive", { status, durationMs, error: errorSummary });
+    return result;
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const message = err instanceof Error ? err.message : String(err);
+    appendLogEntry(cfg, {
+      level: "error",
+      component: "archive",
+      event: "archive.failed",
+      message,
+      meta: { durationMs, full },
+    });
+    recordLastRun(cfg, "archive", { status: "error", durationMs, error: message });
+    markLoggedError(err);
+    throw err;
+  }
 }
 
 export async function runRecentCommand(
@@ -643,19 +756,56 @@ export async function runDreamCommand(
   cfg,
   { lookbackHours = cfg.dreaming.lookbackHours, dryRun = false, now, callApi, fetchImpl } = {},
 ) {
-  const [{ refreshRecentConversations }, { injectTargets }] = await Promise.all([
+  const startedAt = Date.now();
+  const [{ refreshRecentConversations }, { injectTargets }, { appendLogEntry, recordLastRun }] = await Promise.all([
     import("../src/recent.mjs"),
     import("../src/targets.mjs"),
+    import("../src/logger.mjs"),
   ]);
-  return await runDreamingPipeline(cfg, {
-    lookbackHours, dryRun, now, callApi, fetchImpl,
-    finalize: (dreamed, { dryRun: isDryRun }) => {
-      if (isDryRun) return { dreamed, recent: null, injected: null };
-      const recent = refreshRecentConversations(cfg);
-      const injected = dreamed.skipped && !recent?.changed ? null : injectTargets(cfg);
-      return { dreamed, recent, injected };
-    },
-  });
+  try {
+    const result = await runDreamingPipeline(cfg, {
+      lookbackHours, dryRun, now, callApi, fetchImpl,
+      finalize: (dreamed, { dryRun: isDryRun }) => {
+        if (isDryRun) return { dreamed, recent: null, injected: null };
+        const recent = refreshRecentConversations(cfg);
+        const injected = dreamed.skipped && !recent?.changed ? null : injectTargets(cfg);
+        return { dreamed, recent, injected };
+      },
+    });
+    if (!dryRun) {
+      const durationMs = Date.now() - startedAt;
+      appendLogEntry(cfg, {
+        level: "info",
+        component: "dream",
+        event: "dream.completed",
+        message: result.dreamed?.skipped
+          ? `Dreaming skipped (${result.dreamed.reason || "no updates"})`
+          : "Dreaming synthesis completed",
+        meta: {
+          status: "ok",
+          durationMs,
+          skipped: Boolean(result.dreamed?.skipped),
+        },
+      });
+      recordLastRun(cfg, "dream", { status: "ok", durationMs, error: null });
+    }
+    return result;
+  } catch (err) {
+    if (!dryRun) {
+      const durationMs = Date.now() - startedAt;
+      const message = err instanceof Error ? err.message : String(err);
+      appendLogEntry(cfg, {
+        level: "error",
+        component: "dream",
+        event: "dream.failed",
+        message,
+        meta: { durationMs },
+      });
+      recordLastRun(cfg, "dream", { status: "error", durationMs, error: message });
+      markLoggedError(err);
+    }
+    throw err;
+  }
 }
 
 export async function runSyncCommand(
@@ -690,40 +840,120 @@ export async function runSyncCommand(
     return { dryRun: true, archive, recent: null, dream, inject };
   }
 
-  const [{ collectAll }, { withLock }, { refreshRecentConversations }, { injectTargets }] = await Promise.all([
+  const startedAt = Date.now();
+  const [{ collectAll }, { withLock }, { refreshRecentConversations }, { injectTargets }, { appendLogEntry, recordLastRun }] = await Promise.all([
     import("../src/collectors.mjs"),
     import("../src/utils.mjs"),
     import("../src/recent.mjs"),
     import("../src/targets.mjs"),
+    import("../src/logger.mjs"),
   ]);
-  const { archive, recent, inject: archiveInject } = await withLock(
-    cfg.lockPath,
-    () => {
-      const archiveRes = collectAll(cfg, { full });
-      const recentRes = refreshRecentConversations(cfg);
-      const injectRes = archiveOnly ? injectTargets(cfg) : null;
-      return { archive: archiveRes, recent: recentRes, inject: injectRes };
-    },
-  );
+  try {
+    const { archive, recent, inject: archiveInject } = await withLock(
+      cfg.lockPath,
+      () => {
+        const archiveRes = collectAll(cfg, { full });
+        const recentRes = refreshRecentConversations(cfg);
+        const injectRes = archiveOnly ? injectTargets(cfg) : null;
+        return { archive: archiveRes, recent: recentRes, inject: injectRes };
+      },
+    );
 
-  if (archiveOnly) {
-    return { archive, recent, dream: null, inject: archiveInject };
+    const sourceErrors = collectArchiveSourceErrors(archive);
+    for (const se of sourceErrors) {
+      appendLogEntry(cfg, {
+        level: "warn",
+        component: "sync",
+        event: "sync.source_error",
+        message: `${se.source}: ${se.error}`,
+        meta: { source: se.source },
+      });
+    }
+
+    if (archiveOnly) {
+      const durationMs = Date.now() - startedAt;
+      const status = sourceErrors.length > 0 ? "degraded" : "ok";
+      const errorSummary =
+        sourceErrors.length > 0 ? sourceErrors.map((se) => `${se.source}: ${se.error}`).join("; ") : null;
+      appendLogEntry(cfg, {
+        level: sourceErrors.length > 0 ? "warn" : "info",
+        component: "sync",
+        event: "sync.completed",
+        message: errorSummary ? `Sync (archive-only) completed with errors: ${errorSummary}` : "Sync (archive-only) completed",
+        meta: { status, durationMs, archiveOnly: true },
+      });
+      recordLastRun(cfg, "sync", { status, durationMs, error: errorSummary });
+      return { archive, recent, dream: null, inject: archiveInject };
+    }
+
+    const { dream, inject } = await runDreamingPipeline(cfg, {
+      lookbackHours,
+      dryRun: false,
+      now,
+      callApi,
+      fetchImpl,
+      degradeOnError: true,
+      finalize: (dreamRes) => ({
+        dream: dreamRes,
+        inject: injectTargets(cfg),
+      }),
+    });
+
+    const durationMs = Date.now() - startedAt;
+    if (dream?.degraded) {
+      const dreamError = dream.error || dream.reason || "Dreaming failed";
+      appendLogEntry(cfg, {
+        level: "error",
+        component: "sync",
+        event: "dream.degraded",
+        message: dreamError,
+        meta: {
+          status: "degraded",
+          durationMs,
+          messageCount: dream.messageCount ?? 0,
+        },
+      });
+      recordLastRun(cfg, "sync", { status: "degraded", durationMs, error: dreamError });
+    } else if (sourceErrors.length > 0) {
+      const errorSummary = sourceErrors.map((se) => `${se.source}: ${se.error}`).join("; ");
+      appendLogEntry(cfg, {
+        level: "warn",
+        component: "sync",
+        event: "sync.completed",
+        message: `Sync completed with source errors: ${errorSummary}`,
+        meta: { status: "degraded", durationMs },
+      });
+      recordLastRun(cfg, "sync", { status: "degraded", durationMs, error: errorSummary });
+    } else {
+      appendLogEntry(cfg, {
+        level: "info",
+        component: "sync",
+        event: "sync.completed",
+        message: "Sync completed",
+        meta: {
+          status: "ok",
+          durationMs,
+          dreamSkipped: Boolean(dream?.skipped),
+        },
+      });
+      recordLastRun(cfg, "sync", { status: "ok", durationMs, error: null });
+    }
+
+    return { archive, recent, dream, inject };
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const message = err instanceof Error ? err.message : String(err);
+    appendLogEntry(cfg, {
+      level: "error",
+      component: "sync",
+      event: "sync.failed",
+      message,
+      meta: { durationMs, archiveOnly },
+    });
+    recordLastRun(cfg, "sync", { status: "error", durationMs, error: message });
+    markLoggedError(err);
+    throw err;
   }
-
-  const { dream, inject } = await runDreamingPipeline(cfg, {
-    lookbackHours,
-    dryRun: false,
-    now,
-    callApi,
-    fetchImpl,
-    degradeOnError: true,
-    finalize: (dreamRes) => ({
-      dream: dreamRes,
-      inject: injectTargets(cfg),
-    }),
-  });
-
-  return { archive, recent, dream, inject };
 }
 
 export async function runRollbackCommand(cfg, ref, { dryRun = false } = {}) {
@@ -1100,12 +1330,14 @@ async function handleStatus({ cfg }) {
     { readRecentConversations },
     { createStoreApi },
     { inspectTargets },
+    { readLastRuns },
   ] = await Promise.all([
     import("../src/config.mjs"),
     import("../src/dreaming.mjs"),
     import("../src/recent.mjs"),
     import("../src/store.mjs"),
     import("../src/target-readiness.mjs"),
+    import("../src/logger.mjs"),
   ]);
   const store = createStoreApi(cfg);
   const cur = readCurrentMemory(cfg);
@@ -1124,6 +1356,8 @@ async function handleStatus({ cfg }) {
     configPath: cfg.configPath,
     configLoaded: Boolean(cfg.configLoaded),
     dataDir: cfg.dataDir,
+    logPath: cfg.logPath ?? null,
+    lastRuns: readLastRuns(cfg),
     apiUrl: cfg.apiUrl,
     language: cfg.language,
     apiKeyConfigured: Boolean(cfg.apiKey),
@@ -1191,13 +1425,42 @@ async function handleDoctor({ configPath, language = null, flags }) {
 }
 
 async function handleBackup({ cfg, positional, flags }) {
-  const { getBackupStatus, listBackups, runBackup } = await import("../src/backup.mjs");
+  const [{ getBackupStatus, listBackups, runBackup }, { appendLogEntry, recordLastRun }] = await Promise.all([
+    import("../src/backup.mjs"),
+    import("../src/logger.mjs"),
+  ]);
   const action = (positional[0] || "status").trim();
   const outDir = optStr(flags, "out");
   const keep = flags.keep !== undefined ? optNum(flags, "keep", null) : null;
 
   if (action === "run") {
-    return runBackup(cfg, { outDir, keep });
+    const startedAt = Date.now();
+    try {
+      const result = await runBackup(cfg, { outDir, keep });
+      const durationMs = Date.now() - startedAt;
+      appendLogEntry(cfg, {
+        level: "info",
+        component: "backup",
+        event: "backup.completed",
+        message: `Backup snapshot ${result.snapshotId} created`,
+        meta: { status: "ok", durationMs, snapshotId: result.snapshotId },
+      });
+      recordLastRun(cfg, "backup", { status: "ok", durationMs, error: null });
+      return result;
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      const message = err instanceof Error ? err.message : String(err);
+      appendLogEntry(cfg, {
+        level: "error",
+        component: "backup",
+        event: "backup.failed",
+        message,
+        meta: { durationMs },
+      });
+      recordLastRun(cfg, "backup", { status: "error", durationMs, error: message });
+      markLoggedError(err);
+      throw err;
+    }
   }
   if (action === "list") {
     return listBackups(cfg, { outDir });
@@ -1209,13 +1472,80 @@ async function handleBackup({ cfg, positional, flags }) {
 }
 
 async function handleRestore({ cfg, positional, flags }) {
-  const { restoreBackup } = await import("../src/backup.mjs");
+  const [{ restoreBackup }, { appendLogEntry }] = await Promise.all([
+    import("../src/backup.mjs"),
+    import("../src/logger.mjs"),
+  ]);
   const snapshotRef = positional[0];
-  return restoreBackup(cfg, snapshotRef, {
-    dryRun: optBool(flags, "dry-run"),
-    force: optBool(flags, "force"),
-    noInject: optBool(flags, "no-inject"),
-  });
+  const dryRun = optBool(flags, "dry-run");
+  const startedAt = Date.now();
+  try {
+    const result = await restoreBackup(cfg, snapshotRef, {
+      dryRun,
+      force: optBool(flags, "force"),
+      noInject: optBool(flags, "no-inject"),
+    });
+    if (!dryRun) {
+      const durationMs = Date.now() - startedAt;
+      appendLogEntry(cfg, {
+        level: "info",
+        component: "restore",
+        event: "restore.completed",
+        message: `Restored backup snapshot ${result.snapshotId || snapshotRef}`,
+        meta: { status: "ok", durationMs, snapshotId: result.snapshotId || snapshotRef },
+      });
+    }
+    return result;
+  } catch (err) {
+    if (!dryRun) {
+      const durationMs = Date.now() - startedAt;
+      const message = err instanceof Error ? err.message : String(err);
+      appendLogEntry(cfg, {
+        level: "error",
+        component: "restore",
+        event: "restore.failed",
+        message,
+        meta: { durationMs, snapshot: snapshotRef || null },
+      });
+      markLoggedError(err);
+    }
+    throw err;
+  }
+}
+
+function parseLogsFlags(flags) {
+  const tailRaw = flags.tail !== undefined ? Number(flags.tail) : 50;
+  if (!Number.isInteger(tailRaw) || tailRaw < 1) {
+    throw new Error("--tail must be a positive integer");
+  }
+  let level = null;
+  if (flags.level !== undefined) {
+    const rawLevel = String(flags.level).trim().toLowerCase();
+    if (!["info", "warn", "error"].includes(rawLevel)) {
+      throw new Error(`Invalid --level "${flags.level}". Use: info | warn | error`);
+    }
+    level = rawLevel;
+  }
+  let component = null;
+  if (flags.component !== undefined) {
+    const rawComponent = String(flags.component).trim();
+    if (!rawComponent) {
+      throw new Error("--component requires a non-empty component name");
+    }
+    component = rawComponent;
+  }
+  return {
+    tail: tailRaw,
+    level,
+    component,
+    follow: optBool(flags, "follow"),
+  };
+}
+
+async function handleLogs({ cfg, flags }) {
+  const { readLogEntries } = await import("../src/logger.mjs");
+  const { tail, level, component } = parseLogsFlags(flags);
+  return readLogEntries(cfg, { tail, level, component });
 }
 
 export const COMMAND_HANDLERS = Object.freeze({
@@ -1243,7 +1573,11 @@ export const COMMAND_HANDLERS = Object.freeze({
   doctor: handleDoctor,
   backup: handleBackup,
   restore: handleRestore,
+  logs: handleLogs,
 });
+
+let activeCliCfg = null;
+let activeCliCmd = null;
 
 async function main() {
   const parsed = parseCliArgs(process.argv.slice(2));
@@ -1252,6 +1586,7 @@ async function main() {
     return;
   }
   const { cmd, positional, flags } = parsed;
+  activeCliCmd = cmd;
   if (flags.language === true || (typeof flags.language === "string" && !flags.language.trim())) {
     throw new Error("--language requires a non-empty language code");
   }
@@ -1269,11 +1604,38 @@ async function main() {
 
   const { buildConfigOverrides, loadConfig } = await import("../src/config.mjs");
   const cfg = loadConfig(buildConfigOverrides({ configPath, language }));
+  activeCliCfg = cfg;
   const handler = Object.hasOwn(COMMAND_HANDLERS, cmd) ? COMMAND_HANDLERS[cmd] : null;
   if (!handler) {
     throw new Error(`Unknown command: ${cmd}. Use: ${COMMAND_ORDER.join(" | ")}`);
   }
   emitConfigWarnings(cfg);
+
+  if (cmd === "logs" && optBool(flags, "follow")) {
+    const { followLogEntries, formatLogEntryLine } = await import("../src/logger.mjs");
+    const { tail, level, component } = parseLogsFlags(flags);
+    const asJson = optBool(flags, "json") || !Boolean(process.stdout.isTTY);
+    const ac = new AbortController();
+    const stop = () => ac.abort();
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+    try {
+      await followLogEntries(cfg, {
+        tail,
+        level,
+        component,
+        signal: ac.signal,
+        onEntry: (entry) => {
+          process.stdout.write(asJson ? `${JSON.stringify(entry)}\n` : `${formatLogEntryLine(entry)}\n`);
+        },
+      });
+    } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
+    return;
+  }
+
   out(cmd, await handler({ cfg, positional, flags }), flags);
 }
 
@@ -1287,8 +1649,23 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  main().catch((err) => {
-    process.stderr.write(`agent-memory: ${err?.message || err}\n`);
+  main().catch(async (err) => {
+    const message = err?.message || String(err);
+    if (activeCliCfg && !(err && typeof err === "object" && loggedCliErrors.has(err))) {
+      try {
+        const { appendLogEntry } = await import("../src/logger.mjs");
+        appendLogEntry(activeCliCfg, {
+          level: "error",
+          component: "cli",
+          event: "cli.error",
+          message,
+          meta: { command: activeCliCmd || null },
+        });
+      } catch {
+        // Never mask the original CLI error
+      }
+    }
+    process.stderr.write(`agent-memory: ${message}\n`);
     process.exit(1);
   });
 }

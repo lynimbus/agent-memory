@@ -33,6 +33,7 @@ export const COMMAND_ORDER = Object.freeze([
   "doctor",
   "backup",
   "restore",
+  "logs",
 ]);
 
 /**
@@ -713,6 +714,38 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory restore latest --dry-run",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
+    ]),
+  }),
+  logs: Object.freeze({
+    summary: "Inspect or follow structured JSONL diagnostic logs",
+    usage: "",
+    flags: Object.freeze({
+      tail: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "50",
+        description: "Number of most recent matching log entries to show",
+      }),
+      level: Object.freeze({
+        type: "string",
+        valueLabel: "<level>",
+        description: "Filter by log level (info, warn, error)",
+      }),
+      component: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Filter by component name (e.g. archive, dream, sync, backup, restore, mcp, cli)",
+      }),
+      follow: Object.freeze({
+        type: "boolean",
+        description: "Follow new log entries as they are written",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory logs",
+      "agent-memory logs --level error --tail 20",
+      "agent-memory logs --component mcp --follow",
+      "agent-memory logs --json",
     ]),
   }),
 });

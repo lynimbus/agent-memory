@@ -782,6 +782,8 @@ in
             };
             StartInterval = cfg.launchd.archiveStartInterval;
             ProcessType = "Background";
+            StandardOutPath = "${cfg.dataDir}/logs/launchd-archive.out.log";
+            StandardErrorPath = "${cfg.dataDir}/logs/launchd-archive.err.log";
           };
         };
 
@@ -798,6 +800,8 @@ in
             };
             StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
             ProcessType = "Background";
+            StandardOutPath = "${cfg.dataDir}/logs/launchd-dream.out.log";
+            StandardErrorPath = "${cfg.dataDir}/logs/launchd-dream.err.log";
           };
         };
       };
@@ -869,6 +873,8 @@ in
           StartCalendarInterval = cfg.backup.launchdStartCalendarInterval;
           ProcessType = "Background";
           Umask = 63;
+          StandardOutPath = "${cfg.dataDir}/logs/launchd-backup.out.log";
+          StandardErrorPath = "${cfg.dataDir}/logs/launchd-backup.err.log";
         };
       };
     })

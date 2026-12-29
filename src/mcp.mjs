@@ -19,6 +19,7 @@ import {
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
 import { getMcpResourceEmptyState } from "./i18n.mjs";
+import { appendLogEntry } from "./logger.mjs";
 import { SERVER_INFO } from "./meta.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
@@ -675,24 +676,55 @@ async function handleToolCall(params, { cfg, fetchImpl, sqlOptions }) {
   const name = params?.name;
   const handler = Object.hasOwn(MCP_TOOL_HANDLERS, name) ? MCP_TOOL_HANDLERS[name] : null;
   if (!handler) {
+    appendLogEntry(cfg, {
+      level: "warn",
+      component: "mcp",
+      event: "mcp.tool_unknown",
+      message: `Unknown tool: ${name}`,
+      meta: { tool: name ?? null },
+    });
     return { content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true };
   }
   try {
     const warnings = [];
     const onWarning = (msg) => {
-      if (msg && !warnings.includes(msg)) warnings.push(msg);
+      if (msg && !warnings.includes(msg)) {
+        warnings.push(msg);
+        appendLogEntry(cfg, {
+          level: "warn",
+          component: "mcp",
+          event: "mcp.tool_warning",
+          message: msg,
+          meta: { tool: name },
+        });
+      }
     };
     const store = createStoreApi(cfg, { onWarning });
     const args = ensureArgsObject(params?.arguments);
     const data = await handler({ cfg, store, args, fetchImpl, sqlOptions, warnings });
     return toolResult(data);
   } catch (err) {
-    return { content: [{ type: "text", text: `Error: ${err?.message || err}` }], isError: true };
+    const message = err?.message || String(err);
+    appendLogEntry(cfg, {
+      level: "error",
+      component: "mcp",
+      event: "mcp.tool_error",
+      message,
+      meta: { tool: name },
+    });
+    return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
   }
 }
 
 export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions = {} } = {}) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    appendLogEntry(cfg, {
+      level: "warn",
+      component: "mcp",
+      event: "mcp.invalid_request",
+      message: "Invalid Request",
+      meta: { code: -32600 },
+    });
     return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
   }
 
@@ -722,10 +754,25 @@ export async function handleMcpMessage(msg, { cfg, fetchImpl = fetch, sqlOptions
       case "tools/call":
         return ok(await handleToolCall(msg.params, { cfg, fetchImpl, sqlOptions }));
       default:
+        appendLogEntry(cfg, {
+          level: "warn",
+          component: "mcp",
+          event: "mcp.method_not_found",
+          message: `Method not found: ${msg.method}`,
+          meta: { code: -32601, method: msg.method },
+        });
         return fail(-32601, `Method not found: ${msg.method}`);
     }
   } catch (err) {
-    return fail(-32603, err?.message || String(err));
+    const message = err?.message || String(err);
+    appendLogEntry(cfg, {
+      level: "error",
+      component: "mcp",
+      event: "mcp.internal_error",
+      message,
+      meta: { code: -32603, method: msg.method },
+    });
+    return fail(-32603, message);
   }
 }
 
@@ -789,7 +836,14 @@ export function startMcpStdioServer(
     let parsed;
     try {
       parsed = JSON.parse(trimmed);
-    } catch {
+    } catch (parseErr) {
+      appendLogEntry(cfg, {
+        level: "error",
+        component: "mcp",
+        event: "mcp.parse_error",
+        message: parseErr?.message || "Failed to parse JSON-RPC message",
+        meta: { code: -32700 },
+      });
       writeJson({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       return;
     }
@@ -803,10 +857,18 @@ export function startMcpStdioServer(
       const id = parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.id !== undefined
         ? parsed.id
         : null;
+      const message = err?.message || String(err);
+      appendLogEntry(cfg, {
+        level: "error",
+        component: "mcp",
+        event: "mcp.handler_error",
+        message,
+        meta: { code: -32603 },
+      });
       writeJson({
         jsonrpc: "2.0",
         id,
-        error: { code: -32603, message: err?.message || String(err) },
+        error: { code: -32603, message },
       });
     } finally {
       inFlightMessages -= 1;
