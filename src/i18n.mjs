@@ -361,6 +361,27 @@ export function getMcpResourceEmptyState(uri, language = DEFAULT_LANGUAGE) {
   return Object.hasOwn(table, uri) ? table[uri] : "";
 }
 
+const MCP_RESOURCE_DISABLED_STATES = Object.freeze({
+  zh: Object.freeze({
+    "memory://EXPLICIT.md":
+      "EXPLICIT.md 已在 config.json 中禁用（`explicitMemories.enabled: false`）。请在 config.json 中启用 `explicitMemories` 以渲染置顶显式记忆。",
+    "memory://RECENT.md":
+      "RECENT.md 已在 config.json 中禁用（`recentConversations.enabled: false`）。请在 config.json 中启用 `recentConversations` 以生成近期会话摘要。",
+  }),
+  en: Object.freeze({
+    "memory://EXPLICIT.md":
+      "EXPLICIT.md is disabled in config.json (`explicitMemories.enabled: false`). Enable `explicitMemories` in config.json to render explicit pinned memories.",
+    "memory://RECENT.md":
+      "RECENT.md is disabled in config.json (`recentConversations.enabled: false`). Enable `recentConversations` in config.json to generate recent conversation summaries.",
+  }),
+});
+
+export function getMcpResourceDisabledState(uri, language = DEFAULT_LANGUAGE) {
+  const locale = resolveLocale(language, DEFAULT_LANGUAGE);
+  const table = MCP_RESOURCE_DISABLED_STATES[locale.templateKey];
+  return Object.hasOwn(table, uri) ? table[uri] : "";
+}
+
 export function getRecommenderFallbackReason(language = DEFAULT_LANGUAGE) {
   const locale = resolveLocale(language, DEFAULT_LANGUAGE);
   if (locale.templateKey === "zh") {

@@ -1,6 +1,26 @@
 /**
- * Shared source filter parser/resolver for federated local SQLite and Obelisk stores.
+ * Shared source filter parser/resolver and canonical source lists for federated local SQLite and Obelisk stores.
  */
+
+export const CANONICAL_AGENT_SOURCES = Object.freeze([
+  Object.freeze({ id: "alma", label: "Alma" }),
+  Object.freeze({ id: "pi", label: "Pi" }),
+  Object.freeze({ id: "claude", label: "Claude" }),
+  Object.freeze({ id: "codex", label: "Codex" }),
+  Object.freeze({ id: "antigravity", label: "Antigravity" }),
+  Object.freeze({ id: "cursor", label: "Cursor" }),
+]);
+
+export const CANONICAL_SEARCH_SOURCES = Object.freeze([
+  "explicit",
+  ...CANONICAL_AGENT_SOURCES.map((s) => s.id),
+  "obelisk",
+]);
+
+export const CANONICAL_SESSION_SOURCES = Object.freeze([
+  ...CANONICAL_AGENT_SOURCES.map((s) => s.id),
+  "obelisk",
+]);
 
 export function resolveSourceFilter(source) {
   const clean = typeof source === "string" ? source.trim() : "";
