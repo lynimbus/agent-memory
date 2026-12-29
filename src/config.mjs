@@ -408,6 +408,7 @@ export const DEFAULT_CONFIG = {
       dir: "~/.claude",
       claudeFile: "~/.claude/CLAUDE.md",
       mcpConfigPath: "~/.claude.json",
+      hooksConfigPath: "~/.claude/settings.json",
       mcpServerName: "agent-memory",
       injectPrompt: true,
       profile: "compact",
@@ -418,6 +419,7 @@ export const DEFAULT_CONFIG = {
       dir: "~/.codex",
       agentsFile: "~/.codex/AGENTS.md",
       configPath: "~/.codex/config.toml",
+      hooksConfigPath: "~/.codex/hooks.json",
       mcpServerName: "agent-memory",
       injectPrompt: true,
       profile: "compact",
@@ -428,6 +430,7 @@ export const DEFAULT_CONFIG = {
       dir: "~/.cursor",
       rulesFile: "~/.cursor/rules/agent-memory.mdc",
       mcpConfigPath: "~/.cursor/mcp.json",
+      hooksConfigPath: "~/.cursor/hooks.json",
       mcpServerName: "agent-memory",
       injectPrompt: true,
       profile: "compact",
@@ -824,6 +827,26 @@ export function loadConfig(overrides = {}) {
           : resolvedLanguage;
   const resolvedRecommenderLanguage = normalizeLanguage(rawRecommenderLanguage, resolvedLanguage);
 
+  const claudeDirExpanded = expandHome(cfg.targets.claude.dir);
+  const hasExplicitClaudeHooksConfigPath =
+    fileCfg?.targets?.claude?.hooksConfigPath !== undefined ||
+    restOverrides?.targets?.claude?.hooksConfigPath !== undefined;
+  const claudeHooksConfigPathExpanded = hasExplicitClaudeHooksConfigPath
+    ? expandHome(cfg.targets.claude.hooksConfigPath)
+    : cfg.targets.claude.dir !== DEFAULT_CONFIG.targets.claude.dir
+      ? path.join(claudeDirExpanded, "settings.json")
+      : expandHome(cfg.targets.claude.hooksConfigPath);
+
+  const codexDirExpanded = expandHome(cfg.targets.codex.dir);
+  const hasExplicitCodexHooksConfigPath =
+    fileCfg?.targets?.codex?.hooksConfigPath !== undefined ||
+    restOverrides?.targets?.codex?.hooksConfigPath !== undefined;
+  const codexHooksConfigPathExpanded = hasExplicitCodexHooksConfigPath
+    ? expandHome(cfg.targets.codex.hooksConfigPath)
+    : cfg.targets.codex.dir !== DEFAULT_CONFIG.targets.codex.dir
+      ? path.join(codexDirExpanded, "hooks.json")
+      : expandHome(cfg.targets.codex.hooksConfigPath);
+
   const cursorDirExpanded = expandHome(cfg.targets.cursor.dir);
   const hasExplicitCursorRulesFile =
     fileCfg?.targets?.cursor?.rulesFile !== undefined ||
@@ -833,6 +856,14 @@ export function loadConfig(overrides = {}) {
     : cfg.targets.cursor.dir !== DEFAULT_CONFIG.targets.cursor.dir
       ? path.join(cursorDirExpanded, "rules", "agent-memory.mdc")
       : expandHome(cfg.targets.cursor.rulesFile);
+  const hasExplicitCursorHooksConfigPath =
+    fileCfg?.targets?.cursor?.hooksConfigPath !== undefined ||
+    restOverrides?.targets?.cursor?.hooksConfigPath !== undefined;
+  const cursorHooksConfigPathExpanded = hasExplicitCursorHooksConfigPath
+    ? expandHome(cfg.targets.cursor.hooksConfigPath)
+    : cfg.targets.cursor.dir !== DEFAULT_CONFIG.targets.cursor.dir
+      ? path.join(cursorDirExpanded, "hooks.json")
+      : expandHome(cfg.targets.cursor.hooksConfigPath);
 
   return {
     ...cfg,
@@ -916,21 +947,24 @@ export function loadConfig(overrides = {}) {
       },
       claude: {
         ...cfg.targets.claude,
-        dir: expandHome(cfg.targets.claude.dir),
+        dir: claudeDirExpanded,
         claudeFile: expandHome(cfg.targets.claude.claudeFile),
         mcpConfigPath: expandHome(cfg.targets.claude.mcpConfigPath),
+        hooksConfigPath: claudeHooksConfigPathExpanded,
       },
       codex: {
         ...cfg.targets.codex,
-        dir: expandHome(cfg.targets.codex.dir),
+        dir: codexDirExpanded,
         agentsFile: expandHome(cfg.targets.codex.agentsFile),
         configPath: expandHome(cfg.targets.codex.configPath),
+        hooksConfigPath: codexHooksConfigPathExpanded,
       },
       cursor: {
         ...cfg.targets.cursor,
         dir: cursorDirExpanded,
         rulesFile: cursorRulesFileExpanded,
         mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
+        hooksConfigPath: cursorHooksConfigPathExpanded,
       },
     },
   };

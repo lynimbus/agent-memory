@@ -71,7 +71,7 @@ test("CLI bin/agent-memory.mjs serves status JSON and preserves unknown command 
       assert.equal(err.status, 1);
       assert.match(
         err.stderr,
-        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore\n$/,
+        /^agent-memory: Unknown command: nonexistent-cmd\. Use: sync \| archive \| recent \| dream \| recommend \| search \| sessions \| turns \| sql \| inject \| install-targets \| uninstall-targets \| status \| history \| rollback \| remember \| edit \| forget \| unforget \| list \| config \| doctor \| backup \| restore \| hook\n$/,
       );
     }
     assert.equal(failed, true);
@@ -830,6 +830,7 @@ test("formatOutput has an explicit TTY formatter case for every command in COMMA
     doctor: { ok: true, checks: [], summary: { pass: 0, warn: 0, fail: 0 } },
     backup: { action: "status", backupDir: "/tmp/backups", snapshotCount: 0, totalBytes: 0, preRestoreCount: 0 },
     restore: { snapshotId: "snap-1", restored: { archiveSqlite: true, gitHistory: false }, inject: true },
+    hook: { continue: true, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Briefing" } },
   };
 
   for (const cmd of COMMAND_ORDER) {

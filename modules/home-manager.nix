@@ -113,6 +113,7 @@ let
         dir = cfg.targets.claude.dir;
         claudeFile = cfg.targets.claude.claudeFile;
         mcpConfigPath = cfg.targets.claude.mcpConfigPath;
+        hooksConfigPath = cfg.targets.claude.hooksConfigPath;
         mcpServerName = cfg.targets.claude.mcpServerName;
         injectPrompt = cfg.targets.claude.injectPrompt;
         profile = cfg.targets.claude.profile;
@@ -123,6 +124,7 @@ let
         dir = cfg.targets.codex.dir;
         agentsFile = cfg.targets.codex.agentsFile;
         configPath = cfg.targets.codex.configPath;
+        hooksConfigPath = cfg.targets.codex.hooksConfigPath;
         mcpServerName = cfg.targets.codex.mcpServerName;
         injectPrompt = cfg.targets.codex.injectPrompt;
         profile = cfg.targets.codex.profile;
@@ -133,6 +135,7 @@ let
         dir = cfg.targets.cursor.dir;
         rulesFile = cfg.targets.cursor.rulesFile;
         mcpConfigPath = cfg.targets.cursor.mcpConfigPath;
+        hooksConfigPath = cfg.targets.cursor.hooksConfigPath;
         mcpServerName = cfg.targets.cursor.mcpServerName;
         injectPrompt = cfg.targets.cursor.injectPrompt;
         profile = cfg.targets.cursor.profile;
@@ -540,6 +543,10 @@ in
           type = lib.types.str;
           default = "~/.claude.json";
         };
+        hooksConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.claude/settings.json";
+        };
         mcpServerName = lib.mkOption {
           type = lib.types.str;
           default = "agent-memory";
@@ -577,6 +584,10 @@ in
           type = lib.types.str;
           default = "~/.codex/config.toml";
         };
+        hooksConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codex/hooks.json";
+        };
         mcpServerName = lib.mkOption {
           type = lib.types.str;
           default = "agent-memory";
@@ -613,6 +624,10 @@ in
         mcpConfigPath = lib.mkOption {
           type = lib.types.str;
           default = "~/.cursor/mcp.json";
+        };
+        hooksConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.cursor/hooks.json";
         };
         mcpServerName = lib.mkOption {
           type = lib.types.str;

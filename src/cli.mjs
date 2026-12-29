@@ -33,6 +33,7 @@ export const COMMAND_ORDER = Object.freeze([
   "doctor",
   "backup",
   "restore",
+  "hook",
 ]);
 
 /**
@@ -713,6 +714,17 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory restore latest --dry-run",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
+    ]),
+  }),
+  hook: Object.freeze({
+    summary: "Handle native editor lifecycle hook events (SessionStart, UserPromptSubmit, PreCompact, Stop)",
+    usage: "<target> <event>",
+    flags: Object.freeze({}),
+    examples: Object.freeze([
+      "agent-memory hook claude SessionStart",
+      "agent-memory hook claude UserPromptSubmit",
+      "agent-memory hook cursor Stop",
+      "agent-memory hook codex PreCompact",
     ]),
   }),
 });

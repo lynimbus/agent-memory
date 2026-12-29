@@ -16,6 +16,7 @@ import {
 
 const DEFAULT_PI_EXT = path.resolve(import.meta.dirname, "../extensions/pi-agent-memory.ts");
 const DEFAULT_MCP_BIN = path.resolve(import.meta.dirname, "agent-memory-mcp.mjs");
+const DEFAULT_CLI_BIN = path.resolve(import.meta.dirname, "agent-memory.mjs");
 
 function isExecutableFile(filePath) {
   try {
@@ -40,6 +41,14 @@ function resolveDefaultMcpCommand({
     }
   }
   return fallbackPath;
+}
+
+function resolveDefaultCliCommand({
+  commandName = "agent-memory",
+  envPath = process.env.PATH,
+  fallbackPath = DEFAULT_CLI_BIN,
+} = {}) {
+  return resolveDefaultMcpCommand({ commandName, envPath, fallbackPath });
 }
 
 function formatSignedDelta(n) {
@@ -445,6 +454,19 @@ function formatTargetsCommandTty(cmd, data) {
   return `${lines.join("\n")}\n`;
 }
 
+function formatHookTty(data) {
+  const ctx =
+    data?.hookSpecificOutput?.additionalContext ??
+    data?.additional_context ??
+    "";
+  const eventName = data?.hookSpecificOutput?.hookEventName;
+  if (typeof ctx === "string" && ctx.trim()) {
+    const header = eventName ? `Hook output (${eventName})` : "Hook output";
+    return `${header}\n${ctx.trim()}\n`;
+  }
+  return "Hook completed (continue, no injected context).\n";
+}
+
 export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY), json = false } = {}) {
   if (json || !isTTY) {
     return `${JSON.stringify(data, null, 2)}\n`;
@@ -489,6 +511,8 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatTurnsTty(data);
     case "sql":
       return formatSqlTty(data);
+    case "hook":
+      return formatHookTty(data);
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -969,6 +993,7 @@ async function handleInstallTargets({ cfg, flags }) {
   const explicitMcpCmd = optStr(flags, "mcp-cmd");
   const res = await targetsMod.installTargetIntegrations(cfg, {
     mcpCommand: explicitMcpCmd || resolveDefaultMcpCommand(),
+    cliCommand: resolveDefaultCliCommand(),
     piExtensionSrc: optStr(flags, "pi-ext", DEFAULT_PI_EXT),
     dryRun: optBool(flags, "dry-run"),
     force: optBool(flags, "force"),
@@ -1218,6 +1243,13 @@ async function handleRestore({ cfg, positional, flags }) {
   });
 }
 
+async function handleHook({ cfg, positional }) {
+  const { readStdinText, runHookEvent } = await import("../src/hooks.mjs");
+  const [target, event] = positional || [];
+  const stdinText = await readStdinText();
+  return runHookEvent(cfg, { target, event, stdinText });
+}
+
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
@@ -1243,6 +1275,7 @@ export const COMMAND_HANDLERS = Object.freeze({
   doctor: handleDoctor,
   backup: handleBackup,
   restore: handleRestore,
+  hook: handleHook,
 });
 
 async function main() {
@@ -1257,6 +1290,18 @@ async function main() {
   }
   const configPath = typeof flags.config === "string" ? flags.config.trim() : null;
   const language = typeof flags.language === "string" ? flags.language.trim() : null;
+
+  if (cmd === "hook") {
+    try {
+      const { buildConfigOverrides, loadConfig } = await import("../src/config.mjs");
+      const cfg = loadConfig(buildConfigOverrides({ configPath, language }));
+      const result = await handleHook({ cfg, positional, flags });
+      out("hook", result, flags);
+    } catch {
+      out("hook", { continue: true }, flags);
+    }
+    return;
+  }
 
   if (cmd === "doctor") {
     const report = await handleDoctor({ configPath, language, flags });

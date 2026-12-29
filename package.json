@@ -12,6 +12,7 @@
     "test:doctor": "node --disable-warning=ExperimentalWarning --test test/doctor.test.mjs",
     "test:dreaming": "node --disable-warning=ExperimentalWarning --test test/dreaming.test.mjs",
     "test:explicit": "node --disable-warning=ExperimentalWarning --test test/explicit.test.mjs",
+    "test:hooks": "node --disable-warning=ExperimentalWarning --test test/hooks.test.mjs",
     "test:mcp": "node --disable-warning=ExperimentalWarning --test test/mcp.test.mjs",
     "test:packaging": "node --disable-warning=ExperimentalWarning --test test/packaging.test.mjs",
     "test:recommender": "node --disable-warning=ExperimentalWarning --test test/recommender.test.mjs",

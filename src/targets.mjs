@@ -1401,6 +1401,385 @@ function getMcpServerName(targetCfg) {
   return targetCfg.mcpServerName || "agent-memory";
 }
 
+export const MANAGED_HOOK_EVENTS = Object.freeze([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreCompact",
+  "Stop",
+]);
+
+const CURSOR_HOOK_EVENT_MAP = Object.freeze({
+  SessionStart: "sessionStart",
+  UserPromptSubmit: "beforeSubmitPrompt",
+  PreCompact: "preCompact",
+  Stop: "stop",
+});
+
+const MANAGED_HOOK_COMMAND_RE =
+  /(?:^|[\s/"'])agent-memory(?:\.mjs)?["']?\s+hook\s+(claude|cursor|codex)\s+(SessionStart|UserPromptSubmit|PreCompact|Stop)(?:\s|$)/i;
+
+function formatHookCommand(cliCommand, targetName, eventName) {
+  const cmd = String(cliCommand || "agent-memory").trim() || "agent-memory";
+  const safeCmd = /^[A-Za-z0-9_./:@%+=,-]+$/.test(cmd) ? cmd : JSON.stringify(cmd);
+  return `${safeCmd} hook ${targetName} ${eventName}`;
+}
+
+export function isManagedHookCommand(command, targetName = null) {
+  if (typeof command !== "string") return false;
+  const match = command.match(MANAGED_HOOK_COMMAND_RE);
+  if (!match) return false;
+  if (targetName && match[1].toLowerCase() !== String(targetName).toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+function resolveHooksConfigPath(name, targetCfg) {
+  if (!targetCfg || typeof targetCfg !== "object") return null;
+  if (targetCfg.hooksConfigPath) return targetCfg.hooksConfigPath;
+  if (!targetCfg.dir) return null;
+  if (name === "claude") return path.join(targetCfg.dir, "settings.json");
+  if (name === "codex" || name === "cursor") return path.join(targetCfg.dir, "hooks.json");
+  return null;
+}
+
+function readHooksJson(jsonPath) {
+  if (!fs.existsSync(jsonPath)) return {};
+  const raw = fs.readFileSync(jsonPath, "utf8").trim();
+  if (!raw) return {};
+  let doc;
+  try {
+    doc = JSON.parse(raw);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    const wrapped = new Error(`Failed to parse hooks JSON at ${jsonPath}: ${reason}`, { cause: err });
+    wrapped.code = "ERR_INVALID_HOOKS_JSON";
+    wrapped.filePath = jsonPath;
+    wrapped.reason = reason;
+    throw wrapped;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    const reason = "root JSON value must be an object";
+    const wrapped = new Error(`Failed to parse hooks JSON at ${jsonPath}: ${reason}`);
+    wrapped.code = "ERR_INVALID_HOOKS_JSON";
+    wrapped.filePath = jsonPath;
+    wrapped.reason = reason;
+    throw wrapped;
+  }
+  return doc;
+}
+
+function upsertClaudeStyleHooks(
+  jsonPath,
+  targetName,
+  cliCommand,
+  { dryRun = false, timeoutSec = 10 } = {},
+) {
+  const exists = fs.existsSync(jsonPath);
+  const doc = readHooksJson(jsonPath);
+  const hadHooksObj = Boolean(doc.hooks && typeof doc.hooks === "object" && !Array.isArray(doc.hooks));
+  const prevHooks = hadHooksObj ? doc.hooks : {};
+  const nextHooks = { ...prevHooks };
+
+  for (const eventName of MANAGED_HOOK_EVENTS) {
+    const desiredEntry = {
+      hooks: [
+        {
+          type: "command",
+          command: formatHookCommand(cliCommand, targetName, eventName),
+          timeout: timeoutSec,
+        },
+      ],
+    };
+    const prevList = Array.isArray(prevHooks[eventName]) ? prevHooks[eventName] : [];
+    const nextList = [];
+    let placed = false;
+
+    for (const group of prevList) {
+      if (group && typeof group === "object" && !Array.isArray(group) && Array.isArray(group.hooks)) {
+        const hadManaged = group.hooks.some((h) => isManagedHookCommand(h?.command, targetName));
+        if (!hadManaged) {
+          nextList.push(group);
+          continue;
+        }
+        const remainingHooks = group.hooks.filter((h) => !isManagedHookCommand(h?.command, targetName));
+        if (remainingHooks.length > 0) {
+          nextList.push({ ...group, hooks: remainingHooks });
+        } else if (!placed) {
+          nextList.push(desiredEntry);
+          placed = true;
+        }
+      } else if (group && typeof group === "object" && isManagedHookCommand(group.command, targetName)) {
+        if (!placed) {
+          nextList.push(desiredEntry);
+          placed = true;
+        }
+      } else {
+        nextList.push(group);
+      }
+    }
+
+    if (!placed) {
+      nextList.push(desiredEntry);
+    }
+    nextHooks[eventName] = nextList;
+  }
+
+  if (exists && hadHooksObj && JSON.stringify(prevHooks) === JSON.stringify(nextHooks)) {
+    return {
+      path: jsonPath,
+      changed: false,
+      events: [...MANAGED_HOOK_EVENTS],
+      ...(dryRun ? { dryRun: true, action: "unchanged" } : {}),
+    };
+  }
+  if (dryRun) {
+    return {
+      path: jsonPath,
+      changed: true,
+      dryRun: true,
+      action: exists ? "update" : "create",
+      events: [...MANAGED_HOOK_EVENTS],
+    };
+  }
+
+  const nextDoc = { ...doc, hooks: nextHooks };
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  return { path: jsonPath, changed: true, events: [...MANAGED_HOOK_EVENTS] };
+}
+
+function removeClaudeStyleHooks(jsonPath, targetName, { dryRun = false } = {}) {
+  if (!fs.existsSync(jsonPath)) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
+  }
+  const doc = readHooksJson(jsonPath);
+  if (!doc.hooks || typeof doc.hooks !== "object" || Array.isArray(doc.hooks)) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+
+  const nextHooks = {};
+  const removedEvents = [];
+
+  for (const [eventName, groupList] of Object.entries(doc.hooks)) {
+    if (!Array.isArray(groupList)) {
+      nextHooks[eventName] = groupList;
+      continue;
+    }
+    let eventModified = false;
+    const nextList = [];
+    for (const group of groupList) {
+      if (group && typeof group === "object" && !Array.isArray(group) && Array.isArray(group.hooks)) {
+        const hadManaged = group.hooks.some((h) => isManagedHookCommand(h?.command, targetName));
+        if (!hadManaged) {
+          nextList.push(group);
+          continue;
+        }
+        eventModified = true;
+        const remainingHooks = group.hooks.filter((h) => !isManagedHookCommand(h?.command, targetName));
+        if (remainingHooks.length > 0) {
+          nextList.push({ ...group, hooks: remainingHooks });
+        }
+      } else if (group && typeof group === "object" && isManagedHookCommand(group.command, targetName)) {
+        eventModified = true;
+      } else {
+        nextList.push(group);
+      }
+    }
+    if (eventModified) {
+      removedEvents.push(eventName);
+      if (nextList.length > 0) {
+        nextHooks[eventName] = nextList;
+      }
+    } else {
+      nextHooks[eventName] = groupList;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    return { path: jsonPath, changed: true, dryRun: true, action: "remove", events: removedEvents };
+  }
+
+  const nextDoc = { ...doc };
+  if (Object.keys(nextHooks).length === 0) {
+    delete nextDoc.hooks;
+  } else {
+    nextDoc.hooks = nextHooks;
+  }
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  return { path: jsonPath, changed: true, removed: true, events: removedEvents };
+}
+
+function upsertCursorHooks(jsonPath, cliCommand, { dryRun = false } = {}) {
+  const exists = fs.existsSync(jsonPath);
+  const doc = readHooksJson(jsonPath);
+  const hadHooksObj = Boolean(doc.hooks && typeof doc.hooks === "object" && !Array.isArray(doc.hooks));
+  const prevHooks = hadHooksObj ? doc.hooks : {};
+  const nextHooks = { ...prevHooks };
+  const version = doc.version ?? 1;
+
+  for (const canonicalEvent of MANAGED_HOOK_EVENTS) {
+    const cursorEvent = CURSOR_HOOK_EVENT_MAP[canonicalEvent];
+    const desiredEntry = {
+      command: formatHookCommand(cliCommand, "cursor", canonicalEvent),
+    };
+    const prevList = Array.isArray(prevHooks[cursorEvent]) ? prevHooks[cursorEvent] : [];
+    const nextList = [];
+    let placed = false;
+
+    for (const item of prevList) {
+      if (item && typeof item === "object" && isManagedHookCommand(item.command, "cursor")) {
+        if (!placed) {
+          nextList.push(desiredEntry);
+          placed = true;
+        }
+      } else {
+        nextList.push(item);
+      }
+    }
+    if (!placed) {
+      nextList.push(desiredEntry);
+    }
+    nextHooks[cursorEvent] = nextList;
+  }
+
+  if (exists && doc.version === version && hadHooksObj && JSON.stringify(prevHooks) === JSON.stringify(nextHooks)) {
+    return {
+      path: jsonPath,
+      changed: false,
+      events: [...MANAGED_HOOK_EVENTS],
+      ...(dryRun ? { dryRun: true, action: "unchanged" } : {}),
+    };
+  }
+  if (dryRun) {
+    return {
+      path: jsonPath,
+      changed: true,
+      dryRun: true,
+      action: exists ? "update" : "create",
+      events: [...MANAGED_HOOK_EVENTS],
+    };
+  }
+
+  const nextDoc = { ...doc, version, hooks: nextHooks };
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  return { path: jsonPath, changed: true, events: [...MANAGED_HOOK_EVENTS] };
+}
+
+function removeCursorHooks(jsonPath, { dryRun = false } = {}) {
+  if (!fs.existsSync(jsonPath)) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
+  }
+  const doc = readHooksJson(jsonPath);
+  if (!doc.hooks || typeof doc.hooks !== "object" || Array.isArray(doc.hooks)) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+
+  const nextHooks = {};
+  const removedEvents = [];
+
+  for (const [eventName, items] of Object.entries(doc.hooks)) {
+    if (!Array.isArray(items)) {
+      nextHooks[eventName] = items;
+      continue;
+    }
+    const nextList = items.filter((item) => !(item && typeof item === "object" && isManagedHookCommand(item.command, "cursor")));
+    if (nextList.length !== items.length) {
+      removedEvents.push(eventName);
+      if (nextList.length > 0) {
+        nextHooks[eventName] = nextList;
+      }
+    } else {
+      nextHooks[eventName] = items;
+    }
+  }
+
+  if (removedEvents.length === 0) {
+    return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+  }
+  if (dryRun) {
+    return { path: jsonPath, changed: true, dryRun: true, action: "remove", events: removedEvents };
+  }
+
+  const nextDoc = { ...doc };
+  if (Object.keys(nextHooks).length === 0) {
+    delete nextDoc.hooks;
+  } else {
+    nextDoc.hooks = nextHooks;
+  }
+  const mode = existingFileMode(jsonPath);
+  atomicWriteText(jsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  return { path: jsonPath, changed: true, removed: true, events: removedEvents };
+}
+
+export function upsertTargetHooks(targetName, hooksConfigPath, cliCommand, { dryRun = false, timeoutSec = 10 } = {}) {
+  if (targetName === "cursor") {
+    return upsertCursorHooks(hooksConfigPath, cliCommand, { dryRun });
+  }
+  return upsertClaudeStyleHooks(hooksConfigPath, targetName, cliCommand, { dryRun, timeoutSec });
+}
+
+export function removeTargetHooks(targetName, hooksConfigPath, { dryRun = false } = {}) {
+  if (targetName === "cursor") {
+    return removeCursorHooks(hooksConfigPath, { dryRun });
+  }
+  return removeClaudeStyleHooks(hooksConfigPath, targetName, { dryRun });
+}
+
+export function hasManagedTargetHooks(targetName, hooksConfigPath) {
+  if (!hooksConfigPath || !fs.existsSync(hooksConfigPath)) return false;
+  try {
+    const doc = readHooksJson(hooksConfigPath);
+    if (!doc.hooks || typeof doc.hooks !== "object" || Array.isArray(doc.hooks)) return false;
+    for (const items of Object.values(doc.hooks)) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        if (isManagedHookCommand(item.command, targetName)) return true;
+        if (Array.isArray(item.hooks) && item.hooks.some((h) => isManagedHookCommand(h?.command, targetName))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function createHooksLifecycleMixin(targetName, hooksResultKey) {
+  return {
+    onSkip: (out, check, ctx) => {
+      const hooksPath = resolveHooksConfigPath(targetName, ctx.cfg?.targets?.[targetName]);
+      if (hooksPath) {
+        out[hooksResultKey] = buildSkippedTargetResult(hooksPath, check.reason, { dryRun: ctx.dryRun });
+      }
+    },
+    afterInstall: (out, targetCfg, ctx) => {
+      const hooksPath = resolveHooksConfigPath(targetName, targetCfg);
+      if (!hooksPath) return;
+      out[hooksResultKey] = runTargetStep(hooksPath, () =>
+        upsertTargetHooks(targetName, hooksPath, ctx.cliCommand, {
+          dryRun: ctx.dryRun,
+          timeoutSec: ctx.hookTimeoutSec,
+        }),
+      );
+    },
+    afterUninstall: (out, targetCfg, ctx) => {
+      const hooksPath = resolveHooksConfigPath(targetName, targetCfg);
+      if (!hooksPath) return;
+      out[hooksResultKey] = runTargetStep(hooksPath, () =>
+        removeTargetHooks(targetName, hooksPath, { dryRun: ctx.dryRun }),
+      );
+    },
+  };
+}
+
 function createJsonMcpTargetDescriptor(name, resultKey, { installOptions, ...extra } = {}) {
   return {
     name,
@@ -1478,7 +1857,7 @@ const TARGET_DESCRIPTORS = Object.freeze([
       return { path: extDest, changed: true, removed: true };
     },
   },
-  createJsonMcpTargetDescriptor("claude", "claudeMcp"),
+  createJsonMcpTargetDescriptor("claude", "claudeMcp", createHooksLifecycleMixin("claude", "claudeHooks")),
   {
     name: "codex",
     resultKey: "codexMcp",
@@ -1487,14 +1866,16 @@ const TARGET_DESCRIPTORS = Object.freeze([
       upsertCodexMcpToml(tomlPath, getMcpServerName(targetCfg), ctx.mcpEntry, { dryRun: ctx.dryRun }),
     uninstall: (tomlPath, targetCfg, ctx) =>
       removeCodexMcpToml(tomlPath, getMcpServerName(targetCfg), { dryRun: ctx.dryRun }),
+    ...createHooksLifecycleMixin("codex", "codexHooks"),
   },
-  createJsonMcpTargetDescriptor("cursor", "cursorMcp"),
+  createJsonMcpTargetDescriptor("cursor", "cursorMcp", createHooksLifecycleMixin("cursor", "cursorHooks")),
 ]);
 
 export async function installTargetIntegrations(
   cfg,
   {
     mcpCommand = "agent-memory-mcp",
+    cliCommand = "agent-memory",
     piExtensionSrc = null,
     fetchImpl = fetch,
     dryRun = false,
@@ -1508,6 +1889,8 @@ export async function installTargetIntegrations(
   const ctx = {
     cfg,
     mcpCommand,
+    cliCommand,
+    hookTimeoutSec: Math.max(10, Math.ceil(derivePiExtensionTimeoutMs(cfg) / 1000)),
     mcpEntry: { command: mcpCommand, args: [] },
     piExtensionSrc,
     fetchImpl,
@@ -1591,10 +1974,14 @@ function inspectDisabledTargetOrphans(cfg, selected) {
     if (name === "alma") {
       const mcpPath = targetCfg.dir ? path.join(targetCfg.dir, "mcp.json") : null;
       if (hasManagedJsonMcpEntry(mcpPath, serverName)) artifacts.push("MCP entry");
-    } else if (name === "antigravity" || name === "claude" || name === "cursor") {
+    } else if (name === "antigravity") {
       if (hasManagedJsonMcpEntry(targetCfg.mcpConfigPath, serverName)) artifacts.push("MCP entry");
+    } else if (name === "claude" || name === "cursor") {
+      if (hasManagedJsonMcpEntry(targetCfg.mcpConfigPath, serverName)) artifacts.push("MCP entry");
+      if (hasManagedTargetHooks(name, resolveHooksConfigPath(name, targetCfg))) artifacts.push("hooks");
     } else if (name === "codex") {
       if (hasManagedCodexTomlEntry(targetCfg.configPath, serverName)) artifacts.push("MCP entry");
+      if (hasManagedTargetHooks(name, resolveHooksConfigPath(name, targetCfg))) artifacts.push("hooks");
     } else if (name === "pi") {
       const extPath = targetCfg.dir ? path.join(targetCfg.dir, "extensions", "agent-memory.ts") : null;
       if (extPath && fs.existsSync(extPath)) artifacts.push("Pi extension");
