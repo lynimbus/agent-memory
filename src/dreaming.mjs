@@ -690,8 +690,8 @@ export async function synthesizeDreaming(
       language: cfg.language,
     },
     {
-      apiUrl: cfg.apiUrl,
-      apiKey: cfg.apiKey,
+      apiUrl: cfg.dreaming.apiUrl || cfg.apiUrl,
+      apiKey: cfg.dreaming.apiKey ?? cfg.apiKey,
       model: cfg.dreaming.model,
       timeoutMs: cfg.dreaming.timeoutMs,
       fetchImpl,

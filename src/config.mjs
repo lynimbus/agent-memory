@@ -300,6 +300,9 @@ export const DEFAULT_CONFIG = {
   apiKeyFile: null,
   language: DEFAULT_LANGUAGE,
   dreaming: {
+    apiUrl: null, // null = inherit top-level apiUrl
+    apiKey: null, // null = inherit top-level apiKey
+    apiKeyFile: null, // null = inherit top-level apiKeyFile
     model: "gpt-4o-mini",
     timeoutMs: 120_000,
     lookbackHours: 72,
@@ -328,10 +331,10 @@ export const DEFAULT_CONFIG = {
     enabled: true,
     mode: "auto", // auto | llm | heuristic | off
     language: null, // null = inherit top-level language
+    apiUrl: null, // null = inherit top-level apiUrl (/systemone, /v1beta/decisions, /decisions, or /chat/completions)
+    apiKey: null, // null = inherit top-level apiKey
+    apiKeyFile: null, // null = inherit top-level apiKeyFile
     model: "gpt-4o-mini",
-    decisionApiUrl: null, // optional /systemone, /v1beta/decisions, or /decisions endpoint
-    decisionModel: "gemini-decision-2",
-    decisionApiKeyFile: null,
     l1FallbackThreshold: 2,
     timeoutMs: 4500,
     maxCandidates: 14,
@@ -534,6 +537,78 @@ function readApiKeyFileDetailed(filePath) {
   }
 }
 
+function isGoogleDecisionsUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    return (
+      parsed.hostname.toLowerCase() === "generativelanguage.googleapis.com" ||
+      parsed.pathname.toLowerCase().includes("/v1beta/decisions")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveScopedApiKey(
+  sectionName,
+  { overrideSection, fileSection, topApiKey, topApiKeySource, topApiKeyFile, effectiveApiUrl, configWarnings },
+) {
+  const rawSectionFile = overrideSection?.apiKeyFile || fileSection?.apiKeyFile || null;
+  const scopedKeyFile = rawSectionFile ? expandHome(rawSectionFile) : null;
+
+  if (overrideSection?.apiKey) {
+    return {
+      apiKey: overrideSection.apiKey,
+      apiKeySource: `override:${sectionName}.apiKey`,
+      apiKeyFile: scopedKeyFile,
+    };
+  }
+  if (overrideSection?.apiKeyFile) {
+    const res = readApiKeyFileDetailed(expandHome(overrideSection.apiKeyFile));
+    if (res.warning) configWarnings.push(res.warning);
+    if (res.value) {
+      return {
+        apiKey: res.value,
+        apiKeySource: `override:${sectionName}.apiKeyFile`,
+        apiKeyFile: scopedKeyFile,
+      };
+    }
+  }
+  if (fileSection?.apiKey) {
+    return {
+      apiKey: fileSection.apiKey,
+      apiKeySource: `config:${sectionName}.apiKey`,
+      apiKeyFile: scopedKeyFile,
+    };
+  }
+  if (fileSection?.apiKeyFile) {
+    const res = readApiKeyFileDetailed(expandHome(fileSection.apiKeyFile));
+    if (res.warning) configWarnings.push(res.warning);
+    if (res.value) {
+      return {
+        apiKey: res.value,
+        apiKeySource: `config:${sectionName}.apiKeyFile`,
+        apiKeyFile: scopedKeyFile,
+      };
+    }
+  }
+
+  if (sectionName === "recommender" && isGoogleDecisionsUrl(effectiveApiUrl)) {
+    if (process.env.GEMINI_API_KEY) {
+      return { apiKey: process.env.GEMINI_API_KEY, apiKeySource: "env:GEMINI_API_KEY", apiKeyFile: scopedKeyFile ?? topApiKeyFile };
+    }
+    if (process.env.GOOGLE_API_KEY) {
+      return { apiKey: process.env.GOOGLE_API_KEY, apiKeySource: "env:GOOGLE_API_KEY", apiKeyFile: scopedKeyFile ?? topApiKeyFile };
+    }
+  }
+
+  return {
+    apiKey: topApiKey,
+    apiKeySource: topApiKeySource,
+    apiKeyFile: scopedKeyFile,
+  };
+}
+
 export function buildConfigOverrides({ configPath = null, language = null } = {}) {
   const overrides = {};
   if (configPath) {
@@ -625,12 +700,6 @@ export function loadConfig(overrides = {}) {
   if (process.env.AGENT_MEMORY_REC_MODEL) {
     envOverrides.recommender = { ...envOverrides.recommender, model: process.env.AGENT_MEMORY_REC_MODEL };
   }
-  if (process.env.AGENT_MEMORY_DECISION_MODEL) {
-    envOverrides.recommender = { ...envOverrides.recommender, decisionModel: process.env.AGENT_MEMORY_DECISION_MODEL };
-  }
-  if (process.env.AGENT_MEMORY_DECISION_API_URL) {
-    envOverrides.recommender = { ...envOverrides.recommender, decisionApiUrl: process.env.AGENT_MEMORY_DECISION_API_URL };
-  }
   if (process.env.AGENT_MEMORY_EXCLUDED_PROJECTS !== undefined && process.env.AGENT_MEMORY_EXCLUDED_PROJECTS.trim()) {
     envOverrides.privacy = {
       excludedProjects: normalizeExcludedProjects(process.env.AGENT_MEMORY_EXCLUDED_PROJECTS),
@@ -713,44 +782,33 @@ export function loadConfig(overrides = {}) {
     }
   }
 
-  const rawDecisionApiKeyFile =
-    restOverrides.recommender?.decisionApiKeyFile ||
-    process.env.AGENT_MEMORY_DECISION_API_KEY_FILE ||
-    fileCfg.recommender?.decisionApiKeyFile ||
-    null;
-  const decisionApiKeyFile = rawDecisionApiKeyFile ? expandHome(rawDecisionApiKeyFile) : null;
-  let decisionApiKey = null;
-  let decisionApiKeySource = null;
-  if (restOverrides.recommender?.decisionApiKey) {
-    decisionApiKey = restOverrides.recommender.decisionApiKey;
-    decisionApiKeySource = "override";
-  } else if (process.env.AGENT_MEMORY_DECISION_API_KEY) {
-    decisionApiKey = process.env.AGENT_MEMORY_DECISION_API_KEY;
-    decisionApiKeySource = "env:AGENT_MEMORY_DECISION_API_KEY";
-  } else if (process.env.AGENT_MEMORY_DECISION_API_KEY_FILE) {
-    const dRes = readApiKeyFileDetailed(expandHome(process.env.AGENT_MEMORY_DECISION_API_KEY_FILE));
-    if (dRes.warning) configWarnings.push(dRes.warning);
-    if (dRes.value) {
-      decisionApiKey = dRes.value;
-      decisionApiKeySource = "env:AGENT_MEMORY_DECISION_API_KEY_FILE";
-    }
-  } else if (decisionApiKeyFile) {
-    const dRes = readApiKeyFileDetailed(decisionApiKeyFile);
-    if (dRes.warning) configWarnings.push(dRes.warning);
-    if (dRes.value) {
-      decisionApiKey = dRes.value;
-      decisionApiKeySource = "config:recommender.decisionApiKeyFile";
-    }
-  }
-  if (!decisionApiKey) {
-    if (process.env.GEMINI_API_KEY) {
-      decisionApiKey = process.env.GEMINI_API_KEY;
-      decisionApiKeySource = "env:GEMINI_API_KEY";
-    } else if (process.env.GOOGLE_API_KEY) {
-      decisionApiKey = process.env.GOOGLE_API_KEY;
-      decisionApiKeySource = "env:GOOGLE_API_KEY";
-    }
-  }
+  const dreamingApiUrl =
+    typeof cfg.dreaming?.apiUrl === "string" && cfg.dreaming.apiUrl.trim()
+      ? cfg.dreaming.apiUrl.trim()
+      : null;
+  const recommenderApiUrl =
+    typeof cfg.recommender?.apiUrl === "string" && cfg.recommender.apiUrl.trim()
+      ? cfg.recommender.apiUrl.trim()
+      : null;
+
+  const dreamingAuth = resolveScopedApiKey("dreaming", {
+    overrideSection: restOverrides.dreaming,
+    fileSection: fileCfg.dreaming,
+    topApiKey: cfg.apiKey,
+    topApiKeySource: apiKeySource,
+    topApiKeyFile: apiKeyFile,
+    effectiveApiUrl: dreamingApiUrl || cfg.apiUrl,
+    configWarnings,
+  });
+  const recommenderAuth = resolveScopedApiKey("recommender", {
+    overrideSection: restOverrides.recommender,
+    fileSection: fileCfg.recommender,
+    topApiKey: cfg.apiKey,
+    topApiKeySource: apiKeySource,
+    topApiKeyFile: apiKeyFile,
+    effectiveApiUrl: recommenderApiUrl || cfg.apiUrl,
+    configWarnings,
+  });
 
   const dataDir = expandHome(cfg.dataDir);
   const configDir = expandHome(cfg.configDir);
@@ -795,12 +853,20 @@ export function loadConfig(overrides = {}) {
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
     backupsDir: cfg.backup?.dir ? expandHome(cfg.backup.dir) : path.join(dataDir, "backups"),
+    dreaming: {
+      ...cfg.dreaming,
+      apiUrl: dreamingApiUrl,
+      apiKeyFile: dreamingAuth.apiKeyFile,
+      apiKey: dreamingAuth.apiKey,
+      apiKeySource: dreamingAuth.apiKeySource,
+    },
     recommender: {
       ...cfg.recommender,
       language: resolvedRecommenderLanguage,
-      decisionApiKeyFile,
-      decisionApiKey,
-      decisionApiKeySource,
+      apiUrl: recommenderApiUrl,
+      apiKeyFile: recommenderAuth.apiKeyFile,
+      apiKey: recommenderAuth.apiKey,
+      apiKeySource: recommenderAuth.apiKeySource,
     },
     privacy: {
       stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,

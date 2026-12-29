@@ -10,13 +10,13 @@
  *     usage?: object | null,
  *   }>
  *
- * Protocol selection (purely by `decisionApiUrl` pathname — no vendor names):
+ * Protocol selection (purely by the effective `apiUrl` pathname — no vendor names):
  *   1. pathname contains `/systemone` or `/v1beta/decisions`:
  *      System One / Google Decisions dialect — object-map `questions` (`noul` / `score`).
  *      Google `/v1beta/decisions` sends `x-goog-api-key`; other endpoints send optional Bearer token.
  *   2. pathname ends with `/decisions` (and is not `/v1beta/decisions`):
  *      OpenAI Decisions dialect — array `questions` (`name` + `type: "predicate"`).
- *   3. `decisionApiUrl` unset (or failed when `fallbackToChat` is true):
+ *   3. Any other path (e.g. `/v1/chat/completions`):
  *      Generic OpenAI-compatible `chat/completions` minimal JSON scoring (no summary/reason rewrite).
  *
  * Loopback URLs (`127.0.0.1`, `localhost`, `::1`) do not require an API key.
@@ -30,18 +30,16 @@ import {
 import { callOpenAiJsonChat, isLoopbackUrl } from "./llm.mjs";
 import { redactSecret, sanitizeSingleLine } from "./utils.mjs";
 
-export const DEFAULT_DECISION_MODEL = "gemini-decision-2";
-
 const DEFAULT_MAX_SCORE_CANDIDATES = 60;
 const DEFAULT_SCORE_THRESHOLD = 0.25;
 const DEFAULT_RUBRIC_LEVELS = 4;
 
 /**
- * Infer decision protocol strictly from `decisionApiUrl`.
- * Returns `"systemone"`, `"decisions"`, or `null` (when unset or unrecognized).
+ * Infer decision protocol strictly from `apiUrl`.
+ * Returns `"systemone"`, `"decisions"`, or `null` (for chat/completions or unset/invalid URLs).
  */
-export function detectDecisionProtocol(decisionApiUrl) {
-  const raw = typeof decisionApiUrl === "string" ? decisionApiUrl.trim() : "";
+export function detectDecisionProtocol(apiUrl) {
+  const raw = typeof apiUrl === "string" ? apiUrl.trim() : "";
   if (!raw) return null;
   let pathname;
   try {
@@ -124,10 +122,10 @@ function formatHttpError(status, rawBody, apiKey) {
   const detail = redactSecret(String(rawBody ?? "").trim(), apiKey).slice(0, 300);
   const head = detail ? `Decision API HTTP ${status}: ${detail}` : `Decision API HTTP ${status}`;
   if (status === 401 || status === 403) {
-    return `${head}. Check decision API key configuration and endpoint permissions.`;
+    return `${head}. Check API key configuration (recommender.apiKeyFile / apiKeyFile) and endpoint permissions.`;
   }
   if (status === 404) {
-    return `${head}. Verify recommender.decisionApiUrl and recommender.decisionModel.`;
+    return `${head}. Verify recommender.apiUrl and recommender.model.`;
   }
   if (status === 429) {
     return `${head}. Rate limit or quota exceeded; retry later.`;
@@ -259,32 +257,31 @@ export async function callDecisionEndpoint(
     questionType = "noul",
   },
   {
-    decisionApiUrl,
-    decisionApiKey = null,
-    decisionModel = DEFAULT_DECISION_MODEL,
+    apiUrl,
+    apiKey = null,
+    model,
     timeoutMs = 4500,
     fetchImpl = fetch,
   } = {},
 ) {
-  const targetUrl = typeof decisionApiUrl === "string" ? decisionApiUrl.trim() : "";
+  const targetUrl = typeof apiUrl === "string" ? apiUrl.trim() : "";
   const protocol = detectDecisionProtocol(targetUrl);
   if (!protocol) {
     throw new Error(
-      `Unsupported decisionApiUrl (${targetUrl || "unset"}). Expected a /systemone, /v1beta/decisions, or /decisions endpoint.`,
+      `Unsupported decision apiUrl (${targetUrl || "unset"}). Expected a /systemone, /v1beta/decisions, or /decisions endpoint.`,
     );
   }
 
-  const normalizedKey = typeof decisionApiKey === "string" ? decisionApiKey.trim() : "";
+  const normalizedKey = typeof apiKey === "string" ? apiKey.trim() : "";
   const isGoogle = isGoogleGenerativelanguageUrl(targetUrl);
   if (!normalizedKey && !isLoopbackUrl(targetUrl)) {
     throw new Error(
       `Decision API requires an API key for non-loopback endpoint (${targetUrl}). ` +
-        "Set AGENT_MEMORY_DECISION_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, or configure recommender.decisionApiKeyFile.",
+        "Configure recommender.apiKeyFile, apiKeyFile, AGENT_MEMORY_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY.",
     );
   }
 
   const boundedCandidates = candidates.slice(0, DEFAULT_MAX_SCORE_CANDIDATES);
-  const model = decisionModel || DEFAULT_DECISION_MODEL;
   if (boundedCandidates.length === 0) {
     return { scores: [], protocol, model, latencyMs: 0, usage: null };
   }
@@ -416,24 +413,20 @@ export async function callChatScore(
 
 /**
  * Unified Decision Model entrypoint.
- *   1. If `adapter` is injected, call it.
- *   2. If `decisionApiUrl` is configured, call it using the protocol detected from its URL path;
- *      when `fallbackToChat` is true and the decision call fails, fall back to `callChatScore`.
- *   3. Otherwise call generic `chat/completions` minimal JSON scoring (`callChatScore`).
+ * Routes purely by `apiUrl` pathname:
+ *   - `/systemone` or `/v1beta/decisions` -> System One / Google Decisions protocol
+ *   - `/decisions` -> OpenAI Decisions array protocol
+ *   - anything else (e.g. `/v1/chat/completions`) -> minimal chat JSON scoring
  */
 export async function scoreCandidates(
   input,
   {
     apiUrl,
-    apiKey,
+    apiKey = null,
     model,
-    decisionApiUrl = null,
-    decisionApiKey = null,
-    decisionModel = DEFAULT_DECISION_MODEL,
     questionType = "noul",
     timeoutMs = 4500,
     fetchImpl = fetch,
-    fallbackToChat = false,
     adapter = null,
   } = {},
 ) {
@@ -454,23 +447,15 @@ export async function scoreCandidates(
     };
   }
 
-  const configuredDecisionUrl = typeof decisionApiUrl === "string" ? decisionApiUrl.trim() : "";
-  if (configuredDecisionUrl) {
-    try {
-      const effectiveKey = isGoogleGenerativelanguageUrl(configuredDecisionUrl)
-        ? decisionApiKey
-        : decisionApiKey || apiKey || null;
-      return await callDecisionEndpoint(input, {
-        decisionApiUrl: configuredDecisionUrl,
-        decisionApiKey: effectiveKey,
-        decisionModel,
-        questionType,
-        timeoutMs,
-        fetchImpl,
-      });
-    } catch (err) {
-      if (!fallbackToChat) throw err;
-    }
+  if (detectDecisionProtocol(apiUrl)) {
+    return await callDecisionEndpoint(input, {
+      apiUrl,
+      apiKey,
+      model,
+      questionType,
+      timeoutMs,
+      fetchImpl,
+    });
   }
 
   return await callChatScore(input, {

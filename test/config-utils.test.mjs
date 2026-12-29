@@ -15,7 +15,8 @@ import {
   loadConfig,
   normalizeExcludedProjects,
 } from "../src/config.mjs";
-import { runDreaming } from "../src/dreaming.mjs";
+import { formatConfigView } from "../src/doctor-format.mjs";
+import { runDreaming, synthesizeDreaming } from "../src/dreaming.mjs";
 import { handleMcpMessage } from "../src/mcp.mjs";
 import { refreshRecentConversations } from "../src/recent.mjs";
 import { recommendContext } from "../src/recommender.mjs";
@@ -1150,6 +1151,86 @@ test("buildSharedMemoryBlock localizes USAGE_NOTE and section headings for zh an
     const { language: _omitted, ...noLangCfg } = baseCfg;
     const fallbackBlock = buildSharedMemoryBlock(noLangCfg);
     assert.equal(fallbackBlock, zhBlock);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dreaming and recommender share symmetric apiUrl/apiKeyFile/model overrides with top-level inheritance and redacted formatConfigView", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-symmetric-cfg-"));
+  try {
+    const topKeyFile = path.join(root, "top.key");
+    const dreamKeyFile = path.join(root, "dream.key");
+    const recKeyFile = path.join(root, "rec.key");
+    fs.writeFileSync(topKeyFile, "sk-top-secret-111\n", { mode: 0o600 });
+    fs.writeFileSync(dreamKeyFile, "sk-dream-secret-222\n", { mode: 0o600 });
+    fs.writeFileSync(recKeyFile, "sk-rec-secret-333\n", { mode: 0o600 });
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        apiKeyFile: topKeyFile,
+        dreaming: {
+          apiUrl: "http://127.0.0.1:4001/v1/chat/completions",
+          apiKeyFile: dreamKeyFile,
+          model: "dream-model",
+        },
+        recommender: {
+          apiUrl: "http://127.0.0.1:3425/v1/systemone",
+          apiKeyFile: recKeyFile,
+          model: "gemini-decision-2",
+        },
+      }),
+    );
+
+    const cfg = loadConfig({ configPath: cfgPath, dataDir: path.join(root, "data") });
+    assert.deepEqual(cfg.configWarnings, []);
+    assert.equal(cfg.dreaming.apiUrl, "http://127.0.0.1:4001/v1/chat/completions");
+    assert.equal(cfg.dreaming.apiKey, "sk-dream-secret-222");
+    assert.equal(cfg.dreaming.apiKeySource, "config:dreaming.apiKeyFile");
+    assert.equal(cfg.recommender.apiUrl, "http://127.0.0.1:3425/v1/systemone");
+    assert.equal(cfg.recommender.apiKey, "sk-rec-secret-333");
+    assert.equal(cfg.recommender.apiKeySource, "config:recommender.apiKeyFile");
+
+    // synthesizeDreaming forwards scoped dreaming.apiUrl and dreaming.apiKey
+    let capturedDreamCall = null;
+    await synthesizeDreaming(
+      cfg,
+      { memoryMd: "", indexMd: "", transcript: "t", nowIso: "2026-12-29T00:00:00.000Z" },
+      {
+        callApi: async (_payload, opts) => {
+          capturedDreamCall = opts;
+          return { memory_md: "", index_md: "", summary: "ok" };
+        },
+      },
+    );
+    assert.equal(capturedDreamCall.apiUrl, "http://127.0.0.1:4001/v1/chat/completions");
+    assert.equal(capturedDreamCall.apiKey, "sk-dream-secret-222");
+
+    // formatConfigView strictly redacts scoped apiKey on both dreaming and recommender
+    const view = formatConfigView(cfg);
+    const serialized = JSON.stringify(view);
+    assert.ok(!serialized.includes("sk-top-secret-111"));
+    assert.ok(!serialized.includes("sk-dream-secret-222"));
+    assert.ok(!serialized.includes("sk-rec-secret-333"));
+    assert.equal(view.dreaming.apiKey, undefined);
+    assert.equal(view.dreaming.apiKeyConfigured, true);
+    assert.equal(view.recommender.apiKey, undefined);
+    assert.equal(view.recommender.apiKeyConfigured, true);
+
+    // Unset scoped apiUrl/apiKeyFile inherit top-level values cleanly
+    const inheritCfg = loadConfig({
+      configPath: path.join(root, "missing.json"),
+      dataDir: path.join(root, "data"),
+      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+      apiKeyFile: topKeyFile,
+    });
+    assert.equal(inheritCfg.dreaming.apiUrl, null);
+    assert.equal(inheritCfg.dreaming.apiKey, "sk-top-secret-111");
+    assert.equal(inheritCfg.recommender.apiUrl, null);
+    assert.equal(inheritCfg.recommender.apiKey, "sk-top-secret-111");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

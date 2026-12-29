@@ -21,6 +21,8 @@ let
     apiKeyFile = cfg.apiKeyFile;
     language = cfg.language;
     dreaming = {
+      apiUrl = cfg.dreaming.apiUrl;
+      apiKeyFile = cfg.dreaming.apiKeyFile;
       model = cfg.dreaming.model;
       lookbackHours = cfg.dreaming.lookbackHours;
       maxMemoryChars = cfg.dreaming.maxMemoryChars;
@@ -42,10 +44,9 @@ let
     recommender = {
       enabled = cfg.recommender.enabled;
       mode = cfg.recommender.mode;
+      apiUrl = cfg.recommender.apiUrl;
+      apiKeyFile = cfg.recommender.apiKeyFile;
       model = cfg.recommender.model;
-      decisionApiUrl = cfg.recommender.decisionApiUrl;
-      decisionModel = cfg.recommender.decisionModel;
-      decisionApiKeyFile = cfg.recommender.decisionApiKeyFile;
       l1FallbackThreshold = cfg.recommender.l1FallbackThreshold;
       timeoutMs = cfg.recommender.timeoutMs;
       maxSelected = cfg.recommender.maxSelected;
@@ -223,6 +224,16 @@ in
     };
 
     dreaming = {
+      apiUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional endpoint override for Dreaming synthesis; inherits top-level apiUrl when null.";
+      };
+      apiKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime API key file override for Dreaming synthesis; inherits top-level apiKeyFile when null.";
+      };
       model = lib.mkOption {
         type = lib.types.str;
         default = "gpt-4o-mini";
@@ -306,24 +317,19 @@ in
         ];
         default = "auto";
       };
+      apiUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional endpoint override for Recommender (/systemone, /v1beta/decisions, /decisions, or /chat/completions); inherits top-level apiUrl when null. Protocol is auto-detected from URL path, and loopback URLs require no API key.";
+      };
+      apiKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime API key file override for Recommender; inherits top-level apiKeyFile when null (non-loopback /v1beta/decisions also checks GEMINI_API_KEY / GOOGLE_API_KEY).";
+      };
       model = lib.mkOption {
         type = lib.types.str;
         default = "gpt-4o-mini";
-      };
-      decisionApiUrl = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional Decision Model REST endpoint (/systemone, /v1beta/decisions, or /decisions). Protocol is auto-detected from URL path; when unset or failing, falls back to chat/completions minimal scoring. Loopback URLs require no API key.";
-      };
-      decisionModel = lib.mkOption {
-        type = lib.types.str;
-        default = "gemini-decision-2";
-        description = "Model identifier sent to recommender.decisionApiUrl (e.g. gemini-decision-2 or gemini-decision-1).";
-      };
-      decisionApiKeyFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional runtime file path containing the API key for non-loopback decisionApiUrl (falls back to AGENT_MEMORY_DECISION_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY).";
       };
       l1FallbackThreshold = lib.mkOption {
         type = lib.types.int;

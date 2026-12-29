@@ -1994,7 +1994,7 @@ test("detectDecisionProtocol infers systemone and decisions protocols strictly f
   assert.equal(detectDecisionProtocol("https://api.example.com/v1/decisions/"), "decisions");
 });
 
-test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & score), key redaction, and fallbackToChat", async () => {
+test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & score), key redaction, and heuristic fallback", async () => {
   let capturedUrl = "";
   let capturedHeaders = {};
   let capturedBody = null;
@@ -2012,9 +2012,9 @@ test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & sco
       minScore: 0.3,
     },
     {
-      decisionApiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
-      decisionApiKey: fakeKey,
-      decisionModel: "gemini-decision-2",
+      apiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+      apiKey: fakeKey,
+      model: "gemini-decision-2",
       fetchImpl: async (url, opts) => {
         capturedUrl = String(url);
         capturedHeaders = opts.headers;
@@ -2076,8 +2076,9 @@ test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & sco
       callDecisionEndpoint(
         { prompt: "test", candidates: [{ idx: 0, text: "a" }] },
         {
-          decisionApiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
-          decisionApiKey: fakeKey,
+          apiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+          apiKey: fakeKey,
+          model: "gemini-decision-2",
           fetchImpl: async () => ({
             ok: false,
             status: 403,
@@ -2093,7 +2094,7 @@ test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & sco
     },
   );
 
-  // Missing key on non-loopback decisionApiUrl in mode="auto" falls back cleanly to chat/completions -> heuristic
+  // Missing key on non-loopback recommender.apiUrl in mode="auto" falls back directly to heuristic
   const { root, cfg } = makeFixture();
   try {
     collectAll(cfg);
@@ -2102,8 +2103,9 @@ test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & sco
         ...cfg,
         recommender: {
           ...cfg.recommender,
-          decisionApiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
-          decisionApiKey: null,
+          apiUrl: "https://generativelanguage.googleapis.com/v1beta/decisions",
+          apiKey: null,
+          model: "gemini-decision-2",
         },
       },
       { prompt: "valgrind sing-box", mode: "auto" },
@@ -2116,7 +2118,7 @@ test("callDecisionEndpoint handles /v1beta/decisions (x-goog-api-key, noul & sco
   }
 });
 
-test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions dialects and falls back to chat-score on failure", async () => {
+test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions dialects and never calls chat endpoint on failure", async () => {
   // 1. /systemone loopback requires no key
   let sysHeaders = null;
   let sysBody = null;
@@ -2131,8 +2133,8 @@ test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions di
       minScore: 0.25,
     },
     {
-      decisionApiUrl: "http://127.0.0.1:3425/v1/systemone",
-      decisionModel: "gemini-decision-2",
+      apiUrl: "http://127.0.0.1:3425/v1/systemone",
+      model: "gemini-decision-2",
       fetchImpl: async (_url, opts) => {
         sysHeaders = opts.headers;
         sysBody = JSON.parse(opts.body);
@@ -2172,9 +2174,9 @@ test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions di
       minScore: 0.25,
     },
     {
-      decisionApiUrl: "http://127.0.0.1:3425/v1/decisions",
-      decisionApiKey: "optional-bearer",
-      decisionModel: "gemini-decision-2",
+      apiUrl: "http://127.0.0.1:3425/v1/decisions",
+      apiKey: "optional-bearer",
+      model: "gemini-decision-2",
       fetchImpl: async (_url, opts) => {
         decHeaders = opts.headers;
         decBody = JSON.parse(opts.body);
@@ -2216,45 +2218,45 @@ test("callDecisionEndpoint supports loopback-exempt /systemone and /decisions di
 
   // 3. Non-loopback endpoints require API key
   await assert.rejects(
-    () => callDecisionEndpoint({ prompt: "q", candidates: [{ idx: 0, text: "a" }] }, { decisionApiUrl: "https://remote.example/v1/systemone" }),
+    () => callDecisionEndpoint({ prompt: "q", candidates: [{ idx: 0, text: "a" }] }, { apiUrl: "https://remote.example/v1/systemone", model: "gemini-decision-2" }),
     /API key/,
   );
   await assert.rejects(
-    () => callDecisionEndpoint({ prompt: "q", candidates: [{ idx: 0, text: "a" }] }, { decisionApiUrl: "https://remote.example/v1/decisions" }),
+    () => callDecisionEndpoint({ prompt: "q", candidates: [{ idx: 0, text: "a" }] }, { apiUrl: "https://remote.example/v1/decisions", model: "gemini-decision-2" }),
     /API key/,
   );
 
-  // 4. fallbackToChat gracefully retries via chat/completions when decisionApiUrl fails
-  const calledUrls = [];
-  const degraded = await scoreCandidates(
-    { prompt: "valgrind", candidates: [{ idx: 0, text: "valgrind --leak-check=full" }], maxSelected: 1 },
-    {
-      apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
-      model: "deepseek-flash",
-      decisionApiUrl: "http://127.0.0.1:3425/v1/systemone",
-      fallbackToChat: true,
-      fetchImpl: async (url) => {
-        calledUrls.push(String(url));
-        if (String(url).endsWith("/v1/systemone")) {
-          return { ok: false, status: 503, text: async () => "temporarily unavailable" };
-        }
-        return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              choices: [{ message: { content: JSON.stringify({ scores: [{ idx: 0, score: 0.87 }] }) } }],
-            }),
-        };
+  // 4. Decision endpoint failure in recommendContext falls back directly to heuristic (does NOT send decision model to top-level chat endpoint)
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const calledUrls = [];
+    const degraded = await recommendContext(
+      {
+        ...cfg,
+        apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+        recommender: {
+          ...cfg.recommender,
+          apiUrl: "http://127.0.0.1:3425/v1/systemone",
+          model: "gemini-decision-2",
+        },
       },
-    },
-  );
-  assert.deepEqual(calledUrls, [
-    "http://127.0.0.1:3425/v1/systemone",
-    "http://127.0.0.1:3425/v1/chat/completions",
-  ]);
-  assert.equal(degraded.protocol, "chat-score");
-  assert.deepEqual(degraded.scores, [{ idx: 0, score: 0.87 }]);
+      {
+        prompt: "valgrind sing-box",
+        mode: "auto",
+        fetchImpl: async (url) => {
+          calledUrls.push(String(url));
+          return { ok: false, status: 503, text: async () => "temporarily unavailable" };
+        },
+      },
+    );
+    assert.ok(calledUrls.every((u) => u.endsWith("/v1/systemone")), `unexpected chat endpoint call: ${calledUrls.join(", ")}`);
+    assert.equal(degraded.mode, "heuristic");
+    assert.equal(degraded.fallback, true);
+    assert.match(degraded.fallbackReason, /Decision API HTTP 503/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 
   // 5. callChatScore uses compact token budget without asking for summary/reason
   let capturedPayload = null;

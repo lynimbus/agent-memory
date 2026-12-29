@@ -72,7 +72,14 @@ export function formatConfigView(cfg, { targetInspection = null } = {}) {
     apiKeyConfigured: Boolean(apiKey),
     apiKeySource: rest.apiKeySource ?? "none",
     apiKeyFile: rest.apiKeyFile ?? null,
-    dreaming: rest.dreaming,
+    dreaming: (() => {
+      const { apiKey: _dreamKey, ...dreamRest } = rest.dreaming || {};
+      return {
+        ...dreamRest,
+        apiKeyConfigured: Boolean(_dreamKey),
+        apiKeySource: dreamRest.apiKeySource ?? "none",
+      };
+    })(),
     recentConversations: {
       ...rest.recentConversations,
       enabled: isEnabled(rest.recentConversations, true),
@@ -81,10 +88,15 @@ export function formatConfigView(cfg, { targetInspection = null } = {}) {
       ...rest.explicitMemories,
       enabled: isEnabled(rest.explicitMemories, true),
     },
-    recommender: {
-      ...rest.recommender,
-      enabled: isEnabled(rest.recommender, true),
-    },
+    recommender: (() => {
+      const { apiKey: _recKey, ...recRest } = rest.recommender || {};
+      return {
+        ...recRest,
+        enabled: isEnabled(rest.recommender, true),
+        apiKeyConfigured: Boolean(_recKey),
+        apiKeySource: recRest.apiKeySource ?? "none",
+      };
+    })(),
     privacy: rest.privacy,
     sources: Object.fromEntries(
       Object.entries(rest.sources || {}).map(([name, section]) => [

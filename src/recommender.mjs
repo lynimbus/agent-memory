@@ -16,10 +16,7 @@ import {
   normalizeExcludedProjects,
   normalizeProjectPath,
 } from "./config.mjs";
-import {
-  DEFAULT_DECISION_MODEL,
-  scoreCandidates,
-} from "./decision-model.mjs";
+import { scoreCandidates } from "./decision-model.mjs";
 import { readCurrentMemory } from "./dreaming.mjs";
 import {
   DEFAULT_LANGUAGE,
@@ -249,6 +246,14 @@ async function resolveSessionForIndexEntry(store, entry, { useReadWorker = false
   return null;
 }
 
+function resolveRecommenderEndpoint(cfg) {
+  return {
+    apiUrl: cfg.recommender?.apiUrl || cfg.apiUrl,
+    apiKey: cfg.recommender?.apiKey ?? cfg.apiKey ?? null,
+    model: cfg.recommender?.model,
+  };
+}
+
 async function runL1IndexFallback({
   cfg,
   store,
@@ -257,7 +262,6 @@ async function runL1IndexFallback({
   cwd,
   project,
   maxPicks,
-  mode,
   language,
   timeoutMs,
   fetchImpl,
@@ -266,9 +270,10 @@ async function runL1IndexFallback({
 }) {
   const entries = parseIndexEntries(indexMd);
   if (entries.length === 0) {
-    return { hits: [], backend: null, model: null, latencyMs: 0, attempted: false };
+    return { hits: [], protocol: null, model: null, latencyMs: 0, attempted: false };
   }
 
+  const endpoint = resolveRecommenderEndpoint(cfg);
   const decisionRes = await scoreCandidates(
     {
       prompt: cleanPrompt,
@@ -286,15 +291,11 @@ async function runL1IndexFallback({
       language,
     },
     {
-      apiUrl: cfg.apiUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.recommender.model,
-      decisionApiUrl: cfg.recommender.decisionApiUrl ?? null,
-      decisionApiKey: cfg.recommender.decisionApiKey ?? null,
-      decisionModel: cfg.recommender.decisionModel ?? DEFAULT_DECISION_MODEL,
+      apiUrl: endpoint.apiUrl,
+      apiKey: endpoint.apiKey,
+      model: endpoint.model,
       timeoutMs,
       fetchImpl,
-      fallbackToChat: mode === "auto",
       adapter: decisionAdapter,
     },
   );
@@ -346,7 +347,7 @@ async function runL1IndexFallback({
 
 export async function callRecommenderLlm(
   { prompt, cwd, project, indexSnippet, manifest, maxSelected, language = DEFAULT_LANGUAGE },
-  { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch, decisionApiUrl = null, decisionApiKey = null, decisionModel = DEFAULT_DECISION_MODEL } = {},
+  { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch } = {},
 ) {
   const res = await scoreCandidates(
     {
@@ -370,9 +371,6 @@ export async function callRecommenderLlm(
       apiUrl,
       apiKey,
       model,
-      decisionApiUrl,
-      decisionApiKey,
-      decisionModel,
       timeoutMs,
       fetchImpl,
     },
@@ -568,6 +566,7 @@ async function selectWithLlmOrFallback({
   if (mode === "auto" || mode === "llm") {
     try {
       const { indexMd } = readCurrentMemory(cfg);
+      const endpoint = resolveRecommenderEndpoint(cfg);
       const scoreRes = await scoreCandidates(
         {
           prompt: cleanPrompt,
@@ -587,15 +586,11 @@ async function selectWithLlmOrFallback({
           language,
         },
         {
-          apiUrl: cfg.apiUrl,
-          apiKey: cfg.apiKey,
-          model: cfg.recommender.model,
-          decisionApiUrl: cfg.recommender.decisionApiUrl ?? null,
-          decisionApiKey: cfg.recommender.decisionApiKey ?? null,
-          decisionModel: cfg.recommender.decisionModel ?? DEFAULT_DECISION_MODEL,
+          apiUrl: endpoint.apiUrl,
+          apiKey: endpoint.apiKey,
+          model: endpoint.model,
           timeoutMs,
           fetchImpl,
-          fallbackToChat: mode === "auto",
           adapter: decisionAdapter,
         },
       );
@@ -795,7 +790,6 @@ export async function recommendContext(
           cwd: cleanCwd,
           project: cleanProject,
           maxPicks: Math.min(DEFAULT_L1_MAX_PICKS, safeLimit),
-          mode: effectiveMode,
           language,
           timeoutMs,
           fetchImpl,
