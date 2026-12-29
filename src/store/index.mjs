@@ -420,9 +420,12 @@ function searchArchive(ctx, opts = {}) {
 }
 
 function saveExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
-  return withArchiveDb(archiveDbPath, (db) =>
-    saveExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
-  );
+  const { afterMutation = null, ...mutationOpts } = opts;
+  return withArchiveDb(archiveDbPath, (db) => {
+    const result = saveExplicitMemory(db, { ...mutationOpts, excludedProjects, stripPrivateTags });
+    if (typeof afterMutation === "function") afterMutation(db, result);
+    return result;
+  });
 }
 
 export function listExplicitWithProviders(
@@ -442,56 +445,94 @@ function listExplicit(ctx, opts = {}) {
   return listExplicitWithProviders(ctx, opts, syncReadProviders);
 }
 
-function editExplicit({ archiveDbPath }, opts = {}) {
+export function forgetExplicitPreviewWithProviders(
+  { archiveDbPath, excludedProjects = [], stripPrivateTags = true },
+  opts = {},
+  providers = syncReadProviders,
+) {
   const cleanId = opts?.id ? String(opts.id).trim() : "";
+  const cleanQuery = opts?.query ? String(opts.query).trim() : "";
+  if (!cleanId && !cleanQuery) {
+    throw new Error("Either 'id' or 'query' is required to forget a memory");
+  }
+  return providers.withArchiveRead(
+    archiveDbPath,
+    (db) => forgetExplicitMemory(db, { ...opts, dryRun: true, excludedProjects, stripPrivateTags }),
+    {
+      fallback: {
+        dryRun: true,
+        forgotten: false,
+        count: 0,
+        ids: [],
+        memories: [],
+      },
+    },
+  );
+}
+
+function editExplicit({ archiveDbPath }, opts = {}) {
+  const { afterMutation = null, ...mutationOpts } = opts;
+  const cleanId = mutationOpts?.id ? String(mutationOpts.id).trim() : "";
   if (!cleanId) {
     throw new Error("Explicit memory 'id' is required to edit a memory");
   }
   const hasUpdate =
-    opts?.content !== undefined ||
-    opts?.category !== undefined ||
-    opts?.project !== undefined ||
-    Boolean(opts?.clearCategory) ||
-    Boolean(opts?.clearProject);
+    mutationOpts?.content !== undefined ||
+    mutationOpts?.category !== undefined ||
+    mutationOpts?.project !== undefined ||
+    Boolean(mutationOpts?.clearCategory) ||
+    Boolean(mutationOpts?.clearProject);
   if (!hasUpdate) {
     throw new Error("At least one of 'content', 'category', or 'project' must be provided to edit a memory");
   }
   if (!fs.existsSync(archiveDbPath)) {
     throw new Error(`Explicit memory not found: ${cleanId}`);
   }
-  return withArchiveDb(archiveDbPath, (db) => editExplicitMemory(db, opts));
+  return withArchiveDb(archiveDbPath, (db) => {
+    const result = editExplicitMemory(db, mutationOpts);
+    if (typeof afterMutation === "function") afterMutation(db, result);
+    return result;
+  });
 }
 
 function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
+  const { afterMutation = null, ...mutationOpts } = opts;
   if (!fs.existsSync(archiveDbPath)) {
-    const cleanId = opts?.id ? String(opts.id).trim() : "";
-    const cleanQuery = opts?.query ? String(opts.query).trim() : "";
+    const cleanId = mutationOpts?.id ? String(mutationOpts.id).trim() : "";
+    const cleanQuery = mutationOpts?.query ? String(mutationOpts.query).trim() : "";
     if (!cleanId && !cleanQuery) {
       throw new Error("Either 'id' or 'query' is required to forget a memory");
     }
     return {
-      ...(opts?.dryRun ? { dryRun: true } : {}),
+      ...(mutationOpts?.dryRun ? { dryRun: true } : {}),
       forgotten: false,
       count: 0,
       ids: [],
       memories: [],
     };
   }
-  return withArchiveDb(archiveDbPath, (db) =>
-    forgetExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
-  );
+  return withArchiveDb(archiveDbPath, (db) => {
+    const result = forgetExplicitMemory(db, { ...mutationOpts, excludedProjects, stripPrivateTags });
+    if (typeof afterMutation === "function") afterMutation(db, result);
+    return result;
+  });
 }
 
 function restoreExplicit({ archiveDbPath }, opts = {}) {
+  const { afterMutation = null, ...mutationOpts } = opts;
   if (!fs.existsSync(archiveDbPath)) {
-    const cleanId = opts?.id ? String(opts.id).trim() : "";
-    const cleanQuery = opts?.query ? String(opts.query).trim() : "";
+    const cleanId = mutationOpts?.id ? String(mutationOpts.id).trim() : "";
+    const cleanQuery = mutationOpts?.query ? String(mutationOpts.query).trim() : "";
     if (!cleanId && !cleanQuery) {
       throw new Error("Either 'id' or 'query' is required to restore a memory");
     }
     return { restored: false, count: 0, ids: [], memories: [] };
   }
-  return withArchiveDb(archiveDbPath, (db) => restoreExplicitMemory(db, opts));
+  return withArchiveDb(archiveDbPath, (db) => {
+    const result = restoreExplicitMemory(db, mutationOpts);
+    if (typeof afterMutation === "function") afterMutation(db, result);
+    return result;
+  });
 }
 
 function recentForgotten({ archiveDbPath, excludedProjects, isExcludedProject }, opts = {}) {
@@ -644,6 +685,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     listExplicit: (opts) => listExplicit(ctx, opts),
     listExplicitAsync: (opts) => runReadInWorker("listExplicit", ctx, opts),
     forgetExplicit: (opts) => forgetExplicit(ctx, opts),
+    forgetExplicitPreviewAsync: (opts) => runReadInWorker("forgetExplicitPreview", ctx, opts),
     restoreExplicit: (opts) => restoreExplicit(ctx, opts),
     recentForgotten: (opts) => recentForgotten(ctx, opts),
     sql: (statement, params, opts) => runReadonlySql(ctx, statement, params, opts),

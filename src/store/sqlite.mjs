@@ -1133,6 +1133,7 @@ function matchExplicitRowsByCriteria(
   db,
   { status, id = null, query = null, category = null, project = null, useFtsFallback = false },
 ) {
+  if (!hasTable(db, "explicit_memories")) return [];
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
   const cleanCategory = normalizeOptionalTag(category);
@@ -1164,7 +1165,7 @@ function matchExplicitRowsByCriteria(
   ).all(...extraParams, likePattern);
 
   if (matchedRows.length === 0) {
-    if (useFtsFallback) {
+    if (useFtsFallback && hasTable(db, "explicit_memories_fts")) {
       const ftsExpr = buildSafeFtsQuery(cleanQuery, { mode: "and" }) || buildSafeFtsQuery(cleanQuery, { mode: "or" });
       if (ftsExpr) {
         matchedRows = db.prepare(
@@ -1177,7 +1178,7 @@ function matchExplicitRowsByCriteria(
            ORDER BY bm25(explicit_memories_fts) ASC, e.updated_at_ms DESC`,
         ).all(ftsExpr, ...extraParams);
       }
-    } else {
+    } else if (!useFtsFallback) {
       const terms = extractQueryTerms(cleanQuery);
       if (terms.length > 0) {
         const { clause: litClause, params: litParams } = buildLiteralMatchClause(terms, [

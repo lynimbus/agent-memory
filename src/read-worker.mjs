@@ -14,6 +14,7 @@ import { parentPort } from "node:worker_threads";
 
 import { compileProjectMatcher } from "./config.mjs";
 import {
+  forgetExplicitPreviewWithProviders,
   getTurnsWithProviders,
   listExplicitWithProviders,
   listSessionsWithProviders,
@@ -174,6 +175,9 @@ function handleReadRequest(op, rawCtx, opts = {}) {
       break;
     case "listExplicit":
       result = listExplicitWithProviders(ctx, opts, workerProviders);
+      break;
+    case "forgetExplicitPreview":
+      result = forgetExplicitPreviewWithProviders(ctx, opts, workerProviders);
       break;
     default:
       throw new Error(`Unknown read worker operation: ${op}`);

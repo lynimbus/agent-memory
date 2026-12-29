@@ -504,32 +504,33 @@ export function resolveTargetSet(cfg, { targets = null, detect = false, all = fa
   };
 }
 
+export function enabledMarkerTargets(cfg, { targets = null, detect = false } = {}) {
+  const { selected } = resolveTargetSet(cfg, { targets, detect });
+  const enabled = [];
+  for (const name of KNOWN_TARGETS) {
+    if (!selected.has(name)) continue;
+    const targetCfg = cfg.targets?.[name];
+    if (!targetCfg) continue;
+    const targetPath = resolveMarkerFilePath(name, targetCfg);
+    if (!targetPath) continue;
+    if (targetCfg.injectPrompt === false) continue;
+    enabled.push([name, targetPath, targetCfg]);
+  }
+  return enabled;
+}
+
 export function injectTargets(
   cfg,
   {
     clearIfEmpty = true,
     dryRun = false,
     memoryOverride = null,
+    explicitMetaOverride = null,
     force = false,
     targets = null,
     detect = false,
   } = {},
 ) {
-  const explicitMeta = isEnabled(cfg.explicitMemories, true)
-    ? readExplicitMemoriesWithMeta(cfg)
-    : { enabled: false, markdown: "", totalCount: 0, shownCount: 0, omittedCount: 0, truncated: false };
-  const resolvedMemory = memoryOverride ?? readCurrentMemory(cfg);
-  const hasAnyRecent = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
-  const hasAnySource = Boolean(
-    explicitMeta.markdown || resolvedMemory.memoryMd || resolvedMemory.indexMd || hasAnyRecent,
-  );
-  const warnings = [];
-  if (explicitMeta.omittedCount > 0) {
-    warnings.push(
-      `Pinned explicit memories exceeded explicitMemories.maxTotalChars (${explicitMeta.maxTotalChars}); ${explicitMeta.omittedCount} entr${explicitMeta.omittedCount === 1 ? "y was" : "ies were"} omitted.`,
-    );
-  }
-
   const results = {};
   const { selected, explicitlySelected } = resolveTargetSet(cfg, { targets, detect });
   const runnableTargets = [];
@@ -561,6 +562,29 @@ export function injectTargets(
       continue;
     }
     runnableTargets.push([name, targetPath, targetCfg]);
+  }
+
+  if (runnableTargets.length === 0) {
+    return {
+      skipped: false,
+      ...(dryRun ? { dryRun: true } : {}),
+      results,
+    };
+  }
+
+  const explicitMeta = isEnabled(cfg.explicitMemories, true)
+    ? (explicitMetaOverride ?? readExplicitMemoriesWithMeta(cfg))
+    : { enabled: false, markdown: "", totalCount: 0, shownCount: 0, omittedCount: 0, truncated: false };
+  const resolvedMemory = memoryOverride ?? readCurrentMemory(cfg);
+  const hasAnyRecent = isEnabled(cfg.recentConversations) ? readRecentConversations(cfg) : "";
+  const hasAnySource = Boolean(
+    explicitMeta.markdown || resolvedMemory.memoryMd || resolvedMemory.indexMd || hasAnyRecent,
+  );
+  const warnings = [];
+  if (explicitMeta.omittedCount > 0) {
+    warnings.push(
+      `Pinned explicit memories exceeded explicitMemories.maxTotalChars (${explicitMeta.maxTotalChars}); ${explicitMeta.omittedCount} entr${explicitMeta.omittedCount === 1 ? "y was" : "ies were"} omitted.`,
+    );
   }
 
   if (!hasAnySource) {

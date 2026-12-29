@@ -24,11 +24,13 @@ import {
   runDreaming,
 } from "../src/dreaming.mjs";
 import {
+  editExplicitMemoryAndRefresh,
   forgetExplicitMemoryAndRefresh,
   formatExplicitMemoriesMarkdown,
   readExplicitMemoriesMarkdown,
   readExplicitMemoriesMarkdownAsync,
   renderExplicitMemoriesMarkdown,
+  restoreExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "../src/explicit.mjs";
 import {
@@ -1339,6 +1341,113 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     assert.match(formatOutput("forget", dryForgetJson, { isTTY: true }), /Dry-run: would forget 1 explicit memory/);
     assert.match(formatOutput("forget", JSON.parse(forgetRes.stdout), { isTTY: true }), /Forgot 1 explicit memory/);
     assert.match(formatOutput("unforget", restoreJson, { isTTY: true }), /Restored 1 explicit memory/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("injectTargets skips markdown/DB reads when 0 targets are enabled and explicit mutations open archive.sqlite only once", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "## Memory\n- Single DB open test\n", "utf8");
+    fs.writeFileSync(cfg.indexMdPath, "- [2026-12-23 | alma | alma:t1] topic\n", "utf8");
+    fs.writeFileSync(cfg.recentMdPath, "## Recent\n- item\n", "utf8");
+
+    const disabledTargetsCfg = {
+      ...cfg,
+      targets: {
+        alma: { ...cfg.targets.alma, enable: false },
+        pi: { ...cfg.targets.pi, enable: false },
+        antigravity: { ...cfg.targets.antigravity, enable: false },
+        claude: { ...cfg.targets.claude, enable: false },
+        codex: { ...cfg.targets.codex, enable: false },
+        cursor: { ...cfg.targets.cursor, enable: false },
+      },
+    };
+
+    const origClose = DatabaseSync.prototype.close;
+    const origReadFileSync = fs.readFileSync;
+    let dbCloseCount = 0;
+    const readPaths = [];
+
+    mock.method(DatabaseSync.prototype, "close", function (...args) {
+      dbCloseCount += 1;
+      return origClose.apply(this, args);
+    });
+    mock.method(fs, "readFileSync", (...args) => {
+      readPaths.push(String(args[0]));
+      return origReadFileSync.apply(fs, args);
+    });
+
+    try {
+      // 1. injectTargets with 0 enabled targets skips all markdown reads and DB opens
+      dbCloseCount = 0;
+      readPaths.length = 0;
+      const skippedInj = injectTargets(disabledTargetsCfg);
+      assert.deepEqual(skippedInj, { skipped: false, results: {} });
+      assert.equal(dbCloseCount, 0, "injectTargets with 0 enabled targets must not open archive.sqlite");
+      assert.equal(
+        readPaths.some((p) => p === cfg.memoryMdPath || p === cfg.indexMdPath || p === cfg.recentMdPath),
+        false,
+        `injectTargets with 0 enabled targets must not read markdown files, read: ${JSON.stringify(readPaths)}`,
+      );
+
+      // 2. Explicit save with 0 enabled targets opens archive.sqlite once and skips markdown reads
+      dbCloseCount = 0;
+      readPaths.length = 0;
+      const savedNoTarget = await saveExplicitMemoryAndRefresh(disabledTargetsCfg, {
+        content: "Zero target explicit memory",
+        category: "perf",
+      });
+      assert.equal(dbCloseCount, 1, "saveExplicitMemoryAndRefresh with 0 targets must open archive.sqlite once");
+      assert.equal(
+        readPaths.some((p) => p === cfg.memoryMdPath || p === cfg.indexMdPath || p === cfg.recentMdPath),
+        false,
+      );
+      assert.deepEqual(savedNoTarget.inject, { skipped: false, results: {} });
+
+      // 3. With enabled targets, each explicit mutation opens archive.sqlite ONLY ONCE
+      const piAgentsPath = cfg.targets.pi.agentsFile;
+      fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+      fs.writeFileSync(piAgentsPath, "# Pi Agent\n", "utf8");
+
+      dbCloseCount = 0;
+      const saved = await saveExplicitMemoryAndRefresh(cfg, {
+        content: "Single open save test",
+        category: "perf",
+      });
+      assert.equal(dbCloseCount, 1, "saveExplicitMemoryAndRefresh with enabled targets must open archive.sqlite once");
+      assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Single open save test/);
+
+      dbCloseCount = 0;
+      const edited = await editExplicitMemoryAndRefresh(cfg, {
+        id: saved.memory.id,
+        content: "Single open edit test",
+      });
+      assert.equal(dbCloseCount, 1, "editExplicitMemoryAndRefresh with enabled targets must open archive.sqlite once");
+      assert.equal(edited.memory.content, "Single open edit test");
+      assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Single open edit test/);
+
+      dbCloseCount = 0;
+      const forgotten = await forgetExplicitMemoryAndRefresh(cfg, {
+        id: saved.memory.id,
+        dryRun: false,
+      });
+      assert.equal(dbCloseCount, 1, "forgetExplicitMemoryAndRefresh with enabled targets must open archive.sqlite once");
+      assert.equal(forgotten.forgotten, true);
+      assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /Single open edit test/);
+
+      dbCloseCount = 0;
+      const restored = await restoreExplicitMemoryAndRefresh(cfg, {
+        id: saved.memory.id,
+      });
+      assert.equal(dbCloseCount, 1, "restoreExplicitMemoryAndRefresh with enabled targets must open archive.sqlite once");
+      assert.equal(restored.restored, true);
+      assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Single open edit test/);
+    } finally {
+      mock.restoreAll();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

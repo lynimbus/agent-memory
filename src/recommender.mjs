@@ -9,6 +9,8 @@
  *      ranking on timeout or network error.
  */
 
+import fs from "node:fs";
+
 import {
   isEnabled,
   isProjectExcluded,
@@ -17,7 +19,6 @@ import {
   normalizeProjectPath,
 } from "./config.mjs";
 import { scoreCandidates } from "./decision-model.mjs";
-import { readCurrentMemory } from "./dreaming.mjs";
 import {
   DEFAULT_LANGUAGE,
   formatHeuristicReason,
@@ -538,6 +539,17 @@ async function retrieveCandidates(
   return merged;
 }
 
+async function readIndexMarkdownAsync(cfg) {
+  const indexMdPath = cfg?.indexMdPath;
+  if (!indexMdPath) return "";
+  try {
+    return (await fs.promises.readFile(indexMdPath, "utf8")).trim();
+  } catch (err) {
+    if (err?.code === "ENOENT") return "";
+    throw err;
+  }
+}
+
 async function selectWithLlmOrFallback({
   cfg,
   rawHits,
@@ -553,6 +565,7 @@ async function selectWithLlmOrFallback({
   timeoutMs,
   fetchImpl,
   decisionAdapter = null,
+  preloadedIndexMd = null,
 }) {
   let selectedItems = null;
   let usedMode = mode;
@@ -565,7 +578,7 @@ async function selectWithLlmOrFallback({
 
   if (mode === "auto" || mode === "llm") {
     try {
-      const { indexMd } = readCurrentMemory(cfg);
+      const indexMd = preloadedIndexMd !== null ? preloadedIndexMd : await readIndexMarkdownAsync(cfg);
       const endpoint = resolveRecommenderEndpoint(cfg);
       const scoreRes = await scoreCandidates(
         {
@@ -775,17 +788,19 @@ export async function recommendContext(
   let l1Fallback = false;
   let l1FallbackMeta = null;
 
+  let preloadedIndexMd = null;
+
   if (
     (effectiveMode === "auto" || effectiveMode === "llm") &&
     initialUniqueCount < l1FallbackThreshold
   ) {
-    const { indexMd } = readCurrentMemory(cfg);
-    if (indexMd) {
+    preloadedIndexMd = await readIndexMarkdownAsync(cfg);
+    if (preloadedIndexMd) {
       try {
         const l1Res = await runL1IndexFallback({
           cfg,
           store: resolvedStore,
-          indexMd,
+          indexMd: preloadedIndexMd,
           cleanPrompt,
           cwd: cleanCwd,
           project: cleanProject,
@@ -893,6 +908,7 @@ export async function recommendContext(
     timeoutMs,
     fetchImpl,
     decisionAdapter,
+    preloadedIndexMd,
   });
 
   return {

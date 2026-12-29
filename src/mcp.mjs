@@ -11,18 +11,15 @@ import readline from "node:readline";
 
 import { isEnabled } from "./config.mjs";
 import {
-  editExplicitMemoryAndRefresh,
-  forgetExplicitMemoryAndRefresh,
   formatExplicitMemoriesMarkdown,
   readExplicitMemoriesMarkdownAsync,
-  restoreExplicitMemoryAndRefresh,
-  saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
 import { getMcpResourceEmptyState } from "./i18n.mjs";
 import { SERVER_INFO } from "./meta.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 import { shutdownReadWorker } from "./store/read-worker.mjs";
+import { runWriteInWorker, shutdownWriteWorker } from "./store/write-worker.mjs";
 import { parseTimeBoundMs } from "./utils.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -578,7 +575,7 @@ async function handleMemorySave({ cfg, args }) {
   const content = parseStringArg(args.content, "content", { required: true, maxLength: 4000 });
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
-  const { memory, inject } = await saveExplicitMemoryAndRefresh(cfg, {
+  const { memory, inject } = await runWriteInWorker("saveExplicit", cfg, {
     content,
     category,
     project,
@@ -609,7 +606,7 @@ async function handleMemoryEdit({ cfg, args }) {
   if (content === undefined && category === undefined && project === undefined) {
     throw new Error("At least one of 'content', 'category', or 'project' is required");
   }
-  const { memory, inject } = await editExplicitMemoryAndRefresh(cfg, {
+  const { memory, inject } = await runWriteInWorker("editExplicit", cfg, {
     id,
     content,
     category,
@@ -619,7 +616,7 @@ async function handleMemoryEdit({ cfg, args }) {
   return { id: memory.id, memory, inject };
 }
 
-async function handleMemoryForget({ cfg, args }) {
+async function handleMemoryForget({ cfg, store, args }) {
   rejectUnknownKeys(args, new Set(["id", "query", "category", "project", "dry_run"]));
   const id = parseStringArg(args.id, "id", { defaultValue: null, maxLength: 128 });
   const query = parseStringArg(args.query, "query", { defaultValue: null, maxLength: 500 });
@@ -629,7 +626,11 @@ async function handleMemoryForget({ cfg, args }) {
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
   const dryRun = parseBoolArg(args.dry_run, "dry_run", { defaultValue: false });
-  return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project, dryRun });
+  if (dryRun) {
+    const preview = await store.forgetExplicitPreviewAsync({ id, query, category, project });
+    return { ...preview, inject: null };
+  }
+  return await runWriteInWorker("forgetExplicit", cfg, { id, query, category, project, dryRun: false });
 }
 
 async function handleMemoryRestore({ cfg, args }) {
@@ -641,7 +642,7 @@ async function handleMemoryRestore({ cfg, args }) {
   }
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
-  return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
+  return await runWriteInWorker("restoreExplicit", cfg, { id, query, category, project });
 }
 
 async function handleMemoryList({ store, args }) {
@@ -746,6 +747,7 @@ export function startMcpStdioServer(
   const maybeShutdownWorker = () => {
     if ((stdinClosed || closed) && inFlightMessages === 0) {
       void shutdownReadWorker();
+      void shutdownWriteWorker();
     }
   };
 

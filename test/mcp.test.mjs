@@ -33,6 +33,7 @@ import {
   withArchiveDb,
 } from "../src/store.mjs";
 import { getReadWorkerThreadId, shutdownReadWorker, terminateReadWorker } from "../src/store/read-worker.mjs";
+import { getWriteWorkerThreadId, shutdownWriteWorker, terminateWriteWorker } from "../src/store/write-worker.mjs";
 import { OBELISK_VISIBLE_MESSAGE_FILTER, queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
 import { queryLocalSessions, saveExplicitMemory } from "../src/store/sqlite.mjs";
 import { injectTargets, installTargetIntegrations, uninstallTargetIntegrations } from "../src/targets.mjs";
@@ -4034,4 +4035,354 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
 
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
+});
+
+function spawnSqliteExclusiveLockWorker(dbPath, holdMs) {
+  return new Promise((resolve, reject) => {
+    const lockWorker = new Worker(
+      `
+      import { DatabaseSync } from "node:sqlite";
+      import { parentPort, workerData } from "node:worker_threads";
+      const db = new DatabaseSync(workerData.dbPath, { timeout: 5000 });
+      db.exec("BEGIN EXCLUSIVE;");
+      parentPort.postMessage({ locked: true });
+      const sab = new SharedArrayBuffer(4);
+      const arr = new Int32Array(sab);
+      Atomics.wait(arr, 0, 0, workerData.holdMs);
+      db.exec("ROLLBACK;");
+      db.close();
+      parentPort.postMessage({ released: true });
+      `,
+      { eval: true, workerData: { dbPath, holdMs } },
+    );
+    let settled = false;
+    const released = new Promise((res) => {
+      lockWorker.on("message", (msg) => {
+        if (msg?.locked && !settled) {
+          settled = true;
+          resolve({ worker: lockWorker, released });
+        }
+        if (msg?.released) res();
+      });
+      lockWorker.on("exit", () => res());
+    });
+    lockWorker.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+test("MCP explicit mutations offload to write worker and dry_run forget routes to read worker without blocking concurrent pings under SQLite lock", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    await shutdownReadWorker();
+    await shutdownWriteWorker();
+    assert.equal(getWriteWorkerThreadId(), null, "Write worker must start lazily");
+
+    // 1. memory_forget dry_run: true on missing archive.sqlite routes to read worker without creating DB or spawning write worker
+    const missingDryRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_forget", arguments: { query: "nonexistent", dry_run: true } },
+      },
+      { cfg },
+    );
+    assert.equal(missingDryRes.result.isError, undefined);
+    assert.deepEqual(missingDryRes.result.structuredContent, {
+      dryRun: true,
+      forgotten: false,
+      count: 0,
+      ids: [],
+      memories: [],
+      inject: null,
+    });
+    assert.equal(fs.existsSync(cfg.archiveDbPath), false, "dry_run forget must not create missing archive.sqlite");
+    assert.equal(getWriteWorkerThreadId(), null, "dry_run forget must not spawn the write worker");
+    const readTid = getReadWorkerThreadId();
+    assert.ok(Number.isInteger(readTid) && readTid > 0, "dry_run forget must execute on the read worker");
+
+    // Seed archive.sqlite so we can hold an EXCLUSIVE lock on it
+    const seedRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: { content: "Lock contention seed memory", category: "test" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(seedRes.result.isError, undefined);
+    const seedId = seedRes.result.structuredContent.id;
+    const writeTid = getWriteWorkerThreadId();
+    assert.ok(Number.isInteger(writeTid) && writeTid > 0, "memory_save must start the write worker");
+
+    // Helper: run an MCP tool call while a 300ms SQLite EXCLUSIVE lock is held, and verify concurrent ping completes promptly
+    const measureContendedCall = async (toolName, args) => {
+      const lock = await spawnSqliteExclusiveLockWorker(cfg.archiveDbPath, 300);
+      try {
+        const toolPromise = handleMcpMessage(
+          {
+            jsonrpc: "2.0",
+            id: 10,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          { cfg },
+        );
+        // Wait briefly so the worker has entered SQLite busy-wait, then send concurrent ping
+        await new Promise((r) => setTimeout(r, 40));
+        const t0 = performance.now();
+        const pingRes = await handleMcpMessage({ jsonrpc: "2.0", id: 11, method: "ping" }, { cfg });
+        const pingMs = performance.now() - t0;
+        assert.deepEqual(pingRes, { jsonrpc: "2.0", id: 11, result: {} });
+        assert.ok(
+          pingMs < 100,
+          `Expected concurrent ping during locked ${toolName} to complete promptly, took ${pingMs.toFixed(1)}ms`,
+        );
+        const toolRes = await toolPromise;
+        assert.equal(toolRes.result.isError, undefined, `${toolName} failed: ${JSON.stringify(toolRes.result)}`);
+        return toolRes.result.structuredContent;
+      } finally {
+        await lock.released;
+        await lock.worker.terminate().catch(() => {});
+      }
+    };
+
+    // 2. Contended memory_save
+    const saved = await measureContendedCall("memory_save", {
+      content: "Contended save memory",
+      category: "perf",
+    });
+    assert.ok(saved.id);
+    assert.equal(getWriteWorkerThreadId(), writeTid, "Write worker must be reused across mutations");
+
+    // 3. Contended memory_edit
+    const edited = await measureContendedCall("memory_edit", {
+      id: seedId,
+      content: "Contended edited memory",
+    });
+    assert.equal(edited.memory.content, "Contended edited memory");
+
+    // 4. Contended memory_forget (dry_run: true) via read worker
+    const dryPreview = await measureContendedCall("memory_forget", {
+      query: "Contended edited memory",
+      dry_run: true,
+    });
+    assert.equal(dryPreview.dryRun, true);
+    assert.equal(dryPreview.forgotten, false);
+    assert.equal(dryPreview.count, 1);
+    assert.equal(dryPreview.inject, null);
+    assert.equal(getReadWorkerThreadId(), readTid, "dry_run forget must reuse the read worker");
+
+    // 5. Contended memory_forget (dry_run: false) via write worker
+    const forgotten = await measureContendedCall("memory_forget", {
+      id: seedId,
+      dry_run: false,
+    });
+    assert.equal(forgotten.forgotten, true);
+    assert.equal(forgotten.count, 1);
+
+    // 6. Contended memory_restore via write worker
+    const restored = await measureContendedCall("memory_restore", {
+      id: seedId,
+    });
+    assert.equal(restored.restored, true);
+    assert.equal(restored.count, 1);
+  } finally {
+    await shutdownReadWorker();
+    await shutdownWriteWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP write worker auto-restarts on unexpected exit and shuts down cleanly when MCP stdin closes", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    await shutdownWriteWorker();
+    assert.equal(getWriteWorkerThreadId(), null);
+
+    // 1. First write starts the worker
+    const r1 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_save", arguments: { content: "Initial write worker test" } },
+      },
+      { cfg },
+    );
+    assert.equal(r1.result.isError, undefined);
+    const tid1 = getWriteWorkerThreadId();
+    assert.ok(Number.isInteger(tid1) && tid1 > 0);
+
+    // 2. Unexpected termination rejects in-flight write and auto-restarts on a new threadId
+    const lock = await spawnSqliteExclusiveLockWorker(cfg.archiveDbPath, 500);
+    try {
+      const inFlight = handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "memory_save", arguments: { content: "Will be interrupted" } },
+        },
+        { cfg },
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      await terminateWriteWorker();
+      const interruptedRes = await inFlight;
+      assert.equal(interruptedRes.result.isError, true);
+      assert.match(interruptedRes.result.content[0].text, /Write worker exited unexpectedly/i);
+      assert.equal(getWriteWorkerThreadId(), null);
+      // Clean up any lock file left behind by forced worker.terminate() during the simulated crash
+      fs.rmSync(cfg.lockPath, { force: true });
+    } finally {
+      await lock.released;
+      await lock.worker.terminate().catch(() => {});
+    }
+
+    const r2 = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_save", arguments: { content: "Recovered after crash" } },
+      },
+      { cfg },
+    );
+    assert.equal(r2.result.isError, undefined);
+    const tid2 = getWriteWorkerThreadId();
+    assert.ok(Number.isInteger(tid2) && tid2 > 0);
+    assert.notEqual(tid2, tid1, "Auto-restarted write worker must have a new threadId");
+
+    // 3. Closing MCP stdio stdin shuts down the write worker cleanly
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const lines = [];
+    const rl = readline.createInterface({ input: output, crlfDelay: Infinity });
+    rl.on("line", (line) => lines.push(JSON.parse(line)));
+
+    startMcpStdioServer(cfg, { input, output, onEpipe: () => {} });
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_save", arguments: { content: "Stdio shutdown test" } },
+      })}\n`,
+    );
+    await new Promise((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const poll = () => {
+        if (lines.length >= 1) return resolve();
+        if (Date.now() > deadline) return reject(new Error("Timed out waiting for stdio response"));
+        setTimeout(poll, 15);
+      };
+      poll();
+    });
+    assert.equal(lines[0].result.isError, undefined);
+    assert.ok(getWriteWorkerThreadId() !== null);
+
+    input.end();
+    await new Promise((resolve, reject) => {
+      const deadline = Date.now() + 2000;
+      const poll = () => {
+        if (getWriteWorkerThreadId() === null) return resolve();
+        if (Date.now() > deadline) return reject(new Error("Write worker did not shut down after stdin close"));
+        setTimeout(poll, 15);
+      };
+      poll();
+    });
+    rl.close();
+  } finally {
+    await shutdownReadWorker();
+    await shutdownWriteWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP memory_search in auto mode reads only INDEX.md asynchronously and never reads MEMORY.md", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    await shutdownReadWorker();
+    collectAll(cfg);
+    fs.mkdirSync(path.dirname(cfg.memoryMdPath), { recursive: true });
+    // Create a 2MB MEMORY.md and a small INDEX.md
+    fs.writeFileSync(cfg.memoryMdPath, `## Memory\n${"x".repeat(2 * 1024 * 1024)}\n`, "utf8");
+    fs.writeFileSync(cfg.indexMdPath, "- [2026-12-23 | alma | alma:t1] valgrind memory leak reproduction\n", "utf8");
+
+    const syncReadPaths = [];
+    const asyncReadPaths = [];
+    const origReadFileSync = fs.readFileSync;
+    const origReadFileAsync = fs.promises.readFile;
+    mock.method(fs, "readFileSync", (...args) => {
+      syncReadPaths.push(String(args[0]));
+      return origReadFileSync.apply(fs, args);
+    });
+    mock.method(fs.promises, "readFile", (...args) => {
+      asyncReadPaths.push(String(args[0]));
+      return origReadFileAsync.apply(fs.promises, args);
+    });
+
+    try {
+      const autoCfg = {
+        ...cfg,
+        recommender: {
+          ...cfg.recommender,
+          enabled: true,
+          mode: "auto",
+          apiUrl: "http://127.0.0.1:3425/v1/chat/completions",
+          apiKey: "test-key",
+          model: "test-model",
+        },
+      };
+      const res = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: "valgrind", mode: "auto" } },
+        },
+        {
+          cfg: autoCfg,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{ message: { content: JSON.stringify({ selected: [{ idx: 0, score: 0.95 }] }) } }],
+            }),
+          }),
+        },
+      );
+      assert.equal(res.result.isError, undefined);
+      assert.ok(res.result.structuredContent.memories.length >= 1);
+      assert.equal(
+        syncReadPaths.some((p) => p === cfg.memoryMdPath || p === cfg.indexMdPath),
+        false,
+        `Expected zero synchronous reads of MEMORY.md or INDEX.md, got: ${JSON.stringify(syncReadPaths)}`,
+      );
+      assert.equal(
+        asyncReadPaths.includes(cfg.memoryMdPath),
+        false,
+        "memory_search in auto mode must never read MEMORY.md",
+      );
+      assert.equal(
+        asyncReadPaths.includes(cfg.indexMdPath),
+        true,
+        "memory_search in auto mode must read INDEX.md asynchronously",
+      );
+    } finally {
+      mock.restoreAll();
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
