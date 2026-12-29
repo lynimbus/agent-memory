@@ -4,7 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { collectAll, collectAlma, collectAntigravity, formatToolResultForL2, TOOL_RESULT_MAX_BYTES } from "../src/collectors.mjs";
+import {
+  collectAll,
+  collectAlma,
+  collectAntigravity,
+  collectClaude,
+  collectCodex,
+  collectCursor,
+  discoverCursorDbPaths,
+  formatToolResultForL2,
+  TOOL_RESULT_MAX_BYTES,
+} from "../src/collectors.mjs";
 import { formatTranscriptForDreaming } from "../src/dreaming.mjs";
 import { loadConfig } from "../src/config.mjs";
 import * as messageClean from "../src/message-clean.mjs";
@@ -2498,3 +2508,178 @@ test("L2 collectors store high-signal tool_result as role='tool' searchable in L
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("all five collectors pass alreadyCleaned: true to ingestBatchFn and store cleaned content", () => {
+  const root = makeTempDir("agent-memory-all-collectors-already-cleaned-");
+  try {
+    const dataDir = path.join(root, "state");
+    const almaDbPath = path.join(root, "alma.sqlite");
+    const brainDir = path.join(root, "brain");
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    const cursorDir = path.join(root, "cursor");
+
+    fs.mkdirSync(path.join(brainDir, "agy-ac", ".system_generated", "logs"), { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(path.join(cursorDir, "globalStorage"), { recursive: true });
+
+    const ts = Date.parse("2026-12-24T08:00:00.000Z");
+
+    // 1. Alma
+    const almaDb = new DatabaseSync(almaDbPath);
+    almaDb.exec(`
+      CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, project_path TEXT);
+      CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, created_at INTEGER);
+    `);
+    almaDb.prepare("INSERT INTO chat_threads VALUES (?, ?, ?, ?, ?)").run(
+      "t-ac",
+      "Alma <private>TITLE_SECRET</private> Clean",
+      ts,
+      ts,
+      "/repo/alma",
+    );
+    almaDb.prepare("INSERT INTO chat_messages VALUES (?, ?, ?, ?)").run(
+      "m-ac",
+      "t-ac",
+      JSON.stringify({ role: "user", content: "Alma <private>SEC1</private> <system-reminder>drop</system-reminder> a < b" }),
+      ts,
+    );
+    almaDb.close();
+
+    // 2. Antigravity
+    fs.writeFileSync(
+      path.join(brainDir, "agy-ac", ".system_generated", "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: new Date(ts + 1000).toISOString(),
+        content: "<USER_REQUEST>\nAgy <private>SEC2</private> <system-reminder>drop</system-reminder> c < d\n</USER_REQUEST>",
+      })}\n`,
+    );
+
+    // 3. Claude Code (also without trailing newline to verify shared trailing-slice handling)
+    fs.writeFileSync(
+      path.join(claudeDir, "claude-ac.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "cu-ac",
+        sessionId: "claude-ac",
+        cwd: "/repo/claude",
+        timestamp: new Date(ts + 2000).toISOString(),
+        message: { role: "user", content: "Claude <private>SEC3</private> <system-reminder>drop</system-reminder> e < f" },
+      }),
+    );
+
+    // 4. Codex CLI
+    fs.writeFileSync(
+      path.join(codexDir, "codex-ac.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "codex-ac", cwd: "/repo/codex" } }),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date(ts + 3000).toISOString(),
+          payload: {
+            id: "cx-ac",
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Codex <private>SEC4</private> <system-reminder>drop</system-reminder> g < h" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // 5. Cursor (both explicit metadata title with <private> and user-derived title without metadata title)
+    const curDb = new DatabaseSync(path.join(cursorDir, "globalStorage", "state.vscdb"));
+    curDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);");
+    curDb.prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)").run(
+      "composerData:cur-ac-1",
+      JSON.stringify({
+        composerId: "cur-ac-1",
+        name: "Cursor <private>META_SEC</private> Title",
+        workspaceUri: "file:///repo/cursor",
+        conversation: [
+          {
+            bubbleId: "b1",
+            type: 1,
+            text: "Cursor <private>SEC5</private> <system-reminder>drop</system-reminder> i < j",
+            createdAt: new Date(ts + 4000).toISOString(),
+          },
+        ],
+      }),
+    );
+    curDb.prepare("INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)").run(
+      "composerData:cur-ac-2",
+      JSON.stringify({
+        composerId: "cur-ac-2",
+        workspaceUri: "file:///repo/cursor",
+        conversation: [
+          {
+            bubbleId: "b2",
+            type: 1,
+            text: "Derived title <private>SEC6</private> prompt",
+            createdAt: new Date(ts + 5000).toISOString(),
+          },
+        ],
+      }),
+    );
+    curDb.close();
+
+    assert.equal(discoverCursorDbPaths(cursorDir).length, 1);
+
+    const cfg = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      sources: {
+        alma: { enable: true, dbPath: almaDbPath },
+        antigravity: { enable: true, brainDir },
+        claude: { enable: true, projectsDir: claudeDir },
+        codex: { enable: true, sessionsDir: codexDir },
+        cursor: { enable: true, storageDir: cursorDir },
+        obelisk: { enable: false },
+      },
+    });
+
+    const collectors = [
+      ["alma", collectAlma],
+      ["antigravity", collectAntigravity],
+      ["claude", collectClaude],
+      ["codex", collectCodex],
+      ["cursor", collectCursor],
+    ];
+
+    for (const [name, fn] of collectors) {
+      const seenOpts = [];
+      const res = fn(cfg, {
+        ingestBatchFn: (db, batch, opts) => {
+          seenOpts.push(opts);
+          return ingestBatch(db, batch, opts);
+        },
+      });
+      assert.equal(res.ok, true, `${name} should succeed`);
+      assert.ok(res.messagesInserted >= 1, `${name} should insert at least one message`);
+      assert.equal(seenOpts.length, 1, `${name} should invoke ingestBatchFn once`);
+      assert.equal(seenOpts[0]?.alreadyCleaned, true, `${name} must pass alreadyCleaned: true`);
+    }
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const sessions = db.prepare("SELECT id, title FROM sessions ORDER BY id").all();
+      const titleById = Object.fromEntries(sessions.map((s) => [s.id, s.title]));
+      assert.ok(!titleById["alma:t-ac"].includes("TITLE_SECRET"));
+      assert.ok(!titleById["cursor:cur-ac-1"].includes("META_SEC"));
+      assert.ok(!titleById["cursor:cur-ac-2"].includes("SEC6"));
+      assert.ok(!titleById["claude:claude-ac"].includes("SEC3"));
+      assert.ok(!titleById["codex:codex-ac"].includes("SEC4"));
+
+      const msgs = db.prepare("SELECT id, content FROM messages ORDER BY created_at_ms ASC").all();
+      assert.equal(msgs.length, 6);
+      for (const m of msgs) {
+        assert.ok(!m.content.includes("SEC"), `Private text leaked in ${m.id}: ${m.content}`);
+        assert.ok(!m.content.includes("system-reminder"), `Wrapper leaked in ${m.id}: ${m.content}`);
+      }
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

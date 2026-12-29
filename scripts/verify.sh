@@ -15,7 +15,7 @@ for arg in "$@"; do
 Usage: scripts/verify.sh [--quick]
 
 Runs repository verification checks without Python or npm/yarn:
-  1. Node.js syntax check for bin/*.mjs, src/*.mjs, src/store/*.mjs, test/*.mjs
+  1. Node.js syntax check for bin/*.mjs, src/*.mjs, src/collectors/*.mjs, src/store/*.mjs, test/*.mjs
   2. TypeScript strip + ESM syntax check for extensions/*.ts (zero external deps)
   3. Shell lint (shellcheck) when available
   4. Nix formatting (nixfmt --check) and dead-code check (deadnix) when available
@@ -45,7 +45,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 step "1/6 JS syntax check (node --check)"
-mjs_files=(bin/*.mjs src/*.mjs src/store/*.mjs test/*.mjs)
+mjs_files=(bin/*.mjs src/*.mjs src/collectors/*.mjs src/store/*.mjs test/*.mjs)
 for mjs_file in "${mjs_files[@]}"; do
   node --check "$mjs_file"
 done
