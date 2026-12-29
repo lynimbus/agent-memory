@@ -329,8 +329,9 @@ All commands accept these flags before or after the subcommand:
 | `history` | `agent-memory history [--limit <n>]` | Show Git commit history for `MEMORY.md` and `INDEX.md` (default `--limit 15`) |
 | `rollback` | `agent-memory rollback <commit> [--commit <ref>] [--dry-run]` | Roll back `MEMORY.md` and `INDEX.md` to a previous commit and re-inject targets |
 | `remember` | `agent-memory remember <content...> [--content <text>] [--category <name>] [--project <name>]` | Save an explicit memory and refresh targets |
-| `forget` | `agent-memory forget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>]` | Forget explicit memories by ID, query, category, or project and refresh targets |
-| `list` | `agent-memory list [--category <name>] [--project <name>] [--status <active\|forgotten\|all>] [--limit <n>] [--offset <n>]` | List saved explicit memories (defaults: `--status active`, `--limit 100`, `--offset 0`) |
+| `forget` | `agent-memory forget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>] [--dry-run]` | Forget explicit memories by ID, query, category, or project (exact path, basename, or child path), preview with `--dry-run`, and refresh targets |
+| `unforget` | `agent-memory unforget [id-or-query...] [--id <id>] [--query <text>] [--category <name>] [--project <name>]` | Restore forgotten explicit memories by ID, query, category, or project (exact path, basename, or child path) and refresh targets |
+| `list` | `agent-memory list [--category <name>] [--project <name>] [--status <active\|forgotten\|all>] [--limit <n>] [--offset <n>]` | List saved explicit memories with unified project matching (defaults: `--status active`, `--limit 100`, `--offset 0`) |
 | `config` | `agent-memory config [--json]` | Inspect effective resolved configuration (with API keys strictly redacted) |
 | `doctor` | `agent-memory doctor [--json] [--check-api] [--fix]` | Run environment, SQLite/FTS5, source, and target health diagnostics (read-only by default; `--fix` for safe repairs) |
 | `help` | `agent-memory help [command]` | Show top-level usage or detailed help for a specific command |

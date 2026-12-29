@@ -4035,3 +4035,132 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
 });
+
+test("MCP memory_list, memory_forget, and memory_restore unify project filtering, allow scoped bulk filters, guard IDs, and reject empty filters", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const piAgentsPath = cfg.targets.pi.agentsFile;
+    fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+    fs.writeFileSync(piAgentsPath, "# Pi Agent\n", "utf8");
+
+    const callTool = (id, name, args) =>
+      handleMcpMessage(
+        { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+        { cfg },
+      );
+
+    // 1. Tool schemas document unified project matching and scoped bulk filters
+    const forgetTool = MCP_TOOLS.find((t) => t.name === "memory_forget");
+    const restoreTool = MCP_TOOLS.find((t) => t.name === "memory_restore");
+    const listTool = MCP_TOOLS.find((t) => t.name === "memory_list");
+    assert.match(forgetTool.description, /category.*project/i);
+    assert.match(forgetTool.description, /dry_run/i);
+    assert.match(restoreTool.description, /category.*project/i);
+    assert.match(listTool.description, /basenames/i);
+
+    const homeDir = os.homedir();
+    const appRoot = path.join(homeDir, "repos", "demo-app");
+    const appChild = path.join(homeDir, "repos", "demo-app", "api");
+    const otherApp = path.join(homeDir, "repos", "demo-app-other");
+
+    const s1 = await callTool(1, "memory_save", {
+      content: "MCP full-path memory for demo-app",
+      category: "temp",
+      project: appRoot,
+    });
+    const s2 = await callTool(2, "memory_save", {
+      content: "MCP child-path memory for demo-app api",
+      category: "convention",
+      project: appChild,
+    });
+    const s3 = await callTool(3, "memory_save", {
+      content: "MCP bare-name memory for demo-app",
+      category: "temp",
+      project: "demo-app",
+    });
+    const s4 = await callTool(4, "memory_save", {
+      content: "MCP sibling memory for demo-app-other",
+      category: "convention",
+      project: otherApp,
+    });
+    const id1 = s1.result.structuredContent.id;
+    const id2 = s2.result.structuredContent.id;
+    const id3 = s3.result.structuredContent.id;
+    const id4 = s4.result.structuredContent.id;
+
+    // 2. memory_list matches basename, tilde-prefixed, and trailing-slash project filters
+    const listBase = await callTool(5, "memory_list", { project: "demo-app" });
+    assert.equal(listBase.result.isError, undefined);
+    assert.deepEqual(
+      listBase.result.structuredContent.memories.map((m) => m.id).sort(),
+      [id1, id3].sort(),
+    );
+
+    const listTilde = await callTool(6, "memory_list", { project: "~/repos/demo-app/" });
+    assert.equal(listTilde.result.isError, undefined);
+    assert.deepEqual(
+      listTilde.result.structuredContent.memories.map((m) => m.id).sort(),
+      [id1, id2, id3].sort(),
+    );
+
+    // 3. Guarded ID lookups: mismatched category or project returns count: 0 and does not mutate target files
+    const guardedForgetBadCat = await callTool(7, "memory_forget", { id: id1, category: "convention" });
+    assert.equal(guardedForgetBadCat.result.isError, undefined);
+    assert.equal(guardedForgetBadCat.result.structuredContent.count, 0);
+    assert.equal(guardedForgetBadCat.result.structuredContent.forgotten, false);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /MCP full-path memory/);
+
+    const guardedForgetBadProj = await callTool(8, "memory_forget", { id: id1, project: "demo-app-other" });
+    assert.equal(guardedForgetBadProj.result.isError, undefined);
+    assert.equal(guardedForgetBadProj.result.structuredContent.count, 0);
+    assert.equal(guardedForgetBadProj.result.structuredContent.forgotten, false);
+
+    // 4. Category-only memory_forget (dry_run + real) refreshes targets
+    const dryCat = await callTool(9, "memory_forget", { category: "temp", dry_run: true });
+    assert.equal(dryCat.result.isError, undefined);
+    assert.equal(dryCat.result.structuredContent.dryRun, true);
+    assert.deepEqual([...dryCat.result.structuredContent.ids].sort(), [id1, id3].sort());
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /MCP full-path memory/);
+
+    const forgetCat = await callTool(10, "memory_forget", { category: "temp" });
+    assert.equal(forgetCat.result.isError, undefined);
+    assert.equal(forgetCat.result.structuredContent.forgotten, true);
+    assert.deepEqual([...forgetCat.result.structuredContent.ids].sort(), [id1, id3].sort());
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /MCP full-path memory/);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /MCP bare-name memory/);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /MCP child-path memory/);
+
+    // 5. Guarded memory_restore with mismatched filter returns count: 0; project-only restore brings rows back and refreshes targets
+    const guardedRestoreBadProj = await callTool(11, "memory_restore", { id: id1, project: "demo-app-other" });
+    assert.equal(guardedRestoreBadProj.result.isError, undefined);
+    assert.equal(guardedRestoreBadProj.result.structuredContent.count, 0);
+    assert.equal(guardedRestoreBadProj.result.structuredContent.restored, false);
+
+    const restoreProj = await callTool(12, "memory_restore", { project: "demo-app" });
+    assert.equal(restoreProj.result.isError, undefined);
+    assert.equal(restoreProj.result.structuredContent.restored, true);
+    assert.deepEqual([...restoreProj.result.structuredContent.ids].sort(), [id1, id3].sort());
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /MCP full-path memory/);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /MCP bare-name memory/);
+
+    // 6. Project-only memory_forget with tilde-prefixed path forgets full, child, and bare entries while keeping sibling active
+    const forgetProj = await callTool(13, "memory_forget", { project: "~/repos/demo-app" });
+    assert.equal(forgetProj.result.isError, undefined);
+    assert.equal(forgetProj.result.structuredContent.forgotten, true);
+    assert.deepEqual([...forgetProj.result.structuredContent.ids].sort(), [id1, id2, id3].sort());
+    const remaining = await callTool(14, "memory_list", {});
+    assert.deepEqual(remaining.result.structuredContent.memories.map((m) => m.id), [id4]);
+
+    // 7. Empty or whitespace-only filters are rejected with error naming all four filters
+    for (const toolName of ["memory_forget", "memory_restore"]) {
+      for (const badArgs of [{}, { id: "   ", query: "", category: " ", project: "   " }]) {
+        const res = await callTool(20, toolName, badArgs);
+        assert.equal(res.result.isError, true, `Expected error for ${toolName}(${JSON.stringify(badArgs)})`);
+        assert.match(res.result.content[0].text, /'id'.*'query'.*'category'.*'project'/);
+      }
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

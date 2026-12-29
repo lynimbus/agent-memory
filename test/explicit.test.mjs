@@ -1343,3 +1343,254 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Explicit memory list, forget, and restore unify project filtering with search, allow scoped bulk filters, guard IDs, and reject empty filters", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const store = createStoreApi(cfg);
+    const homeDir = os.homedir();
+    const appRoot = path.join(homeDir, "work", "my-app");
+    const appChild = path.join(homeDir, "work", "my-app", "packages", "web");
+    const siblingApp = path.join(homeDir, "work", "my-app-v2");
+
+    // 1. Missing-archive fast paths: accept category-only / project-only without creating DB, reject empty filters
+    assert.deepEqual(store.forgetExplicit({ category: "temp", dryRun: true }), {
+      dryRun: true,
+      forgotten: false,
+      count: 0,
+      ids: [],
+      memories: [],
+    });
+    assert.deepEqual(store.forgetExplicit({ project: "my-app" }), {
+      forgotten: false,
+      count: 0,
+      ids: [],
+      memories: [],
+    });
+    assert.deepEqual(store.restoreExplicit({ category: "temp" }), {
+      restored: false,
+      count: 0,
+      ids: [],
+      memories: [],
+    });
+    assert.deepEqual(store.restoreExplicit({ project: "~/work/my-app/" }), {
+      restored: false,
+      count: 0,
+      ids: [],
+      memories: [],
+    });
+    for (const emptyOpts of [{}, { id: "   ", query: "  ", category: "", project: " \t " }]) {
+      assert.throws(
+        () => store.forgetExplicit(emptyOpts),
+        /'id'.*'query'.*'category'.*'project'/,
+      );
+      assert.throws(
+        () => store.restoreExplicit(emptyOpts),
+        /'id'.*'query'.*'category'.*'project'/,
+      );
+    }
+    assert.equal(fs.existsSync(cfg.archiveDbPath), false, "missing-archive fast paths must not create archive.sqlite");
+
+    // 2. Seed explicit memories spanning full path, child path, bare basename, sibling path, and null project
+    const mFull = store.saveExplicit({
+      content: "shared-filter-token full path rule",
+      category: "temp",
+      project: appRoot,
+    });
+    const mChild = store.saveExplicit({
+      content: "shared-filter-token child package rule",
+      category: "convention",
+      project: appChild,
+    });
+    const mBare = store.saveExplicit({
+      content: "shared-filter-token bare basename rule",
+      category: "temp",
+      project: "my-app",
+    });
+    const mSibling = store.saveExplicit({
+      content: "shared-filter-token sibling repo rule",
+      category: "convention",
+      project: siblingApp,
+    });
+    const mNull = store.saveExplicit({
+      content: "shared-filter-token global rule",
+      category: "global",
+      project: null,
+    });
+
+    // 3. listExplicit and listExplicitAsync match basename, tilde-prefixed, and trailing-slash filters identically to searchExplicitMemoriesDb
+    for (const projectFilter of ["my-app", "~/work/my-app", `${appRoot}/`]) {
+      const searchIds = withArchiveDb(cfg.archiveDbPath, (db) =>
+        searchExplicitMemoriesDb(db, { query: "shared-filter-token", project: projectFilter, limit: 20 })
+          .map((r) => r.id)
+          .sort(),
+      );
+      const listIds = store.listExplicit({ project: projectFilter }).map((m) => m.id).sort();
+      const asyncListIds = (await store.listExplicitAsync({ project: projectFilter })).map((m) => m.id).sort();
+      assert.deepEqual(listIds, searchIds, `listExplicit mismatch for project filter ${projectFilter}`);
+      assert.deepEqual(asyncListIds, searchIds, `listExplicitAsync mismatch for project filter ${projectFilter}`);
+    }
+    assert.deepEqual(
+      store.listExplicit({ project: "my-app" }).map((m) => m.id).sort(),
+      [mBare.id, mFull.id].sort(),
+    );
+    assert.deepEqual(
+      store.listExplicit({ project: "~/work/my-app/" }).map((m) => m.id).sort(),
+      [mBare.id, mChild.id, mFull.id].sort(),
+    );
+
+    // excludedProjects remains intact on listExplicit
+    const excludedStore = createStoreApi({
+      ...cfg,
+      privacy: { ...cfg.privacy, excludedProjects: ["my-app-v2"] },
+    });
+    const nonExcludedIds = excludedStore.listExplicit({ status: "active" }).map((m) => m.id);
+    assert.ok(!nonExcludedIds.includes(mSibling.id));
+    assert.ok(nonExcludedIds.includes(mFull.id));
+
+    // 4. Guarded ID lookups: mismatched category or project returns count: 0 and leaves row unchanged
+    const badCatForget = store.forgetExplicit({ id: mFull.id, category: "wrong" });
+    assert.deepEqual(badCatForget, { forgotten: false, count: 0, ids: [], memories: [] });
+    const badProjForget = store.forgetExplicit({ id: mFull.id, project: "my-app-v2" });
+    assert.deepEqual(badProjForget, { forgotten: false, count: 0, ids: [], memories: [] });
+    assert.equal(store.listExplicit({ status: "active" }).length, 5);
+
+    // Matching id + category + basename project succeeds
+    const guardedForget = store.forgetExplicit({ id: mFull.id, category: "temp", project: "my-app" });
+    assert.equal(guardedForget.forgotten, true);
+    assert.deepEqual(guardedForget.ids, [mFull.id]);
+
+    // Guarded restore with mismatched category or project returns count: 0 and leaves row forgotten
+    assert.deepEqual(store.restoreExplicit({ id: mFull.id, category: "convention" }), {
+      restored: false,
+      count: 0,
+      ids: [],
+      memories: [],
+    });
+    assert.deepEqual(store.restoreExplicit({ id: mFull.id, project: "other-project" }), {
+      restored: false,
+      count: 0,
+      ids: [],
+      memories: [],
+    });
+    assert.equal(store.listExplicit({ status: "forgotten" }).length, 1);
+
+    // Guarded restore with matching id + category + tilde project succeeds
+    const guardedRestore = store.restoreExplicit({ id: mFull.id, category: "temp", project: "~/work/my-app/" });
+    assert.equal(guardedRestore.restored, true);
+    assert.deepEqual(guardedRestore.ids, [mFull.id]);
+
+    // 5. Scoped bulk forget (dry-run + real) and restore by category-only and project-only
+    const dryCat = store.forgetExplicit({ category: "temp", dryRun: true });
+    assert.equal(dryCat.dryRun, true);
+    assert.equal(dryCat.forgotten, false);
+    assert.deepEqual([...dryCat.ids].sort(), [mBare.id, mFull.id].sort());
+    assert.equal(store.listExplicit({ status: "active" }).length, 5);
+
+    const bulkCatForget = store.forgetExplicit({ category: "temp" });
+    assert.equal(bulkCatForget.forgotten, true);
+    assert.deepEqual([...bulkCatForget.ids].sort(), [mBare.id, mFull.id].sort());
+    assert.equal(store.listExplicit({ status: "active" }).length, 3);
+
+    const bulkCatRestore = store.restoreExplicit({ category: "temp" });
+    assert.equal(bulkCatRestore.restored, true);
+    assert.deepEqual([...bulkCatRestore.ids].sort(), [mBare.id, mFull.id].sort());
+    assert.equal(store.listExplicit({ status: "active" }).length, 5);
+
+    // Project-only bulk forget with tilde + trailing slash matches full, child, and bare rows
+    const bulkProjForget = store.forgetExplicit({ project: "~/work/my-app/" });
+    assert.equal(bulkProjForget.forgotten, true);
+    assert.deepEqual([...bulkProjForget.ids].sort(), [mBare.id, mChild.id, mFull.id].sort());
+    assert.deepEqual(
+      store.listExplicit({ status: "active" }).map((m) => m.id).sort(),
+      [mNull.id, mSibling.id].sort(),
+    );
+
+    // Populated DB also rejects empty/whitespace-only filters
+    for (const emptyOpts of [{}, { id: " ", query: "", category: "  ", project: "" }]) {
+      assert.throws(() => store.forgetExplicit(emptyOpts), /'id'.*'query'.*'category'.*'project'/);
+      assert.throws(() => store.restoreExplicit(emptyOpts), /'id'.*'query'.*'category'.*'project'/);
+    }
+
+    // 6. CLI end-to-end verification for basename list, scoped forget/unforget, target refresh, and empty-filter rejection
+    const cfgPath = path.join(root, "config.json");
+    const piAgentsPath = cfg.targets.pi.agentsFile;
+    fs.mkdirSync(path.dirname(piAgentsPath), { recursive: true });
+    fs.writeFileSync(piAgentsPath, "# Pi Agent\n", "utf8");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: false },
+          antigravity: { enable: false },
+          pi: { enable: true, dir: cfg.targets.pi.dir, agentsFile: piAgentsPath },
+        },
+      }),
+      "utf8",
+    );
+    const cliPath = path.resolve("bin/agent-memory.mjs");
+    const runCli = (args) =>
+      spawnSync(process.execPath, [cliPath, "--config", cfgPath, ...args], {
+        encoding: "utf8",
+      });
+
+    // CLI unforget --project my-app restores mFull and mBare and refreshes target file
+    const cliUnforget = runCli(["unforget", "--project", "my-app", "--json"]);
+    assert.equal(cliUnforget.status, 0, cliUnforget.stderr);
+    const cliUnforgetJson = JSON.parse(cliUnforget.stdout);
+    assert.equal(cliUnforgetJson.restored, true);
+    assert.deepEqual([...cliUnforgetJson.ids].sort(), [mBare.id, mFull.id].sort());
+    const piAfterUnforget = fs.readFileSync(piAgentsPath, "utf8");
+    assert.match(piAfterUnforget, /full path rule/);
+    assert.match(piAfterUnforget, /bare basename rule/);
+
+    // CLI list --project my-app returns both restored rows
+    const cliList = runCli(["list", "--project", "my-app", "--json"]);
+    assert.equal(cliList.status, 0, cliList.stderr);
+    assert.deepEqual(
+      JSON.parse(cliList.stdout).memories.map((m) => m.id).sort(),
+      [mBare.id, mFull.id].sort(),
+    );
+
+    // CLI forget --category temp --dry-run previews without mutating targets
+    const cliDryForget = runCli(["forget", "--category", "temp", "--dry-run", "--json"]);
+    assert.equal(cliDryForget.status, 0, cliDryForget.stderr);
+    const cliDryJson = JSON.parse(cliDryForget.stdout);
+    assert.equal(cliDryJson.dryRun, true);
+    assert.deepEqual([...cliDryJson.ids].sort(), [mBare.id, mFull.id].sort());
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /full path rule/);
+
+    // CLI forget --category temp forgets both and refreshes target file
+    const cliForget = runCli(["forget", "--category", "temp", "--json"]);
+    assert.equal(cliForget.status, 0, cliForget.stderr);
+    assert.equal(JSON.parse(cliForget.stdout).count, 2);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /full path rule/);
+    assert.doesNotMatch(fs.readFileSync(piAgentsPath, "utf8"), /bare basename rule/);
+
+    // CLI forget / unforget with no filters fail with clear error naming all four filters
+    const cliEmptyForget = runCli(["forget"]);
+    assert.notEqual(cliEmptyForget.status, 0);
+    assert.match(cliEmptyForget.stderr, /'id'.*'query'.*'category'.*'project'/);
+    const cliEmptyUnforget = runCli(["unforget"]);
+    assert.notEqual(cliEmptyUnforget.status, 0);
+    assert.match(cliEmptyUnforget.stderr, /'id'.*'query'.*'category'.*'project'/);
+
+    // CLI help documents scoped bulk filters and --dry-run examples
+    assert.match(formatCommandHelp("forget"), /--category temp --dry-run/);
+    assert.match(formatCommandHelp("forget"), /--project my-app --dry-run/);
+    assert.match(formatCommandHelp("unforget"), /category, or project/);
+    assert.match(formatCommandHelp("unforget"), /--project my-app/);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

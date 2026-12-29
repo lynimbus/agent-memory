@@ -466,8 +466,10 @@ function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, o
   if (!fs.existsSync(archiveDbPath)) {
     const cleanId = opts?.id ? String(opts.id).trim() : "";
     const cleanQuery = opts?.query ? String(opts.query).trim() : "";
-    if (!cleanId && !cleanQuery) {
-      throw new Error("Either 'id' or 'query' is required to forget a memory");
+    const cleanCategory = opts?.category ? String(opts.category).trim() : "";
+    const cleanProject = opts?.project ? String(opts.project).trim() : "";
+    if (!cleanId && !cleanQuery && !cleanCategory && !cleanProject) {
+      throw new Error("At least one of 'id', 'query', 'category', or 'project' is required to forget a memory");
     }
     return {
       ...(opts?.dryRun ? { dryRun: true } : {}),
@@ -486,8 +488,10 @@ function restoreExplicit({ archiveDbPath }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) {
     const cleanId = opts?.id ? String(opts.id).trim() : "";
     const cleanQuery = opts?.query ? String(opts.query).trim() : "";
-    if (!cleanId && !cleanQuery) {
-      throw new Error("Either 'id' or 'query' is required to restore a memory");
+    const cleanCategory = opts?.category ? String(opts.category).trim() : "";
+    const cleanProject = opts?.project ? String(opts.project).trim() : "";
+    if (!cleanId && !cleanQuery && !cleanCategory && !cleanProject) {
+      throw new Error("At least one of 'id', 'query', 'category', or 'project' is required to restore a memory");
     }
     return { restored: false, count: 0, ids: [], memories: [] };
   }

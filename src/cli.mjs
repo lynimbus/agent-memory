@@ -568,7 +568,7 @@ export const COMMAND_REGISTRY = Object.freeze({
       project: Object.freeze({
         type: "string",
         valueLabel: "<name>",
-        description: "Filter by project",
+        description: "Filter by project (exact path, basename, or child path)",
       }),
       "dry-run": Object.freeze({
         type: "boolean",
@@ -578,10 +578,12 @@ export const COMMAND_REGISTRY = Object.freeze({
     examples: Object.freeze([
       "agent-memory forget mem_abc123def456",
       'agent-memory forget "stale note" --dry-run',
+      "agent-memory forget --category temp --dry-run",
+      "agent-memory forget --project my-app --dry-run",
     ]),
   }),
   unforget: Object.freeze({
-    summary: "Restore forgotten explicit memories by ID or query and refresh targets",
+    summary: "Restore forgotten explicit memories by ID, query, category, or project and refresh targets",
     usage: "[id-or-query...]",
     flags: Object.freeze({
       id: Object.freeze({
@@ -602,10 +604,14 @@ export const COMMAND_REGISTRY = Object.freeze({
       project: Object.freeze({
         type: "string",
         valueLabel: "<name>",
-        description: "Filter by project",
+        description: "Filter by project (exact path, basename, or child path)",
       }),
     }),
-    examples: Object.freeze(["agent-memory unforget mem_abc123def456", 'agent-memory unforget "stale note"']),
+    examples: Object.freeze([
+      "agent-memory unforget mem_abc123def456",
+      'agent-memory unforget "stale note"',
+      "agent-memory unforget --project my-app",
+    ]),
   }),
   list: Object.freeze({
     summary: "List saved explicit memories",
@@ -619,7 +625,7 @@ export const COMMAND_REGISTRY = Object.freeze({
       project: Object.freeze({
         type: "string",
         valueLabel: "<name>",
-        description: "Filter by project",
+        description: "Filter by project (exact path, basename, or child path)",
       }),
       status: Object.freeze({
         type: "string",
