@@ -413,15 +413,19 @@ export function ingestBatch(
 const LOCAL_SEARCH_COLS =
   "m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms, s.title AS session_title, s.project";
 
-export function buildLocalFtsSearchSql(whereClauses = []) {
+export function buildFtsSearchSql({ cols, timestampCol, whereClauses = [] }) {
   const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
   return `WITH hits AS (
            SELECT rowid, bm25(messages_fts) AS rank FROM messages_fts
            WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?
          )
-         SELECT ${LOCAL_SEARCH_COLS}, hits.rank
+         SELECT ${cols}, hits.rank
          FROM hits JOIN messages m ON m.rowid = hits.rowid LEFT JOIN sessions s ON s.id = m.session_id
-         ${whereSql} ORDER BY hits.rank ASC, m.created_at_ms DESC LIMIT ?`;
+         ${whereSql} ORDER BY hits.rank ASC, ${timestampCol} DESC LIMIT ?`;
+}
+
+export function buildLocalFtsSearchSql(whereClauses = []) {
+  return buildFtsSearchSql({ cols: LOCAL_SEARCH_COLS, timestampCol: "m.created_at_ms", whereClauses });
 }
 
 export function ftsReachedCandidateCap(db, ftsExpr, candidateLimit) {
@@ -643,24 +647,42 @@ export function runLiteralFallbackWithSymbols(cleanQuery, literalTerms, safeLimi
   return primaryRows;
 }
 
-export function buildLocalLiteralFtsPrefilterSql({ where = [], litClause, tierClause = null, isExcluded = false }) {
+export function buildLiteralFtsPrefilterSql({
+  cols,
+  timestampCol,
+  where = [],
+  litClause,
+  tierClause = null,
+  includeLimit = false,
+}) {
   const allWhere = [...where, litClause].filter(Boolean);
   const whereSql = allWhere.length ? `WHERE ${allWhere.join(" AND ")}` : "";
   const tierSelectSql = tierClause ? `, CASE WHEN (${tierClause}) THEN 0 ELSE 1 END AS match_tier` : "";
-  const orderBySql = tierClause ? "match_tier ASC, m.created_at_ms DESC" : "m.created_at_ms DESC";
-  const limitSql = isExcluded ? "" : " LIMIT ?";
+  const orderBySql = tierClause ? `match_tier ASC, ${timestampCol} DESC` : `${timestampCol} DESC`;
+  const limitSql = includeLimit ? " LIMIT ?" : "";
   return `WITH hits AS (
             SELECT rowid FROM messages_fts
             WHERE messages_fts MATCH ?
             ORDER BY rowid DESC
             LIMIT ?
           )
-          SELECT ${LOCAL_SEARCH_COLS}, 0 AS rank${tierSelectSql}
+          SELECT ${cols}, 0 AS rank${tierSelectSql}
           FROM hits
           JOIN messages m ON m.rowid = hits.rowid
           LEFT JOIN sessions s ON s.id = m.session_id
           ${whereSql}
           ORDER BY ${orderBySql}${limitSql}`;
+}
+
+export function buildLocalLiteralFtsPrefilterSql({ where = [], litClause, tierClause = null, isExcluded = false }) {
+  return buildLiteralFtsPrefilterSql({
+    cols: LOCAL_SEARCH_COLS,
+    timestampCol: "m.created_at_ms",
+    where,
+    litClause,
+    tierClause,
+    includeLimit: !isExcluded,
+  });
 }
 
 function runLocalLiteralFtsPrefilter(
@@ -682,35 +704,53 @@ function runLocalLiteralFtsPrefilter(
   return runFilteredOrLimitedQuery(db, baseSql, baseParams, safeLimit, isExcluded);
 }
 
+export function buildRecentWindowLiteralQuery({
+  cols,
+  innerTimestampCol,
+  outerTimestampCol,
+  literalTerms,
+  where = [],
+  params = [],
+  scanLimit = LITERAL_FALLBACK_SCAN_LIMIT,
+  tierTerms = null,
+}) {
+  const filterWhereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
+  const tier = tierTerms ? buildLiteralMatchClause(tierTerms, ["content", "session_title"]) : null;
+  const tierSelectSql = tier ? `, CASE WHEN (${tier.clause}) THEN 0 ELSE 1 END AS match_tier` : "";
+  const orderBySql = tier ? `match_tier ASC, ${outerTimestampCol} DESC` : `${outerTimestampCol} DESC`;
+  const sql = `WITH recent_window AS (
+       SELECT ${cols}
+       FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+       ${filterWhereSql}
+       ORDER BY ${innerTimestampCol} DESC LIMIT ?
+     )
+     SELECT *, 0 AS rank${tierSelectSql} FROM recent_window
+     WHERE ${litClause}
+     ORDER BY ${orderBySql}`;
+  const queryParams = [...params, scanLimit, ...(tier ? tier.params : []), ...litParams];
+  return { sql, params: queryParams };
+}
+
 function runLocalLiteralPhase(
   db,
   literalTerms,
   { where, params, safeLimit, scanLimit = LITERAL_FALLBACK_SCAN_LIMIT, isExcluded = null, tierTerms = null },
 ) {
-  const filterWhereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const { clause: litClause, params: litParams } = buildLiteralMatchClause(literalTerms, ["content", "session_title"]);
-  const tier = tierTerms ? buildLiteralMatchClause(tierTerms, ["content", "session_title"]) : null;
-  const tierSelectSql = tier ? `, CASE WHEN (${tier.clause}) THEN 0 ELSE 1 END AS match_tier` : "";
-  const orderBySql = tier ? "match_tier ASC, created_at_ms DESC" : "created_at_ms DESC";
-  const baseParams = [...params, scanLimit, ...(tier ? tier.params : []), ...litParams];
-  return runFilteredOrLimitedQuery(
-    db,
-    `WITH recent_window AS (
-       SELECT ${LOCAL_SEARCH_COLS}
-       FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
-       ${filterWhereSql}
-       ORDER BY m.created_at_ms DESC LIMIT ?
-     )
-     SELECT *, 0 AS rank${tierSelectSql} FROM recent_window
-     WHERE ${litClause}
-     ORDER BY ${orderBySql}`,
-    baseParams,
-    safeLimit,
-    isExcluded,
-  );
+  const { sql, params: baseParams } = buildRecentWindowLiteralQuery({
+    cols: LOCAL_SEARCH_COLS,
+    innerTimestampCol: "m.created_at_ms",
+    outerTimestampCol: "created_at_ms",
+    literalTerms,
+    where,
+    params,
+    scanLimit,
+    tierTerms,
+  });
+  return runFilteredOrLimitedQuery(db, sql, baseParams, safeLimit, isExcluded);
 }
 
-function runLocalLiteralFallback(db, cleanQuery, literalTerms, opts) {
+export function runLiteralFallback(db, cleanQuery, literalTerms, opts, { runFtsPrefilter, runLiteralPhase }) {
   const effectiveTerms = literalTerms.length > 0 ? literalTerms : [cleanQuery.toLowerCase()];
   const symbolTerms = effectiveTerms.filter((t) => hasSymbolToken(t));
   const filterTerms = symbolTerms.length > 0 ? symbolTerms : effectiveTerms;
@@ -720,12 +760,19 @@ function runLocalLiteralFallback(db, cleanQuery, literalTerms, opts) {
   if (subTokens.length > 0) {
     const ftsExpr = formatFtsTerms(subTokens, "and");
     const candidateLimit = opts.candidateLimit ?? LITERAL_FTS_CANDIDATE_LIMIT;
-    const rows = runLocalLiteralFtsPrefilter(db, ftsExpr, filterTerms, tierTerms, { ...opts, candidateLimit });
+    const rows = runFtsPrefilter(db, ftsExpr, filterTerms, tierTerms, { ...opts, candidateLimit });
     if (rows.length >= opts.safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
       return rows;
     }
   }
-  return runLocalLiteralPhase(db, filterTerms, { ...opts, tierTerms });
+  return runLiteralPhase(db, filterTerms, { ...opts, tierTerms });
+}
+
+function runLocalLiteralFallback(db, cleanQuery, literalTerms, opts) {
+  return runLiteralFallback(db, cleanQuery, literalTerms, opts, {
+    runFtsPrefilter: runLocalLiteralFtsPrefilter,
+    runLiteralPhase: runLocalLiteralPhase,
+  });
 }
 
 function runLocalRecentFallback(db, { where, params, safeLimit, isExcluded = null }) {
@@ -942,7 +989,7 @@ export function queryLocalUserMessagesForSessions(archiveDbPath, archiveIds, { e
   });
 }
 
-function clampNonNegativeInt(value) {
+export function clampNonNegativeInt(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
