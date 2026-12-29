@@ -3427,3 +3427,178 @@ test("federated search fuses explicit/local/obelisk with RRF, caps to limit, ded
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Obelisk FTS5 search enforces post-redaction term verification for standard, multi-term, CJK, rawFts, and fallback queries", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-ob-priv-fts-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+
+    const messages = [
+      {
+        uuid: "ob-priv-1",
+        session_id: "ob-sess-1",
+        role: "user",
+        text: "status update <private>canary_secret_token private_second_token</private>",
+        timestamp: "2026-12-23T10:00:00.000Z",
+      },
+      {
+        uuid: "ob-priv-cjk",
+        session_id: "ob-sess-1",
+        role: "user",
+        text: "公开讨论 <private>机密口令 私有密钥</private>",
+        timestamp: "2026-12-23T10:01:00.000Z",
+      },
+      {
+        uuid: "ob-pub-cjk",
+        session_id: "ob-sess-1",
+        role: "user",
+        text: "公开讨论 内存 检索 方案",
+        timestamp: "2026-12-23T10:02:00.000Z",
+      },
+    ];
+
+    // Add 15 stripped-only rows with higher BM25 score for overflow_probe than the 2 visible public rows
+    for (let i = 0; i < 15; i += 1) {
+      messages.push({
+        uuid: `ob-priv-overflow-${i}`,
+        session_id: "ob-sess-1",
+        role: "user",
+        text: `public filler ${i} <private>overflow_probe overflow_probe overflow_probe</private>`,
+        timestamp: new Date(Date.parse("2026-12-23T09:00:00.000Z") + i * 1000).toISOString(),
+      });
+    }
+    messages.push(
+      {
+        uuid: "ob-pub-overflow-1",
+        session_id: "ob-sess-1",
+        role: "user",
+        text: "overflow_probe visible note with extra words to lower bm25 score",
+        timestamp: "2026-12-23T10:05:00.000Z",
+      },
+      {
+        uuid: "ob-pub-overflow-2",
+        session_id: "ob-sess-1",
+        role: "user",
+        text: "overflow_probe second visible note with extra words to lower bm25 score",
+        timestamp: "2026-12-23T10:06:00.000Z",
+      },
+    );
+
+    createObeliskDb(obeliskDbPath, {
+      sessions: [
+        {
+          id: "ob-sess-1",
+          source: "pi",
+          title: "Obelisk Privacy Session",
+          project_path: "/repo/app",
+          started_at: "2026-12-23T09:00:00.000Z",
+          ended_at: "2026-12-23T10:06:00.000Z",
+          message_count: messages.length,
+        },
+      ],
+      messages,
+    });
+
+    const cfgRedacted = loadConfig({
+      configPath: path.join(root, "none.json"),
+      dataDir,
+      privacy: { stripPrivateTags: true, excludedProjects: [] },
+      sources: {
+        alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+        obelisk: { enable: true, dbPath: obeliskDbPath },
+        antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+      },
+    });
+    const storeRedacted = createStoreApi(cfgRedacted);
+
+    // 1. Control: public term returns 1 redacted row without private tokens
+    const controlHits = storeRedacted.search({ query: "status", limit: 10 });
+    assert.equal(controlHits.length, 1);
+    assert.equal(controlHits[0].id, "ob-priv-1");
+    assert.equal(controlHits[0].content, "status update");
+    assert.ok(!controlHits[0].content.includes("canary_secret_token"));
+
+    // 2. Single-term and multi-term private probes return 0 rows (sync & async)
+    assert.deepEqual(storeRedacted.search({ query: "canary_secret_token", limit: 10 }), []);
+    assert.deepEqual(await storeRedacted.searchAsync({ query: "canary_secret_token", limit: 10 }), []);
+    assert.deepEqual(storeRedacted.search({ query: "canary_secret_token private_second_token", limit: 10 }), []);
+    assert.deepEqual(await storeRedacted.searchAsync({ query: "canary_secret_token private_second_token", limit: 10 }), []);
+    assert.deepEqual(storeRedacted.search({ query: "private", limit: 10 }), []);
+
+    // 3. Mixed public+private query does not satisfy AND on private token, falls back to public OR match
+    const mixedHits = storeRedacted.search({ query: "status canary_secret_token", limit: 10 });
+    assert.equal(mixedHits.length, 1);
+    assert.equal(mixedHits[0].id, "ob-priv-1");
+    assert.equal(mixedHits[0].content, "status update");
+
+    // 4. CJK private probes return 0 rows while visible CJK still matches
+    assert.deepEqual(storeRedacted.search({ query: "机密口令", limit: 10 }), []);
+    assert.deepEqual(storeRedacted.search({ query: "机密口令 私有密钥", limit: 10 }), []);
+    const cjkPublicHits = storeRedacted.search({ query: "内存检索", limit: 10 });
+    assert.equal(cjkPublicHits.length, 1);
+    assert.equal(cjkPublicHits[0].id, "ob-pub-cjk");
+
+    // 5. rawFts queries with FTS5 operators cannot probe stripped <private> text
+    for (const expr of [
+      "canary_secret_token",
+      "canary*",
+      '"canary_secret_token"',
+      "status AND canary_secret_token",
+      "NEAR(status canary_secret_token, 5)",
+      "text:canary_secret_token",
+      "private",
+    ]) {
+      assert.deepEqual(
+        searchObeliskDb(obeliskDbPath, { query: expr, rawFts: true, stripPrivateTags: true, limit: 10 }),
+        [],
+        `rawFts query "${expr}" must not leak stripped <private> text`,
+      );
+    }
+    const rawPublicHits = searchObeliskDb(obeliskDbPath, {
+      query: "status OR canary_secret_token",
+      rawFts: true,
+      stripPrivateTags: true,
+      limit: 10,
+    });
+    assert.equal(rawPublicHits.length, 1);
+    assert.equal(rawPublicHits[0].id, "ob-priv-1");
+    assert.equal(rawPublicHits[0].content, "status update");
+
+    // 6. Stripped-only hits exceeding CTE fetchLimit still fall back to return visible public hits
+    const overflowHits = searchObeliskDb(obeliskDbPath, { query: "overflow_probe", limit: 2, stripPrivateTags: true });
+    assert.deepEqual(
+      overflowHits.map((r) => r.id).sort(),
+      ["ob-pub-overflow-1", "ob-pub-overflow-2"],
+    );
+    const rawOverflowHits = searchObeliskDb(obeliskDbPath, {
+      query: "overflow_probe",
+      rawFts: true,
+      limit: 2,
+      stripPrivateTags: true,
+    });
+    assert.deepEqual(
+      rawOverflowHits.map((r) => r.id).sort(),
+      ["ob-pub-overflow-1", "ob-pub-overflow-2"],
+    );
+
+    // 7. stripPrivateTags: false preserves unredacted search behavior
+    const unredactedHits = searchObeliskDb(obeliskDbPath, {
+      query: "canary_secret_token",
+      stripPrivateTags: false,
+      limit: 10,
+    });
+    assert.equal(unredactedHits.length, 1);
+    assert.equal(unredactedHits[0].id, "ob-priv-1");
+    const unredactedRawHits = searchObeliskDb(obeliskDbPath, {
+      query: "canary*",
+      rawFts: true,
+      stripPrivateTags: false,
+      limit: 10,
+    });
+    assert.equal(unredactedRawHits.length, 1);
+    assert.equal(unredactedRawHits[0].id, "ob-priv-1");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
