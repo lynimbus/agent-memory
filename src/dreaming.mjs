@@ -550,7 +550,18 @@ export async function callDreamingLlm(
     maxIndexChars,
     language = DEFAULT_LANGUAGE,
   },
-  { apiUrl, apiKey, model, timeoutMs = 120_000, fetchImpl = fetch },
+  {
+    apiUrl,
+    apiKey,
+    model,
+    timeoutMs = 120_000,
+    requiresApiKey = true,
+    retry = null,
+    fetchImpl = fetch,
+    sleepImpl,
+    randomImpl,
+    nowImpl,
+  },
 ) {
   const explicitBlock = formatExplicitConstraints(explicitMemories);
   const forgottenBlock = formatExplicitConstraints(forgottenMemories, { includeForgottenAt: true });
@@ -581,8 +592,13 @@ export async function callDreamingLlm(
     model,
     temperature: 0.2,
     timeoutMs,
+    requiresApiKey,
+    retry,
     errorPrefix: "Dreaming API",
     fetchImpl,
+    ...(sleepImpl ? { sleepImpl } : {}),
+    ...(randomImpl ? { randomImpl } : {}),
+    ...(nowImpl ? { nowImpl } : {}),
     messages: [
       { role: "system", content: systemPrompt },
       { role: "user", content: userPrompt },
@@ -694,6 +710,8 @@ export async function synthesizeDreaming(
       apiKey: cfg.dreaming.apiKey ?? cfg.apiKey,
       model: cfg.dreaming.model,
       timeoutMs: cfg.dreaming.timeoutMs,
+      requiresApiKey: cfg.providerPreset?.requiresApiKey ?? true,
+      retry: cfg.dreaming.retry ?? cfg.retry ?? { maxRetries: 3, baseDelayMs: 1000, maxRetryAfterMs: 60_000 },
       fetchImpl,
     },
   );

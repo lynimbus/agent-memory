@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 import { discoverCursorDbPaths } from "./collectors.mjs";
-import { buildConfigOverrides, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
+import { buildConfigOverrides, getProviderPreset, getTargetMode, isEnabled, loadConfig } from "./config.mjs";
 import { inspectExplicitMemoriesBudget } from "./explicit.mjs";
 import { isLoopbackUrl } from "./llm.mjs";
 import { rebuildArchiveFts, withReadonlyDb } from "./store.mjs";
@@ -565,16 +565,42 @@ function checkLocks(cfg, { killFn = process.kill } = {}) {
   return checks;
 }
 
+function resolveDoctorProviderInfo(cfg) {
+  const provider = typeof cfg?.provider === "string" && cfg.provider.trim() ? cfg.provider.trim() : "openai";
+  const preset = cfg?.providerPreset || getProviderPreset(provider) || getProviderPreset("openai");
+  const requiresApiKey = preset ? preset.requiresApiKey !== false : true;
+  const envVars = Array.isArray(preset?.apiKeyEnvVars) && preset.apiKeyEnvVars.length > 0
+    ? preset.apiKeyEnvVars
+    : ["OPENAI_API_KEY"];
+  const primaryEnvVar = envVars[0];
+  return { provider, preset, requiresApiKey, envVars, primaryEnvVar };
+}
+
+function buildCredentialRemediation(cfg, { primaryEnvVar, envVars }) {
+  const altEnvList = envVars.filter((v) => v !== primaryEnvVar);
+  const altPart = altEnvList.length > 0 ? ` / ${altEnvList.join(" / ")}` : "";
+  return `export ${primaryEnvVar}="<your-api-key>" # or export AGENT_MEMORY_API_KEY="<your-api-key>"${altPart}, or set apiKeyFile in "${cfg.configPath}"`;
+}
+
 function checkApiCredentials(cfg, { checkApi = false } = {}) {
   const hasKey = Boolean(cfg.apiKey);
   const loopback = isLoopbackUrl(cfg.apiUrl);
+  const providerInfo = resolveDoctorProviderInfo(cfg);
 
   if (hasKey) {
     return makeCheck(
       "api.credentials",
       "api",
       "pass",
-      `API key configured (source: ${cfg.apiKeySource || "configured"})`,
+      `Provider "${providerInfo.provider}": API key configured (source: ${cfg.apiKeySource || "configured"})`,
+    );
+  }
+  if (!providerInfo.requiresApiKey) {
+    return makeCheck(
+      "api.credentials",
+      "api",
+      "pass",
+      `Provider "${providerInfo.provider}" does not require an API key (${cfg.apiUrl})`,
     );
   }
   if (loopback) {
@@ -582,40 +608,44 @@ function checkApiCredentials(cfg, { checkApi = false } = {}) {
       "api.credentials",
       "api",
       "pass",
-      `No API key configured; loopback endpoint (${cfg.apiUrl}) allows keyless requests`,
+      `Provider "${providerInfo.provider}": no API key configured; loopback endpoint (${cfg.apiUrl}) allows keyless requests`,
     );
   }
+  const remediation = buildCredentialRemediation(cfg, providerInfo);
   if (!checkApi) {
     return makeCheck(
       "api.credentials",
       "api",
       "warn",
-      `No API key configured for non-loopback endpoint (${cfg.apiUrl}); local archive, recent, and search work offline, while dream/sync require an API key`,
-      {
-        remediation: `export AGENT_MEMORY_API_KEY="<your-api-key>" # or set apiKeyFile in "${cfg.configPath}"`,
-      },
+      `Provider "${providerInfo.provider}": no API key configured for non-loopback endpoint (${cfg.apiUrl}); local archive, recent, and search work offline, while dream/sync require an API key`,
+      { remediation },
     );
   }
   return makeCheck(
     "api.credentials",
     "api",
     "fail",
-    `No API key configured for non-loopback endpoint (${cfg.apiUrl})`,
-    {
-      remediation: `export AGENT_MEMORY_API_KEY="<your-api-key>" # or set apiKeyFile in "${cfg.configPath}"`,
-    },
+    `Provider "${providerInfo.provider}": no API key configured for non-loopback endpoint (${cfg.apiUrl})`,
+    { remediation },
   );
 }
 
 async function checkApiEndpoint(cfg, { fetchImpl = fetch } = {}) {
+  const providerInfo = resolveDoctorProviderInfo(cfg);
   const rawUrl = String(cfg.apiUrl || "").trim();
   let parsedUrl;
   try {
     parsedUrl = new URL(rawUrl);
   } catch {
-    return makeCheck("api.endpoint", "api", "fail", `Invalid apiUrl: ${rawUrl || "(empty)"}`, {
-      remediation: `Set a valid OpenAI-compatible apiUrl in "${cfg.configPath}" or export AGENT_MEMORY_API_URL.`,
-    });
+    return makeCheck(
+      "api.endpoint",
+      "api",
+      "fail",
+      `Provider "${providerInfo.provider}": invalid apiUrl: ${rawUrl || "(empty)"}`,
+      {
+        remediation: `Set a valid OpenAI-compatible apiUrl or provider preset in "${cfg.configPath}" or export AGENT_MEMORY_API_URL.`,
+      },
+    );
   }
 
   const probeUrl = rawUrl.endsWith("/chat/completions")
@@ -638,7 +668,7 @@ async function checkApiEndpoint(cfg, { fetchImpl = fetch } = {}) {
         "api.endpoint",
         "api",
         "pass",
-        `API endpoint reachable (HTTP ${res.status} from ${probeUrl})`,
+        `Provider "${providerInfo.provider}" endpoint reachable (HTTP ${res.status} from ${probeUrl})`,
       );
     }
     if (res.status === 401 || res.status === 403) {
@@ -646,9 +676,9 @@ async function checkApiEndpoint(cfg, { fetchImpl = fetch } = {}) {
         "api.endpoint",
         "api",
         "fail",
-        `API endpoint rejected credentials (HTTP ${res.status} from ${probeUrl})`,
+        `Provider "${providerInfo.provider}" endpoint rejected credentials (HTTP ${res.status} from ${probeUrl})`,
         {
-          remediation: `Verify AGENT_MEMORY_API_KEY, OPENAI_API_KEY, or apiKeyFile in "${cfg.configPath}".`,
+          remediation: `Verify AGENT_MEMORY_API_KEY, ${providerInfo.envVars.join(", ")}, or apiKeyFile in "${cfg.configPath}".`,
         },
       );
     }
@@ -657,7 +687,7 @@ async function checkApiEndpoint(cfg, { fetchImpl = fetch } = {}) {
         "api.endpoint",
         "api",
         "warn",
-        `API host is reachable but ${probeUrl} returned HTTP ${res.status}`,
+        `Provider "${providerInfo.provider}" host is reachable but ${probeUrl} returned HTTP ${res.status}`,
         {
           remediation: `Verify apiUrl (${rawUrl}) points to an OpenAI-compatible chat completions endpoint.`,
         },
@@ -667,7 +697,7 @@ async function checkApiEndpoint(cfg, { fetchImpl = fetch } = {}) {
       "api.endpoint",
       "api",
       "fail",
-      `API endpoint returned HTTP ${res.status} from ${probeUrl}`,
+      `Provider "${providerInfo.provider}" endpoint returned HTTP ${res.status} from ${probeUrl}`,
       {
         remediation: `Check upstream API availability and apiUrl (${rawUrl}).`,
       },
@@ -678,7 +708,7 @@ async function checkApiEndpoint(cfg, { fetchImpl = fetch } = {}) {
       "api.endpoint",
       "api",
       "fail",
-      `API endpoint unreachable (${probeUrl}): ${safeMsg}`,
+      `Provider "${providerInfo.provider}" endpoint unreachable (${probeUrl}): ${safeMsg}`,
       {
         remediation: `Verify network connectivity and apiUrl (${rawUrl}).`,
       },

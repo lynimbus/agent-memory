@@ -251,6 +251,8 @@ function resolveRecommenderEndpoint(cfg) {
     apiUrl: cfg.recommender?.apiUrl || cfg.apiUrl,
     apiKey: cfg.recommender?.apiKey ?? cfg.apiKey ?? null,
     model: cfg.recommender?.model,
+    requiresApiKey: cfg.providerPreset?.requiresApiKey ?? true,
+    retry: cfg.recommender?.retry ?? { maxRetries: 0, baseDelayMs: 250, maxRetryAfterMs: 1000 },
   };
 }
 
@@ -295,6 +297,9 @@ async function runL1IndexFallback({
       apiKey: endpoint.apiKey,
       model: endpoint.model,
       timeoutMs,
+      totalTimeoutMs: timeoutMs,
+      requiresApiKey: endpoint.requiresApiKey,
+      retry: endpoint.retry,
       fetchImpl,
       adapter: decisionAdapter,
     },
@@ -347,7 +352,7 @@ async function runL1IndexFallback({
 
 export async function callRecommenderLlm(
   { prompt, cwd, project, indexSnippet, manifest, maxSelected, language = DEFAULT_LANGUAGE },
-  { apiUrl, apiKey, model, timeoutMs = 2500, fetchImpl = fetch } = {},
+  { apiUrl, apiKey, model, timeoutMs = 2500, requiresApiKey = true, retry = null, fetchImpl = fetch } = {},
 ) {
   const res = await scoreCandidates(
     {
@@ -372,6 +377,9 @@ export async function callRecommenderLlm(
       apiKey,
       model,
       timeoutMs,
+      totalTimeoutMs: timeoutMs,
+      requiresApiKey,
+      retry,
       fetchImpl,
     },
   );
@@ -590,6 +598,9 @@ async function selectWithLlmOrFallback({
           apiKey: endpoint.apiKey,
           model: endpoint.model,
           timeoutMs,
+          totalTimeoutMs: timeoutMs,
+          requiresApiKey: endpoint.requiresApiKey,
+          retry: endpoint.retry,
           fetchImpl,
           adapter: decisionAdapter,
         },

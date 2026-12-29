@@ -78,3 +78,15 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
 });
+
+test("Home Manager module exposes provider preset option and serializes provider into configJson", { skip: !fs.existsSync(path.resolve("modules/home-manager.nix")) }, () => {
+  const hmNix = fs.readFileSync(path.resolve("modules/home-manager.nix"), "utf8");
+  assert.ok(hmNix.includes("provider = cfg.provider;"), "configJson must serialize provider = cfg.provider;");
+  assert.match(hmNix, /provider\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"openai";/);
+  for (const preset of ["openai", "openrouter", "ollama", "deepseek", "anthropic-compat", "gemini-compat"]) {
+    assert.ok(hmNix.includes(`"${preset}"`), `modules/home-manager.nix should declare provider preset "${preset}"`);
+  }
+  assert.match(hmNix, /default\s*=\s*activeProviderPreset\.apiUrl;/);
+  assert.match(hmNix, /default\s*=\s*activeProviderPreset\.dreamingModel;/);
+  assert.match(hmNix, /default\s*=\s*activeProviderPreset\.recommenderModel;/);
+});

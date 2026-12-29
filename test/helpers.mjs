@@ -136,12 +136,20 @@ export function withEnv(vars, fn) {
     "AGENT_MEMORY_CONFIG",
     "AGENT_MEMORY_EXCLUDED_PROJECTS",
     "AGENT_MEMORY_DATA_DIR",
+    "AGENT_MEMORY_PROVIDER",
     "AGENT_MEMORY_API_URL",
     "AGENT_MEMORY_API_KEY",
+    "AGENT_MEMORY_API_KEY_FILE",
     "AGENT_MEMORY_DREAM_MODEL",
     "AGENT_MEMORY_REC_MODEL",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OLLAMA_API_KEY",
   ];
   const saved = new Map();
   for (const k of keys) {

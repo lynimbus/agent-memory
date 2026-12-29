@@ -14,9 +14,43 @@ let
     "full"
     "compact"
   ];
+  providerPresets = {
+    openai = {
+      apiUrl = "https://api.openai.com/v1/chat/completions";
+      dreamingModel = "gpt-4o-mini";
+      recommenderModel = "gpt-4o-mini";
+    };
+    openrouter = {
+      apiUrl = "https://openrouter.ai/api/v1/chat/completions";
+      dreamingModel = "openai/gpt-4o-mini";
+      recommenderModel = "openai/gpt-4o-mini";
+    };
+    ollama = {
+      apiUrl = "http://127.0.0.1:11434/v1/chat/completions";
+      dreamingModel = "llama3.2";
+      recommenderModel = "llama3.2";
+    };
+    deepseek = {
+      apiUrl = "https://api.deepseek.com/v1/chat/completions";
+      dreamingModel = "deepseek-chat";
+      recommenderModel = "deepseek-chat";
+    };
+    "anthropic-compat" = {
+      apiUrl = "https://api.anthropic.com/v1/chat/completions";
+      dreamingModel = "claude-3-5-haiku-latest";
+      recommenderModel = "claude-3-5-haiku-latest";
+    };
+    "gemini-compat" = {
+      apiUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+      dreamingModel = "gemini-2.5-flash";
+      recommenderModel = "gemini-2.5-flash";
+    };
+  };
+  activeProviderPreset = providerPresets.${cfg.provider};
 
   configJson = builtins.toJSON {
     dataDir = cfg.dataDir;
+    provider = cfg.provider;
     apiUrl = cfg.apiUrl;
     apiKeyFile = cfg.apiKeyFile;
     language = cfg.language;
@@ -167,10 +201,24 @@ in
       description = "Directory storing archive.sqlite and Git-versioned L0/L1 markdown.";
     };
 
+    provider = lib.mkOption {
+      type = lib.types.enum [
+        "openai"
+        "openrouter"
+        "ollama"
+        "deepseek"
+        "anthropic-compat"
+        "gemini-compat"
+      ];
+      default = "openai";
+      description = "Built-in OpenAI-compatible provider preset selecting default apiUrl, models, and credential rules.";
+    };
+
     apiUrl = lib.mkOption {
       type = lib.types.str;
-      default = "https://api.openai.com/v1/chat/completions";
-      description = "OpenAI-compatible chat completions endpoint (e.g. OpenAI, OpenRouter, Ollama, or a local gateway).";
+      default = activeProviderPreset.apiUrl;
+      defaultText = lib.literalExpression "providerPresets.<provider>.apiUrl";
+      description = "OpenAI-compatible chat completions endpoint (defaults to the selected provider preset; explicit values override the preset).";
     };
 
     apiKeyFile = lib.mkOption {
@@ -236,7 +284,8 @@ in
       };
       model = lib.mkOption {
         type = lib.types.str;
-        default = "gpt-4o-mini";
+        default = activeProviderPreset.dreamingModel;
+        defaultText = lib.literalExpression "providerPresets.<provider>.dreamingModel";
       };
       interval = lib.mkOption {
         type = lib.types.str;
@@ -329,7 +378,8 @@ in
       };
       model = lib.mkOption {
         type = lib.types.str;
-        default = "gpt-4o-mini";
+        default = activeProviderPreset.recommenderModel;
+        defaultText = lib.literalExpression "providerPresets.<provider>.recommenderModel";
       };
       l1FallbackThreshold = lib.mkOption {
         type = lib.types.int;

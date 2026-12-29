@@ -287,6 +287,77 @@ export function getTargetMode(section, defaultMode = false) {
 }
 
 /**
+ * Built-in OpenAI-compatible provider presets.
+ * Users can select a preset via `provider` in config.json, `AGENT_MEMORY_PROVIDER`,
+ * or `programs.agent-memory.provider` in Home Manager, while still overriding
+ * `apiUrl`, `dreaming.model`, `recommender.model`, or credentials explicitly.
+ */
+export const PROVIDER_PRESETS = Object.freeze({
+  openai: Object.freeze({
+    id: "openai",
+    label: "OpenAI",
+    apiUrl: "https://api.openai.com/v1/chat/completions",
+    dreamingModel: "gpt-4o-mini",
+    recommenderModel: "gpt-4o-mini",
+    requiresApiKey: true,
+    apiKeyEnvVars: Object.freeze(["OPENAI_API_KEY"]),
+  }),
+  openrouter: Object.freeze({
+    id: "openrouter",
+    label: "OpenRouter",
+    apiUrl: "https://openrouter.ai/api/v1/chat/completions",
+    dreamingModel: "openai/gpt-4o-mini",
+    recommenderModel: "openai/gpt-4o-mini",
+    requiresApiKey: true,
+    apiKeyEnvVars: Object.freeze(["OPENROUTER_API_KEY"]),
+  }),
+  ollama: Object.freeze({
+    id: "ollama",
+    label: "Ollama (local)",
+    apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    dreamingModel: "llama3.2",
+    recommenderModel: "llama3.2",
+    requiresApiKey: false,
+    apiKeyEnvVars: Object.freeze(["OLLAMA_API_KEY"]),
+  }),
+  deepseek: Object.freeze({
+    id: "deepseek",
+    label: "DeepSeek",
+    apiUrl: "https://api.deepseek.com/v1/chat/completions",
+    dreamingModel: "deepseek-chat",
+    recommenderModel: "deepseek-chat",
+    requiresApiKey: true,
+    apiKeyEnvVars: Object.freeze(["DEEPSEEK_API_KEY"]),
+  }),
+  "anthropic-compat": Object.freeze({
+    id: "anthropic-compat",
+    label: "Anthropic (OpenAI-compatible)",
+    apiUrl: "https://api.anthropic.com/v1/chat/completions",
+    dreamingModel: "claude-3-5-haiku-latest",
+    recommenderModel: "claude-3-5-haiku-latest",
+    requiresApiKey: true,
+    apiKeyEnvVars: Object.freeze(["ANTHROPIC_API_KEY"]),
+  }),
+  "gemini-compat": Object.freeze({
+    id: "gemini-compat",
+    label: "Google Gemini (OpenAI-compatible)",
+    apiUrl: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    dreamingModel: "gemini-2.5-flash",
+    recommenderModel: "gemini-2.5-flash",
+    requiresApiKey: true,
+    apiKeyEnvVars: Object.freeze(["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+  }),
+});
+
+export const PROVIDER_NAMES = Object.freeze(Object.keys(PROVIDER_PRESETS));
+
+export function getProviderPreset(provider) {
+  if (typeof provider !== "string") return null;
+  const normalized = provider.trim().toLowerCase();
+  return Object.hasOwn(PROVIDER_PRESETS, normalized) ? PROVIDER_PRESETS[normalized] : null;
+}
+
+/**
  * Default configuration (camelCase keys).
  * Compatibility note: `recentConversations` / `recommender` use `enabled`, while
  * `sources.*` / `targets.*` use `enable` to match existing `config.json` and
@@ -295,16 +366,27 @@ export function getTargetMode(section, defaultMode = false) {
 export const DEFAULT_CONFIG = {
   dataDir: "~/.local/state/agent-memory",
   configDir: "~/.config/agent-memory",
-  apiUrl: "https://api.openai.com/v1/chat/completions",
+  provider: "openai",
+  apiUrl: PROVIDER_PRESETS.openai.apiUrl,
   apiKey: null,
   apiKeyFile: null,
   language: DEFAULT_LANGUAGE,
+  retry: {
+    maxRetries: 3,
+    baseDelayMs: 1000,
+    maxRetryAfterMs: 60_000,
+  },
   dreaming: {
     apiUrl: null, // null = inherit top-level apiUrl
     apiKey: null, // null = inherit top-level apiKey
     apiKeyFile: null, // null = inherit top-level apiKeyFile
-    model: "gpt-4o-mini",
+    model: PROVIDER_PRESETS.openai.dreamingModel,
     timeoutMs: 120_000,
+    retry: {
+      maxRetries: null, // null = inherit top-level retry.maxRetries (default 3)
+      baseDelayMs: null, // null = inherit top-level retry.baseDelayMs (default 1000)
+      maxRetryAfterMs: null, // null = inherit top-level retry.maxRetryAfterMs (default 60000)
+    },
     lookbackHours: 72,
     maxInputChars: 32_000,
     maxMsgChars: 1200,
@@ -334,9 +416,14 @@ export const DEFAULT_CONFIG = {
     apiUrl: null, // null = inherit top-level apiUrl (/systemone, /v1beta/decisions, /decisions, or /chat/completions)
     apiKey: null, // null = inherit top-level apiKey
     apiKeyFile: null, // null = inherit top-level apiKeyFile
-    model: "gpt-4o-mini",
+    model: PROVIDER_PRESETS.openai.recommenderModel,
     l1FallbackThreshold: 2,
     timeoutMs: 4500,
+    retry: {
+      maxRetries: 0, // disabled by default to protect 4500ms interactive latency budget
+      baseDelayMs: 250,
+      maxRetryAfterMs: 1000,
+    },
     maxCandidates: 14,
     maxSelected: 3,
     minScore: 0.28,
@@ -621,6 +708,32 @@ export function buildConfigOverrides({ configPath = null, language = null } = {}
   return overrides;
 }
 
+function resolveProviderApiKeyFromEnv(preset) {
+  const envVars = Array.isArray(preset?.apiKeyEnvVars) ? preset.apiKeyEnvVars : ["OPENAI_API_KEY"];
+  for (const envName of envVars) {
+    const val = process.env[envName];
+    if (typeof val === "string" && val.trim()) {
+      return { apiKey: val.trim(), apiKeySource: `env:${envName}` };
+    }
+  }
+  return null;
+}
+
+function resolveRetryConfig(sectionRetry, fallbackRetry) {
+  const src = sectionRetry && typeof sectionRetry === "object" ? sectionRetry : {};
+  const fb = fallbackRetry && typeof fallbackRetry === "object" ? fallbackRetry : DEFAULT_CONFIG.retry;
+  const pickInt = (val, fallback, min = 0) => {
+    if (val === null || val === undefined) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.trunc(n)) : fallback;
+  };
+  return {
+    maxRetries: pickInt(src.maxRetries, fb.maxRetries, 0),
+    baseDelayMs: pickInt(src.baseDelayMs, fb.baseDelayMs, 0),
+    maxRetryAfterMs: pickInt(src.maxRetryAfterMs, fb.maxRetryAfterMs, 0),
+  };
+}
+
 export function loadConfig(overrides = {}) {
   const { strictConfig = false, ...restOverrides } = overrides || {};
 
@@ -667,8 +780,33 @@ export function loadConfig(overrides = {}) {
     throw new Error(`Config file not found: ${configPath}`);
   }
 
+  const rawProvider =
+    (typeof restOverrides.provider === "string" && restOverrides.provider.trim()) ||
+    (typeof process.env.AGENT_MEMORY_PROVIDER === "string" && process.env.AGENT_MEMORY_PROVIDER.trim()) ||
+    (typeof fileCfg.provider === "string" && fileCfg.provider.trim()) ||
+    DEFAULT_CONFIG.provider;
+  const matchedPreset = getProviderPreset(rawProvider);
+  if (!matchedPreset) {
+    configWarnings.push({
+      code: "unknown_provider",
+      path: "provider",
+      message: `Unknown provider preset "${rawProvider}"; falling back to "openai". Supported presets: ${PROVIDER_NAMES.join(", ")}`,
+    });
+  }
+  const activePreset = matchedPreset ?? PROVIDER_PRESETS.openai;
+
   const baseDefaults = {
     ...DEFAULT_CONFIG,
+    provider: activePreset.id,
+    apiUrl: activePreset.apiUrl,
+    dreaming: {
+      ...DEFAULT_CONFIG.dreaming,
+      model: activePreset.dreamingModel,
+    },
+    recommender: {
+      ...DEFAULT_CONFIG.recommender,
+      model: activePreset.recommenderModel,
+    },
     configDir: defaultConfigDir,
     dataDir: defaultDataDir,
     sources: {
@@ -689,9 +827,12 @@ export function loadConfig(overrides = {}) {
   if (envLanguage) {
     envOverrides.language = envLanguage;
   }
+  if (process.env.AGENT_MEMORY_PROVIDER && matchedPreset) {
+    envOverrides.provider = activePreset.id;
+  }
   if (process.env.AGENT_MEMORY_API_URL) {
     envOverrides.apiUrl = process.env.AGENT_MEMORY_API_URL;
-  } else if (!fileCfg.apiUrl && process.env.OPENAI_BASE_URL) {
+  } else if (!fileCfg.apiUrl && activePreset.id === "openai" && process.env.OPENAI_BASE_URL) {
     envOverrides.apiUrl = `${process.env.OPENAI_BASE_URL.replace(/\/+$/, "")}/chat/completions`;
   }
   if (process.env.AGENT_MEMORY_DREAM_MODEL) {
@@ -709,6 +850,17 @@ export function loadConfig(overrides = {}) {
   cfg = deepMerge(cfg, envOverrides);
   cfg = deepMerge(cfg, restOverrides);
 
+  cfg.provider = activePreset.id;
+  if (typeof cfg.apiUrl !== "string" || !cfg.apiUrl.trim()) {
+    cfg.apiUrl = activePreset.apiUrl;
+  }
+  if (typeof cfg.dreaming?.model !== "string" || !cfg.dreaming.model.trim()) {
+    cfg.dreaming = { ...cfg.dreaming, model: activePreset.dreamingModel };
+  }
+  if (typeof cfg.recommender?.model !== "string" || !cfg.recommender.model.trim()) {
+    cfg.recommender = { ...cfg.recommender, model: activePreset.recommenderModel };
+  }
+
   const rawApiKeyFile =
     restOverrides.apiKeyFile ||
     process.env.AGENT_MEMORY_API_KEY_FILE ||
@@ -717,6 +869,7 @@ export function loadConfig(overrides = {}) {
   const apiKeyFile = rawApiKeyFile ? expandHome(rawApiKeyFile) : null;
   cfg.apiKeyFile = apiKeyFile;
 
+  const providerEnvAuth = resolveProviderApiKeyFromEnv(activePreset);
   let apiKeySource = null;
 
   if (restOverrides.apiKey) {
@@ -734,9 +887,9 @@ export function loadConfig(overrides = {}) {
     } else if (fileCfg.apiKey) {
       cfg.apiKey = fileCfg.apiKey;
       apiKeySource = "config:apiKey";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
+    } else if (providerEnvAuth) {
+      cfg.apiKey = providerEnvAuth.apiKey;
+      apiKeySource = providerEnvAuth.apiKeySource;
     } else {
       cfg.apiKey = null;
       apiKeySource = null;
@@ -753,9 +906,9 @@ export function loadConfig(overrides = {}) {
     } else if (fileCfg.apiKey) {
       cfg.apiKey = fileCfg.apiKey;
       apiKeySource = "config:apiKey";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
+    } else if (providerEnvAuth) {
+      cfg.apiKey = providerEnvAuth.apiKey;
+      apiKeySource = providerEnvAuth.apiKeySource;
     } else {
       cfg.apiKey = null;
       apiKeySource = null;
@@ -773,14 +926,18 @@ export function loadConfig(overrides = {}) {
     if (fromFile) {
       cfg.apiKey = fromFile;
       apiKeySource = "config:apiKeyFile";
-    } else if (process.env.OPENAI_API_KEY) {
-      cfg.apiKey = process.env.OPENAI_API_KEY;
-      apiKeySource = "env:OPENAI_API_KEY";
+    } else if (providerEnvAuth) {
+      cfg.apiKey = providerEnvAuth.apiKey;
+      apiKeySource = providerEnvAuth.apiKeySource;
     } else {
       cfg.apiKey = null;
       apiKeySource = null;
     }
   }
+
+  const resolvedTopRetry = resolveRetryConfig(cfg.retry, DEFAULT_CONFIG.retry);
+  const resolvedDreamingRetry = resolveRetryConfig(cfg.dreaming?.retry, resolvedTopRetry);
+  const resolvedRecommenderRetry = resolveRetryConfig(cfg.recommender?.retry, DEFAULT_CONFIG.recommender.retry);
 
   const dreamingApiUrl =
     typeof cfg.dreaming?.apiUrl === "string" && cfg.dreaming.apiUrl.trim()
@@ -836,6 +993,9 @@ export function loadConfig(overrides = {}) {
 
   return {
     ...cfg,
+    provider: activePreset.id,
+    providerPreset: activePreset,
+    retry: resolvedTopRetry,
     language: resolvedLanguage,
     configPath,
     configLoaded,
@@ -859,6 +1019,7 @@ export function loadConfig(overrides = {}) {
       apiKeyFile: dreamingAuth.apiKeyFile,
       apiKey: dreamingAuth.apiKey,
       apiKeySource: dreamingAuth.apiKeySource,
+      retry: resolvedDreamingRetry,
     },
     recommender: {
       ...cfg.recommender,
@@ -867,6 +1028,7 @@ export function loadConfig(overrides = {}) {
       apiKeyFile: recommenderAuth.apiKeyFile,
       apiKey: recommenderAuth.apiKey,
       apiKeySource: recommenderAuth.apiKeySource,
+      retry: resolvedRecommenderRetry,
     },
     privacy: {
       stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,

@@ -224,6 +224,7 @@
               set -euo pipefail
               printf '%s' ${lib.escapeShellArg linuxConfigJson} | jq -e '
                 .dataDir == "/home/tester/.local/state/agent-memory"
+                and .provider == "openai"
                 and .language == "en"
                 and .privacy.stripPrivateTags == true
                 and .dreaming.apiUrl == null

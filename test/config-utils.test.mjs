@@ -10,6 +10,8 @@ import { runRollbackCommand } from "../bin/agent-memory.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
+  PROVIDER_PRESETS,
+  getProviderPreset,
   isEnabled,
   isProjectExcluded,
   loadConfig,
@@ -1231,6 +1233,144 @@ test("dreaming and recommender share symmetric apiUrl/apiKeyFile/model overrides
     assert.equal(inheritCfg.dreaming.apiKey, "sk-top-secret-111");
     assert.equal(inheritCfg.recommender.apiUrl, null);
     assert.equal(inheritCfg.recommender.apiKey, "sk-top-secret-111");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("provider presets resolve default apiUrl, models, requiresApiKey, and provider env vars while honoring explicit overrides", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-presets-"));
+  const missingCfg = path.join(root, "missing.json");
+
+  try {
+    const expectations = [
+      {
+        provider: "openai",
+        apiUrl: "https://api.openai.com/v1/chat/completions",
+        model: "gpt-4o-mini",
+        requiresApiKey: true,
+        envKey: "OPENAI_API_KEY",
+      },
+      {
+        provider: "openrouter",
+        apiUrl: "https://openrouter.ai/api/v1/chat/completions",
+        model: "openai/gpt-4o-mini",
+        requiresApiKey: true,
+        envKey: "OPENROUTER_API_KEY",
+      },
+      {
+        provider: "ollama",
+        apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        model: "llama3.2",
+        requiresApiKey: false,
+        envKey: "OLLAMA_API_KEY",
+      },
+      {
+        provider: "deepseek",
+        apiUrl: "https://api.deepseek.com/v1/chat/completions",
+        model: "deepseek-chat",
+        requiresApiKey: true,
+        envKey: "DEEPSEEK_API_KEY",
+      },
+      {
+        provider: "anthropic-compat",
+        apiUrl: "https://api.anthropic.com/v1/chat/completions",
+        model: "claude-3-5-haiku-latest",
+        requiresApiKey: true,
+        envKey: "ANTHROPIC_API_KEY",
+      },
+      {
+        provider: "gemini-compat",
+        apiUrl: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        model: "gemini-2.5-flash",
+        requiresApiKey: true,
+        envKey: "GEMINI_API_KEY",
+      },
+    ];
+
+    assert.deepEqual(Object.keys(PROVIDER_PRESETS).sort(), expectations.map((e) => e.provider).sort());
+
+    for (const exp of expectations) {
+      const preset = getProviderPreset(exp.provider);
+      assert.ok(preset, `Preset ${exp.provider} must exist`);
+      assert.equal(preset.requiresApiKey, exp.requiresApiKey);
+
+      const envKeyVal = `sk-${exp.provider}-env-key`;
+      const cfg = withEnv(
+        {
+          AGENT_MEMORY_PROVIDER: exp.provider,
+          [exp.envKey]: envKeyVal,
+          OPENAI_BASE_URL: "https://ignored-when-not-openai.example.com/v1",
+        },
+        () => loadConfig({ configPath: missingCfg, dataDir: path.join(root, exp.provider) }),
+      );
+
+      assert.equal(cfg.provider, exp.provider);
+      assert.equal(cfg.providerPreset.requiresApiKey, exp.requiresApiKey);
+      if (exp.provider === "openai") {
+        assert.equal(cfg.apiUrl, "https://ignored-when-not-openai.example.com/v1/chat/completions");
+      } else {
+        assert.equal(cfg.apiUrl, exp.apiUrl);
+      }
+      assert.equal(cfg.dreaming.model, exp.model);
+      assert.equal(cfg.recommender.model, exp.model);
+      assert.equal(cfg.apiKey, envKeyVal);
+      assert.equal(cfg.apiKeySource, `env:${exp.envKey}`);
+      assert.deepEqual(cfg.configWarnings, []);
+    }
+
+    // Explicit config.json overrides and AGENT_MEMORY_API_KEY/apiKeyFile precedence over provider env vars
+    const keyFile = path.join(root, "openrouter.key");
+    fs.writeFileSync(keyFile, "sk-file-key-999\n");
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        provider: "openrouter",
+        apiUrl: "https://custom-gateway.example.com/v1/chat/completions",
+        apiKeyFile: keyFile,
+        retry: { maxRetries: 4, baseDelayMs: 500, maxRetryAfterMs: 30_000 },
+        dreaming: { model: "anthropic/claude-3.5-sonnet", retry: { maxRetries: 2 } },
+        recommender: { model: "google/gemini-2.5-flash", retry: { maxRetries: 1, baseDelayMs: 100 } },
+      }),
+    );
+
+    const fileOverridden = withEnv(
+      { OPENROUTER_API_KEY: "sk-openrouter-env-lower-priority" },
+      () => loadConfig({ configPath: cfgPath, dataDir: path.join(root, "override-data") }),
+    );
+    assert.deepEqual(fileOverridden.configWarnings, []);
+    assert.equal(fileOverridden.provider, "openrouter");
+    assert.equal(fileOverridden.apiUrl, "https://custom-gateway.example.com/v1/chat/completions");
+    assert.equal(fileOverridden.apiKey, "sk-file-key-999");
+    assert.equal(fileOverridden.apiKeySource, "config:apiKeyFile");
+    assert.equal(fileOverridden.dreaming.model, "anthropic/claude-3.5-sonnet");
+    assert.equal(fileOverridden.recommender.model, "google/gemini-2.5-flash");
+    assert.deepEqual(fileOverridden.retry, { maxRetries: 4, baseDelayMs: 500, maxRetryAfterMs: 30_000 });
+    assert.deepEqual(fileOverridden.dreaming.retry, { maxRetries: 2, baseDelayMs: 500, maxRetryAfterMs: 30_000 });
+    assert.deepEqual(fileOverridden.recommender.retry, { maxRetries: 1, baseDelayMs: 100, maxRetryAfterMs: 1000 });
+
+    // AGENT_MEMORY_API_KEY and AGENT_MEMORY_API_URL override config.json and provider env vars
+    const envOverridden = withEnv(
+      {
+        AGENT_MEMORY_API_KEY: "sk-agent-memory-top",
+        AGENT_MEMORY_API_URL: "https://env-override.example.com/v1/chat/completions",
+        OPENROUTER_API_KEY: "sk-openrouter-env-lower-priority",
+      },
+      () => loadConfig({ configPath: cfgPath, dataDir: path.join(root, "env-override-data") }),
+    );
+    assert.equal(envOverridden.apiKey, "sk-agent-memory-top");
+    assert.equal(envOverridden.apiKeySource, "env:AGENT_MEMORY_API_KEY");
+    assert.equal(envOverridden.apiUrl, "https://env-override.example.com/v1/chat/completions");
+
+    // Unknown provider emits structured warning and falls back to openai defaults
+    const badProviderCfg = withEnv(
+      { AGENT_MEMORY_PROVIDER: "nonexistent-provider" },
+      () => loadConfig({ configPath: missingCfg, dataDir: path.join(root, "bad-provider") }),
+    );
+    assert.equal(badProviderCfg.provider, "openai");
+    assert.equal(badProviderCfg.apiUrl, PROVIDER_PRESETS.openai.apiUrl);
+    assert.ok(badProviderCfg.configWarnings.some((w) => w.code === "unknown_provider"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1456,3 +1456,66 @@ test("runDoctor reports target profile, bytes/chars/tokens, maxBytes overflow, A
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("doctor --check-api reports active provider preset, validates preset credential rules, and emits preset-aware remediation", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    // 1. Ollama preset passes credentials without API key (even on LAN non-loopback URL) and probes /models
+    const ollamaCfg = loadConfig({
+      configPath: path.join(root, "missing-ollama.json"),
+      dataDir: cfg.dataDir,
+      provider: "ollama",
+      apiUrl: "http://192.168.1.50:11434/v1/chat/completions",
+    });
+    let probedUrl = "";
+    const ollamaReport = await runDoctor({
+      cfg: ollamaCfg,
+      checkApi: true,
+      fetchImpl: async (url) => {
+        probedUrl = url;
+        return { ok: true, status: 200 };
+      },
+    });
+    assert.equal(probedUrl, "http://192.168.1.50:11434/v1/models");
+    const ollamaCred = ollamaReport.checks.find((c) => c.id === "api.credentials");
+    const ollamaEndpoint = ollamaReport.checks.find((c) => c.id === "api.endpoint");
+    assert.equal(ollamaCred?.status, "pass");
+    assert.match(ollamaCred?.message || "", /Provider "ollama"/);
+    assert.equal(ollamaEndpoint?.status, "pass");
+    assert.match(ollamaEndpoint?.message || "", /Provider "ollama"/);
+
+    // 2. OpenRouter without key fails api.credentials on --check-api with OPENROUTER_API_KEY remediation
+    const openrouterMissingCfg = loadConfig({
+      configPath: path.join(root, "missing-openrouter.json"),
+      dataDir: cfg.dataDir,
+      provider: "openrouter",
+    });
+    // Ensure apiKey is null regardless of host env
+    openrouterMissingCfg.apiKey = null;
+    openrouterMissingCfg.apiKeySource = null;
+
+    const openrouterFailReport = await runDoctor({
+      cfg: openrouterMissingCfg,
+      checkApi: true,
+      fetchImpl: async () => ({ ok: false, status: 401 }),
+    });
+    const orCred = openrouterFailReport.checks.find((c) => c.id === "api.credentials");
+    const orEndpoint = openrouterFailReport.checks.find((c) => c.id === "api.endpoint");
+    assert.equal(orCred?.status, "fail");
+    assert.match(orCred?.message || "", /Provider "openrouter"/);
+    assert.match(orCred?.remediation || "", /OPENROUTER_API_KEY/);
+    assert.equal(orEndpoint?.status, "fail");
+    assert.match(orEndpoint?.message || "", /Provider "openrouter"/);
+    assert.match(orEndpoint?.remediation || "", /OPENROUTER_API_KEY/);
+
+    // 3. formatConfigView and formatConfigTty include active provider without leaking secrets
+    const view = formatConfigView({ ...openrouterMissingCfg, apiKey: "sk-or-secret-never-leak" });
+    assert.equal(view.provider, "openrouter");
+    assert.equal(JSON.stringify(view).includes("sk-or-secret-never-leak"), false);
+    const tty = formatConfigTty(view);
+    assert.match(tty, /Provider:\s+openrouter/);
+    assert.equal(tty.includes("sk-or-secret-never-leak"), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
