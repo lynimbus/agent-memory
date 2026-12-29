@@ -15,6 +15,7 @@ import {
   matchesProjectFilter,
   normalizeProjectPath,
 } from "../config.mjs";
+import { redactSecrets } from "../redact.mjs";
 import {
   buildSafeFtsQuery, escapeSqlLike, extractFtsSubTokens, extractQueryTerms, formatFtsTerms,
   hasSymbolBearingTerms, hasSymbolToken, isStopwordOnlyQuery, makeTempDir, parseTimeBoundMs,
@@ -337,12 +338,12 @@ function prepareIngestStatements(db) {
   };
 }
 
-function ensureMessageSession(m, stmts, state) {
+function ensureMessageSession(m, stmts, state, { autoRedact } = {}) {
   if (state.titleMap.has(m.session_id)) return;
   const row = stmts.getTitle.get(m.session_id);
   if (row) { state.titleMap.set(m.session_id, sanitizeSingleLine(row.title || "")); return; }
   const c = toIsoAndMs(m.created_at_ms ?? m.created_at);
-  const title = sanitizeSingleLine(m.session_title || "");
+  const title = sanitizeSingleLine(redactSecrets(m.session_title || "", autoRedact));
   const project = m.project ?? null;
   const projectNorm = normalizeProjectPath(project) || null;
   stmts.upsertSession.run(m.session_id, m.source, title, project, projectNorm, c.iso, c.ms, c.iso, c.ms);
@@ -350,15 +351,15 @@ function ensureMessageSession(m, stmts, state) {
   state.sessionsUpserted += 1;
 }
 
-function ingestMessage(m, stmts, state, { stripPrivateTags = true, alreadyCleaned = false } = {}) {
+function ingestMessage(m, stmts, state, { stripPrivateTags = true, autoRedact, alreadyCleaned = false } = {}) {
   if (stmts.msgExists.get(m.id)) return;
   const cleanContent =
     alreadyCleaned === true
       ? String(m.content ?? "").trim()
-      : stripSystemWrappers(m.content, { source: m.source, role: m.role, stripPrivateTags });
+      : stripSystemWrappers(m.content, { source: m.source, role: m.role, stripPrivateTags, autoRedact });
   if (!cleanContent) return;
 
-  ensureMessageSession(m, stmts, state);
+  ensureMessageSession(m, stmts, state, { autoRedact });
   const nextTurn = state.turnMap.get(m.session_id) ?? Number(stmts.maxTurn.get(m.session_id)?.m ?? -1) + 1;
   state.turnMap.set(m.session_id, nextTurn + 1);
 
@@ -383,7 +384,7 @@ function ingestMessage(m, stmts, state, { stripPrivateTags = true, alreadyCleane
 export function ingestBatch(
   db,
   { sessions = [], messages = [] },
-  { stripPrivateTags = true, alreadyCleaned = false } = {},
+  { stripPrivateTags = true, autoRedact, alreadyCleaned = false } = {},
 ) {
   if (sessions.length === 0 && messages.length === 0) return { sessionsUpserted: 0, messagesInserted: 0 };
   const stmts = prepareIngestStatements(db);
@@ -396,14 +397,15 @@ export function ingestBatch(
     for (const s of sessions) {
       const c = toIsoAndMs(s.created_at_ms ?? s.created_at);
       const u = toIsoAndMs(s.updated_at_ms ?? s.updated_at ?? c.ms);
-      const title = sanitizeSingleLine(s.title || "");
+      const rawTitle = alreadyCleaned === true ? (s.title || "") : redactSecrets(s.title || "", autoRedact);
+      const title = sanitizeSingleLine(rawTitle);
       const project = s.project ?? null;
       const projectNorm = normalizeProjectPath(project) || null;
       stmts.upsertSession.run(s.id, s.source, title, project, projectNorm, c.iso, c.ms, u.iso, u.ms);
       state.titleMap.set(s.id, title);
       state.sessionsUpserted += 1;
     }
-    for (const m of messages) ingestMessage(m, stmts, state, { stripPrivateTags, alreadyCleaned });
+    for (const m of messages) ingestMessage(m, stmts, state, { stripPrivateTags, autoRedact, alreadyCleaned });
     for (const sid of state.touched) stmts.refreshCount.run(sid);
     for (const [sid, ms] of state.lastUserMsBySession) stmts.updateLastUserAt.run(ms, ms, sid);
   });
@@ -1042,6 +1044,7 @@ export function saveExplicitMemory(
     id = null,
     now = new Date(),
     stripPrivateTags = true,
+    autoRedact = undefined,
   } = {},
 ) {
   const shouldStripPrivate = stripPrivateTags !== false;
@@ -1050,14 +1053,19 @@ export function saveExplicitMemory(
     source: cleanSource,
     role: "explicit",
     stripPrivateTags: shouldStripPrivate,
+    autoRedact,
   }).trim();
   if (!cleanContent) {
     throw new Error("Explicit memory content must be a non-empty string");
   }
-  const rawCategory =
+  const strippedCategory =
     shouldStripPrivate && category !== null && category !== undefined ? stripPrivateTagBlocks(category) : category;
-  const rawProject =
+  const strippedProject =
     shouldStripPrivate && project !== null && project !== undefined ? stripPrivateTagBlocks(project) : project;
+  const rawCategory =
+    strippedCategory !== null && strippedCategory !== undefined ? redactSecrets(strippedCategory, autoRedact) : strippedCategory;
+  const rawProject =
+    strippedProject !== null && strippedProject !== undefined ? redactSecrets(strippedProject, autoRedact) : strippedProject;
   const cleanCategory = normalizeOptionalTag(rawCategory);
   const cleanProject = normalizeOptionalTag(rawProject);
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
@@ -1209,8 +1217,11 @@ export function editExplicitMemory(
     clearProject = false,
     expectedUpdatedAt = null,
     now = new Date(),
+    stripPrivateTags = true,
+    autoRedact = undefined,
   } = {},
 ) {
+  const shouldStripPrivate = stripPrivateTags !== false;
   const cleanId = normalizeOptionalTag(id);
   if (!cleanId) {
     throw new Error("Explicit memory 'id' is required to edit a memory");
@@ -1244,16 +1255,29 @@ export function editExplicitMemory(
     }
 
     const nextContent = hasContent
-      ? stripSystemWrappers(String(content ?? ""), { source: existing.source || "explicit", role: "explicit" }).trim()
+      ? stripSystemWrappers(String(content ?? ""), {
+          source: existing.source || "explicit",
+          role: "explicit",
+          stripPrivateTags: shouldStripPrivate,
+          autoRedact,
+        }).trim()
       : existing.content;
     if (hasContent && (content === null || !nextContent)) {
       throw new Error("Explicit memory content must be a non-empty string");
     }
+    const cleanEditCategory =
+      hasCategory && !clearCategory && category !== null
+        ? redactSecrets(shouldStripPrivate ? stripPrivateTagBlocks(category) : category, autoRedact)
+        : category;
+    const cleanEditProject =
+      hasProject && !clearProject && project !== null
+        ? redactSecrets(shouldStripPrivate ? stripPrivateTagBlocks(project) : project, autoRedact)
+        : project;
     const nextCategory = hasCategory
-      ? (clearCategory || category === null ? null : normalizeOptionalTag(category))
+      ? (clearCategory || category === null ? null : normalizeOptionalTag(cleanEditCategory))
       : (existing.category || null);
     const nextProject = hasProject
-      ? (clearProject || project === null ? null : normalizeOptionalTag(project))
+      ? (clearProject || project === null ? null : normalizeOptionalTag(cleanEditProject))
       : (existing.project || null);
     const searchText = segmentForFts([nextContent, nextCategory, nextProject].filter(Boolean).join(" "));
 

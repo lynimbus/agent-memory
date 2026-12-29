@@ -419,9 +419,9 @@ function searchArchive(ctx, opts = {}) {
   return searchArchiveWithProviders(ctx, opts, syncReadProviders);
 }
 
-function saveExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
+function saveExplicit({ archiveDbPath, excludedProjects, stripPrivateTags, autoRedact }, opts = {}) {
   return withArchiveDb(archiveDbPath, (db) =>
-    saveExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
+    saveExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags, autoRedact }),
   );
 }
 
@@ -442,7 +442,7 @@ function listExplicit(ctx, opts = {}) {
   return listExplicitWithProviders(ctx, opts, syncReadProviders);
 }
 
-function editExplicit({ archiveDbPath }, opts = {}) {
+function editExplicit({ archiveDbPath, stripPrivateTags, autoRedact }, opts = {}) {
   const cleanId = opts?.id ? String(opts.id).trim() : "";
   if (!cleanId) {
     throw new Error("Explicit memory 'id' is required to edit a memory");
@@ -459,7 +459,9 @@ function editExplicit({ archiveDbPath }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) {
     throw new Error(`Explicit memory not found: ${cleanId}`);
   }
-  return withArchiveDb(archiveDbPath, (db) => editExplicitMemory(db, opts));
+  return withArchiveDb(archiveDbPath, (db) =>
+    editExplicitMemory(db, { ...opts, stripPrivateTags, autoRedact }),
+  );
 }
 
 function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
@@ -617,6 +619,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
   const obeliskPath = obeliskEnabled ? cfg.sources.obelisk.dbPath : null;
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
   const stripPrivateTags = cfg.privacy?.stripPrivateTags !== false;
+  const autoRedact = cfg.privacy?.autoRedact;
   const ctx = {
     archiveDbPath: cfg.archiveDbPath,
     obeliskPath,
@@ -624,6 +627,7 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     excludedProjects,
     isExcludedProject: compileProjectMatcher(excludedProjects),
     stripPrivateTags,
+    autoRedact,
     onWarning: typeof onWarning === "function" ? onWarning : null,
   };
 

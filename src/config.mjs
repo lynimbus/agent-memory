@@ -9,8 +9,9 @@ import os from "node:os";
 import path from "node:path";
 
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./i18n.mjs";
+import { normalizeAutoRedactConfig } from "./redact.mjs";
 
-export { normalizeLanguage };
+export { normalizeAutoRedactConfig, normalizeLanguage };
 
 export function expandHome(p) {
   if (!p || typeof p !== "string") return p;
@@ -345,6 +346,12 @@ export const DEFAULT_CONFIG = {
   privacy: {
     stripPrivateTags: true,
     excludedProjects: [],
+    autoRedact: {
+      enabled: true,
+      includeGeneric: false,
+      disabledPatterns: [],
+      customPatterns: [],
+    },
   },
   backup: {
     dir: null,
@@ -871,6 +878,7 @@ export function loadConfig(overrides = {}) {
     privacy: {
       stripPrivateTags: cfg.privacy?.stripPrivateTags !== false,
       excludedProjects: normalizeExcludedProjects(cfg.privacy?.excludedProjects),
+      autoRedact: normalizeAutoRedactConfig(cfg.privacy?.autoRedact, configWarnings),
     },
     sources: {
       alma: {

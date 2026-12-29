@@ -707,12 +707,30 @@ test("loadConfig privacy precedence (overrides > AGENT_MEMORY_EXCLUDED_PROJECTS 
 
     // 1. Defaults
     const defaultsCfg = withEnv({}, () => loadConfig({ configPath: missingCfgPath }));
-    assert.deepEqual(defaultsCfg.privacy, { stripPrivateTags: true, excludedProjects: [] });
+    assert.deepEqual(defaultsCfg.privacy, {
+      stripPrivateTags: true,
+      excludedProjects: [],
+      autoRedact: {
+        enabled: true,
+        includeGeneric: false,
+        disabledPatterns: [],
+        customPatterns: [],
+      },
+    });
 
     // 2. Backwards compatibility when privacy block is omitted from config.json
     fs.writeFileSync(legacyCfgPath, JSON.stringify({ dataDir: path.join(root, "state") }));
     const legacyCfg = withEnv({}, () => loadConfig({ configPath: legacyCfgPath }));
-    assert.deepEqual(legacyCfg.privacy, { stripPrivateTags: true, excludedProjects: [] });
+    assert.deepEqual(legacyCfg.privacy, {
+      stripPrivateTags: true,
+      excludedProjects: [],
+      autoRedact: {
+        enabled: true,
+        includeGeneric: false,
+        disabledPatterns: [],
+        customPatterns: [],
+      },
+    });
 
     // 3. config.json overrides defaults with ~ expansion
     fs.writeFileSync(
@@ -755,7 +773,16 @@ test("loadConfig privacy precedence (overrides > AGENT_MEMORY_EXCLUDED_PROJECTS 
     assert.deepEqual(overrideCfg.privacy.excludedProjects, [path.join(root, "cli-secret")]);
 
     // 6. DEFAULT_CONFIG remains unmutated
-    assert.deepEqual(DEFAULT_CONFIG.privacy, { stripPrivateTags: true, excludedProjects: [] });
+    assert.deepEqual(DEFAULT_CONFIG.privacy, {
+      stripPrivateTags: true,
+      excludedProjects: [],
+      autoRedact: {
+        enabled: true,
+        includeGeneric: false,
+        disabledPatterns: [],
+        customPatterns: [],
+      },
+    });
 
     // 7. isProjectExcluded matching rules
     const rules = normalizeExcludedProjects([
@@ -782,6 +809,7 @@ test("loadConfig privacy precedence (overrides > AGENT_MEMORY_EXCLUDED_PROJECTS 
       assert.match(hmNix, /stripPrivateTags\s*=\s*cfg\.privacy\.stripPrivateTags;/);
       assert.match(hmNix, /excludedProjects\s*=\s*cfg\.privacy\.excludedProjects;/);
       assert.match(hmNix, /excludedProjects\s*=\s*lib\.mkOption/);
+      assert.match(hmNix, /autoRedact\s*=\s*\{/);
     }
   } finally {
     if (savedHome === undefined) delete process.env.HOME;

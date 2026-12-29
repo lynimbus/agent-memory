@@ -54,6 +54,12 @@ let
     privacy = {
       stripPrivateTags = cfg.privacy.stripPrivateTags;
       excludedProjects = cfg.privacy.excludedProjects;
+      autoRedact = {
+        enabled = cfg.privacy.autoRedact.enabled;
+        includeGeneric = cfg.privacy.autoRedact.includeGeneric;
+        disabledPatterns = cfg.privacy.autoRedact.disabledPatterns;
+        customPatterns = cfg.privacy.autoRedact.customPatterns;
+      };
     };
     sources = {
       alma = {
@@ -356,6 +362,46 @@ in
         type = lib.types.listOf lib.types.str;
         default = [ ];
         description = "List of project paths or glob patterns excluded from archiving, federated queries, Dreaming, and Recommender.";
+      };
+      autoRedact = {
+        enabled = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Automatically redact matched API keys, tokens, PEM private keys, and URL credentials with inline placeholders.";
+        };
+        includeGeneric = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Enable opt-in generic secret patterns (password, token, bearer, basic_auth).";
+        };
+        disabledPatterns = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "List of built-in redaction pattern IDs to disable.";
+        };
+        customPatterns = lib.mkOption {
+          type = lib.types.listOf (
+            lib.types.either lib.types.str (
+              lib.types.submodule {
+                options = {
+                  id = lib.mkOption {
+                    type = lib.types.str;
+                    default = "custom";
+                  };
+                  pattern = lib.mkOption {
+                    type = lib.types.str;
+                  };
+                  flags = lib.mkOption {
+                    type = lib.types.str;
+                    default = "";
+                  };
+                };
+              }
+            )
+          );
+          default = [ ];
+          description = "Custom regex strings or { id, pattern, flags } rules to redact in addition to built-in patterns.";
+        };
       };
     };
 

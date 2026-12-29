@@ -226,6 +226,8 @@
                 .dataDir == "/home/tester/.local/state/agent-memory"
                 and .language == "en"
                 and .privacy.stripPrivateTags == true
+                and .privacy.autoRedact.enabled == true
+                and .privacy.autoRedact.includeGeneric == false
                 and .dreaming.apiUrl == null
                 and .dreaming.apiKeyFile == null
                 and .dreaming.maxMemoryChars == 2000

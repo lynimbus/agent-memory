@@ -12,6 +12,7 @@ import fs from "node:fs";
 
 import { isEnabled } from "./config.mjs";
 import { DEFAULT_LANGUAGE, formatOmittedTurnsMarker } from "./i18n.mjs";
+import { redactSecrets } from "./redact.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
@@ -54,10 +55,11 @@ function formatTimestampUtc(iso) {
 
 const SESSION_BATCH_SIZE = 16;
 
-function cleanUserMessages(rawMessages, { filterNoise }) {
+function cleanUserMessages(rawMessages, { filterNoise, autoRedact }) {
   const cleaned = [];
   for (const m of rawMessages) {
-    const line = sanitizeSingleLine(m.content).replace(/\s*\|{4,}\s*/g, " | ").trim();
+    const redacted = redactSecrets(m.content, autoRedact);
+    const line = sanitizeSingleLine(redacted).replace(/\s*\|{4,}\s*/g, " | ").trim();
     if (!line) continue;
     if (filterNoise && (isSyntheticUserMessage(line) || isDispatchTemplateMessage(line))) continue;
     if (isLowInformationQuery(line)) continue;
@@ -70,9 +72,9 @@ function cleanUserMessages(rawMessages, { filterNoise }) {
 
 function selectSessionUserMessages(
   rawMessages,
-  { maxMsgChars, maxMsgsPerSession, filterNoise, language = DEFAULT_LANGUAGE },
+  { maxMsgChars, maxMsgsPerSession, filterNoise, language = DEFAULT_LANGUAGE, autoRedact },
 ) {
-  const cleaned = cleanUserMessages(rawMessages, { filterNoise });
+  const cleaned = cleanUserMessages(rawMessages, { filterNoise, autoRedact });
   if (cleaned.length === 0) return { parts: [], turnCount: 0 };
 
   if (cleaned.length > maxMsgsPerSession) {
@@ -103,6 +105,7 @@ export function buildRecentConversations(
     maxTotalChars = cfg.recentConversations?.maxTotalChars ?? 4500,
     filterNoise = cfg.recentConversations?.filterNoise ?? true,
     language = cfg?.language ?? DEFAULT_LANGUAGE,
+    autoRedact = cfg?.privacy?.autoRedact,
     store = createStoreApi(cfg),
   } = {},
 ) {
@@ -137,8 +140,8 @@ export function buildRecentConversations(
       }
 
       if (loaded.truncated) {
-        const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise });
-        const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise });
+        const headCleaned = cleanUserMessages(loaded.headMessages, { filterNoise, autoRedact });
+        const tailCleaned = cleanUserMessages(loaded.tailMessages, { filterNoise, autoRedact });
         if (
           maxMsgsPerSession >= 2 &&
           loaded.headMessages.length > 0 &&
@@ -197,6 +200,7 @@ export function buildRecentConversations(
           maxMsgsPerSession,
           filterNoise,
           language,
+          autoRedact,
         });
         userTurns = selected.parts;
         turnCount = selected.turnCount;
@@ -205,7 +209,7 @@ export function buildRecentConversations(
       if (userTurns.length === 0) continue;
 
       const ts = formatTimestampUtc(conv.last_user_at);
-      const title = sanitizeSingleLine(conv.title || "");
+      const title = sanitizeSingleLine(redactSecrets(conv.title || "", autoRedact));
       const headerParts = [ts, conv.source];
       if (!isRedundantTitle(title, userTurns[0] || "")) {
         headerParts.push(truncateText(title, 48));

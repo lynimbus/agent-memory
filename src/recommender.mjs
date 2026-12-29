@@ -25,6 +25,7 @@ import {
   getRecommenderFallbackReason,
   normalizeLanguage,
 } from "./i18n.mjs";
+import { redactSecrets } from "./redact.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   canonicalSessionKey,
@@ -268,7 +269,8 @@ async function runL1IndexFallback({
   decisionAdapter,
   useReadWorker,
 }) {
-  const entries = parseIndexEntries(indexMd);
+  const autoRedact = cfg.privacy?.autoRedact;
+  const entries = parseIndexEntries(redactSecrets(indexMd, autoRedact));
   if (entries.length === 0) {
     return { hits: [], protocol: null, model: null, latencyMs: 0, attempted: false };
   }
@@ -284,7 +286,7 @@ async function runL1IndexFallback({
         source: e.source,
         date: e.date,
         title: e.sessionId,
-        text: e.text,
+        text: redactSecrets(e.text, autoRedact),
       })),
       maxSelected: Math.min(DEFAULT_L1_MAX_PICKS, maxPicks),
       minScore: cfg.recommender?.minScore ?? 0.25,
@@ -429,7 +431,7 @@ function countUniqueCandidates(rawHits) {
   return count;
 }
 
-function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = Infinity) {
+function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = Infinity, { autoRedact = undefined } = {}) {
   const hitByIdx = [];
   const seenIds = new Set();
   const seenManifestSessions = new Set();
@@ -449,10 +451,10 @@ function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = In
       idx,
       source: h.source,
       date: String(h.created_at || "").slice(0, 10),
-      title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
-      ...(h.project ? { project: sanitizeSingleLine(h.project).slice(0, 120) } : {}),
+      title: sanitizeSingleLine(redactSecrets(h.session_title || "", autoRedact)).slice(0, 60),
+      ...(h.project ? { project: sanitizeSingleLine(redactSecrets(h.project, autoRedact)).slice(0, 120) } : {}),
       role: h.role,
-      snippet: extractFocusedSnippet(h.content, terms, snippetChars),
+      snippet: extractFocusedSnippet(redactSecrets(h.content, autoRedact), terms, snippetChars),
     });
   }
   return { hitByIdx, manifest, candidateCount };
@@ -565,6 +567,7 @@ async function selectWithLlmOrFallback({
 
   if (mode === "auto" || mode === "llm") {
     try {
+      const autoRedact = cfg.privacy?.autoRedact;
       const { indexMd } = readCurrentMemory(cfg);
       const endpoint = resolveRecommenderEndpoint(cfg);
       const scoreRes = await scoreCandidates(
@@ -572,7 +575,7 @@ async function selectWithLlmOrFallback({
           prompt: cleanPrompt,
           cwd,
           project,
-          indexSnippet: indexMd,
+          indexSnippet: redactSecrets(indexMd, autoRedact),
           candidates: manifest.map((m) => ({
             idx: m.idx,
             source: m.source,
@@ -666,7 +669,9 @@ export async function recommendContext(
 ) {
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
-  const sanitizedPrompt = shouldStripPrivate ? stripPrivateTags(prompt) : String(prompt ?? "");
+  const autoRedact = cfg.privacy?.autoRedact;
+  const strippedPrompt = shouldStripPrivate ? stripPrivateTags(prompt) : String(prompt ?? "");
+  const sanitizedPrompt = redactSecrets(strippedPrompt, autoRedact);
   const cleanPrompt = sanitizeSingleLine(sanitizedPrompt);
   const cleanCwd = normalizeProjectPath(cwd) || null;
   const cleanProject = normalizeProjectPath(project) || null;
@@ -855,7 +860,7 @@ export async function recommendContext(
 
   const needsManifest = effectiveMode === "auto" || effectiveMode === "llm";
   const { hitByIdx, manifest, candidateCount } = needsManifest
-    ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap)
+    ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap, { autoRedact })
     : { hitByIdx: [], manifest: [], candidateCount: countUniqueCandidates(rawHits) };
   if (candidateCount === 0) {
     return {

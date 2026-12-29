@@ -18,6 +18,7 @@ import {
   getDreamingSystemPrompt,
 } from "./i18n.mjs";
 import { callOpenAiJsonChat } from "./llm.mjs";
+import { redactSecrets } from "./redact.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
   atomicWriteText,
@@ -331,7 +332,7 @@ function trimSingleSessionBlockToBudget(header, turnLines, budget) {
 
 export function formatTranscriptForDreaming(
   messages,
-  { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = 450 } = {},
+  { maxInputChars = 32_000, maxMsgChars = 1200, maxAssistantChars = 450, autoRedact = undefined } = {},
 ) {
   const budget = Math.max(1, Number(maxInputChars) || 32_000);
   const bySession = new Map();
@@ -355,17 +356,19 @@ export function formatTranscriptForDreaming(
       continue;
     }
 
-    const header = `### [${first.source} | ${sid}] ${first.session_title || "(untitled)"}`;
+    const safeTitle = redactSecrets(first.session_title || "", autoRedact);
+    const header = `### [${first.source} | ${sid}] ${safeTitle || "(untitled)"}`;
     const turnLines = [];
     let latestTsMs = -Infinity;
     for (const m of list) {
       if (m.role === "tool") continue;
       if (m.role === "user" && isSyntheticUserMessage(m.content)) continue;
       const date = String(m.created_at || "").slice(0, 16).replace("T", " ");
+      const redactedContent = redactSecrets(m.content, autoRedact);
       const body =
         m.role === "user"
-          ? truncateText(m.content, maxMsgChars)
-          : compactAssistantContent(m.content, Math.min(maxMsgChars, maxAssistantChars));
+          ? truncateText(redactedContent, maxMsgChars)
+          : compactAssistantContent(redactedContent, Math.min(maxMsgChars, maxAssistantChars));
       if (!body) continue;
       turnLines.push(`[${date}] ${m.role}: ${body}`);
       const ts = getMessageTimestampMs(m);
@@ -433,15 +436,15 @@ export function formatTranscriptForDreaming(
   };
 }
 
-function formatExplicitConstraints(items, { includeForgottenAt = false } = {}) {
+function formatExplicitConstraints(items, { includeForgottenAt = false, autoRedact = undefined } = {}) {
   if (!Array.isArray(items) || items.length === 0) return "";
   return items
     .map((m) => {
       const tags = [m.id];
-      if (m.category) tags.push(sanitizeSingleLine(m.category));
-      if (m.project) tags.push(`project:${sanitizeSingleLine(m.project)}`);
+      if (m.category) tags.push(sanitizeSingleLine(redactSecrets(m.category, autoRedact)));
+      if (m.project) tags.push(`project:${sanitizeSingleLine(redactSecrets(m.project, autoRedact))}`);
       if (includeForgottenAt && m.forgotten_at) tags.push(`forgotten:${String(m.forgotten_at).slice(0, 10)}`);
-      return `- [${tags.join(" | ")}] ${sanitizeSingleLine(m.content)}`;
+      return `- [${tags.join(" | ")}] ${sanitizeSingleLine(redactSecrets(m.content, autoRedact))}`;
     })
     .join("\n");
 }
@@ -549,11 +552,15 @@ export async function callDreamingLlm(
     maxMemoryChars,
     maxIndexChars,
     language = DEFAULT_LANGUAGE,
+    autoRedact = undefined,
   },
   { apiUrl, apiKey, model, timeoutMs = 120_000, fetchImpl = fetch },
 ) {
-  const explicitBlock = formatExplicitConstraints(explicitMemories);
-  const forgottenBlock = formatExplicitConstraints(forgottenMemories, { includeForgottenAt: true });
+  const safeMemoryMd = redactSecrets(memoryMd, autoRedact);
+  const safeIndexMd = redactSecrets(indexMd, autoRedact);
+  const safeTranscript = redactSecrets(transcript, autoRedact);
+  const explicitBlock = formatExplicitConstraints(explicitMemories, { autoRedact });
+  const forgottenBlock = formatExplicitConstraints(forgottenMemories, { includeForgottenAt: true, autoRedact });
 
   const systemPrompt = getDreamingSystemPrompt(language);
   const nowMs = Date.parse(String(nowIso ?? ""));
@@ -566,11 +573,11 @@ export async function callDreamingLlm(
       staleCutoffDate,
       maxMemoryChars,
       maxIndexChars,
-      memoryMd,
-      indexMd,
+      memoryMd: safeMemoryMd,
+      indexMd: safeIndexMd,
       explicitBlock,
       forgottenBlock,
-      transcript,
+      transcript: safeTranscript,
     },
     language,
   );
@@ -623,6 +630,7 @@ export function prepareDreaming(
           maxInputChars: cfg.dreaming.maxInputChars,
           maxMsgChars: cfg.dreaming.maxMsgChars,
           maxAssistantChars: cfg.dreaming.maxAssistantChars ?? 450,
+          autoRedact: cfg.privacy?.autoRedact,
         })
       : { transcript: "", includedSessionCount: 0, omittedSessionCount: 0, truncated: false };
 
@@ -688,6 +696,7 @@ export async function synthesizeDreaming(
       maxMemoryChars: cfg.dreaming.maxMemoryChars,
       maxIndexChars: cfg.dreaming.maxIndexChars,
       language: cfg.language,
+      autoRedact: cfg.privacy?.autoRedact,
     },
     {
       apiUrl: cfg.dreaming.apiUrl || cfg.apiUrl,

@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { compileProjectMatcher, isEnabled, normalizeProjectPath } from "./config.mjs";
+import { redactSecrets } from "./redact.mjs";
 import { getMeta, ingestBatch, setMeta, withArchiveDb, withReadonlyDb } from "./store.mjs";
 import { sanitizeSingleLine, stripPrivateTags, stripSystemWrappers, toIsoAndMs } from "./utils.mjs";
 
@@ -107,6 +108,7 @@ export function formatToolResultForL2(
     source = "unknown",
     maxBytes = TOOL_RESULT_MAX_BYTES,
     stripPrivateTags: shouldStripPrivate = true,
+    autoRedact = undefined,
   } = {},
 ) {
   const rawText = extractToolResultRawText(rawResult);
@@ -114,6 +116,7 @@ export function formatToolResultForL2(
     source,
     role: "tool",
     stripPrivateTags: shouldStripPrivate,
+    autoRedact,
   });
   const hasNonZeroExit = typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0;
   const matchesNonZeroExit = cleanText ? TOOL_RESULT_NONZERO_EXIT_RE.test(cleanText) : false;
@@ -165,7 +168,7 @@ function detectAlmaProjectColumn(roDb) {
   return null;
 }
 
-function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = true } = {}) {
+function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = true, autoRedact = undefined } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(rawJson);
@@ -183,6 +186,7 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
       exitCode: extractExplicitExitCode(parsed),
       source: "alma",
       stripPrivateTags: shouldStripPrivate,
+      autoRedact,
     });
     if (!formatted) return { status: "skipped" };
     return { status: "ok", messages: [{ role: "tool", content: formatted, model: null }] };
@@ -213,6 +217,7 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
             exitCode: extractExplicitExitCode(ti) ?? extractExplicitExitCode(ti.result),
             source: "alma",
             stripPrivateTags: shouldStripPrivate,
+            autoRedact,
           });
           if (formatted) {
             toolMessages.push({
@@ -230,6 +235,7 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
           exitCode: extractExplicitExitCode(p),
           source: "alma",
           stripPrivateTags: shouldStripPrivate,
+          autoRedact,
         });
         if (formatted) {
           toolMessages.push({
@@ -254,6 +260,7 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
           exitCode: extractExplicitExitCode(item),
           source: "alma",
           stripPrivateTags: shouldStripPrivate,
+          autoRedact,
         });
         if (formatted) {
           toolMessages.push({
@@ -272,6 +279,7 @@ function extractAlmaMessage(rawJson, { stripPrivateTags: shouldStripPrivate = tr
     source: "alma",
     role,
     stripPrivateTags: shouldStripPrivate,
+    autoRedact,
   });
   if (text) {
     out.push({ role, content: text, model: parsed.model || parsed.metadata?.model || null });
@@ -340,6 +348,7 @@ export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } =
   }
 
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
+  const autoRedact = cfg.privacy?.autoRedact;
   const isExcluded = compileProjectMatcher(cfg.privacy?.excludedProjects);
 
   // Capture DB and -wal fingerprints before opening the database so concurrent
@@ -398,7 +407,7 @@ export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } =
           continue;
         }
 
-        const extracted = extractAlmaMessage(r.message, { stripPrivateTags: shouldStripPrivate });
+        const extracted = extractAlmaMessage(r.message, { stripPrivateTags: shouldStripPrivate, autoRedact });
         if (extracted.status === "parse_error") {
           parseErrCount += 1;
           pushErrorSample(samples, {
@@ -419,7 +428,8 @@ export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } =
         if (!sessionMap.has(r.thread_id)) {
           const tc = toIsoAndMs(r.thread_created_at ?? r.created_at);
           const tu = toIsoAndMs(r.thread_updated_at ?? r.created_at);
-          const cleanTitle = shouldStripPrivate ? stripPrivateTags(r.thread_title || "") : (r.thread_title || "");
+          const strippedTitle = shouldStripPrivate ? stripPrivateTags(r.thread_title || "") : (r.thread_title || "");
+          const cleanTitle = redactSecrets(strippedTitle, autoRedact);
           sessionMap.set(r.thread_id, {
             id: `alma:${r.thread_id}`,
             source: "alma",
@@ -459,7 +469,7 @@ export function collectAlma(cfg, { full = false, ingestBatchFn = ingestBatch } =
     const stats = ingestBatchFn(
       archiveDb,
       { sessions, messages },
-      { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
+      { stripPrivateTags: shouldStripPrivate, autoRedact, alreadyCleaned: true },
     );
     const cursorAdvanced = Boolean(
       newRowCursor &&
@@ -503,7 +513,7 @@ function extractAntigravityProject(obj) {
   return null;
 }
 
-function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPrivate = true } = {}) {
+function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPrivate = true, autoRedact = undefined } = {}) {
   const step = obj.step_index;
   const ts = toIsoAndMs(obj.created_at);
 
@@ -512,6 +522,7 @@ function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPriva
       source: "antigravity",
       role: "user",
       stripPrivateTags: shouldStripPrivate,
+      autoRedact,
     });
     if (!text) return null;
     return {
@@ -547,6 +558,7 @@ function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPriva
       source: "antigravity",
       role: "assistant",
       stripPrivateTags: shouldStripPrivate,
+      autoRedact,
     });
     if (!text) return null;
     return {
@@ -575,6 +587,7 @@ function parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPriva
       exitCode: extractExplicitExitCode(obj),
       source: "antigravity",
       stripPrivateTags: shouldStripPrivate,
+      autoRedact,
     });
     if (!formatted) return null;
     return {
@@ -722,7 +735,7 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
         if (!project) {
           project = extractAntigravityProject(obj);
         }
-        const msg = parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPrivate });
+        const msg = parseAntigravityEvent(obj, convId, { stripPrivateTags: shouldStripPrivate, autoRedact: cfg.privacy?.autoRedact });
         if (!msg) return;
         if (!firstTs) firstTs = { iso: msg.created_at, ms: msg.created_at_ms };
         lastTs = { iso: msg.created_at, ms: msg.created_at_ms };
@@ -812,7 +825,7 @@ export function collectAntigravity(cfg, { full = false, ingestBatchFn = ingestBa
         ? ingestBatchFn(
             archiveDb,
             { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate, alreadyCleaned: true },
+            { stripPrivateTags: shouldStripPrivate, autoRedact: cfg.privacy?.autoRedact, alreadyCleaned: true },
           )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 
@@ -988,7 +1001,7 @@ function extractTextBlocks(content, { includeToolUse = true } = {}) {
   return parts;
 }
 
-function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldStripPrivate = true } = {}) {
+function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldStripPrivate = true, autoRedact = undefined } = {}) {
   if (!obj || typeof obj !== "object") return [];
   if (obj.isMeta === true) return [];
 
@@ -1007,6 +1020,7 @@ function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldS
     source: "claude",
     role,
     stripPrivateTags: shouldStripPrivate,
+    autoRedact,
   });
 
   const ts = toIsoAndMs(obj.timestamp ?? obj.created_at ?? obj.createdAt);
@@ -1041,6 +1055,7 @@ function parseClaudeRecords(obj, { sessionId, lineSeq, stripPrivateTags: shouldS
         exitCode: extractExplicitExitCode(item) ?? extractExplicitExitCode(toolResultMeta),
         source: "claude",
         stripPrivateTags: shouldStripPrivate,
+        autoRedact,
       });
       if (!formatted) continue;
       const trKey = typeof item.tool_use_id === "string" && item.tool_use_id.trim()
@@ -1190,6 +1205,7 @@ export function collectClaude(cfg, { full = false } = {}) {
             sessionId,
             lineSeq,
             stripPrivateTags: shouldStripPrivate,
+            autoRedact: cfg.privacy?.autoRedact,
           });
           if (parsedMsgs.length === 0) return;
           for (const msg of parsedMsgs) {
@@ -1248,7 +1264,7 @@ export function collectClaude(cfg, { full = false } = {}) {
         ? ingestBatch(
             archiveDb,
             { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
+            { stripPrivateTags: shouldStripPrivate, autoRedact: cfg.privacy?.autoRedact },
           )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 
@@ -1272,7 +1288,7 @@ export function collectClaude(cfg, { full = false } = {}) {
 
 function parseCodexRecord(
   obj,
-  { sessionId, lineSeq, fallbackModel = null, stripPrivateTags: shouldStripPrivate = true } = {},
+  { sessionId, lineSeq, fallbackModel = null, stripPrivateTags: shouldStripPrivate = true, autoRedact = undefined } = {},
 ) {
   if (!obj || typeof obj !== "object") return null;
 
@@ -1301,6 +1317,7 @@ function parseCodexRecord(
         exitCode: extractExplicitExitCode(p),
         source: "codex",
         stripPrivateTags: shouldStripPrivate,
+        autoRedact,
       });
       if (!formatted) return null;
       const ts = toIsoAndMs(obj.timestamp ?? p.timestamp ?? obj.created_at ?? obj.createdAt);
@@ -1345,6 +1362,7 @@ function parseCodexRecord(
     source: "codex",
     role,
     stripPrivateTags: shouldStripPrivate,
+    autoRedact,
   });
   if (!text) return null;
 
@@ -1506,6 +1524,7 @@ export function collectCodex(cfg, { full = false } = {}) {
             lineSeq,
             fallbackModel: model,
             stripPrivateTags: shouldStripPrivate,
+            autoRedact: cfg.privacy?.autoRedact,
           });
           if (!parsed) return;
 
@@ -1573,7 +1592,7 @@ export function collectCodex(cfg, { full = false } = {}) {
         ? ingestBatch(
             archiveDb,
             { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
+            { stripPrivateTags: shouldStripPrivate, autoRedact: cfg.privacy?.autoRedact },
           )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 
@@ -1720,7 +1739,7 @@ function extractCursorProjectFromObj(obj, fallbackProject = null) {
   return fallbackProject;
 }
 
-function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivate, isExcluded }) {
+function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivate, autoRedact, isExcluded }) {
   const tables = new Set(
     roDb
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1763,6 +1782,7 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
         source: "cursor",
         role,
         stripPrivateTags: shouldStripPrivate,
+        autoRedact,
       });
       if (!text) {
         skippedRows += 1;
@@ -1797,7 +1817,8 @@ function extractCursorSessionsFromDb(roDb, { workspaceProject, shouldStripPrivat
     const tc = createdAt ? toIsoAndMs(createdAt) : firstTs;
     const tu = updatedAt ? toIsoAndMs(updatedAt) : lastTs;
     const rawTitle = title || firstUserTitle || sid;
-    const cleanTitle = shouldStripPrivate ? stripPrivateTags(rawTitle) : rawTitle;
+    const strippedTitle = shouldStripPrivate ? stripPrivateTags(rawTitle) : rawTitle;
+    const cleanTitle = redactSecrets(strippedTitle, autoRedact);
 
     const fullSessionId = `cursor:${sid}`;
     if (!sessionMap.has(fullSessionId)) {
@@ -2037,6 +2058,7 @@ export function collectCursor(cfg, { full = false } = {}) {
           extractCursorSessionsFromDb(roDb, {
             workspaceProject,
             shouldStripPrivate,
+            autoRedact: cfg.privacy?.autoRedact,
             isExcluded,
           }),
         );
@@ -2071,7 +2093,7 @@ export function collectCursor(cfg, { full = false } = {}) {
         ? ingestBatch(
             archiveDb,
             { sessions: pendingSessions, messages: pendingMessages },
-            { stripPrivateTags: shouldStripPrivate },
+            { stripPrivateTags: shouldStripPrivate, autoRedact: cfg.privacy?.autoRedact },
           )
         : { sessionsUpserted: 0, messagesInserted: 0 };
 

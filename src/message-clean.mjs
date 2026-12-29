@@ -2,6 +2,8 @@
  * Session normalization and message/noise cleaning utilities.
  */
 
+import { redactSecrets } from "./redact.mjs";
+
 const NOISE_TITLE_PATTERNS = [
   /^⏰\s*cron:/i,
   /^generate a title and a git branch name/i,
@@ -224,29 +226,32 @@ function shouldExtractUserRequest(options) {
  */
 export function stripSystemWrappers(raw, options) {
   const shouldStripPrivate = options?.stripPrivateTags !== false;
+  const autoRedact = options?.autoRedact;
   let text = String(raw ?? "");
   if (!text) return "";
-  if (!text.includes("<") || !SYSTEM_WRAPPER_PRECHECK_RE.test(text)) return text.trim();
-  // Extract inner <USER_REQUEST> when enabled (Antigravity user input format).
-  if (shouldExtractUserRequest(options)) {
-    const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
-    if (userReq) {
-      text = userReq[1];
+  if (text.includes("<") && SYSTEM_WRAPPER_PRECHECK_RE.test(text)) {
+    // Extract inner <USER_REQUEST> when enabled (Antigravity user input format).
+    if (shouldExtractUserRequest(options)) {
+      const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
+      if (userReq) {
+        text = userReq[1];
+      }
     }
+    if (shouldStripPrivate) {
+      text = stripPrivateTags(text);
+    }
+    text = text
+      .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")
+      .replace(/<recalled_memory>[\s\S]*?<\/recalled_memory>/gi, "")
+      .replace(/<memory_blocks>[\s\S]*?<\/memory_blocks>/gi, "")
+      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+      .replace(/<paseo-message\b[^>]*>[\s\S]*?<\/paseo-message>/gi, "")
+      .replace(/<paseo-message\b[^>]*\/?>/gi, "")
+      .replace(/<context_from_earlier_conversation>[\s\S]*?<\/context_from_earlier_conversation>/gi, "")
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
+    text = stripMemoryMarkers(text);
   }
-  if (shouldStripPrivate) {
-    text = stripPrivateTags(text);
-  }
-  text = text
-    .replace(/<!--\s*agent-memory\s*:\s*begin\s*-->[\s\S]*?<!--\s*agent-memory\s*:\s*end\s*-->/gi, "")
-    .replace(/<recalled_memory>[\s\S]*?<\/recalled_memory>/gi, "")
-    .replace(/<memory_blocks>[\s\S]*?<\/memory_blocks>/gi, "")
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
-    .replace(/<paseo-message\b[^>]*>[\s\S]*?<\/paseo-message>/gi, "")
-    .replace(/<paseo-message\b[^>]*\/?>/gi, "")
-    .replace(/<context_from_earlier_conversation>[\s\S]*?<\/context_from_earlier_conversation>/gi, "")
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
-    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
-  return stripMemoryMarkers(text).trim();
+  return redactSecrets(text, autoRedact).trim();
 }
