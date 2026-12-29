@@ -1048,7 +1048,7 @@ function checkSources(cfg) {
   return checks;
 }
 
-function checkMcpConfig(id, targetLabel, jsonPath, serverName) {
+function checkMcpConfig(id, targetLabel, jsonPath, serverName, { rootKey = "mcpServers" } = {}) {
   if (!jsonPath || !fs.existsSync(jsonPath)) {
     return makeCheck(
       id,
@@ -1115,7 +1115,11 @@ function checkMcpConfig(id, targetLabel, jsonPath, serverName) {
       },
     );
   }
-  const server = doc.mcpServers && typeof doc.mcpServers === "object" ? doc.mcpServers[serverName] : null;
+  const serversMap =
+    doc[rootKey] && typeof doc[rootKey] === "object" && !Array.isArray(doc[rootKey])
+      ? doc[rootKey]
+      : null;
+  const server = serversMap ? serversMap[serverName] : null;
   if (!server || typeof server !== "object" || !server.command) {
     return makeCheck(
       id,
@@ -1453,19 +1457,19 @@ function checkPiExtension(extPath) {
   }
 }
 
-function hasMcpJsonServerEntry(jsonPath, serverName) {
+function hasMcpJsonServerEntry(jsonPath, serverName, { rootKey = "mcpServers" } = {}) {
   if (!jsonPath || !fs.existsSync(jsonPath)) return false;
   try {
     const raw = fs.readFileSync(jsonPath, "utf8").trim();
     if (!raw) return false;
     const doc = JSON.parse(raw);
+    const serversMap =
+      doc && typeof doc === "object" && !Array.isArray(doc) ? doc[rootKey] : null;
     return Boolean(
-      doc &&
-        typeof doc === "object" &&
-        !Array.isArray(doc) &&
-        doc.mcpServers &&
-        typeof doc.mcpServers === "object" &&
-        Object.hasOwn(doc.mcpServers, serverName),
+      serversMap &&
+        typeof serversMap === "object" &&
+        !Array.isArray(serversMap) &&
+        Object.hasOwn(serversMap, serverName),
     );
   } catch {
     return false;
@@ -1872,6 +1876,86 @@ function checkTargets(cfg) {
     }
   }
 
+  // VS Code
+  if (cfg.targets?.vscode) {
+    const mcpPath = cfg.targets.vscode.mcpConfigPath;
+    const serverName = cfg.targets.vscode.mcpServerName || "agent-memory";
+    const skip = shouldSkipMissingTarget("vscode", cfg.targets.vscode);
+    if (!skip.skip) {
+      checks.push(checkMcpConfig("target.vscode.mcp", "VS Code", mcpPath, serverName, { rootKey: "servers" }));
+      if (cfg.targets.vscode.injectPrompt !== false && cfg.targets.vscode.instructionsFile) {
+        checks.push(checkMarkerFile("target.vscode.markers", "VS Code", cfg.targets.vscode.instructionsFile));
+        const budgetCheck = checkTargetBudget(
+          "target.vscode.budget",
+          "VS Code",
+          "vscode",
+          cfg.targets.vscode,
+          cfg.targets.vscode.instructionsFile,
+        );
+        if (budgetCheck) checks.push(budgetCheck);
+      }
+    } else if (skip.disabled) {
+      if (hasMcpJsonServerEntry(mcpPath, serverName, { rootKey: "servers" })) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMcpConfig("target.vscode.mcp", "VS Code", mcpPath, serverName, { rootKey: "servers" }),
+            "vscode",
+            cfg.configPath,
+          ),
+        );
+      }
+      if (hasMarkerTag(cfg.targets.vscode.instructionsFile)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.vscode.markers", "VS Code", cfg.targets.vscode.instructionsFile),
+            "vscode",
+            cfg.configPath,
+          ),
+        );
+      }
+    }
+  }
+
+  // Windsurf
+  if (cfg.targets?.windsurf) {
+    const mcpPath = cfg.targets.windsurf.mcpConfigPath;
+    const serverName = cfg.targets.windsurf.mcpServerName || "agent-memory";
+    const skip = shouldSkipMissingTarget("windsurf", cfg.targets.windsurf);
+    if (!skip.skip) {
+      checks.push(checkMcpConfig("target.windsurf.mcp", "Windsurf", mcpPath, serverName));
+      if (cfg.targets.windsurf.injectPrompt !== false && cfg.targets.windsurf.rulesFile) {
+        checks.push(checkMarkerFile("target.windsurf.markers", "Windsurf", cfg.targets.windsurf.rulesFile));
+        const budgetCheck = checkTargetBudget(
+          "target.windsurf.budget",
+          "Windsurf",
+          "windsurf",
+          cfg.targets.windsurf,
+          cfg.targets.windsurf.rulesFile,
+        );
+        if (budgetCheck) checks.push(budgetCheck);
+      }
+    } else if (skip.disabled) {
+      if (hasMcpJsonServerEntry(mcpPath, serverName)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMcpConfig("target.windsurf.mcp", "Windsurf", mcpPath, serverName),
+            "windsurf",
+            cfg.configPath,
+          ),
+        );
+      }
+      if (hasMarkerTag(cfg.targets.windsurf.rulesFile)) {
+        checks.push(
+          toUnmanagedTargetCheck(
+            checkMarkerFile("target.windsurf.markers", "Windsurf", cfg.targets.windsurf.rulesFile),
+            "windsurf",
+            cfg.configPath,
+          ),
+        );
+      }
+    }
+  }
+
   return checks;
 }
 
@@ -2081,6 +2165,37 @@ async function applyDoctorFixes(
           cfg.targets.cursor.mcpServerName || "agent-memory",
         ),
       markerCheck: () => null,
+    },
+    {
+      name: "vscode",
+      resultKey: "vscodeMcp",
+      primaryCheck: () =>
+        checkMcpConfig(
+          "target.vscode.mcp",
+          "VS Code",
+          cfg.targets.vscode.mcpConfigPath,
+          cfg.targets.vscode.mcpServerName || "agent-memory",
+          { rootKey: "servers" },
+        ),
+      markerCheck: () =>
+        cfg.targets.vscode.injectPrompt !== false && cfg.targets.vscode.instructionsFile
+          ? checkMarkerFile("target.vscode.markers", "VS Code", cfg.targets.vscode.instructionsFile)
+          : null,
+    },
+    {
+      name: "windsurf",
+      resultKey: "windsurfMcp",
+      primaryCheck: () =>
+        checkMcpConfig(
+          "target.windsurf.mcp",
+          "Windsurf",
+          cfg.targets.windsurf.mcpConfigPath,
+          cfg.targets.windsurf.mcpServerName || "agent-memory",
+        ),
+      markerCheck: () =>
+        cfg.targets.windsurf.injectPrompt !== false && cfg.targets.windsurf.rulesFile
+          ? checkMarkerFile("target.windsurf.markers", "Windsurf", cfg.targets.windsurf.rulesFile)
+          : null,
     },
   ];
 

@@ -38,6 +38,32 @@ export function getDefaultCursorStorageDir(platform = process.platform, env = pr
   return "~/.config/Cursor/User";
 }
 
+export function getDefaultVscodeUserDir(platform = process.platform, env = process.env) {
+  if (platform === "darwin") {
+    return "~/Library/Application Support/Code/User";
+  }
+  if (platform === "win32") {
+    if (typeof env?.APPDATA === "string" && env.APPDATA.trim()) {
+      return path.join(env.APPDATA.trim(), "Code", "User");
+    }
+    return "~/AppData/Roaming/Code/User";
+  }
+  if (typeof env?.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) {
+    const expanded = expandHome(env.XDG_CONFIG_HOME.trim());
+    if (path.isAbsolute(expanded)) {
+      return path.join(expanded, "Code", "User");
+    }
+  }
+  return "~/.config/Code/User";
+}
+
+function joinTargetSubpath(baseDir, ...parts) {
+  if (typeof baseDir === "string" && baseDir.startsWith("~/")) {
+    return `${baseDir.replace(/\/+$/, "")}/${parts.join("/")}`;
+  }
+  return path.join(baseDir, ...parts);
+}
+
 export function normalizeProjectPath(raw) {
   if (typeof raw !== "string") return "";
   let s = expandHome(raw.trim()).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
@@ -433,6 +459,26 @@ export const DEFAULT_CONFIG = {
       profile: "compact",
       maxBytes: 10_240,
     },
+    vscode: {
+      enable: false,
+      dir: getDefaultVscodeUserDir(),
+      instructionsFile: joinTargetSubpath(getDefaultVscodeUserDir(), "prompts", "agent-memory.instructions.md"),
+      mcpConfigPath: joinTargetSubpath(getDefaultVscodeUserDir(), "mcp.json"),
+      mcpServerName: "agent-memory",
+      injectPrompt: true,
+      profile: "compact",
+      maxBytes: 10_240,
+    },
+    windsurf: {
+      enable: false,
+      dir: "~/.codeium/windsurf",
+      rulesFile: "~/.codeium/windsurf/memories/global_rules.md",
+      mcpConfigPath: "~/.codeium/windsurf/mcp_config.json",
+      mcpServerName: "agent-memory",
+      injectPrompt: true,
+      profile: "compact",
+      maxBytes: 10_240,
+    },
   },
 };
 
@@ -667,6 +713,7 @@ export function loadConfig(overrides = {}) {
     throw new Error(`Config file not found: ${configPath}`);
   }
 
+  const defaultVscodeUserDir = getDefaultVscodeUserDir();
   const baseDefaults = {
     ...DEFAULT_CONFIG,
     configDir: defaultConfigDir,
@@ -676,6 +723,15 @@ export function loadConfig(overrides = {}) {
       cursor: {
         ...DEFAULT_CONFIG.sources.cursor,
         storageDir: getDefaultCursorStorageDir(),
+      },
+    },
+    targets: {
+      ...DEFAULT_CONFIG.targets,
+      vscode: {
+        ...DEFAULT_CONFIG.targets.vscode,
+        dir: defaultVscodeUserDir,
+        instructionsFile: joinTargetSubpath(defaultVscodeUserDir, "prompts", "agent-memory.instructions.md"),
+        mcpConfigPath: joinTargetSubpath(defaultVscodeUserDir, "mcp.json"),
       },
     },
   };
@@ -834,6 +890,44 @@ export function loadConfig(overrides = {}) {
       ? path.join(cursorDirExpanded, "rules", "agent-memory.mdc")
       : expandHome(cfg.targets.cursor.rulesFile);
 
+  const vscodeDirExpanded = expandHome(cfg.targets.vscode.dir);
+  const hasExplicitVscodeInstructionsFile =
+    fileCfg?.targets?.vscode?.instructionsFile !== undefined ||
+    restOverrides?.targets?.vscode?.instructionsFile !== undefined;
+  const vscodeInstructionsFileExpanded = hasExplicitVscodeInstructionsFile
+    ? cfg.targets.vscode.instructionsFile
+      ? expandHome(cfg.targets.vscode.instructionsFile)
+      : null
+    : cfg.targets.vscode.dir !== defaultVscodeUserDir
+      ? path.join(vscodeDirExpanded, "prompts", "agent-memory.instructions.md")
+      : expandHome(cfg.targets.vscode.instructionsFile);
+  const hasExplicitVscodeMcpConfigPath =
+    fileCfg?.targets?.vscode?.mcpConfigPath !== undefined ||
+    restOverrides?.targets?.vscode?.mcpConfigPath !== undefined;
+  const vscodeMcpConfigPathExpanded = hasExplicitVscodeMcpConfigPath
+    ? expandHome(cfg.targets.vscode.mcpConfigPath)
+    : cfg.targets.vscode.dir !== defaultVscodeUserDir
+      ? path.join(vscodeDirExpanded, "mcp.json")
+      : expandHome(cfg.targets.vscode.mcpConfigPath);
+
+  const windsurfDirExpanded = expandHome(cfg.targets.windsurf.dir);
+  const hasExplicitWindsurfRulesFile =
+    fileCfg?.targets?.windsurf?.rulesFile !== undefined ||
+    restOverrides?.targets?.windsurf?.rulesFile !== undefined;
+  const windsurfRulesFileExpanded = hasExplicitWindsurfRulesFile
+    ? expandHome(cfg.targets.windsurf.rulesFile)
+    : cfg.targets.windsurf.dir !== DEFAULT_CONFIG.targets.windsurf.dir
+      ? path.join(windsurfDirExpanded, "memories", "global_rules.md")
+      : expandHome(cfg.targets.windsurf.rulesFile);
+  const hasExplicitWindsurfMcpConfigPath =
+    fileCfg?.targets?.windsurf?.mcpConfigPath !== undefined ||
+    restOverrides?.targets?.windsurf?.mcpConfigPath !== undefined;
+  const windsurfMcpConfigPathExpanded = hasExplicitWindsurfMcpConfigPath
+    ? expandHome(cfg.targets.windsurf.mcpConfigPath)
+    : cfg.targets.windsurf.dir !== DEFAULT_CONFIG.targets.windsurf.dir
+      ? path.join(windsurfDirExpanded, "mcp_config.json")
+      : expandHome(cfg.targets.windsurf.mcpConfigPath);
+
   return {
     ...cfg,
     language: resolvedLanguage,
@@ -931,6 +1025,18 @@ export function loadConfig(overrides = {}) {
         dir: cursorDirExpanded,
         rulesFile: cursorRulesFileExpanded,
         mcpConfigPath: expandHome(cfg.targets.cursor.mcpConfigPath),
+      },
+      vscode: {
+        ...cfg.targets.vscode,
+        dir: vscodeDirExpanded,
+        instructionsFile: vscodeInstructionsFileExpanded,
+        mcpConfigPath: vscodeMcpConfigPathExpanded,
+      },
+      windsurf: {
+        ...cfg.targets.windsurf,
+        dir: windsurfDirExpanded,
+        rulesFile: windsurfRulesFileExpanded,
+        mcpConfigPath: windsurfMcpConfigPathExpanded,
       },
     },
   };

@@ -251,6 +251,12 @@
                 and .targets.cursor.enable == false
                 and .targets.cursor.profile == "compact"
                 and .targets.cursor.maxBytes == 10240
+                and .targets.vscode.enable == false
+                and .targets.vscode.profile == "compact"
+                and .targets.vscode.maxBytes == 10240
+                and .targets.windsurf.enable == false
+                and .targets.windsurf.profile == "compact"
+                and .targets.windsurf.maxBytes == 10240
                 and (has("apiKey") | not)
               ' > /dev/null
               touch $out

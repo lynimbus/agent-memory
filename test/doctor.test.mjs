@@ -1456,3 +1456,142 @@ test("runDoctor reports target profile, bytes/chars/tokens, maxBytes overflow, A
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runDoctor checks enabled, unmanaged, and corrupt VS Code (servers root key) and Windsurf targets and repairs missing configs with --fix", async () => {
+  const root = makeTempDir("agent-memory-doctor-vscode-windsurf-");
+  try {
+    const dataDir = path.join(root, "state");
+    fs.mkdirSync(path.join(dataDir, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "# Memory\n- Prefer small diffs\n");
+
+    const vscodeDir = path.join(root, "Code", "User");
+    const vscodeMcp = path.join(vscodeDir, "mcp.json");
+    const vscodeInstr = path.join(vscodeDir, "prompts", "agent-memory.instructions.md");
+    const windsurfDir = path.join(root, ".codeium", "windsurf");
+    const windsurfMcp = path.join(windsurfDir, "mcp_config.json");
+    const windsurfRules = path.join(windsurfDir, "memories", "global_rules.md");
+    fs.mkdirSync(vscodeDir, { recursive: true });
+    fs.mkdirSync(windsurfDir, { recursive: true });
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+            vscode: { enable: true, dir: vscodeDir, mcpConfigPath: vscodeMcp, instructionsFile: vscodeInstr },
+            windsurf: { enable: true, dir: windsurfDir, mcpConfigPath: windsurfMcp, rulesFile: windsurfRules },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // 1. Missing MCP & marker files -> warn (read-only)
+    const missingReport = await runDoctor({ configPath: cfgPath });
+    assert.equal(missingReport.checks.find((c) => c.id === "target.vscode.mcp")?.status, "warn");
+    assert.equal(missingReport.checks.find((c) => c.id === "target.vscode.markers")?.status, "warn");
+    assert.equal(missingReport.checks.find((c) => c.id === "target.windsurf.mcp")?.status, "warn");
+    assert.equal(missingReport.checks.find((c) => c.id === "target.windsurf.markers")?.status, "warn");
+    assert.equal(fs.existsSync(vscodeMcp), false, "read-only doctor must not create vscode mcp.json");
+    assert.equal(fs.existsSync(windsurfMcp), false, "read-only doctor must not create windsurf mcp_config.json");
+
+    // 2. --fix installs missing VS Code (servers root key) and Windsurf (mcpServers root key) MCP configs
+    const fixedReport = await runDoctor({ configPath: cfgPath, fix: true });
+    assert.equal(fixedReport.checks.find((c) => c.id === "target.vscode.mcp")?.status, "pass");
+    assert.equal(fixedReport.checks.find((c) => c.id === "target.windsurf.mcp")?.status, "pass");
+    assert.ok(fixedReport.fixes?.applied?.some((f) => f.id === "target.vscode.mcp"));
+    assert.ok(fixedReport.fixes?.applied?.some((f) => f.id === "target.windsurf.mcp"));
+
+    const vscodeDoc = JSON.parse(fs.readFileSync(vscodeMcp, "utf8"));
+    assert.equal(vscodeDoc.servers["agent-memory"].type, "stdio");
+    assert.ok(vscodeDoc.servers["agent-memory"].command);
+    const windsurfDoc = JSON.parse(fs.readFileSync(windsurfMcp, "utf8"));
+    assert.ok(windsurfDoc.mcpServers["agent-memory"].command);
+
+    // 3. Inject markers and confirm pass + budget check
+    injectTargets(loadConfig({ configPath: cfgPath }));
+    const healthyReport = await runDoctor({ configPath: cfgPath });
+    assert.equal(healthyReport.checks.find((c) => c.id === "target.vscode.mcp")?.status, "pass");
+    assert.equal(healthyReport.checks.find((c) => c.id === "target.vscode.markers")?.status, "pass");
+    assert.equal(healthyReport.checks.find((c) => c.id === "target.vscode.budget")?.status, "pass");
+    assert.equal(healthyReport.checks.find((c) => c.id === "target.windsurf.mcp")?.status, "pass");
+    assert.equal(healthyReport.checks.find((c) => c.id === "target.windsurf.markers")?.status, "pass");
+    assert.equal(healthyReport.checks.find((c) => c.id === "target.windsurf.budget")?.status, "pass");
+
+    // 4. Disabled targets with managed files on disk -> warn as unmanaged
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+            vscode: { enable: false, dir: vscodeDir, mcpConfigPath: vscodeMcp, instructionsFile: vscodeInstr },
+            windsurf: { enable: false, dir: windsurfDir, mcpConfigPath: windsurfMcp, rulesFile: windsurfRules },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const unmanagedReport = await runDoctor({ configPath: cfgPath });
+    const vscodeUnmanagedMcp = unmanagedReport.checks.find((c) => c.id === "target.vscode.mcp");
+    const vscodeUnmanagedMarkers = unmanagedReport.checks.find((c) => c.id === "target.vscode.markers");
+    const windsurfUnmanagedMcp = unmanagedReport.checks.find((c) => c.id === "target.windsurf.mcp");
+    const windsurfUnmanagedMarkers = unmanagedReport.checks.find((c) => c.id === "target.windsurf.markers");
+    assert.equal(vscodeUnmanagedMcp?.status, "warn");
+    assert.equal(vscodeUnmanagedMcp?.unmanaged, true);
+    assert.match(vscodeUnmanagedMcp?.remediation || "", /uninstall-targets --target vscode/);
+    assert.equal(vscodeUnmanagedMarkers?.status, "warn");
+    assert.equal(vscodeUnmanagedMarkers?.unmanaged, true);
+    assert.equal(windsurfUnmanagedMcp?.status, "warn");
+    assert.equal(windsurfUnmanagedMcp?.unmanaged, true);
+    assert.match(windsurfUnmanagedMcp?.remediation || "", /uninstall-targets --target windsurf/);
+    assert.equal(windsurfUnmanagedMarkers?.status, "warn");
+    assert.equal(windsurfUnmanagedMarkers?.unmanaged, true);
+
+    // 5. Corrupt JSONC in enabled VS Code mcp.json -> fail and skipped by --fix without overwriting
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+            vscode: { enable: true, dir: vscodeDir, mcpConfigPath: vscodeMcp, instructionsFile: vscodeInstr },
+            windsurf: { enable: false, dir: windsurfDir, mcpConfigPath: windsurfMcp, rulesFile: windsurfRules },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const jsoncRaw = '{\n  // comment\n  "servers": {}\n}\n';
+    fs.writeFileSync(vscodeMcp, jsoncRaw);
+    const corruptReport = await runDoctor({ configPath: cfgPath, fix: true });
+    assert.equal(corruptReport.checks.find((c) => c.id === "target.vscode.mcp")?.status, "fail");
+    assert.ok(corruptReport.fixes?.skipped?.some((s) => s.id === "target.vscode.mcp"));
+    assert.equal(fs.readFileSync(vscodeMcp, "utf8"), jsoncRaw);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

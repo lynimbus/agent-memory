@@ -94,6 +94,9 @@ function getStatusTargetPrimaryPath(target) {
   if (target?.geminiFile) return { path: target.geminiFile, exists: Boolean(target.geminiFileExists) };
   if (target?.claudeFile) return { path: target.claudeFile, exists: Boolean(target.claudeFileExists) };
   if (target?.rulesFile) return { path: target.rulesFile, exists: Boolean(target.rulesFileExists) };
+  if (target?.instructionsFile) {
+    return { path: target.instructionsFile, exists: Boolean(target.instructionsFileExists) };
+  }
   if (target?.mcpConfigPath) return { path: target.mcpConfigPath, exists: Boolean(target.mcpConfigExists) };
   if (target?.configPath) return { path: target.configPath, exists: Boolean(target.configExists) };
   if (target?.dir) return { path: target.dir, exists: Boolean(target.dirExists) };

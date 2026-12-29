@@ -44,6 +44,18 @@ test("Home Manager module mirrors targets.claude, targets.codex, and targets.cur
     "dir = cfg.targets.cursor.dir;",
     "mcpConfigPath = cfg.targets.cursor.mcpConfigPath;",
     "mcpServerName = cfg.targets.cursor.mcpServerName;",
+    "enable = cfg.targets.vscode.enable;",
+    "dir = cfg.targets.vscode.dir;",
+    "instructionsFile = cfg.targets.vscode.instructionsFile;",
+    "mcpConfigPath = cfg.targets.vscode.mcpConfigPath;",
+    "mcpServerName = cfg.targets.vscode.mcpServerName;",
+    "injectPrompt = cfg.targets.vscode.injectPrompt;",
+    "enable = cfg.targets.windsurf.enable;",
+    "dir = cfg.targets.windsurf.dir;",
+    "rulesFile = cfg.targets.windsurf.rulesFile;",
+    "mcpConfigPath = cfg.targets.windsurf.mcpConfigPath;",
+    "mcpServerName = cfg.targets.windsurf.mcpServerName;",
+    "injectPrompt = cfg.targets.windsurf.injectPrompt;",
   ]) {
     assert.ok(hmNix.includes(needle), `modules/home-manager.nix should include: ${needle}`);
   }
@@ -57,6 +69,12 @@ test("Home Manager module mirrors targets.claude, targets.codex, and targets.cur
   assert.match(hmNix, /configPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codex\/config\.toml";/);
   assert.match(hmNix, /cursor\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
   assert.match(hmNix, /mcpConfigPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.cursor\/mcp\.json";/);
+  assert.match(hmNix, /vscode\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /~\/\.config\/Code\/User\/mcp\.json/);
+  assert.match(hmNix, /~\/Library\/Application Support\/Code\/User\/mcp\.json/);
+  assert.match(hmNix, /windsurf\s*=\s*\{[\s\S]*?enable\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*false;/);
+  assert.match(hmNix, /rulesFile\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codeium\/windsurf\/memories\/global_rules\.md";/);
+  assert.match(hmNix, /mcpConfigPath\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*"~\/\.codeium\/windsurf\/mcp_config\.json";/);
 });
 
 test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and modules/home-manager.nix defines macOS launchd backup agent", { skip: !fs.existsSync(path.resolve("modules/home-manager.nix")) }, () => {

@@ -353,7 +353,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "string",
         multiple: true,
         valueLabel: "<name>",
-        description: "Target client(s) to inject (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+        description: "Target client(s) to inject (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor, vscode, windsurf)",
       }),
       detect: Object.freeze({
         type: "boolean",
@@ -395,7 +395,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "string",
         multiple: true,
         valueLabel: "<name>",
-        description: "Target client(s) to install (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+        description: "Target client(s) to install (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor, vscode, windsurf)",
       }),
       detect: Object.freeze({
         type: "boolean",
@@ -428,7 +428,7 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "string",
         multiple: true,
         valueLabel: "<name>",
-        description: "Target client(s) to uninstall (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor)",
+        description: "Target client(s) to uninstall (repeatable or comma-separated: alma, pi, antigravity, claude, codex, cursor, vscode, windsurf)",
       }),
       detect: Object.freeze({
         type: "boolean",

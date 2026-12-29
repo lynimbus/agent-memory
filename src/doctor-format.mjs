@@ -171,6 +171,7 @@ export function formatConfigTty(data) {
         tgt?.claudeFile ??
         tgt?.geminiFile ??
         tgt?.rulesFile ??
+        tgt?.instructionsFile ??
         tgt?.mcpConfigPath ??
         tgt?.configPath ??
         tgt?.dir ??

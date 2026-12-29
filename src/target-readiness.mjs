@@ -19,6 +19,8 @@ export const KNOWN_TARGETS = Object.freeze([
   "claude",
   "codex",
   "cursor",
+  "vscode",
+  "windsurf",
 ]);
 
 function pathExists(filePath) {
@@ -60,6 +62,10 @@ export function isTargetConfigDirDetected(cfg, targetName) {
       return dirExists(cfg?.targets?.codex?.dir);
     case "cursor":
       return dirExists(cfg?.targets?.cursor?.dir);
+    case "vscode":
+      return dirExists(cfg?.targets?.vscode?.dir);
+    case "windsurf":
+      return dirExists(cfg?.targets?.windsurf?.dir);
     default:
       return false;
   }
@@ -117,6 +123,24 @@ function buildTargetPathDetails(targetName, section) {
         configExists: pathExists(section?.configPath),
       };
     case "cursor":
+      return {
+        dir: section?.dir ?? null,
+        dirExists: pathExists(section?.dir),
+        rulesFile: section?.rulesFile ?? null,
+        rulesFileExists: pathExists(section?.rulesFile),
+        mcpConfigPath: section?.mcpConfigPath ?? null,
+        mcpConfigExists: pathExists(section?.mcpConfigPath),
+      };
+    case "vscode":
+      return {
+        dir: section?.dir ?? null,
+        dirExists: pathExists(section?.dir),
+        instructionsFile: section?.instructionsFile ?? null,
+        instructionsFileExists: pathExists(section?.instructionsFile),
+        mcpConfigPath: section?.mcpConfigPath ?? null,
+        mcpConfigExists: pathExists(section?.mcpConfigPath),
+      };
+    case "windsurf":
       return {
         dir: section?.dir ?? null,
         dirExists: pathExists(section?.dir),

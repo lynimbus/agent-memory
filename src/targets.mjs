@@ -48,6 +48,8 @@ export const DEFAULT_TARGET_PROFILES = Object.freeze({
   claude: "compact",
   codex: "compact",
   cursor: "compact",
+  vscode: "compact",
+  windsurf: "compact",
 });
 
 export const DEFAULT_TARGET_MAX_BYTES = Object.freeze({
@@ -57,6 +59,8 @@ export const DEFAULT_TARGET_MAX_BYTES = Object.freeze({
   claude: 10_240,
   codex: 10_240,
   cursor: 10_240,
+  vscode: 10_240,
+  windsurf: 10_240,
 });
 
 // Known host-level hard truncation limits (UTF-8 bytes for the full target file).
@@ -349,13 +353,21 @@ const DEFAULT_CURSOR_MDC_FRONTMATTER = [
   "---",
 ].join("\n");
 
+const DEFAULT_VSCODE_INSTRUCTIONS_FRONTMATTER = [
+  "---",
+  'applyTo: "**"',
+  "---",
+].join("\n");
+
 function syncMarkerFile(filePath, innerBody, { dryRun = false } = {}) {
   const exists = fs.existsSync(filePath);
   const prev = exists ? fs.readFileSync(filePath, "utf8") : "";
   const seed =
     !prev.trim() && innerBody && filePath.endsWith(".mdc")
       ? `${DEFAULT_CURSOR_MDC_FRONTMATTER}\n`
-      : prev;
+      : !prev.trim() && innerBody && filePath.endsWith(".instructions.md")
+        ? `${DEFAULT_VSCODE_INSTRUCTIONS_FRONTMATTER}\n`
+        : prev;
   const next = upsertMarkerBlock(seed, innerBody);
   if (next === prev) {
     return { path: filePath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
@@ -440,6 +452,20 @@ function resolveTargetBaseDir(name, targetCfg) {
       return path.basename(parent) === "rules" ? path.dirname(parent) : parent;
     }
   }
+  if (name === "vscode") {
+    if (targetCfg.mcpConfigPath) return path.dirname(targetCfg.mcpConfigPath);
+    if (targetCfg.instructionsFile) {
+      const parent = path.dirname(targetCfg.instructionsFile);
+      return path.basename(parent) === "prompts" ? path.dirname(parent) : parent;
+    }
+  }
+  if (name === "windsurf") {
+    if (targetCfg.mcpConfigPath) return path.dirname(targetCfg.mcpConfigPath);
+    if (targetCfg.rulesFile) {
+      const parent = path.dirname(targetCfg.rulesFile);
+      return path.basename(parent) === "memories" ? path.dirname(parent) : parent;
+    }
+  }
   return null;
 }
 
@@ -472,6 +498,10 @@ function resolveMarkerFilePath(name, targetCfg) {
     case "codex":
       return targetCfg.agentsFile || null;
     case "cursor":
+      return targetCfg.rulesFile || null;
+    case "vscode":
+      return targetCfg.instructionsFile || null;
+    case "windsurf":
       return targetCfg.rulesFile || null;
     default:
       return null;
@@ -636,16 +666,18 @@ export function injectTargets(
   };
 }
 
-function readMcpJson(jsonPath) {
-  if (!fs.existsSync(jsonPath)) return { mcpServers: {} };
+function readMcpJson(jsonPath, { rootKey = "mcpServers" } = {}) {
+  if (!fs.existsSync(jsonPath)) return { [rootKey]: {} };
   const raw = fs.readFileSync(jsonPath, "utf8").trim();
-  if (!raw) return { mcpServers: {} };
+  if (!raw) return { [rootKey]: {} };
   let doc;
   try {
     doc = JSON.parse(raw);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    const wrapped = new Error(`Failed to parse MCP JSON at ${jsonPath}: ${reason}`, { cause: err });
+    const hasComments = /(?:^|[\s,{[\]])\/\/|\/\*/m.test(raw);
+    const hint = hasComments ? " (JSONC comments are not supported for automatic edits)" : "";
+    const wrapped = new Error(`Failed to parse MCP JSON at ${jsonPath}: ${reason}${hint}`, { cause: err });
     wrapped.code = "ERR_INVALID_MCP_JSON";
     wrapped.filePath = jsonPath;
     wrapped.reason = reason;
@@ -662,12 +694,18 @@ function readMcpJson(jsonPath) {
   return doc;
 }
 
-function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [], dryRun = false } = {}) {
+function upsertMcpJson(
+  jsonPath,
+  serverName,
+  entry,
+  { rootKey = "mcpServers", removeKeys = [], dryRun = false } = {},
+) {
   const exists = fs.existsSync(jsonPath);
-  const doc = readMcpJson(jsonPath);
+  const doc = readMcpJson(jsonPath, { rootKey });
+  const existingMap = doc[rootKey];
   const servers =
-    doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
-      ? { ...doc.mcpServers }
+    existingMap && typeof existingMap === "object" && !Array.isArray(existingMap)
+      ? { ...existingMap }
       : {};
   const removedKeys = [];
   for (const key of removeKeys) {
@@ -691,31 +729,32 @@ function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [], dryRun = 
     };
   }
   servers[serverName] = entry;
-  doc.mcpServers = servers;
+  doc[rootKey] = servers;
   const mode = existingFileMode(jsonPath);
   atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
   return { path: jsonPath, changed: true, ...(removedKeys.length > 0 ? { removedKeys } : {}) };
 }
 
-function removeMcpJsonEntry(jsonPath, serverName, { dryRun = false } = {}) {
+function removeMcpJsonEntry(jsonPath, serverName, { rootKey = "mcpServers", dryRun = false } = {}) {
   if (!fs.existsSync(jsonPath)) {
     return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "absent" } : {}) };
   }
-  const doc = readMcpJson(jsonPath);
+  const doc = readMcpJson(jsonPath, { rootKey });
+  const existingMap = doc[rootKey];
   if (
-    !doc.mcpServers ||
-    typeof doc.mcpServers !== "object" ||
-    Array.isArray(doc.mcpServers) ||
-    !Object.hasOwn(doc.mcpServers, serverName)
+    !existingMap ||
+    typeof existingMap !== "object" ||
+    Array.isArray(existingMap) ||
+    !Object.hasOwn(existingMap, serverName)
   ) {
     return { path: jsonPath, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
   }
   if (dryRun) {
     return { path: jsonPath, changed: true, dryRun: true, action: "remove", serverName };
   }
-  const servers = { ...doc.mcpServers };
+  const servers = { ...existingMap };
   delete servers[serverName];
-  doc.mcpServers = servers;
+  doc[rootKey] = servers;
   const mode = existingFileMode(jsonPath);
   atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
   return { path: jsonPath, changed: true, removed: true };
@@ -1401,18 +1440,23 @@ function getMcpServerName(targetCfg) {
   return targetCfg.mcpServerName || "agent-memory";
 }
 
-function createJsonMcpTargetDescriptor(name, resultKey, { installOptions, ...extra } = {}) {
+function createJsonMcpTargetDescriptor(
+  name,
+  resultKey,
+  { rootKey = "mcpServers", buildEntry, installOptions, ...extra } = {},
+) {
   return {
     name,
     resultKey,
     resolvePath: (targetCfg) => targetCfg.mcpConfigPath,
     install: (targetPath, targetCfg, ctx) =>
-      upsertMcpJson(targetPath, getMcpServerName(targetCfg), ctx.mcpEntry, {
+      upsertMcpJson(targetPath, getMcpServerName(targetCfg), buildEntry ? buildEntry(ctx) : ctx.mcpEntry, {
+        rootKey,
         dryRun: ctx.dryRun,
         ...(installOptions ? installOptions(ctx) : {}),
       }),
     uninstall: (targetPath, targetCfg, ctx) =>
-      removeMcpJsonEntry(targetPath, getMcpServerName(targetCfg), { dryRun: ctx.dryRun }),
+      removeMcpJsonEntry(targetPath, getMcpServerName(targetCfg), { rootKey, dryRun: ctx.dryRun }),
     ...extra,
   };
 }
@@ -1489,6 +1533,11 @@ const TARGET_DESCRIPTORS = Object.freeze([
       removeCodexMcpToml(tomlPath, getMcpServerName(targetCfg), { dryRun: ctx.dryRun }),
   },
   createJsonMcpTargetDescriptor("cursor", "cursorMcp"),
+  createJsonMcpTargetDescriptor("vscode", "vscodeMcp", {
+    rootKey: "servers",
+    buildEntry: (ctx) => ({ type: "stdio", command: ctx.mcpCommand, args: [] }),
+  }),
+  createJsonMcpTargetDescriptor("windsurf", "windsurfMcp"),
 ]);
 
 export async function installTargetIntegrations(
@@ -1543,15 +1592,16 @@ export async function installTargetIntegrations(
   return out;
 }
 
-function hasManagedJsonMcpEntry(jsonPath, serverName) {
+function hasManagedJsonMcpEntry(jsonPath, serverName, { rootKey = "mcpServers" } = {}) {
   if (!jsonPath || !fs.existsSync(jsonPath)) return false;
   try {
-    const doc = readMcpJson(jsonPath);
+    const doc = readMcpJson(jsonPath, { rootKey });
+    const servers = doc[rootKey];
     return Boolean(
-      doc.mcpServers &&
-        typeof doc.mcpServers === "object" &&
-        !Array.isArray(doc.mcpServers) &&
-        Object.hasOwn(doc.mcpServers, serverName),
+      servers &&
+        typeof servers === "object" &&
+        !Array.isArray(servers) &&
+        Object.hasOwn(servers, serverName),
     );
   } catch {
     return false;
@@ -1591,8 +1641,12 @@ function inspectDisabledTargetOrphans(cfg, selected) {
     if (name === "alma") {
       const mcpPath = targetCfg.dir ? path.join(targetCfg.dir, "mcp.json") : null;
       if (hasManagedJsonMcpEntry(mcpPath, serverName)) artifacts.push("MCP entry");
-    } else if (name === "antigravity" || name === "claude" || name === "cursor") {
+    } else if (name === "antigravity" || name === "claude" || name === "cursor" || name === "windsurf") {
       if (hasManagedJsonMcpEntry(targetCfg.mcpConfigPath, serverName)) artifacts.push("MCP entry");
+    } else if (name === "vscode") {
+      if (hasManagedJsonMcpEntry(targetCfg.mcpConfigPath, serverName, { rootKey: "servers" })) {
+        artifacts.push("MCP entry");
+      }
     } else if (name === "codex") {
       if (hasManagedCodexTomlEntry(targetCfg.configPath, serverName)) artifacts.push("MCP entry");
     } else if (name === "pi") {

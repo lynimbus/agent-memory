@@ -138,6 +138,26 @@ let
         profile = cfg.targets.cursor.profile;
         maxBytes = cfg.targets.cursor.maxBytes;
       };
+      vscode = {
+        enable = cfg.targets.vscode.enable;
+        dir = cfg.targets.vscode.dir;
+        instructionsFile = cfg.targets.vscode.instructionsFile;
+        mcpConfigPath = cfg.targets.vscode.mcpConfigPath;
+        mcpServerName = cfg.targets.vscode.mcpServerName;
+        injectPrompt = cfg.targets.vscode.injectPrompt;
+        profile = cfg.targets.vscode.profile;
+        maxBytes = cfg.targets.vscode.maxBytes;
+      };
+      windsurf = {
+        enable = cfg.targets.windsurf.enable;
+        dir = cfg.targets.windsurf.dir;
+        rulesFile = cfg.targets.windsurf.rulesFile;
+        mcpConfigPath = cfg.targets.windsurf.mcpConfigPath;
+        mcpServerName = cfg.targets.windsurf.mcpServerName;
+        injectPrompt = cfg.targets.windsurf.injectPrompt;
+        profile = cfg.targets.windsurf.profile;
+        maxBytes = cfg.targets.windsurf.maxBytes;
+      };
     };
   };
 in
@@ -631,6 +651,92 @@ in
           type = lib.types.int;
           default = 10240;
           description = "Maximum UTF-8 byte budget for the injected marker block in Cursor rules.";
+        };
+      };
+      vscode = {
+        enable = lib.mkOption {
+          type = targetEnableType;
+          default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default =
+            if pkgs.stdenv.hostPlatform.isDarwin then
+              "~/Library/Application Support/Code/User"
+            else
+              "~/.config/Code/User";
+        };
+        instructionsFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default =
+            if pkgs.stdenv.hostPlatform.isDarwin then
+              "~/Library/Application Support/Code/User/prompts/agent-memory.instructions.md"
+            else
+              "~/.config/Code/User/prompts/agent-memory.instructions.md";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default =
+            if pkgs.stdenv.hostPlatform.isDarwin then
+              "~/Library/Application Support/Code/User/mcp.json"
+            else
+              "~/.config/Code/User/mcp.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in VS Code instructions.";
+        };
+      };
+      windsurf = {
+        enable = lib.mkOption {
+          type = targetEnableType;
+          default = false;
+          description = ''Target integration mode: false (disabled by default), "auto" (only when agent directory exists), or true (always create).'';
+        };
+        dir = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codeium/windsurf";
+        };
+        rulesFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codeium/windsurf/memories/global_rules.md";
+        };
+        mcpConfigPath = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.codeium/windsurf/mcp_config.json";
+        };
+        mcpServerName = lib.mkOption {
+          type = lib.types.str;
+          default = "agent-memory";
+        };
+        injectPrompt = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+        };
+        profile = lib.mkOption {
+          type = targetProfileType;
+          default = "compact";
+          description = ''Prompt injection profile: "compact" (default, omits Recent Conversations body) or "full".'';
+        };
+        maxBytes = lib.mkOption {
+          type = lib.types.int;
+          default = 10240;
+          description = "Maximum UTF-8 byte budget for the injected marker block in Windsurf global rules.";
         };
       };
     };

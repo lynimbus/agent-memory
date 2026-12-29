@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { collectAll, collectAlma } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
+  getDefaultVscodeUserDir,
   getTargetMode,
   isEnabled,
   loadConfig,
@@ -28,6 +29,7 @@ import {
   inspectTarget,
   inspectTargets,
   installTargetIntegrations,
+  normalizeTargetSelection,
   removeCodexMcpToml,
   uninstallTargetIntegrations,
   upsertCodexMcpToml,
@@ -1572,11 +1574,11 @@ test("CLI install-targets supports --target (single, comma-separated, repeatable
     // 4. Unknown --target exits non-zero with clear error
     const badTarget = spawnSync(
       process.execPath,
-      [cliPath, "install-targets", "--target", "vscode", "--config", cfgPath],
+      [cliPath, "install-targets", "--target", "unknown-client", "--config", cfgPath],
       { encoding: "utf8" },
     );
     assert.notEqual(badTarget.status, 0);
-    assert.match(badTarget.stderr, /Unknown target "vscode"/);
+    assert.match(badTarget.stderr, /Unknown target "unknown-client"/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2588,6 +2590,336 @@ test("tiered target profiles place L1 Index before Recent Conversations, omit Re
       overflowInj.warnings?.some((w) => /explicitMemories\.maxTotalChars/.test(w)),
       `expected explicit overflow warning, got: ${JSON.stringify(overflowInj.warnings)}`,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("getDefaultVscodeUserDir, DEFAULT_CONFIG, loadConfig, and normalizeTargetSelection support vscode and windsurf across platforms", () => {
+  // 1. OS-specific VS Code User directory resolution
+  assert.equal(getDefaultVscodeUserDir("darwin", {}), "~/Library/Application Support/Code/User");
+  assert.equal(
+    getDefaultVscodeUserDir("win32", { APPDATA: "C:\\Users\\dev\\AppData\\Roaming" }),
+    path.join("C:\\Users\\dev\\AppData\\Roaming", "Code", "User"),
+  );
+  assert.equal(getDefaultVscodeUserDir("win32", {}), "~/AppData/Roaming/Code/User");
+  assert.equal(getDefaultVscodeUserDir("linux", { XDG_CONFIG_HOME: "/custom/xdg" }), "/custom/xdg/Code/User");
+  assert.equal(getDefaultVscodeUserDir("linux", {}), "~/.config/Code/User");
+
+  // 2. DEFAULT_CONFIG defaults
+  assert.equal(DEFAULT_CONFIG.targets.vscode.enable, false);
+  assert.equal(DEFAULT_CONFIG.targets.vscode.mcpServerName, "agent-memory");
+  assert.equal(DEFAULT_CONFIG.targets.vscode.injectPrompt, true);
+  assert.equal(DEFAULT_CONFIG.targets.vscode.profile, "compact");
+  assert.equal(DEFAULT_CONFIG.targets.vscode.maxBytes, 10_240);
+
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.enable, false);
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.dir, "~/.codeium/windsurf");
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.rulesFile, "~/.codeium/windsurf/memories/global_rules.md");
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.mcpConfigPath, "~/.codeium/windsurf/mcp_config.json");
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.mcpServerName, "agent-memory");
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.injectPrompt, true);
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.profile, "compact");
+  assert.equal(DEFAULT_CONFIG.targets.windsurf.maxBytes, 10_240);
+
+  assert.equal(DEFAULT_TARGET_PROFILES.vscode, "compact");
+  assert.equal(DEFAULT_TARGET_PROFILES.windsurf, "compact");
+  assert.equal(DEFAULT_TARGET_MAX_BYTES.vscode, 10_240);
+  assert.equal(DEFAULT_TARGET_MAX_BYTES.windsurf, 10_240);
+  assert.ok(KNOWN_TARGETS.includes("vscode"));
+  assert.ok(KNOWN_TARGETS.includes("windsurf"));
+
+  // 3. normalizeTargetSelection accepts vscode & windsurf individually, comma-separated, and repeatable
+  assert.deepEqual(normalizeTargetSelection("vscode"), ["vscode"]);
+  assert.deepEqual(normalizeTargetSelection("windsurf"), ["windsurf"]);
+  assert.deepEqual(normalizeTargetSelection("vscode,windsurf"), ["vscode", "windsurf"]);
+  assert.deepEqual(normalizeTargetSelection(["windsurf", "vscode", "vscode"]), ["windsurf", "vscode"]);
+
+  // 4. loadConfig expands paths, derives child paths when dir is overridden, and emits zero unknown-key warnings
+  const root = makeTempDir("agent-memory-vscode-windsurf-cfg-");
+  try {
+    const cfgPath = path.join(root, "config.json");
+    const customVscodeDir = path.join(root, "Code", "User");
+    const customWindsurfDir = path.join(root, "windsurf");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          targets: {
+            vscode: { enable: true, dir: customVscodeDir },
+            windsurf: { enable: true, dir: customWindsurfDir },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const loaded = loadConfig({ configPath: cfgPath });
+    assert.deepEqual(loaded.configWarnings, []);
+    assert.equal(loaded.targets.vscode.dir, customVscodeDir);
+    assert.equal(loaded.targets.vscode.mcpConfigPath, path.join(customVscodeDir, "mcp.json"));
+    assert.equal(
+      loaded.targets.vscode.instructionsFile,
+      path.join(customVscodeDir, "prompts", "agent-memory.instructions.md"),
+    );
+    assert.equal(loaded.targets.windsurf.dir, customWindsurfDir);
+    assert.equal(loaded.targets.windsurf.mcpConfigPath, path.join(customWindsurfDir, "mcp_config.json"));
+    assert.equal(loaded.targets.windsurf.rulesFile, path.join(customWindsurfDir, "memories", "global_rules.md"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("VS Code and Windsurf install-targets, --detect, --dry-run, inject, uninstall-targets, and JSONC safety", async () => {
+  const root = makeTempDir("agent-memory-vscode-windsurf-e2e-");
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  try {
+    const fakeHome = path.join(root, "home");
+    const xdgConfig = path.join(fakeHome, ".config");
+    const dataDir = path.join(root, "state");
+    const vscodeDir = path.join(xdgConfig, "Code", "User");
+    const windsurfDir = path.join(fakeHome, ".codeium", "windsurf");
+    const vscodeMcpPath = path.join(vscodeDir, "mcp.json");
+    const vscodeInstrPath = path.join(vscodeDir, "prompts", "agent-memory.instructions.md");
+    const windsurfMcpPath = path.join(windsurfDir, "mcp_config.json");
+    const windsurfRulesPath = path.join(windsurfDir, "memories", "global_rules.md");
+
+    fs.mkdirSync(vscodeDir, { recursive: true });
+    fs.mkdirSync(windsurfDir, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "## Core\n- Use strict ESM\n");
+
+    const initialVscodeMcp = {
+      inputs: [{ id: "apiKey", type: "promptString" }],
+      servers: {
+        otherServer: { type: "stdio", command: "other-mcp", args: ["--flag"] },
+      },
+    };
+    fs.writeFileSync(vscodeMcpPath, `${JSON.stringify(initialVscodeMcp, null, 2)}\n`, { mode: 0o644 });
+    const initialWindsurfMcp = {
+      mcpServers: {
+        existingTool: { command: "tool-bin", args: [] },
+      },
+    };
+    fs.writeFileSync(windsurfMcpPath, `${JSON.stringify(initialWindsurfMcp, null, 2)}\n`, { mode: 0o644 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(vscodeMcpPath, 0o644);
+      fs.chmodSync(windsurfMcpPath, 0o644);
+    }
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+            vscode: { enable: false },
+            windsurf: { enable: false },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const env = {
+      ...process.env,
+      HOME: fakeHome,
+      XDG_CONFIG_HOME: xdgConfig,
+      XDG_STATE_HOME: path.join(fakeHome, ".local", "state"),
+    };
+
+    // 1. Dry-run previews without mutating disk
+    const dryRes = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--json",
+        "--target",
+        "vscode",
+        "--target",
+        "windsurf",
+        "--dry-run",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8", env },
+    );
+    assert.equal(dryRes.status, 0, `dry-run failed: ${dryRes.stderr}`);
+    const dryJson = JSON.parse(dryRes.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.vscodeMcp.action, "update");
+    assert.equal(dryJson.vscodeMcp.path, vscodeMcpPath);
+    assert.equal(dryJson.windsurfMcp.action, "update");
+    assert.equal(dryJson.windsurfMcp.path, windsurfMcpPath);
+    assert.deepEqual(JSON.parse(fs.readFileSync(vscodeMcpPath, "utf8")), initialVscodeMcp);
+    assert.deepEqual(JSON.parse(fs.readFileSync(windsurfMcpPath, "utf8")), initialWindsurfMcp);
+
+    // 2. --detect detects VS Code and Windsurf dirs on disk and installs both MCP entries
+    const detectRes = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "install-targets",
+        "--json",
+        "--detect",
+        "--mcp-cmd",
+        "/bin/agent-memory-mcp",
+        "--config",
+        cfgPath,
+      ],
+      { encoding: "utf8", env },
+    );
+    assert.equal(detectRes.status, 0, `detect install failed: ${detectRes.stderr}`);
+    const detectJson = JSON.parse(detectRes.stdout);
+    assert.equal(detectJson.vscodeMcp.changed, true);
+    assert.equal(detectJson.windsurfMcp.changed, true);
+    assert.equal(detectJson.cursorMcp, undefined);
+    assert.equal(detectJson.claudeMcp, undefined);
+
+    const vscodeAfter = JSON.parse(fs.readFileSync(vscodeMcpPath, "utf8"));
+    assert.deepEqual(vscodeAfter.inputs, initialVscodeMcp.inputs);
+    assert.deepEqual(vscodeAfter.servers.otherServer, initialVscodeMcp.servers.otherServer);
+    assert.deepEqual(vscodeAfter.servers["agent-memory"], {
+      type: "stdio",
+      command: "/bin/agent-memory-mcp",
+      args: [],
+    });
+    assert.equal(vscodeAfter.mcpServers, undefined, "VS Code mcp.json must use root key 'servers'");
+
+    const windsurfAfter = JSON.parse(fs.readFileSync(windsurfMcpPath, "utf8"));
+    assert.deepEqual(windsurfAfter.mcpServers.existingTool, initialWindsurfMcp.mcpServers.existingTool);
+    assert.deepEqual(windsurfAfter.mcpServers["agent-memory"], {
+      command: "/bin/agent-memory-mcp",
+      args: [],
+    });
+
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(vscodeMcpPath).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(windsurfMcpPath).mode & 0o777, 0o644);
+    }
+
+    // 3. Inject markers into VS Code (seeds applyTo frontmatter) and Windsurf (preserves user rules)
+    fs.mkdirSync(path.dirname(windsurfRulesPath), { recursive: true });
+    fs.writeFileSync(windsurfRulesPath, "# My Windsurf Rules\n- Keep commits atomic\n");
+
+    const injectRes = spawnSync(
+      process.execPath,
+      [cliPath, "inject", "--json", "--target", "vscode,windsurf", "--config", cfgPath],
+      { encoding: "utf8", env },
+    );
+    assert.equal(injectRes.status, 0, `inject failed: ${injectRes.stderr}`);
+    const injectJson = JSON.parse(injectRes.stdout);
+    assert.equal(injectJson.results.vscode.changed, true);
+    assert.equal(injectJson.results.vscode.profile, "compact");
+    assert.equal(injectJson.results.windsurf.changed, true);
+    assert.equal(injectJson.results.windsurf.profile, "compact");
+
+    const vscodeInstrContent = fs.readFileSync(vscodeInstrPath, "utf8");
+    assert.match(vscodeInstrContent, /^---\napplyTo: "\*\*"\n---/);
+    assert.match(vscodeInstrContent, /<!-- agent-memory:begin -->/);
+    assert.match(vscodeInstrContent, /Use strict ESM/);
+
+    const windsurfRulesContent = fs.readFileSync(windsurfRulesPath, "utf8");
+    assert.match(windsurfRulesContent, /# My Windsurf Rules\n- Keep commits atomic/);
+    assert.match(windsurfRulesContent, /<!-- agent-memory:begin -->/);
+    assert.match(windsurfRulesContent, /Use strict ESM/);
+
+    // 4. Uninstall cleanly removes only agent-memory MCP entries and marker blocks
+    const uninstRes = spawnSync(
+      process.execPath,
+      [cliPath, "uninstall-targets", "--json", "--target", "windsurf,vscode", "--config", cfgPath],
+      { encoding: "utf8", env },
+    );
+    assert.equal(uninstRes.status, 0, `uninstall failed: ${uninstRes.stderr}`);
+    const uninstJson = JSON.parse(uninstRes.stdout);
+    assert.equal(uninstJson.vscodeMcp.removed, true);
+    assert.equal(uninstJson.windsurfMcp.removed, true);
+    assert.equal(uninstJson.markers.vscode.changed, true);
+    assert.equal(uninstJson.markers.windsurf.changed, true);
+
+    const vscodeUninstalled = JSON.parse(fs.readFileSync(vscodeMcpPath, "utf8"));
+    assert.equal(vscodeUninstalled.servers["agent-memory"], undefined);
+    assert.deepEqual(vscodeUninstalled.servers.otherServer, initialVscodeMcp.servers.otherServer);
+    assert.deepEqual(vscodeUninstalled.inputs, initialVscodeMcp.inputs);
+
+    const windsurfUninstalled = JSON.parse(fs.readFileSync(windsurfMcpPath, "utf8"));
+    assert.equal(windsurfUninstalled.mcpServers["agent-memory"], undefined);
+    assert.deepEqual(windsurfUninstalled.mcpServers.existingTool, initialWindsurfMcp.mcpServers.existingTool);
+
+    assert.doesNotMatch(fs.readFileSync(windsurfRulesPath, "utf8"), /<!-- agent-memory:begin -->/);
+    assert.match(fs.readFileSync(windsurfRulesPath, "utf8"), /# My Windsurf Rules\n- Keep commits atomic/);
+    assert.doesNotMatch(fs.readFileSync(vscodeInstrPath, "utf8"), /<!-- agent-memory:begin -->/);
+    assert.match(fs.readFileSync(vscodeInstrPath, "utf8"), /applyTo: "\*\*"/);
+
+    // 5. JSONC comments in VS Code / Windsurf MCP configs fail safely without overwriting
+    const jsoncContent = '{\n  // user comment\n  "servers": {\n    "other": { "command": "x" }\n  }\n}\n';
+    fs.writeFileSync(vscodeMcpPath, jsoncContent);
+    const brokenWindsurf = '{ /* comment */ "mcpServers": {} }\n';
+    fs.writeFileSync(windsurfMcpPath, brokenWindsurf);
+
+    const loadedCfg = loadConfig({
+      configPath: cfgPath,
+      targets: {
+        vscode: { dir: vscodeDir, mcpConfigPath: vscodeMcpPath, instructionsFile: vscodeInstrPath },
+        windsurf: { dir: windsurfDir, mcpConfigPath: windsurfMcpPath, rulesFile: windsurfRulesPath },
+      },
+    });
+    const jsoncRes = await installTargetIntegrations(loadedCfg, {
+      targets: ["vscode", "windsurf"],
+      mcpCommand: "/bin/agent-memory-mcp",
+    });
+    assert.equal(jsoncRes.vscodeMcp.changed, false);
+    assert.match(jsoncRes.vscodeMcp.error, /Failed to parse MCP JSON/);
+    assert.match(jsoncRes.vscodeMcp.error, /JSONC comments/);
+    assert.equal(fs.readFileSync(vscodeMcpPath, "utf8"), jsoncContent, "VS Code JSONC file must not be overwritten");
+
+    assert.equal(jsoncRes.windsurfMcp.changed, false);
+    assert.match(jsoncRes.windsurfMcp.error, /Failed to parse MCP JSON/);
+    assert.equal(fs.readFileSync(windsurfMcpPath, "utf8"), brokenWindsurf, "Windsurf JSONC file must not be overwritten");
+
+    // 6. Custom workspace instructions file + injectPrompt: false behavior
+    const workspaceInstr = path.join(root, "repo", ".github", "copilot-instructions.md");
+    fs.mkdirSync(path.dirname(workspaceInstr), { recursive: true });
+    fs.writeFileSync(workspaceInstr, "# Repo Instructions\nKeep PRs focused.\n");
+    const wsCfg = loadConfig({
+      dataDir,
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        vscode: { enable: true, dir: vscodeDir, instructionsFile: workspaceInstr, injectPrompt: true },
+        windsurf: { enable: true, dir: windsurfDir, rulesFile: windsurfRulesPath, injectPrompt: false },
+      },
+    });
+    const wsInj = injectTargets(wsCfg);
+    assert.equal(wsInj.results.vscode.changed, true);
+    assert.equal(wsInj.results.windsurf, undefined);
+    const wsContent = fs.readFileSync(workspaceInstr, "utf8");
+    assert.match(wsContent, /# Repo Instructions\nKeep PRs focused\./);
+    assert.match(wsContent, /<!-- agent-memory:begin -->/);
+    assert.doesNotMatch(wsContent, /applyTo:/, "Non-.instructions.md files should not get YAML frontmatter");
+
+    // 7. inspectTargets reports vscode & windsurf readiness accurately
+    const inspected = inspectTargets(wsCfg);
+    assert.equal(inspected.vscode.mode, true);
+    assert.equal(inspected.vscode.detected, true);
+    assert.equal(inspected.vscode.instructionsFile, workspaceInstr);
+    assert.equal(inspected.vscode.instructionsFileExists, true);
+    assert.equal(inspected.windsurf.mode, true);
+    assert.equal(inspected.windsurf.detected, true);
+    assert.equal(inspected.windsurf.rulesFile, windsurfRulesPath);
+    assert.equal(inspected.windsurf.rulesFileExists, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 # agent-memory
 
-Shared long-term memory and searchable conversation history for **Alma**, **Pi**, **Antigravity**, **Claude Code**, **Codex CLI**, and **Cursor** (with optional read-only **Obelisk** federation).
+Shared long-term memory and searchable conversation history for **Alma**, **Pi**, **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, **VS Code**, and **Windsurf** (with optional read-only **Obelisk** federation).
 
 `agent-memory` keeps your AI coding agents in sync by:
 
@@ -29,10 +29,12 @@ programs.agent-memory = {
   dreaming.model = "gpt-4o-mini";
   recommender.model = "gpt-4o-mini";
 
-  # Optional: opt into Claude Code, Codex CLI, and Cursor integrations
+  # Optional: opt into Claude Code, Codex CLI, Cursor, VS Code, and Windsurf integrations
   targets.claude.enable = true;
   targets.codex.enable = true;
   targets.cursor.enable = true;
+  targets.vscode.enable = true;
+  targets.windsurf.enable = true;
 
   # Optional: periodic SQLite + Markdown hot backup to a Git repo subdir
   backup = {
@@ -128,42 +130,46 @@ To enable LLM-powered memory synthesis (`dream` / `sync`) and LLM context recomm
 
 ## Target Auto-Detection Modes
 
-Each target under `targets.{alma,pi,antigravity,claude,codex,cursor}.enable` (in `config.json` or Home Manager) accepts:
+Each target under `targets.{alma,pi,antigravity,claude,codex,cursor,vscode,windsurf}.enable` (in `config.json` or Home Manager) accepts:
 
 - `"auto"` *(default for `alma`, `pi`, `antigravity`)* — install and inject only when the agent's base directory exists.
 - `true` — always create and manage target files even if the agent directory does not exist yet.
-- `false` *(default for opt-in `claude`, `codex`, `cursor`)* — disable this target unless explicitly selected via `--target` or `--detect` (also respected by `--force`).
+- `false` *(default for opt-in `claude`, `codex`, `cursor`, `vscode`, `windsurf`)* — disable this target unless explicitly selected via `--target` or `--detect` (also respected by `--force`).
 
-### Connecting Claude Code, Codex CLI, and Cursor
+### Connecting Claude Code, Codex CLI, Cursor, VS Code, and Windsurf
 
-Register the `agent-memory` MCP server in **Claude Code**, **Codex CLI**, or **Cursor** in one command (preserving all existing client settings and file permissions):
+Register the `agent-memory` MCP server in **Claude Code**, **Codex CLI**, **Cursor**, **VS Code**, or **Windsurf** in one command (preserving all existing client settings and file permissions):
 
 ```bash
 # Preview changes without modifying any files
-agent-memory install-targets --target claude --dry-run
+agent-memory install-targets --target vscode --dry-run
 
 # Configure a single client (auto-resolves bin/agent-memory-mcp.mjs if agent-memory-mcp is not on PATH; pass --mcp-cmd to override)
 agent-memory install-targets --target claude
 agent-memory install-targets --target codex
 agent-memory install-targets --target cursor
+agent-memory install-targets --target vscode
+agent-memory install-targets --target windsurf
 agent-memory install-targets --target claude --mcp-cmd /path/to/agent-memory-mcp
 
 # Configure multiple clients (repeatable or comma-separated)
-agent-memory install-targets --target claude,codex,cursor
-agent-memory install-targets --target claude --target cursor
+agent-memory install-targets --target claude,codex,cursor,vscode,windsurf
+agent-memory install-targets --target vscode --target windsurf
 
 # Auto-detect and configure only clients whose config directory already exists
 agent-memory install-targets --detect
 ```
 
-To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) into `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or `~/.cursor/rules/agent-memory.mdc` inside `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->` markers (preserving `.mdc` frontmatter and user-authored text), opt in via `~/.config/agent-memory/config.json`:
+To also inject L0/L1 memory summaries (`MEMORY.md`, `RECENT.md`, `INDEX.md`) into `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.cursor/rules/agent-memory.mdc`, VS Code user/workspace instructions (`prompts/agent-memory.instructions.md`), or `~/.codeium/windsurf/memories/global_rules.md` inside `<!-- agent-memory:begin --> ... <!-- agent-memory:end -->` markers (preserving frontmatter and user-authored text), opt in via `~/.config/agent-memory/config.json`:
 
 ```json
 {
   "targets": {
     "claude": { "enable": true, "injectPrompt": true },
     "codex": { "enable": true, "injectPrompt": true },
-    "cursor": { "enable": true, "injectPrompt": true }
+    "cursor": { "enable": true, "injectPrompt": true },
+    "vscode": { "enable": true, "injectPrompt": true },
+    "windsurf": { "enable": true, "injectPrompt": true }
   }
 }
 ```
@@ -220,6 +226,33 @@ args = []
 ```
 
 ### Cursor (`~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "agent-memory-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### VS Code (`<VS Code User Dir>/mcp.json`)
+
+```json
+{
+  "servers": {
+    "agent-memory": {
+      "type": "stdio",
+      "command": "agent-memory-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Windsurf (`~/.codeium/windsurf/mcp_config.json`)
 
 ```json
 {
