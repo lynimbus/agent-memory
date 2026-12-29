@@ -2592,3 +2592,229 @@ test("tiered target profiles place L1 Index before Recent Conversations, omit Re
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Pi extension sends automatic: true, surfaces bounded MCP tool error text, and clears stale state on skipped/disabled turns", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-pi-turn-state-"));
+  const callsFile = path.join(root, "calls.jsonl");
+  const readCalls = () =>
+    fs.existsSync(callsFile)
+      ? fs
+          .readFileSync(callsFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+
+  try {
+    const mockWorker = path.join(root, "turn-state-worker.mjs");
+    fs.writeFileSync(
+      mockWorker,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  const args = msg.params?.arguments || {};",
+        `  fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(args) + "\\n");`,
+        "  let result;",
+        '  if (args.query === "RECALL_OK") {',
+        "    result = {",
+        "      structuredContent: {",
+        '        rendered: "- Memory A\\n- Memory B",',
+        '        memories: [{ id: "m1", content: "Memory A" }, { id: "m2", content: "Memory B" }],',
+        '        mode: "llm",',
+        "        fallback: false,",
+        "        candidateCount: 5,",
+        "      },",
+        "    };",
+        '  } else if (args.query === "DISABLED_TURN") {',
+        "    result = {",
+        "      structuredContent: {",
+        '        rendered: "",',
+        "        memories: [],",
+        '        mode: "skipped",',
+        '        skipReason: "disabled",',
+        "        fallback: false,",
+        "        candidateCount: 0,",
+        "      },",
+        "    };",
+        '  } else if (args.query === "TOOL_ERR_TEXT") {',
+        "    result = {",
+        "      isError: true,",
+        "      content: [",
+        '        { type: "text", text: "Error: Invalid parameter \'mode\': must be one of auto, llm" },',
+        "      ],",
+        "    };",
+        '  } else if (args.query === "TOOL_ERR_LONG") {',
+        "    result = {",
+        "      isError: true,",
+        "      content: [",
+        '        { type: "text", text: "Error: " + "X".repeat(500) },',
+        '        { type: "text", text: "tail detail" },',
+        "      ],",
+        "    };",
+        '  } else if (args.query === "TOOL_ERR_EMPTY") {',
+        "    result = { isError: true, content: [] };",
+        "  } else {",
+        '    result = { structuredContent: { rendered: "", memories: [], mode: "llm", fallback: false, candidateCount: 0 } };',
+        "  }",
+        '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");',
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const extUrl = `${pathToFileURL(path.resolve("extensions/pi-agent-memory.ts")).href}?turnstate=${Date.now()}`;
+    const { default: agentMemoryExtension } = await import(extUrl);
+
+    let fakeNow = 2_000_000;
+    const handlers = new Map();
+    const commands = new Map();
+    const statuses = [];
+    const warnings = [];
+    const ui = {
+      setStatus(_key, text) {
+        statuses.push(text);
+      },
+      notify(message, level) {
+        if (level === "warning") warnings.push(message);
+      },
+    };
+
+    agentMemoryExtension(
+      {
+        ui,
+        on(eventName, handler) {
+          handlers.set(eventName, handler);
+        },
+        registerCommand(name, def) {
+          commands.set(name, def);
+        },
+      },
+      {
+        mcpBin: mockWorker,
+        timeoutMs: 2000,
+        failureThreshold: 2,
+        baseCooldownMs: 10_000,
+        maxCooldownMs: 40_000,
+        now: () => fakeNow,
+      },
+    );
+
+    const before = handlers.get("before_agent_start");
+    const cmd = commands.get("memory-recall");
+
+    // 1. Successful recall sends automatic: true and populates status + last
+    const s1 = {};
+    await before({ messageType: "user", prompt: "RECALL_OK", systemPromptOptions: { sections: s1 } }, { cwd: root, ui });
+    assert.equal(s1.recalled_memory, "- Memory A\n- Memory B");
+    assert.equal(statuses.at(-1), "memory: ok (2)");
+    assert.equal(readCalls()[0].automatic, true);
+    assert.match(cmd.handler("last", { ui }), /Last recalled context \(2 memories\):/);
+
+    // 2. Non-user hook event clears recalled_memory without overwriting user-turn recall summary or status
+    const statusCountBeforeNonUser = statuses.length;
+    const sNonUser = { recalled_memory: "stale" };
+    await before(
+      { messageType: "assistant", prompt: "assistant internal turn", systemPromptOptions: { sections: sNonUser } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sNonUser, false);
+    assert.equal(statuses.length, statusCountBeforeNonUser);
+    assert.match(cmd.handler("last", { ui }), /Last recalled context \(2 memories\):/);
+
+    // 3. Low-information user turn clears previous count from status bar and updates /memory-recall last
+    const sLowInfo = { recalled_memory: "stale" };
+    await before({ messageType: "user", prompt: "   ", systemPromptOptions: { sections: sLowInfo } }, { cwd: root, ui });
+    assert.equal("recalled_memory" in sLowInfo, false);
+    assert.equal(statuses.at(-1), "memory: idle");
+    assert.match(cmd.handler("last", { ui }), /No memories were injected on the last turn \(low_information\)\./);
+    const lowInfoStatus = cmd.handler("status", { ui });
+    assert.match(lowInfoStatus, /Last recall: skipped \(low_information\)/);
+    assert.match(lowInfoStatus, /Skip reason: low_information/);
+
+    // 4. Server-reported disabled turn sets disabled status and clears prior recall count
+    await before({ messageType: "user", prompt: "RECALL_OK", systemPromptOptions: { sections: {} } }, { cwd: root, ui });
+    assert.equal(statuses.at(-1), "memory: ok (2)");
+    const sDisabled = { recalled_memory: "stale" };
+    await before(
+      { messageType: "user", prompt: "DISABLED_TURN", systemPromptOptions: { sections: sDisabled } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sDisabled, false);
+    assert.equal(statuses.at(-1), "memory: disabled");
+    const disabledStatus = cmd.handler("status", { ui });
+    assert.match(disabledStatus, /Memory recall status: disabled/);
+    assert.match(disabledStatus, /recommender\.enabled: false/);
+    assert.match(disabledStatus, /Last recall: skipped \(disabled\)/);
+    assert.match(cmd.handler("last", { ui }), /No memories were injected on the last turn \(disabled\)\./);
+
+    // 5. Paused user turn clears prior recall count and /memory-recall last reports paused
+    await before({ messageType: "user", prompt: "RECALL_OK", systemPromptOptions: { sections: {} } }, { cwd: root, ui });
+    assert.equal(statuses.at(-1), "memory: ok (2)");
+    cmd.handler("off", { ui });
+    assert.equal(statuses.at(-1), "memory: paused");
+    const sPaused = { recalled_memory: "stale" };
+    await before({ messageType: "user", prompt: "RECALL_OK", systemPromptOptions: { sections: sPaused } }, { cwd: root, ui });
+    assert.equal("recalled_memory" in sPaused, false);
+    assert.equal(statuses.at(-1), "memory: paused");
+    assert.match(cmd.handler("last", { ui }), /No memories were injected on the last turn \(paused\)\./);
+    // Re-enabling does not restore stale (2) count
+    cmd.handler("on", { ui });
+    assert.equal(statuses.at(-1), "memory: idle");
+
+    // 6. MCP isError text propagation (single message, bounded long message, cooldown skip, empty fallback)
+    await before({ messageType: "user", prompt: "RECALL_OK", systemPromptOptions: { sections: {} } }, { cwd: root, ui });
+    assert.equal(statuses.at(-1), "memory: ok (2)");
+
+    const sErr1 = { recalled_memory: "stale" };
+    await before(
+      { messageType: "user", prompt: "TOOL_ERR_TEXT", systemPromptOptions: { sections: sErr1 } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sErr1, false);
+    assert.equal(statuses.at(-1), "memory: idle");
+    const err1Status = cmd.handler("status", { ui });
+    assert.match(err1Status, /Last error: Error: Invalid parameter 'mode': must be one of auto, llm/);
+    assert.match(cmd.handler("last", { ui }), /No memories were injected on the last turn \(error\)\./);
+
+    const sErr2 = { recalled_memory: "stale" };
+    await before(
+      { messageType: "user", prompt: "TOOL_ERR_LONG", systemPromptOptions: { sections: sErr2 } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sErr2, false);
+    assert.equal(statuses.at(-1), "memory: cooldown");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Error: X+…/);
+    const err2Status = cmd.handler("status", { ui });
+    const lastErrorLine = err2Status.split("\n").find((line) => line.startsWith("Last error: "));
+    assert.ok(lastErrorLine);
+    assert.ok(lastErrorLine.length <= "Last error: ".length + 300);
+    assert.ok(lastErrorLine.endsWith("…"));
+
+    // Cooldown skipped user turn reports cooldown skipReason
+    fakeNow += 1_000;
+    const sCooldown = { recalled_memory: "stale" };
+    await before(
+      { messageType: "user", prompt: "RECALL_OK", systemPromptOptions: { sections: sCooldown } },
+      { cwd: root, ui },
+    );
+    assert.equal("recalled_memory" in sCooldown, false);
+    assert.equal(statuses.at(-1), "memory: cooldown");
+    assert.match(cmd.handler("last", { ui }), /No memories were injected on the last turn \(cooldown\)\./);
+
+    // Empty isError content falls back to "Memory recall tool error"
+    cmd.handler("reset", { ui });
+    await before(
+      { messageType: "user", prompt: "TOOL_ERR_EMPTY", systemPromptOptions: { sections: {} } },
+      { cwd: root, ui },
+    );
+    assert.match(cmd.handler("status", { ui }), /Last error: Memory recall tool error/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
