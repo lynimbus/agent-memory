@@ -1529,3 +1529,181 @@ export function searchExplicitMemoriesDb(
     explicit: true,
   }));
 }
+
+function normalizeLocalMessageRecord(r, { stripPrivateTags = true } = {}) {
+  const shouldStrip = stripPrivateTags !== false;
+  const content = (shouldStrip ? stripPrivateTagBlocks(r.content ?? "") : String(r.content ?? "")).trim();
+  if (!content) return null;
+  const rawTitle = shouldStrip ? stripPrivateTagBlocks(r.session_title ?? "") : String(r.session_title ?? "");
+  const title = sanitizeSingleLine(rawTitle) || "(untitled)";
+  return {
+    id: r.id,
+    session_id: r.session_id,
+    session_title: title,
+    turn_index: Number(r.turn_index ?? 0),
+    source: r.source,
+    role: r.role,
+    project: r.project || null,
+    content,
+    created_at: r.created_at,
+    created_at_ms: Number(r.created_at_ms),
+  };
+}
+
+export function queryLocalMessageByIdDb(
+  db,
+  messageId,
+  { excludedProjects = [], stripPrivateTags = true } = {},
+) {
+  if (!messageId || !hasTable(db, "messages") || !hasTable(db, "sessions")) return null;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const row = db
+    .prepare(
+      `SELECT m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+              s.title AS session_title, s.project
+       FROM messages m
+       LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE m.id = ?
+       LIMIT 1`,
+    )
+    .get(messageId);
+  if (!row || (isExcluded && isExcluded(row.project))) return null;
+  return normalizeLocalMessageRecord(row, { stripPrivateTags });
+}
+
+export function queryLocalTimelineWindowDb(
+  db,
+  {
+    anchorMs,
+    anchorId = null,
+    before = 5,
+    after = 5,
+    source = null,
+    project = null,
+    excludedProjects = [],
+    stripPrivateTags = true,
+  } = {},
+) {
+  if (!Number.isFinite(anchorMs) || !hasTable(db, "messages") || !hasTable(db, "sessions")) {
+    return { before: [], after: [] };
+  }
+  const filter = resolveSourceFilter(source);
+  if (!filter.queryLocal) return { before: [], after: [] };
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const safeBefore = Math.min(50, clampNonNegativeInt(before));
+  const safeAfter = Math.min(50, clampNonNegativeInt(after));
+
+  const baseWhere = [];
+  const baseParams = [];
+  if (filter.localSource) {
+    baseWhere.push("m.source = ?");
+    baseParams.push(filter.localSource);
+  }
+  const projectSql = hasColumn(db, "sessions", "project_norm")
+    ? buildNormalizedProjectFilterSql("s.project_norm", project)
+    : buildProjectFilterSql("s.project", project);
+  if (projectSql) {
+    baseWhere.push(projectSql.clause);
+    baseParams.push(...projectSql.params);
+  }
+
+  const cols =
+    "m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms, s.title AS session_title, s.project";
+
+  const collect = (extraClause, extraParams, orderSql, limitCount) => {
+    if (limitCount <= 0) return [];
+    const where = [...baseWhere, extraClause].join(" AND ");
+    const stmt = db.prepare(
+      `SELECT ${cols}
+       FROM messages m
+       LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE ${where}
+       ORDER BY ${orderSql}`,
+    );
+    const out = [];
+    for (const r of stmt.iterate(...baseParams, ...extraParams)) {
+      if (isExcluded && isExcluded(r.project)) continue;
+      const normalized = normalizeLocalMessageRecord(r, { stripPrivateTags });
+      if (!normalized) continue;
+      out.push(normalized);
+      if (out.length >= limitCount) break;
+    }
+    return out;
+  };
+
+  const beforeRows = anchorId
+    ? collect(
+        "(m.created_at_ms < ? OR (m.created_at_ms = ? AND m.id < ?))",
+        [anchorMs, anchorMs, anchorId],
+        "m.created_at_ms DESC, m.id DESC",
+        safeBefore,
+      ).reverse()
+    : collect("m.created_at_ms < ?", [anchorMs], "m.created_at_ms DESC, m.id DESC", safeBefore).reverse();
+
+  const afterRows = anchorId
+    ? collect(
+        "(m.created_at_ms > ? OR (m.created_at_ms = ? AND m.id > ?))",
+        [anchorMs, anchorMs, anchorId],
+        "m.created_at_ms ASC, m.id ASC",
+        safeAfter,
+      )
+    : collect("m.created_at_ms >= ?", [anchorMs], "m.created_at_ms ASC, m.id ASC", safeAfter);
+
+  return { before: beforeRows, after: afterRows };
+}
+
+export function queryLocalMessagesByIdsDb(
+  db,
+  ids,
+  { excludedProjects = [], stripPrivateTags = true } = {},
+) {
+  const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === "string" && id.trim()))];
+  if (uniqueIds.length === 0) return { messages: [], explicit: [] };
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const shouldStrip = stripPrivateTags !== false;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+
+  const messages = [];
+  if (hasTable(db, "messages") && hasTable(db, "sessions")) {
+    const rows = db
+      .prepare(
+        `SELECT m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms,
+                s.title AS session_title, s.project
+         FROM messages m
+         LEFT JOIN sessions s ON s.id = m.session_id
+         WHERE m.id IN (${placeholders})`,
+      )
+      .all(...uniqueIds);
+    for (const r of rows) {
+      if (isExcluded && isExcluded(r.project)) continue;
+      const normalized = normalizeLocalMessageRecord(r, { stripPrivateTags: shouldStrip });
+      if (!normalized) continue;
+      messages.push({ record_type: "message", ...normalized });
+    }
+  }
+
+  const explicit = [];
+  if (hasTable(db, "explicit_memories")) {
+    const rows = db
+      .prepare(
+        `SELECT ${EXPLICIT_COLS}
+         FROM explicit_memories
+         WHERE status = 'active' AND id IN (${placeholders})`,
+      )
+      .all(...uniqueIds);
+    for (const r of rows) {
+      if (isExcluded && isExcluded(r.project)) continue;
+      const formatted = formatExplicitRow(r);
+      const content = (shouldStrip ? stripPrivateTagBlocks(formatted.content ?? "") : String(formatted.content ?? "")).trim();
+      if (!content) continue;
+      explicit.push({
+        record_type: "explicit",
+        ...formatted,
+        content,
+      });
+    }
+  }
+
+  return { messages, explicit };
+}
+

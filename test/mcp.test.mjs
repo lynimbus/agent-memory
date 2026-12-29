@@ -16,8 +16,10 @@ import { loadConfig } from "../src/config.mjs";
 import { prepareDreaming, runDreaming } from "../src/dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "../src/explicit.mjs";
 import {
+  MCP_PROMPTS,
   MCP_PROTOCOL_VERSION,
   MCP_RESOURCES,
+  MCP_RESOURCE_TEMPLATES,
   MCP_TOOLS,
   SERVER_INFO,
   handleMcpMessage,
@@ -91,11 +93,13 @@ test("Recommender uses side-model when available, falls back to heuristic on fai
   }
 });
 
-test("MCP handleMcpMessage dispatches all 10 tools, 4 resources, notifications, and error contracts", async () => {
+test("MCP handleMcpMessage dispatches all 12 tools, 4 resources, notifications, and error contracts", async () => {
   assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
   assert.equal(SERVER_INFO.name, "agent-memory");
-  assert.equal(MCP_TOOLS.length, 10);
+  assert.equal(MCP_TOOLS.length, 12);
   assert.equal(MCP_RESOURCES.length, 4);
+  assert.equal(MCP_RESOURCE_TEMPLATES.length, 2);
+  assert.equal(MCP_PROMPTS.length, 4);
   assert.equal(typeof startMcpStdioServer, "function");
 
   const { root, cfg } = makeFixture();
@@ -156,6 +160,8 @@ test("MCP handleMcpMessage dispatches all 10 tools, 4 resources, notifications, 
     };
     for (const toolName of [
       "memory_search",
+      "memory_timeline",
+      "memory_get_messages",
       "memory_sessions",
       "memory_turns",
       "memory_sql",
@@ -4035,3 +4041,616 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
 });
+
+test("MCP initialize advertises prompts capability and prompts/list + prompts/get validate all 4 built-in prompts", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const initRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION } },
+      { cfg },
+    );
+    assert.deepEqual(initRes.result.capabilities, { tools: {}, resources: {}, prompts: {} });
+
+    const listRes = await handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "prompts/list", params: {} }, { cfg });
+    const promptNames = listRes.result.prompts.map((p) => p.name);
+    assert.deepEqual(promptNames, [
+      "continue_conversation",
+      "recent_activity",
+      "project_brief",
+      "remember_decision",
+    ]);
+
+    // Valid prompts/get calls for all 4 registered prompts
+    const continueRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "prompts/get",
+        params: { name: "continue_conversation", arguments: { topic: "sqlite WAL", project: "agent-memory", timeframe: "7d" } },
+      },
+      { cfg },
+    );
+    assert.equal(continueRes.result.messages.length, 1);
+    assert.equal(continueRes.result.messages[0].role, "user");
+    assert.equal(continueRes.result.messages[0].content.type, "text");
+    assert.match(continueRes.result.messages[0].content.text, /compact: true/);
+    assert.match(continueRes.result.messages[0].content.text, /memory_timeline/);
+    assert.match(continueRes.result.messages[0].content.text, /memory_get_messages/);
+
+    const recentRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "prompts/get",
+        params: { name: "recent_activity", arguments: { timeframe: "24h", source: "claude" } },
+      },
+      { cfg },
+    );
+    assert.equal(recentRes.result.messages[0].role, "user");
+    assert.match(recentRes.result.messages[0].content.text, /memory_sessions/);
+
+    const briefRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "prompts/get",
+        params: { name: "project_brief", arguments: { project: "agent-memory" } },
+      },
+      { cfg },
+    );
+    assert.match(briefRes.result.messages[0].content.text, /memory:\/\/projects\/agent-memory/);
+
+    const rememberRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "prompts/get",
+        params: {
+          name: "remember_decision",
+          arguments: { decision: "Use node:sqlite with zero external dependencies", project: "agent-memory", category: "architecture" },
+        },
+      },
+      { cfg },
+    );
+    assert.match(rememberRes.result.messages[0].content.text, /memory_save/);
+    assert.match(rememberRes.result.messages[0].content.text, /architecture/);
+
+    // Invalid prompts/get requests return JSON-RPC -32602
+    const unknownPrompt = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 7, method: "prompts/get", params: { name: "does_not_exist" } },
+      { cfg },
+    );
+    assert.equal(unknownPrompt.error.code, -32602);
+
+    const missingRequired = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 8, method: "prompts/get", params: { name: "project_brief", arguments: {} } },
+      { cfg },
+    );
+    assert.equal(missingRequired.error.code, -32602);
+
+    const emptyRequired = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 9, method: "prompts/get", params: { name: "remember_decision", arguments: { decision: "   " } } },
+      { cfg },
+    );
+    assert.equal(emptyRequired.error.code, -32602);
+
+    const unknownArg = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 10, method: "prompts/get", params: { name: "recent_activity", arguments: { bogus: "x" } } },
+      { cfg },
+    );
+    assert.equal(unknownArg.error.code, -32602);
+
+    const nonStringArg = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 11, method: "prompts/get", params: { name: "project_brief", arguments: { project: 123 } } },
+      { cfg },
+    );
+    assert.equal(nonStringArg.error.code, -32602);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP memory_search compact mode returns <100-char previews while preserving default Alma shape", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const longContent =
+      "Designing the progressive three-step MCP recall workflow for agent-memory with compact search previews, " +
+      "cross-session chronological timeline inspection, and batch verbatim message fetching across local SQLite and Obelisk stores.";
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "alma:compact-1",
+            source: "alma",
+            title: "Progressive MCP Recall Architecture",
+            project: "/work/agent-memory",
+            created_at: "2026-12-23T10:00:00.000Z",
+            updated_at: "2026-12-23T10:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "msg-compact-1",
+            session_id: "alma:compact-1",
+            turn_index: 0,
+            source: "alma",
+            role: "user",
+            content: longContent,
+            created_at: "2026-12-23T10:00:00.000Z",
+          },
+        ],
+      });
+    });
+
+    // Default (compact omitted) preserves Alma-native [{id, content}] shape
+    const defaultRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "progressive recall", mode: "heuristic" } },
+      },
+      { cfg },
+    );
+    const defaultSc = defaultRes.result.structuredContent;
+    assert.equal(defaultSc.compact, undefined);
+    assert.equal(defaultSc.memories.length, 1);
+    assert.equal(typeof defaultSc.memories[0].id, "string");
+    assert.equal(typeof defaultSc.memories[0].content, "string");
+    assert.equal(defaultSc.memories[0].preview, undefined);
+
+    // Compact mode in heuristic and raw modes
+    for (const mode of ["heuristic", "raw"]) {
+      const compactRes = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: mode === "heuristic" ? 2 : 3,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: "progressive recall", mode, compact: true } },
+        },
+        { cfg },
+      );
+      const sc = compactRes.result.structuredContent;
+      assert.equal(sc.compact, true);
+      assert.equal(sc.memories.length, 1);
+      const item = sc.memories[0];
+      assert.equal(item.id, "alma|alma:compact-1|msg-compact-1");
+      assert.equal(item.message_id, "msg-compact-1");
+      assert.equal(item.session_id, "alma:compact-1");
+      assert.equal(item.source, "alma");
+      assert.equal(item.timestamp, "2026-12-23T10:00:00.000Z");
+      assert.equal(item.title, "Progressive MCP Recall Architecture");
+      assert.equal(typeof item.preview, "string");
+      assert.ok(item.preview.length > 0 && item.preview.length < 100, `Expected preview < 100 chars, got ${item.preview.length}`);
+      assert.equal(item.content, undefined);
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP memory_timeline and memory_get_messages federate local archive and Obelisk with privacy filters and strict bounds", async () => {
+  const { root, cfg: baseCfg } = makeFixture();
+  const obeliskPath = path.join(root, "obelisk.sqlite");
+  try {
+    const cfg = {
+      ...baseCfg,
+      sources: {
+        ...baseCfg.sources,
+        obelisk: { enable: true, dbPath: obeliskPath },
+      },
+      privacy: {
+        ...baseCfg.privacy,
+        excludedProjects: ["secret-proj"],
+        stripPrivateTags: true,
+      },
+    };
+
+    let explicitMem;
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(
+        db,
+        {
+          sessions: [
+            {
+              id: "alma:tl-1",
+              source: "alma",
+              title: "Local Morning Session",
+              project: "/work/alpha",
+              created_at: "2026-12-23T09:00:00.000Z",
+              updated_at: "2026-12-23T09:10:00.000Z",
+            },
+            {
+              id: "alma:tl-secret",
+              source: "alma",
+              title: "Secret Project Session",
+              project: "/work/secret-proj",
+              created_at: "2026-12-23T09:08:00.000Z",
+              updated_at: "2026-12-23T09:08:00.000Z",
+            },
+          ],
+          messages: [
+            {
+              id: "local-m1",
+              session_id: "alma:tl-1",
+              turn_index: 0,
+              source: "alma",
+              role: "user",
+              content: "Kickoff alpha architecture <private>TOPSECRET1</private> review",
+              created_at: "2026-12-23T09:00:00.000Z",
+            },
+            {
+              id: "local-m3",
+              session_id: "alma:tl-1",
+              turn_index: 1,
+              source: "alma",
+              role: "assistant",
+              content: "Anchor message: chose SQLite WAL mode for alpha",
+              created_at: "2026-12-23T09:10:00.000Z",
+            },
+            {
+              id: "secret-m1",
+              session_id: "alma:tl-secret",
+              turn_index: 0,
+              source: "alma",
+              role: "user",
+              content: "Confidential secret-proj message that must never leak",
+              created_at: "2026-12-23T09:08:00.000Z",
+            },
+          ],
+        },
+        { stripPrivateTags: false },
+      );
+      explicitMem = saveExplicitMemory(db, {
+        content: "Always use WAL mode in alpha",
+        category: "decision",
+        project: "/work/alpha",
+      });
+      saveExplicitMemory(db, {
+        id: "mem_secret_1",
+        content: "Secret explicit memory",
+        category: "decision",
+        project: "/work/secret-proj",
+      });
+    });
+
+    createMinimalObeliskDb(obeliskPath, {
+      sessions: [
+        {
+          id: "ob-sess-1",
+          source: "claude",
+          title: "Obelisk Midday Session",
+          project_path: "/work/alpha",
+          started_at: "2026-12-23T09:05:00.000Z",
+          ended_at: "2026-12-23T09:15:00.000Z",
+          message_count: 2,
+        },
+        {
+          id: "ob-sess-secret",
+          source: "claude",
+          title: "Obelisk Secret",
+          project_path: "/work/secret-proj",
+          started_at: "2026-12-23T09:12:00.000Z",
+          ended_at: "2026-12-23T09:12:00.000Z",
+          message_count: 1,
+        },
+      ],
+      messages: [
+        {
+          uuid: "ob-m2",
+          session_id: "ob-sess-1",
+          role: "user",
+          text: "Obelisk message before anchor <private>OBSECRET</private>",
+          timestamp: "2026-12-23T09:05:00.000Z",
+          visibility: "visible",
+          is_meta: 0,
+        },
+        {
+          uuid: "ob-m4",
+          session_id: "ob-sess-1",
+          role: "assistant",
+          text: "Obelisk follow-up after anchor",
+          timestamp: "2026-12-23T09:15:00.000Z",
+          visibility: "visible",
+          is_meta: 0,
+        },
+        {
+          uuid: "ob-secret-m",
+          session_id: "ob-sess-secret",
+          role: "user",
+          text: "Obelisk secret project leak",
+          timestamp: "2026-12-23T09:12:00.000Z",
+          visibility: "visible",
+          is_meta: 0,
+        },
+      ],
+    });
+
+    // 1. memory_timeline anchored by message_id interleaves local + Obelisk chronologically and excludes secret-proj
+    const tlById = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_timeline", arguments: { message_id: "local-m3", before: 5, after: 5 } },
+      },
+      { cfg },
+    );
+    const tlSc = tlById.result.structuredContent;
+    assert.equal(tlSc.found, true);
+    assert.equal(tlSc.anchor_type, "message_id");
+    assert.deepEqual(
+      tlSc.messages.map((m) => m.id),
+      ["local-m1", "ob-m2", "local-m3", "ob-m4"],
+    );
+    assert.equal(tlSc.messages.find((m) => m.id === "local-m3").is_anchor, true);
+    assert.ok(!JSON.stringify(tlSc).includes("TOPSECRET1"));
+    assert.ok(!JSON.stringify(tlSc).includes("OBSECRET"));
+    assert.ok(!JSON.stringify(tlSc).includes("secret-proj"));
+
+    // 2. memory_timeline anchored by ISO timestamp with source filter
+    const tlByTs = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_timeline",
+          arguments: { timestamp: "2026-12-23T09:10:00.000Z", before: 2, after: 2, source: "obelisk" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(tlByTs.result.structuredContent.found, true);
+    assert.deepEqual(
+      tlByTs.result.structuredContent.messages.map((m) => m.id),
+      ["ob-m2", "ob-m4"],
+    );
+
+    // 3. memory_timeline anchored by query
+    const tlByQuery = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_timeline", arguments: { query: "SQLite WAL mode", before: 1, after: 1 } },
+      },
+      { cfg },
+    );
+    assert.equal(tlByQuery.result.structuredContent.found, true);
+    assert.equal(tlByQuery.result.structuredContent.anchor_type, "query");
+    assert.deepEqual(
+      tlByQuery.result.structuredContent.messages.map((m) => m.id),
+      ["ob-m2", "local-m3", "ob-m4"],
+    );
+
+    // 4. memory_timeline validation bounds (before > 50, missing anchor)
+    const tlTooDeep = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_timeline", arguments: { message_id: "local-m3", before: 51 } },
+      },
+      { cfg },
+    );
+    assert.equal(tlTooDeep.result.isError, true);
+    assert.match(tlTooDeep.result.content[0].text, /<= 50/);
+
+    const tlNoAnchor = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_timeline", arguments: {} },
+      },
+      { cfg },
+    );
+    assert.equal(tlNoAnchor.result.isError, true);
+
+    // 5. memory_get_messages batch-fetches local messages, Obelisk messages, composite IDs, and explicit memories in request order
+    const batchRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "memory_get_messages",
+          arguments: {
+            ids: [
+              "ob-m4",
+              explicitMem.id,
+              "alma|alma:tl-1|local-m1",
+              "secret-m1",
+              "mem_secret_1",
+              "ob-secret-m",
+              "does-not-exist",
+            ],
+          },
+        },
+      },
+      { cfg },
+    );
+    const batchSc = batchRes.result.structuredContent;
+    assert.equal(batchSc.requested_count, 7);
+    assert.equal(batchSc.count, 3);
+    assert.deepEqual(
+      batchSc.messages.map((m) => m.id),
+      ["ob-m4", explicitMem.id, "local-m1"],
+    );
+    assert.equal(batchSc.messages[1].record_type, "explicit");
+    assert.deepEqual(batchSc.missing_ids, ["secret-m1", "mem_secret_1", "ob-secret-m", "does-not-exist"]);
+    assert.ok(!JSON.stringify(batchSc).includes("TOPSECRET1"));
+
+    // 6. memory_get_messages rejects > 100 IDs
+    const tooManyIds = Array.from({ length: 101 }, (_, i) => `id-${i}`);
+    const overLimitRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "memory_get_messages", arguments: { ids: tooManyIds } },
+      },
+      { cfg },
+    );
+    assert.equal(overLimitRes.result.isError, true);
+    assert.match(overLimitRes.result.content[0].text, /100/);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP resources/templates/list and dynamic resources/read resolve session and project templates with privacy checks", async () => {
+  const { root, cfg: baseCfg } = makeFixture();
+  const obeliskPath = path.join(root, "obelisk.sqlite");
+  try {
+    const cfg = {
+      ...baseCfg,
+      sources: {
+        ...baseCfg.sources,
+        obelisk: { enable: true, dbPath: obeliskPath },
+      },
+      privacy: {
+        ...baseCfg.privacy,
+        excludedProjects: ["excluded-proj"],
+        stripPrivateTags: true,
+      },
+    };
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(
+        db,
+        {
+          sessions: [
+            {
+              id: "alma:res-1",
+              source: "alma",
+              title: "Template Resource Session <private>HIDETITLE</private>",
+              project: "/work/demo-app",
+              created_at: "2026-12-23T11:00:00.000Z",
+              updated_at: "2026-12-23T11:05:00.000Z",
+            },
+            {
+              id: "alma:res-excluded",
+              source: "alma",
+              title: "Excluded Session",
+              project: "/work/excluded-proj",
+              created_at: "2026-12-23T11:10:00.000Z",
+              updated_at: "2026-12-23T11:10:00.000Z",
+            },
+          ],
+          messages: [
+            {
+              id: "res-m1",
+              session_id: "alma:res-1",
+              turn_index: 0,
+              source: "alma",
+              role: "user",
+              content: "Inspect session transcript <private>HIDEBODY</private> cleanly",
+              created_at: "2026-12-23T11:00:00.000Z",
+            },
+            {
+              id: "res-ex-1",
+              session_id: "alma:res-excluded",
+              turn_index: 0,
+              source: "alma",
+              role: "user",
+              content: "Should not be readable",
+              created_at: "2026-12-23T11:10:00.000Z",
+            },
+          ],
+        },
+        { stripPrivateTags: false },
+      );
+      saveExplicitMemory(db, {
+        content: "Keep zero external runtime dependencies",
+        category: "convention",
+        project: "/work/demo-app",
+      });
+    });
+
+    createMinimalObeliskDb(obeliskPath, {
+      sessions: [
+        {
+          id: "ob-res-sess",
+          source: "codex",
+          title: "Obelisk Session Transcript",
+          project_path: "/work/demo-app",
+          started_at: "2026-12-23T12:00:00.000Z",
+          ended_at: "2026-12-23T12:05:00.000Z",
+          message_count: 1,
+        },
+      ],
+      messages: [
+        {
+          uuid: "ob-res-m1",
+          session_id: "ob-res-sess",
+          role: "user",
+          text: "Obelisk transcript turn <private>OBHIDE</private>",
+          timestamp: "2026-12-23T12:00:00.000Z",
+          visibility: "visible",
+          is_meta: 0,
+        },
+      ],
+    });
+
+    // 1. resources/templates/list
+    const tplRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "resources/templates/list", params: {} },
+      { cfg },
+    );
+    assert.deepEqual(
+      tplRes.result.resourceTemplates.map((t) => t.uriTemplate),
+      ["memory://sessions/{session_id}", "memory://projects/{project}"],
+    );
+
+    // 2. resources/read for local session (URL-encoded)
+    const localSessRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "memory://sessions/alma%3Ares-1" } },
+      { cfg },
+    );
+    assert.equal(localSessRes.result.contents[0].mimeType, "text/markdown");
+    assert.match(localSessRes.result.contents[0].text, /Template Resource Session/);
+    assert.match(localSessRes.result.contents[0].text, /Inspect session transcript/);
+    assert.doesNotMatch(localSessRes.result.contents[0].text, /HIDETITLE|HIDEBODY/);
+
+    // 3. resources/read for Obelisk session
+    const obSessRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memory://sessions/ob-res-sess" } },
+      { cfg },
+    );
+    assert.match(obSessRes.result.contents[0].text, /Obelisk transcript turn/);
+    assert.doesNotMatch(obSessRes.result.contents[0].text, /OBHIDE/);
+
+    // 4. resources/read for project summary (basename resolves both explicit memories and local+Obelisk sessions)
+    const projRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: "memory://projects/demo-app" } },
+      { cfg },
+    );
+    assert.equal(projRes.result.contents[0].mimeType, "text/markdown");
+    assert.match(projRes.result.contents[0].text, /Keep zero external runtime dependencies/);
+    assert.match(projRes.result.contents[0].text, /alma:res-1/);
+    assert.match(projRes.result.contents[0].text, /ob-res-sess/);
+
+    // 5. Unknown or excluded template URIs return -32602
+    for (const badUri of [
+      "memory://sessions/nonexistent-session",
+      "memory://sessions/alma%3Ares-excluded",
+      "memory://projects/excluded-proj",
+      "memory://projects/nonexistent-project",
+      "memory://sessions/%E0%A4%A",
+    ]) {
+      const errRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: badUri } },
+        { cfg },
+      );
+      assert.equal(errRes.error?.code, -32602, `Expected -32602 for ${badUri}`);
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

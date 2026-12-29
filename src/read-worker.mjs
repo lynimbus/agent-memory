@@ -14,6 +14,8 @@ import { parentPort } from "node:worker_threads";
 
 import { compileProjectMatcher } from "./config.mjs";
 import {
+  getMessagesByIdsWithProviders,
+  getTimelineWithProviders,
   getTurnsWithProviders,
   listExplicitWithProviders,
   listSessionsWithProviders,
@@ -171,6 +173,12 @@ function handleReadRequest(op, rawCtx, opts = {}) {
       break;
     case "turns":
       result = getTurnsWithProviders(ctx, opts.sessionId, opts.turnOpts, workerProviders);
+      break;
+    case "timeline":
+      result = getTimelineWithProviders(ctx, opts, workerProviders);
+      break;
+    case "getMessages":
+      result = getMessagesByIdsWithProviders(ctx, opts.ids, opts, workerProviders);
       break;
     case "listExplicit":
       result = listExplicitWithProviders(ctx, opts, workerProviders);

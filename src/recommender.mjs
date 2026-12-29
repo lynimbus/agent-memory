@@ -404,12 +404,44 @@ function formatMemoryItem(hit, { summary, reason, score = null }) {
   };
 }
 
+const COMPACT_PREVIEW_MAX_CHARS = 96;
+
+function truncateCompactPreview(text, maxChars = COMPACT_PREVIEW_MAX_CHARS) {
+  const clean = sanitizeSingleLine(text || "");
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+function formatCompactMemoryItem(hit, { summary, score = null }) {
+  const title = sanitizeSingleLine(hit.session_title || "(untitled)").slice(0, 60);
+  const preview = truncateCompactPreview(summary || hit.content, COMPACT_PREVIEW_MAX_CHARS);
+  return {
+    id: candidateId(hit),
+    message_id: hit.id,
+    session_id: hit.session_id,
+    source: hit.source,
+    timestamp: hit.created_at,
+    title,
+    preview,
+    ...(hit.project ? { project: hit.project } : {}),
+    ...(score !== null ? { score } : {}),
+  };
+}
+
+function formatRecalledItem(hit, meta, { compact = false } = {}) {
+  return compact ? formatCompactMemoryItem(hit, meta) : formatMemoryItem(hit, meta);
+}
+
 export function renderRecalledBlock(memories, { language = DEFAULT_LANGUAGE } = {}) {
   if (!memories || memories.length === 0) return "";
   const header = getRecallIntroHeader(language);
   const lines = [
     header,
-    ...memories.map((m) => `- ${m.content}`),
+    ...memories.map((m) => {
+      if (typeof m.content === "string") return `- ${m.content}`;
+      const date = String(m.timestamp || "").slice(0, 10) || "unknown";
+      return `- [${m.source} | ${date} | ${m.title || "(untitled)"}] ${m.preview || ""} (id=${m.message_id || m.id})`;
+    }),
   ];
   return lines.join("\n");
 }
@@ -553,6 +585,7 @@ async function selectWithLlmOrFallback({
   timeoutMs,
   fetchImpl,
   decisionAdapter = null,
+  compact = false,
 }) {
   let selectedItems = null;
   let usedMode = mode;
@@ -603,11 +636,19 @@ async function selectWithLlmOrFallback({
         .map((p) => {
           const hit = hitByIdx[Number(p.idx)];
           if (!hit) return null;
-          return formatMemoryItem(hit, {
-            summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
-            reason: getRecommenderFallbackReason(language),
-            score: typeof p.score === "number" ? p.score : 0.9,
-          });
+          return formatRecalledItem(
+            hit,
+            {
+              summary: extractFocusedSnippet(
+                hit.content,
+                terms,
+                compact ? COMPACT_PREVIEW_MAX_CHARS : cfg.recommender.snippetChars,
+              ),
+              reason: getRecommenderFallbackReason(language),
+              score: typeof p.score === "number" ? p.score : 0.9,
+            },
+            { compact },
+          );
         })
         .filter(Boolean);
       usedMode = "llm";
@@ -623,13 +664,13 @@ async function selectWithLlmOrFallback({
     const heur = scoreHeuristic(rawHits, cleanPrompt, {
       maxSelected: limit,
       minScore: cfg.recommender.minScore,
-      snippetChars: cfg.recommender.snippetChars,
+      snippetChars: compact ? COMPACT_PREVIEW_MAX_CHARS : cfg.recommender.snippetChars,
       cwd,
       project,
       language,
       terms,
     });
-    selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
+    selectedItems = heur.map((s) => formatRecalledItem(s.hit, s, { compact }));
     usedMode = "heuristic";
   }
 
@@ -662,6 +703,7 @@ export async function recommendContext(
     explicit = false,
     store = null,
     useReadWorker = false,
+    compact = false,
   } = {},
 ) {
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
@@ -748,20 +790,29 @@ export async function recommendContext(
       dedupedHits.push(hit);
     }
     const selectedItems = dedupedHits.slice(0, safeLimit).map((hit) =>
-      formatMemoryItem(hit, {
-        summary:
-          terms.length > 0
-            ? extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars)
-            : hit.content,
-        reason: "raw FTS match",
-        score: null,
-      }),
+      formatRecalledItem(
+        hit,
+        {
+          summary:
+            terms.length > 0
+              ? extractFocusedSnippet(
+                  hit.content,
+                  terms,
+                  compact ? COMPACT_PREVIEW_MAX_CHARS : cfg.recommender.snippetChars,
+                )
+              : hit.content,
+          reason: "raw FTS match",
+          score: null,
+        },
+        { compact },
+      ),
     );
     return {
       memories: selectedItems,
       rendered: renderRecalledBlock(selectedItems, { language }),
       mode: "raw",
       fallback: false,
+      ...(compact ? { compact: true } : {}),
       candidateCount: dedupedHits.length,
       ...(warnings.length > 0 ? { warnings } : {}),
     };
@@ -832,17 +883,26 @@ export async function recommendContext(
   // If FTS5 returned 0 hits and L1 fallback resolved 1..2 sessions directly, return them without a redundant second LLM call.
   if (l1Fallback && initialUniqueCount === 0 && l1FallbackMeta) {
     const selectedItems = rawHits.slice(0, safeLimit).map((hit) =>
-      formatMemoryItem(hit, {
-        summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
-        reason: getRecommenderFallbackReason(language),
-        score: typeof hit._l1Score === "number" ? hit._l1Score : 0.8,
-      }),
+      formatRecalledItem(
+        hit,
+        {
+          summary: extractFocusedSnippet(
+            hit.content,
+            terms,
+            compact ? COMPACT_PREVIEW_MAX_CHARS : cfg.recommender.snippetChars,
+          ),
+          reason: getRecommenderFallbackReason(language),
+          score: typeof hit._l1Score === "number" ? hit._l1Score : 0.8,
+        },
+        { compact },
+      ),
     );
     return {
       memories: selectedItems,
       rendered: renderRecalledBlock(selectedItems, { language }),
       mode: "llm",
       fallback: false,
+      ...(compact ? { compact: true } : {}),
       l1Fallback: true,
       decisionProtocol: l1FallbackMeta.protocol,
       decisionModel: l1FallbackMeta.model,
@@ -893,6 +953,7 @@ export async function recommendContext(
     timeoutMs,
     fetchImpl,
     decisionAdapter,
+    compact,
   });
 
   return {
@@ -900,6 +961,7 @@ export async function recommendContext(
     rendered: renderRecalledBlock(selectedItems, { language }),
     mode: usedMode,
     fallback,
+    ...(compact ? { compact: true } : {}),
     ...(l1Fallback ? { l1Fallback: true } : {}),
     ...(decisionProtocol ? { decisionProtocol } : {}),
     ...(decisionModel ? { decisionModel } : {}),

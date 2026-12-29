@@ -14,9 +14,12 @@ import {
   toIsoAndMs,
 } from "../utils.mjs";
 import {
+  queryObeliskMessageByIdDb,
+  queryObeliskMessagesByIdsDb,
   queryObeliskOverview,
   queryObeliskRecentMessages,
   queryObeliskSessionsDb,
+  queryObeliskTimelineWindowDb,
   queryObeliskTurnsDb,
   queryObeliskUserMessagesForSessions,
   queryObeliskUserSessionMetadata,
@@ -36,9 +39,12 @@ import {
   forgetExplicitMemory,
   listExplicitMemories,
   listRecentForgottenMemories,
+  queryLocalMessageByIdDb,
+  queryLocalMessagesByIdsDb,
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessionsDb,
+  queryLocalTimelineWindowDb,
   queryLocalTurnsDb,
   queryLocalUserMessagesForSessions,
   queryLocalUserSessionMetadata,
@@ -546,6 +552,334 @@ function getTurns(ctx, sessionId, opts = {}) {
   return getTurnsWithProviders(ctx, sessionId, opts, syncReadProviders);
 }
 
+function parseCompositeCandidateId(rawId) {
+  if (typeof rawId !== "string" || !rawId.includes("|")) return null;
+  const parts = rawId.split("|");
+  if (parts.length < 3) return null;
+  const source = parts[0].trim();
+  const sessionId = parts[1].trim();
+  const innerId = parts.slice(2).join("|").trim();
+  if (!source || !sessionId || !innerId) return null;
+  return { source, sessionId, innerId };
+}
+
+function compareTimelineMessages(a, b) {
+  return (
+    (Number(a.created_at_ms) || 0) - (Number(b.created_at_ms) || 0) ||
+    String(a.id || "").localeCompare(String(b.id || ""))
+  );
+}
+
+export function getTimelineWithProviders(
+  ctx,
+  {
+    messageId = null,
+    timestamp = null,
+    query = null,
+    before = 5,
+    after = 5,
+    project = null,
+    source = null,
+    includeObelisk = true,
+    onWarning = null,
+  } = {},
+  providers = syncReadProviders,
+) {
+  const { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags = true, onWarning: ctxOnWarning = null } = ctx;
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
+  const safeBefore = Math.min(50, Math.max(0, Number.isInteger(before) ? before : 5));
+  const safeAfter = Math.min(50, Math.max(0, Number.isInteger(after) ? after : 5));
+
+  let anchorType = null;
+  let anchorMs = null;
+  let anchorIso = null;
+  let anchorId = null;
+  let anchorRecord = null;
+
+  const cleanMessageId = typeof messageId === "string" ? messageId.trim() : "";
+  const cleanTimestamp = typeof timestamp === "string" ? timestamp.trim() : "";
+  const cleanQuery = typeof query === "string" ? query.trim() : "";
+
+  if (cleanMessageId) {
+    anchorType = "message_id";
+    const parsed = parseCompositeCandidateId(cleanMessageId);
+    const lookupId = parsed ? parsed.innerId : cleanMessageId;
+    anchorRecord = providers.withArchiveRead(
+      archiveDbPath,
+      (db) => queryLocalMessageByIdDb(db, lookupId, { excludedProjects, stripPrivateTags }),
+      { fallback: null },
+    );
+    if (!anchorRecord && includeObelisk) {
+      anchorRecord = providers.withObeliskRead(
+        obeliskPath,
+        (db) => queryObeliskMessageByIdDb(db, lookupId, { excludedProjects, stripPrivateTags }),
+        { fallback: null, onWarning: warningHandler },
+      );
+    }
+    if (!anchorRecord || (typeof isExcludedProject === "function" && isExcludedProject(anchorRecord.project))) {
+      return {
+        found: false,
+        anchor_type: anchorType,
+        anchor_id: cleanMessageId,
+        before_count: 0,
+        after_count: 0,
+        count: 0,
+        messages: [],
+      };
+    }
+    anchorMs = Number(anchorRecord.created_at_ms);
+    anchorIso = anchorRecord.created_at;
+    anchorId = anchorRecord.id;
+  } else if (cleanTimestamp) {
+    anchorType = "timestamp";
+    anchorMs = parseTimeBoundMs(cleanTimestamp, { isEnd: false });
+    if (anchorMs === null) {
+      return {
+        found: false,
+        anchor_type: anchorType,
+        anchor_timestamp: cleanTimestamp,
+        before_count: 0,
+        after_count: 0,
+        count: 0,
+        messages: [],
+      };
+    }
+    anchorIso = new Date(anchorMs).toISOString();
+  } else if (cleanQuery) {
+    anchorType = "query";
+    const hits = searchArchiveWithProviders(
+      ctx,
+      { query: cleanQuery, project, source, limit: 10, includeObelisk, onWarning: warningHandler },
+      providers,
+    );
+    const topHit = hits.find((h) => h.source !== "explicit" && !h.explicit) || hits[0] || null;
+    if (!topHit) {
+      return {
+        found: false,
+        anchor_type: anchorType,
+        query: cleanQuery,
+        before_count: 0,
+        after_count: 0,
+        count: 0,
+        messages: [],
+      };
+    }
+    anchorMs = Number(topHit.created_at_ms);
+    anchorIso = topHit.created_at || new Date(anchorMs).toISOString();
+    if (topHit.source !== "explicit" && !topHit.explicit) {
+      anchorId = topHit.id;
+      anchorRecord = {
+        id: topHit.id,
+        session_id: topHit.session_id,
+        session_title: topHit.session_title || "(untitled)",
+        turn_index: topHit.turn_index ?? null,
+        source: topHit.source,
+        role: topHit.role,
+        project: topHit.project || null,
+        content: topHit.content,
+        created_at: anchorIso,
+        created_at_ms: anchorMs,
+      };
+    }
+  } else {
+    throw new Error("One of 'message_id', 'timestamp', or 'query' is required");
+  }
+
+  const filter = resolveSourceFilter(source);
+  const localWindow = filter.queryLocal
+    ? providers.withArchiveRead(
+        archiveDbPath,
+        (db) =>
+          queryLocalTimelineWindowDb(db, {
+            anchorMs,
+            anchorId,
+            before: safeBefore,
+            after: safeAfter,
+            source: filter.localSource,
+            project,
+            excludedProjects,
+            stripPrivateTags,
+          }),
+        { fallback: { before: [], after: [] } },
+      )
+    : { before: [], after: [] };
+
+  const obeliskWindow =
+    includeObelisk && filter.queryObelisk
+      ? providers.withObeliskRead(
+          obeliskPath,
+          (db) =>
+            queryObeliskTimelineWindowDb(db, {
+              anchorIso,
+              anchorId,
+              before: safeBefore,
+              after: safeAfter,
+              source: filter.raw,
+              project,
+              excludedProjects,
+              stripPrivateTags,
+            }),
+          { fallback: { before: [], after: [] }, onWarning: warningHandler },
+        )
+      : { before: [], after: [] };
+
+  const localSessionKeys = new Set();
+  for (const row of [...localWindow.before, ...localWindow.after]) {
+    const key = canonicalSessionKey(row.session_id);
+    if (key) localSessionKeys.add(key);
+  }
+  if (anchorRecord && !String(anchorRecord.source || "").startsWith("obelisk:")) {
+    const key = canonicalSessionKey(anchorRecord.session_id);
+    if (key) localSessionKeys.add(key);
+  }
+
+  const filterMerged = (localRows, obRows) => {
+    const seen = new Set(anchorId ? [anchorId] : []);
+    const out = [];
+    for (const row of localRows) {
+      if (typeof isExcludedProject === "function" && isExcludedProject(row.project)) continue;
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push({ ...row, is_anchor: false });
+    }
+    for (const row of obRows) {
+      if (typeof isExcludedProject === "function" && isExcludedProject(row.project)) continue;
+      const sessKey = canonicalSessionKey(row.session_id);
+      if (sessKey && localSessionKeys.has(sessKey)) continue;
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push({ ...row, is_anchor: false });
+    }
+    out.sort(compareTimelineMessages);
+    return out;
+  };
+
+  const beforeItems = safeBefore > 0
+    ? filterMerged(localWindow.before, obeliskWindow.before).slice(-safeBefore)
+    : [];
+  const afterItems = safeAfter > 0
+    ? filterMerged(localWindow.after, obeliskWindow.after).slice(0, safeAfter)
+    : [];
+
+  const messages = [
+    ...beforeItems,
+    ...(anchorRecord ? [{ ...anchorRecord, is_anchor: true }] : []),
+    ...afterItems,
+  ];
+
+  return {
+    found: true,
+    anchor_type: anchorType,
+    anchor: anchorRecord
+      ? {
+          id: anchorRecord.id,
+          session_id: anchorRecord.session_id,
+          source: anchorRecord.source,
+          created_at: anchorRecord.created_at,
+        }
+      : { timestamp: anchorIso },
+    before_count: beforeItems.length,
+    after_count: afterItems.length,
+    count: messages.length,
+    messages,
+  };
+}
+
+function getTimeline(ctx, opts = {}) {
+  return getTimelineWithProviders(ctx, opts, syncReadProviders);
+}
+
+export function getMessagesByIdsWithProviders(
+  ctx,
+  rawIds = [],
+  { includeObelisk = true, onWarning = null } = {},
+  providers = syncReadProviders,
+) {
+  const { archiveDbPath, obeliskPath, excludedProjects, isExcludedProject, stripPrivateTags = true, onWarning: ctxOnWarning = null } = ctx;
+  const warningHandler = resolveWarningHandler(ctxOnWarning, onWarning);
+  const ids = (Array.isArray(rawIds) ? rawIds : []).map((id) => String(id).trim()).filter(Boolean);
+  if (ids.length === 0) {
+    return { count: 0, requested_count: 0, messages: [], missing_ids: [] };
+  }
+
+  const parsedByRaw = new Map();
+  const lookupIds = new Set();
+  for (const rawId of ids) {
+    lookupIds.add(rawId);
+    const parsed = parseCompositeCandidateId(rawId);
+    if (parsed) {
+      parsedByRaw.set(rawId, parsed);
+      lookupIds.add(parsed.innerId);
+    }
+  }
+
+  const allLookupIds = [...lookupIds];
+  const localData = providers.withArchiveRead(
+    archiveDbPath,
+    (db) => queryLocalMessagesByIdsDb(db, allLookupIds, { excludedProjects, stripPrivateTags }),
+    { fallback: { messages: [], explicit: [] } },
+  );
+
+  const localMsgById = new Map();
+  for (const row of localData.messages || []) {
+    if (typeof isExcludedProject === "function" && isExcludedProject(row.project)) continue;
+    localMsgById.set(row.id, row);
+  }
+  const localExplicitById = new Map();
+  for (const row of localData.explicit || []) {
+    if (typeof isExcludedProject === "function" && isExcludedProject(row.project)) continue;
+    localExplicitById.set(row.id, row);
+  }
+
+  const remainingForObelisk = allLookupIds.filter(
+    (id) => !localMsgById.has(id) && !localExplicitById.has(id),
+  );
+  const obeliskMsgById = new Map();
+  if (includeObelisk && remainingForObelisk.length > 0) {
+    const obRows = providers.withObeliskRead(
+      obeliskPath,
+      (db) => queryObeliskMessagesByIdsDb(db, remainingForObelisk, { excludedProjects, stripPrivateTags }),
+      { fallback: [], onWarning: warningHandler },
+    );
+    for (const row of obRows) {
+      if (typeof isExcludedProject === "function" && isExcludedProject(row.project)) continue;
+      obeliskMsgById.set(row.id, row);
+    }
+  }
+
+  const messages = [];
+  const missingIds = [];
+  for (const rawId of ids) {
+    let record = localExplicitById.get(rawId) || localMsgById.get(rawId) || obeliskMsgById.get(rawId) || null;
+    if (!record) {
+      const parsed = parsedByRaw.get(rawId);
+      if (parsed) {
+        if (parsed.source === "explicit") {
+          record = localExplicitById.get(parsed.innerId) || null;
+        } else {
+          record = localMsgById.get(parsed.innerId) || obeliskMsgById.get(parsed.innerId) || null;
+        }
+      }
+    }
+    if (record) {
+      messages.push({ ...record });
+    } else {
+      missingIds.push(rawId);
+    }
+  }
+
+  return {
+    count: messages.length,
+    requested_count: ids.length,
+    messages,
+    missing_ids: missingIds,
+  };
+}
+
+function getMessagesByIds(ctx, ids, opts = {}) {
+  return getMessagesByIdsWithProviders(ctx, ids, opts, syncReadProviders);
+}
+
 function resolveSqlTargetPath({ archiveDbPath, obeliskPath, obeliskEnabled }, target) {
   if (target === "obelisk") {
     if (!obeliskEnabled) {
@@ -639,6 +973,10 @@ export function createStoreApi(cfg, { onWarning = null } = {}) {
     recentUserConversations: (opts) => getRecentUserConversations(ctx, opts),
     turns: (sessionId, opts) => getTurns(ctx, sessionId, opts),
     turnsAsync: (sessionId, opts) => runReadInWorker("turns", ctx, { sessionId, turnOpts: opts }),
+    timeline: (opts) => getTimeline(ctx, opts),
+    timelineAsync: (opts) => runReadInWorker("timeline", ctx, opts),
+    getMessages: (ids, opts) => getMessagesByIds(ctx, ids, opts),
+    getMessagesAsync: (ids, opts) => runReadInWorker("getMessages", ctx, { ids, ...(opts || {}) }),
     saveExplicit: (opts) => saveExplicit(ctx, opts),
     editExplicit: (opts) => editExplicit(ctx, opts),
     listExplicit: (opts) => listExplicit(ctx, opts),

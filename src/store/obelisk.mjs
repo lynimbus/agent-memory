@@ -892,3 +892,127 @@ export function queryObeliskTurnsDb(
     has_more: safeOffset + slice.length < totalMessages,
   };
 }
+
+export function queryObeliskMessageByIdDb(
+  db,
+  messageId,
+  { excludedProjects = [], stripPrivateTags = true } = {},
+) {
+  if (!messageId) return null;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const row = db
+    .prepare(
+      `SELECT ${OBELISK_SEARCH_COLS}
+       FROM messages m
+       LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE ${OBELISK_VISIBLE_MESSAGE_FILTER} AND m.uuid = ?
+       LIMIT 1`,
+    )
+    .get(messageId);
+  if (!row || (isExcluded && isExcluded(row.project))) return null;
+  const normalized = normalizeObeliskMessage(row, { stripPrivateTags });
+  if (!normalized.content) return null;
+  return { ...normalized, turn_index: null };
+}
+
+export function queryObeliskTimelineWindowDb(
+  db,
+  {
+    anchorIso,
+    anchorId = null,
+    before = 5,
+    after = 5,
+    source = null,
+    project = null,
+    excludedProjects = [],
+    stripPrivateTags = true,
+  } = {},
+) {
+  if (!anchorIso) return { before: [], after: [] };
+  const filter = resolveSourceFilter(source);
+  if (!filter.queryObelisk) return { before: [], after: [] };
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const safeBefore = Math.min(50, clampNonNegativeInt(before));
+  const safeAfter = Math.min(50, clampNonNegativeInt(after));
+
+  const baseWhere = [OBELISK_VISIBLE_MESSAGE_FILTER];
+  const baseParams = [];
+  if (filter.obeliskSubSource) {
+    baseWhere.push("s.source = ?");
+    baseParams.push(filter.obeliskSubSource);
+  }
+  const projectSql = buildProjectFilterSql("s.project_path", project);
+  if (projectSql) {
+    baseWhere.push(projectSql.clause);
+    baseParams.push(...projectSql.params);
+  }
+
+  const collect = (extraClause, extraParams, orderSql, limitCount) => {
+    if (limitCount <= 0) return [];
+    const where = [...baseWhere, extraClause].join(" AND ");
+    const stmt = db.prepare(
+      `SELECT ${OBELISK_SEARCH_COLS}
+       FROM messages m
+       LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE ${where}
+       ORDER BY ${orderSql}`,
+    );
+    const out = [];
+    for (const r of stmt.iterate(...baseParams, ...extraParams)) {
+      if (isExcluded && isExcluded(r.project)) continue;
+      const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
+      if (!normalized.content) continue;
+      out.push({ ...normalized, turn_index: null });
+      if (out.length >= limitCount) break;
+    }
+    return out;
+  };
+
+  const beforeRows = anchorId
+    ? collect(
+        "(m.timestamp < ? OR (m.timestamp = ? AND m.uuid < ?))",
+        [anchorIso, anchorIso, anchorId],
+        "m.timestamp DESC, m.uuid DESC",
+        safeBefore,
+      ).reverse()
+    : collect("m.timestamp < ?", [anchorIso], "m.timestamp DESC, m.uuid DESC", safeBefore).reverse();
+
+  const afterRows = anchorId
+    ? collect(
+        "(m.timestamp > ? OR (m.timestamp = ? AND m.uuid > ?))",
+        [anchorIso, anchorIso, anchorId],
+        "m.timestamp ASC, m.uuid ASC",
+        safeAfter,
+      )
+    : collect("m.timestamp >= ?", [anchorIso], "m.timestamp ASC, m.uuid ASC", safeAfter);
+
+  return { before: beforeRows, after: afterRows };
+}
+
+export function queryObeliskMessagesByIdsDb(
+  db,
+  ids,
+  { excludedProjects = [], stripPrivateTags = true } = {},
+) {
+  const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === "string" && id.trim()))];
+  if (uniqueIds.length === 0) return [];
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const rows = db
+    .prepare(
+      `SELECT ${OBELISK_SEARCH_COLS}
+       FROM messages m
+       LEFT JOIN sessions s ON s.id = m.session_id
+       WHERE ${OBELISK_VISIBLE_MESSAGE_FILTER} AND m.uuid IN (${placeholders})`,
+    )
+    .all(...uniqueIds);
+  const out = [];
+  for (const r of rows) {
+    if (isExcluded && isExcluded(r.project)) continue;
+    const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
+    if (!normalized.content) continue;
+    out.push({ record_type: "message", ...normalized, turn_index: null });
+  }
+  return out;
+}
+
