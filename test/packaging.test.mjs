@@ -64,7 +64,9 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(backupSh, /git -C "\$DATA_DIR\/memory" bundle create "\$tmp_bundle" HEAD --all/);
   assert.match(backupSh, /mv -f "\$tmp_bundle" "\$DEST\/memory\.bundle"/);
   assert.match(backupSh, /rm -f "\$DEST\/memory\.bundle"/);
-  assert.match(backupSh, /sqlite3 "\$tmp_db" "VACUUM;"/);
+  assert.match(backupSh, /sqlite3 "\$DATA_DIR\/archive\.sqlite" "\.timeout 10000" "VACUUM INTO '\$escaped_tmp_db';"/);
+  assert.doesNotMatch(backupSh, /\.backup\b/);
+  assert.doesNotMatch(backupSh, /sqlite3 "\$tmp_db" "VACUUM;"/);
   assert.match(backupSh, /zstd -q -f -T0 "\$tmp_db" -o "\$tmp_zst"/);
   assert.match(backupSh, /mv -f "\$tmp_zst" "\$DEST\/archive\.sqlite\.zst"/);
   assert.match(backupSh, /rm -f "\$DEST\/archive\.sqlite"/);

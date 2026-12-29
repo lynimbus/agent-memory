@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import zlib from "node:zlib";
 import { formatOutput } from "../bin/agent-memory.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { getHeadCommit, runDreaming } from "../src/dreaming.mjs";
@@ -404,6 +407,338 @@ test("CLI restore aborts cleanly when agent-memory.lock or dream.lock is held by
     assert.match(res2.stderr, /lock is held by PID/);
     assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), "## Profile\n- Untouched while locked\n");
     fs.rmSync(cfg.dreamLockPath, { force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("agent-memory-backup.sh uses single-pass VACUUM INTO for WAL rows and skips unchanged/unaffected artifacts via scoped fingerprint gate", { skip: process.platform === "win32" }, () => {
+  const scriptPath = path.resolve("pkgs/agent-memory-backup/agent-memory-backup.sh");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-backup-sh-"));
+
+  const which = (cmd) => {
+    const r = spawnSync("which", [cmd], { encoding: "utf8" });
+    return r.status === 0 ? r.stdout.trim() : null;
+  };
+
+  try {
+    const realGit = which("git");
+    const realSqlite3 = which("sqlite3");
+    const realZstd = which("zstd");
+    assert.ok(realGit, "git must be installed");
+
+    const shimDir = path.join(root, "bin");
+    const logFile = path.join(root, "calls.log");
+    fs.mkdirSync(shimDir, { recursive: true });
+
+    // Instrumented git wrapper (logs `bundle create` invocations)
+    const gitShim = path.join(shimDir, "git");
+    fs.writeFileSync(
+      gitShim,
+      `#!/usr/bin/env bash
+set -euo pipefail
+for ((i=1; i<=$#; i++)); do
+  if [[ "\${!i}" == "bundle" ]]; then
+    next=$((i + 1))
+    if (( next <= $# )) && [[ "\${!next}" == "create" ]]; then
+      printf 'git-bundle-create %s\\n' "$*" >> ${JSON.stringify(logFile)}
+    fi
+  fi
+done
+exec ${JSON.stringify(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    // Instrumented sqlite3 wrapper (delegates to real sqlite3 when installed, or node:sqlite fallback)
+    const sqliteShim = path.join(shimDir, "sqlite3");
+    if (realSqlite3) {
+      fs.writeFileSync(
+        sqliteShim,
+        `#!/usr/bin/env bash
+set -euo pipefail
+printf 'sqlite3 %s\\n' "$*" >> ${JSON.stringify(logFile)}
+exec ${JSON.stringify(realSqlite3)} "$@"
+`,
+        { mode: 0o755 },
+      );
+    } else {
+      fs.writeFileSync(
+        sqliteShim,
+        `#!${process.execPath}
+import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, "sqlite3 " + args.join(" ") + "\\n");
+const dbPath = args[0];
+const db = new DatabaseSync(dbPath, { timeout: 10000 });
+try {
+  for (const cmd of args.slice(1)) {
+    if (cmd.startsWith(".timeout ")) {
+      const ms = Number(cmd.split(/\\s+/)[1] || 10000);
+      db.exec(\`PRAGMA busy_timeout = \${ms};\`);
+    } else if (/^PRAGMA\\s+quick_check/i.test(cmd)) {
+      const rows = db.prepare(cmd).all();
+      for (const row of rows) console.log(Object.values(row)[0]);
+    } else {
+      db.exec(cmd);
+    }
+  }
+} finally {
+  db.close();
+}
+`,
+        { mode: 0o755 },
+      );
+    }
+
+    // Instrumented zstd wrapper (delegates to real zstd when installed, or node:zlib fallback)
+    const zstdShim = path.join(shimDir, "zstd");
+    if (realZstd) {
+      fs.writeFileSync(
+        zstdShim,
+        `#!/usr/bin/env bash
+set -euo pipefail
+printf 'zstd %s\\n' "$*" >> ${JSON.stringify(logFile)}
+exec ${JSON.stringify(realZstd)} "$@"
+`,
+        { mode: 0o755 },
+      );
+    } else {
+      fs.writeFileSync(
+        zstdShim,
+        `#!${process.execPath}
+import fs from "node:fs";
+import zlib from "node:zlib";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, "zstd " + args.join(" ") + "\\n");
+let decompress = false;
+let outPath = null;
+let inPath = null;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === "-d") decompress = true;
+  else if (a === "-o") outPath = args[++i];
+  else if (!a.startsWith("-")) inPath = a;
+}
+const input = fs.readFileSync(inPath);
+const output = decompress ? zlib.zstdDecompressSync(input) : zlib.zstdCompressSync(input);
+fs.writeFileSync(outPath, output);
+`,
+        { mode: 0o755 },
+      );
+    }
+
+    const fakeHome = path.join(root, "home");
+    const bareRepo = path.join(root, "backup.git");
+    const seedClone = path.join(root, "seed-clone");
+    const dataDir = path.join(root, "data");
+    // Include a single quote in CACHE_DIR to verify SQL escaping in VACUUM INTO
+    const cacheDir = path.join(root, "cache'dir");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, "memory"), { recursive: true });
+
+    const baseEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      PATH: `${shimDir}:${process.env.PATH || ""}`,
+      AGENT_MEMORY_DATA_DIR: dataDir,
+      AGENT_MEMORY_BACKUP_CACHE: cacheDir,
+      AGENT_MEMORY_BACKUP_REPO: `file://${bareRepo}`,
+      AGENT_MEMORY_BACKUP_BRANCH: "main",
+      AGENT_MEMORY_BACKUP_SUBDIR: "agent-memory",
+      AGENT_MEMORY_BACKUP_RETRY_DELAY: "0",
+    };
+
+    const runGit = (args, cwd) => {
+      const r = spawnSync(realGit, args, { cwd, env: baseEnv, encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+
+    runGit(["config", "--global", "user.name", "backup-tester"]);
+    runGit(["config", "--global", "user.email", "backup-tester@local"]);
+    runGit(["config", "--global", "init.defaultBranch", "main"]);
+
+    // 1. Seed bare remote repository with an unrelated sibling dir (alma/)
+    runGit(["init", "--bare", bareRepo]);
+    runGit(["clone", bareRepo, seedClone]);
+    fs.mkdirSync(path.join(seedClone, "alma"), { recursive: true });
+    fs.writeFileSync(path.join(seedClone, "alma", "keep.txt"), "keep-alma-intact\n");
+    runGit(["add", "-A"], seedClone);
+    runGit(["commit", "-m", "seed sibling"], seedClone);
+    runGit(["push", "origin", "main"], seedClone);
+
+    // 2. Seed DATA_DIR with WAL-mode archive.sqlite (with uncheckpointed WAL rows), memory/.git, RECENT.md, state.json
+    fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "# Memory v1\n");
+    fs.writeFileSync(path.join(dataDir, "memory", "ephemeral.lock"), "lock\n");
+    runGit(["init"], path.join(dataDir, "memory"));
+    runGit(["add", "MEMORY.md"], path.join(dataDir, "memory"));
+    runGit(["commit", "-m", "memory v1"], path.join(dataDir, "memory"));
+    fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent v1\n");
+    fs.writeFileSync(path.join(dataDir, "state.json"), '{"v":1}\n');
+
+    const dbPath = path.join(dataDir, "archive.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA wal_autocheckpoint = 0;");
+    db.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, body TEXT);");
+    db.exec("INSERT INTO entries VALUES (1, 'checkpointed-row');");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    // Leave row 2 uncheckpointed in archive.sqlite-wal while keeping connection open
+    db.exec("INSERT INTO entries VALUES (2, 'uncheckpointed-wal-row');");
+    assert.ok(fs.existsSync(`${dbPath}-wal`), "archive.sqlite-wal should exist");
+    assert.ok(fs.statSync(`${dbPath}-wal`).size > 0, "archive.sqlite-wal should contain uncheckpointed frames");
+
+    const clearLog = () => fs.writeFileSync(logFile, "");
+    const readLog = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean) : []);
+    const runBackup = () => spawnSync("bash", [scriptPath], { env: baseEnv, encoding: "utf8" });
+
+    try {
+      // --- Run 1: Initial backup exports WAL rows via single-pass VACUUM INTO ---
+      clearLog();
+      const r1 = runBackup();
+      assert.equal(r1.status, 0, `run 1 failed: ${r1.stderr}`);
+      assert.match(r1.stdout, /pushed to/);
+
+      const log1 = readLog();
+      const sqliteCalls1 = log1.filter((l) => l.startsWith("sqlite3 "));
+      const zstdCalls1 = log1.filter((l) => l.startsWith("zstd "));
+      const bundleCalls1 = log1.filter((l) => l.startsWith("git-bundle-create "));
+      assert.equal(sqliteCalls1.length, 2, `expected VACUUM INTO + quick_check, got: ${sqliteCalls1.join(" | ")}`);
+      assert.match(sqliteCalls1[0], /\.timeout 10000/);
+      assert.match(sqliteCalls1[0], /VACUUM INTO /);
+      assert.doesNotMatch(sqliteCalls1[0], /\.backup\b/);
+      assert.match(sqliteCalls1[1], /PRAGMA quick_check;/);
+      assert.equal(zstdCalls1.length, 1);
+      assert.equal(bundleCalls1.length, 1);
+
+      // Verify remote snapshot contains uncheckpointed WAL row and passes PRAGMA quick_check
+      const verifyClone1 = path.join(root, "verify-1");
+      runGit(["clone", bareRepo, verifyClone1]);
+      assert.equal(fs.readFileSync(path.join(verifyClone1, "alma", "keep.txt"), "utf8"), "keep-alma-intact\n");
+      assert.equal(fs.readFileSync(path.join(verifyClone1, "agent-memory", "memory", "MEMORY.md"), "utf8"), "# Memory v1\n");
+      assert.equal(fs.existsSync(path.join(verifyClone1, "agent-memory", "memory", "ephemeral.lock")), false);
+      assert.ok(fs.existsSync(path.join(verifyClone1, "agent-memory", "memory.bundle")));
+      assert.ok(fs.existsSync(path.join(verifyClone1, "agent-memory", "archive.sqlite.zst")));
+      assert.equal(fs.existsSync(path.join(verifyClone1, "agent-memory", "archive.sqlite")), false);
+
+      const restoredDbPath = path.join(root, "restored.sqlite");
+      fs.writeFileSync(restoredDbPath, zlib.zstdDecompressSync(fs.readFileSync(path.join(verifyClone1, "agent-memory", "archive.sqlite.zst"))));
+      const restoredDb = new DatabaseSync(restoredDbPath, { readOnly: true });
+      try {
+        const qc = restoredDb.prepare("PRAGMA quick_check;").all();
+        assert.equal(Object.values(qc[0])[0], "ok");
+        const rows = restoredDb.prepare("SELECT id, body FROM entries ORDER BY id").all();
+        assert.deepEqual(
+          rows.map((r) => ({ id: r.id, body: r.body })),
+          [
+            { id: 1, body: "checkpointed-row" },
+            { id: 2, body: "uncheckpointed-wal-row" },
+          ],
+        );
+      } finally {
+        restoredDb.close();
+      }
+
+      // No stale temp staging directories left in CACHE_DIR
+      const staleTemps = fs.readdirSync(cacheDir).filter((n) => n.startsWith("archive."));
+      assert.deepEqual(staleTemps, [], "temporary archive staging directory must be cleaned up");
+
+      // --- Run 2: Unchanged run exits cleanly with zero sqlite3, zstd, or git bundle create calls ---
+      const headBeforeNoop = runGit(["--git-dir", bareRepo, "rev-parse", "refs/heads/main"]);
+      clearLog();
+      const r2 = runBackup();
+      assert.equal(r2.status, 0, `run 2 failed: ${r2.stderr}`);
+      assert.match(r2.stdout, /agent-memory-backup: no changes/);
+      assert.equal(runGit(["--git-dir", bareRepo, "rev-parse", "refs/heads/main"]), headBeforeNoop);
+      assert.deepEqual(readLog(), [], "unchanged run must execute zero sqlite3, zstd, or git bundle create commands");
+
+      // --- Run 3: Modifying only RECENT.md & MEMORY.md skips sqlite3, zstd, and git bundle create ---
+      fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent v2\n");
+      fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "# Memory v2\n");
+      clearLog();
+      const r3 = runBackup();
+      assert.equal(r3.status, 0, `run 3 failed: ${r3.stderr}`);
+      assert.match(r3.stdout, /pushed to/);
+      assert.deepEqual(readLog(), [], "markdown/state-only change must not re-run sqlite3, zstd, or git bundle create");
+
+      const verifyClone3 = path.join(root, "verify-3");
+      runGit(["clone", bareRepo, verifyClone3]);
+      assert.equal(fs.readFileSync(path.join(verifyClone3, "agent-memory", "RECENT.md"), "utf8"), "# Recent v2\n");
+      assert.equal(fs.readFileSync(path.join(verifyClone3, "agent-memory", "memory", "MEMORY.md"), "utf8"), "# Memory v2\n");
+
+      // --- Run 4: Committing in memory/.git rebuilds memory.bundle without re-running sqlite3 or zstd ---
+      runGit(["add", "MEMORY.md"], path.join(dataDir, "memory"));
+      runGit(["commit", "-m", "memory v2"], path.join(dataDir, "memory"));
+      clearLog();
+      const r4 = runBackup();
+      assert.equal(r4.status, 0, `run 4 failed: ${r4.stderr}`);
+      assert.match(r4.stdout, /pushed to/);
+      const log4 = readLog();
+      assert.equal(log4.filter((l) => l.startsWith("git-bundle-create ")).length, 1);
+      assert.equal(log4.filter((l) => l.startsWith("sqlite3 ")).length, 0);
+      assert.equal(log4.filter((l) => l.startsWith("zstd ")).length, 0);
+
+      // --- Run 5: Deleting cache fingerprint file forces full single-pass export, then re-caches ---
+      const fpFiles = fs.readdirSync(cacheDir).filter((n) => n.startsWith("fingerprint-") && n.endsWith(".state"));
+      assert.equal(fpFiles.length, 1, "expected one scoped fingerprint file in CACHE_DIR");
+      fs.rmSync(path.join(cacheDir, fpFiles[0]));
+
+      clearLog();
+      const r5 = runBackup();
+      assert.equal(r5.status, 0, `run 5 failed: ${r5.stderr}`);
+      const log5 = readLog();
+      assert.equal(log5.filter((l) => l.startsWith("sqlite3 ") && l.includes("VACUUM INTO")).length, 1);
+      assert.equal(log5.filter((l) => l.startsWith("zstd ")).length, 1);
+      assert.equal(log5.filter((l) => l.startsWith("git-bundle-create ")).length, 1);
+      assert.ok(fs.existsSync(path.join(cacheDir, fpFiles[0])), "fingerprint file should be recreated after parity/push");
+
+      // Immediate follow-up run should skip again
+      clearLog();
+      const r5b = runBackup();
+      assert.equal(r5b.status, 0, `run 5b failed: ${r5b.stderr}`);
+      assert.match(r5b.stdout, /agent-memory-backup: no changes/);
+      assert.deepEqual(readLog(), []);
+
+      // --- Run 6: Removing archive.sqlite.zst from remote branch forces single-pass export ---
+      const remoteEditClone = path.join(root, "remote-edit");
+      runGit(["clone", bareRepo, remoteEditClone]);
+      fs.rmSync(path.join(remoteEditClone, "agent-memory", "archive.sqlite.zst"));
+      runGit(["add", "-A"], remoteEditClone);
+      runGit(["commit", "-m", "remove remote archive"], remoteEditClone);
+      runGit(["push", "origin", "main"], remoteEditClone);
+
+      clearLog();
+      const r6 = runBackup();
+      assert.equal(r6.status, 0, `run 6 failed: ${r6.stderr}`);
+      assert.match(r6.stdout, /pushed to/);
+      const log6 = readLog();
+      assert.equal(log6.filter((l) => l.startsWith("sqlite3 ") && l.includes("VACUUM INTO")).length, 1);
+      assert.equal(log6.filter((l) => l.startsWith("zstd ")).length, 1);
+
+      const verifyClone6 = path.join(root, "verify-6");
+      runGit(["clone", bareRepo, verifyClone6]);
+      assert.ok(fs.existsSync(path.join(verifyClone6, "agent-memory", "archive.sqlite.zst")));
+
+      // --- Run 7: Failed push does not update fingerprint; subsequent retry still pushes ---
+      fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent v3 (after failed push)\n");
+      runGit(["remote", "set-url", "--push", "origin", "/nonexistent/remote.git"], path.join(cacheDir, "repo"));
+      const r7Fail = runBackup();
+      assert.notEqual(r7Fail.status, 0);
+      assert.match(r7Fail.stderr, /auth\/network\/remote error/);
+
+      runGit(["remote", "set-url", "--push", "origin", `file://${bareRepo}`], path.join(cacheDir, "repo"));
+      clearLog();
+      const r7Retry = runBackup();
+      assert.equal(r7Retry.status, 0, `run 7 retry failed: ${r7Retry.stderr}`);
+      assert.match(r7Retry.stdout, /pushed to/);
+      const verifyClone7 = path.join(root, "verify-7");
+      runGit(["clone", bareRepo, verifyClone7]);
+      assert.equal(fs.readFileSync(path.join(verifyClone7, "agent-memory", "RECENT.md"), "utf8"), "# Recent v3 (after failed push)\n");
+    } finally {
+      db.close();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
