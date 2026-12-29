@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { formatOutput } from "../bin/agent-memory.mjs";
+import { restoreBackup, runBackup } from "../src/backup.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { getHeadCommit, runDreaming } from "../src/dreaming.mjs";
 import { refreshRecentConversations } from "../src/recent.mjs";
@@ -404,6 +405,151 @@ test("CLI restore aborts cleanly when agent-memory.lock or dream.lock is held by
     assert.match(res2.stderr, /lock is held by PID/);
     assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), "## Profile\n- Untouched while locked\n");
     fs.rmSync(cfg.dreamLockPath, { force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restoreBackup rejects symlinks in snapshots (RECENT.md, memory/, manifest.json) and Git bundles, while allowing a symlinked parent of snapshotDir", async () => {
+  const { root, cfg } = makeFixture();
+
+  const sha256Meta = (filePath) => {
+    const buf = fs.readFileSync(filePath);
+    return {
+      sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+      size: buf.length,
+    };
+  };
+
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Safe baseline memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] baseline",
+        summary: "baseline commit",
+      }),
+    });
+    refreshRecentConversations(cfg);
+    fs.writeFileSync(cfg.statePath, JSON.stringify({ ok: true }), { mode: 0o600 });
+
+    const baselineMemory = fs.readFileSync(cfg.memoryMdPath, "utf8");
+    const baselineRecent = fs.readFileSync(cfg.recentMdPath, "utf8");
+    const backup = runBackup(cfg);
+    const validSnapDir = backup.snapshot.path;
+
+    const canaryOutside = path.join(root, "outside-canary.txt");
+    fs.writeFileSync(canaryOutside, "CANARY_OUTSIDE_SNAPSHOT_SECRET\n", { mode: 0o600 });
+
+    // 1a. Symlinked RECENT.md WITH manifest.json (even with matching checksum)
+    const snapSymlinkWithManifest = path.join(root, "snap-symlink-with-manifest");
+    fs.mkdirSync(snapSymlinkWithManifest, { recursive: true });
+    fs.symlinkSync(canaryOutside, path.join(snapSymlinkWithManifest, "RECENT.md"));
+    fs.writeFileSync(
+      path.join(snapSymlinkWithManifest, "manifest.json"),
+      JSON.stringify({
+        version: 1,
+        snapshotId: "snap-symlink-with-manifest",
+        createdAt: new Date().toISOString(),
+        files: { "RECENT.md": sha256Meta(canaryOutside) },
+      }),
+    );
+    await assert.rejects(
+      () => restoreBackup(cfg, snapSymlinkWithManifest, { noInject: true }),
+      /Refusing symlink in backup snapshot/,
+    );
+    assert.equal(fs.readFileSync(cfg.recentMdPath, "utf8"), baselineRecent);
+
+    // 1b. Symlinked RECENT.md WITHOUT manifest.json (--force)
+    const snapSymlinkNoManifest = path.join(root, "snap-symlink-no-manifest");
+    fs.mkdirSync(snapSymlinkNoManifest, { recursive: true });
+    fs.symlinkSync(canaryOutside, path.join(snapSymlinkNoManifest, "RECENT.md"));
+    await assert.rejects(
+      () => restoreBackup(cfg, snapSymlinkNoManifest, { force: true, noInject: true }),
+      /Refusing symlink in backup snapshot/,
+    );
+    assert.equal(fs.readFileSync(cfg.recentMdPath, "utf8"), baselineRecent);
+
+    // 2. Symlinked memory/ directory (with and without manifest.json)
+    const outsideMemoryDir = path.join(root, "outside-memory-dir");
+    fs.mkdirSync(outsideMemoryDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideMemoryDir, "MEMORY.md"), "CANARY_OUTSIDE_MEMORY\n");
+    const snapSymlinkMemDir = path.join(root, "snap-symlink-memory-dir");
+    fs.mkdirSync(snapSymlinkMemDir, { recursive: true });
+    fs.symlinkSync(outsideMemoryDir, path.join(snapSymlinkMemDir, "memory"));
+    await assert.rejects(
+      () => restoreBackup(cfg, snapSymlinkMemDir, { force: true, noInject: true }),
+      /Refusing symlink in backup snapshot/,
+    );
+    fs.writeFileSync(
+      path.join(snapSymlinkMemDir, "manifest.json"),
+      JSON.stringify({
+        version: 1,
+        snapshotId: "snap-symlink-memory-dir",
+        createdAt: new Date().toISOString(),
+        files: { "memory/MEMORY.md": sha256Meta(path.join(outsideMemoryDir, "MEMORY.md")) },
+      }),
+    );
+    await assert.rejects(
+      () => restoreBackup(cfg, snapSymlinkMemDir, { noInject: true }),
+      /Refusing symlink in backup snapshot/,
+    );
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), baselineMemory);
+
+    // 3. Symlinked manifest.json
+    const snapSymlinkManifest = path.join(root, "snap-symlink-manifest");
+    fs.mkdirSync(snapSymlinkManifest, { recursive: true });
+    fs.symlinkSync(path.join(validSnapDir, "manifest.json"), path.join(snapSymlinkManifest, "manifest.json"));
+    await assert.rejects(
+      () => restoreBackup(cfg, snapSymlinkManifest, { noInject: true }),
+      /Refusing symlink in backup snapshot/,
+    );
+
+    // 4. Git bundle containing a committed 120000 symlink for MEMORY.md
+    const srcRepo = path.join(root, "symlink-src-repo");
+    fs.mkdirSync(srcRepo, { recursive: true });
+    const runGit = (args) => {
+      const r = spawnSync("git", ["-C", srcRepo, ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    runGit(["init", "-q"]);
+    runGit(["config", "user.name", "test"]);
+    runGit(["config", "user.email", "test@local"]);
+    fs.symlinkSync(canaryOutside, path.join(srcRepo, "MEMORY.md"));
+    runGit(["add", "MEMORY.md"]);
+    runGit(["commit", "-q", "-m", "commit symlink"]);
+
+    const snapBundle = path.join(root, "snap-bundle-symlink");
+    fs.mkdirSync(snapBundle, { recursive: true });
+    const bundlePath = path.join(snapBundle, "memory.bundle");
+    runGit(["bundle", "create", bundlePath, "HEAD"]);
+    fs.writeFileSync(
+      path.join(snapBundle, "manifest.json"),
+      JSON.stringify({
+        version: 1,
+        snapshotId: "snap-bundle-symlink",
+        createdAt: new Date().toISOString(),
+        files: { "memory.bundle": sha256Meta(bundlePath) },
+      }),
+    );
+
+    await assert.rejects(
+      () => restoreBackup(cfg, snapBundle, { noInject: true }),
+      /Refusing symlink entry in restored Git bundle/,
+    );
+    assert.equal(fs.lstatSync(cfg.memoryMdPath).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(cfg.memoryMdPath, "utf8"), baselineMemory);
+    const leftoverStages = fs.readdirSync(cfg.dataDir).filter((name) => name.startsWith(".memory-restore-"));
+    assert.deepEqual(leftoverStages, [], "failed bundle restore must clean up staging directory");
+
+    // 5. Valid snapshot accessed through a symlinked parent directory still succeeds
+    const symlinkParent = path.join(root, "linked-backups-parent");
+    fs.symlinkSync(path.dirname(validSnapDir), symlinkParent);
+    const viaSymlinkParent = path.join(symlinkParent, path.basename(validSnapDir));
+    const okRes = await restoreBackup(cfg, viaSymlinkParent, { noInject: true });
+    assert.equal(okRes.restored.archiveSqlite, true);
+    assert.equal(okRes.restored.gitHistory, true);
+    assert.equal(fs.lstatSync(cfg.memoryMdPath).isSymbolicLink(), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
