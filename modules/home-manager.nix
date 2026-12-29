@@ -782,6 +782,7 @@ in
             };
             StartInterval = cfg.launchd.archiveStartInterval;
             ProcessType = "Background";
+            Umask = 63;
           };
         };
 
@@ -798,6 +799,7 @@ in
             };
             StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
             ProcessType = "Background";
+            Umask = 63;
           };
         };
       };

@@ -211,7 +211,9 @@
             assert linuxActivation.after == [ "writeBoundary" ];
             assert failedAssertions hmDarwinEval == [ ];
             assert darwinAgents.agent-memory-archive.enable;
+            assert darwinAgents.agent-memory-archive.config.Umask == 63;
             assert darwinAgents.agent-memory-dream.enable;
+            assert darwinAgents.agent-memory-dream.config.Umask == 63;
             assert darwinAgents.agent-memory-backup.enable;
             assert darwinBackupCfg.ProcessType == "Background";
             assert darwinBackupCfg.Umask == 63;

@@ -18,8 +18,8 @@ test("default.nix suppresses SQLite ExperimentalWarning and modules/home-manager
   assert.match(hmNix, /systemd\.user\.services\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isLinux/);
   assert.match(hmNix, /systemd\.user\.timers\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isLinux/);
   assert.match(hmNix, /launchd\.agents\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
-  assert.match(hmNix, /agent-memory-archive\s*=\s*\{[\s\S]*StartInterval\s*=\s*cfg\.launchd\.archiveStartInterval;/);
-  assert.match(hmNix, /agent-memory-dream\s*=\s*\{[\s\S]*StartCalendarInterval\s*=\s*cfg\.launchd\.dreamStartCalendarInterval;/);
+  assert.match(hmNix, /agent-memory-archive\s*=\s*\{[\s\S]*?StartInterval\s*=\s*cfg\.launchd\.archiveStartInterval;[\s\S]*?Umask\s*=\s*63;/);
+  assert.match(hmNix, /agent-memory-dream\s*=\s*\{[\s\S]*?StartCalendarInterval\s*=\s*cfg\.launchd\.dreamStartCalendarInterval;[\s\S]*?Umask\s*=\s*63;/);
   assert.doesNotMatch(hmNix, /AGENT_MEMORY_API_KEY\s*=/, "launchd.agents must never serialize plaintext API keys into /nix/store");
 });
 
@@ -61,6 +61,9 @@ test("Home Manager module mirrors targets.claude, targets.codex, and targets.cur
 
 test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and modules/home-manager.nix defines macOS launchd backup agent", { skip: !fs.existsSync(path.resolve("modules/home-manager.nix")) }, () => {
   const backupSh = fs.readFileSync(path.resolve("pkgs/agent-memory-backup/agent-memory-backup.sh"), "utf8");
+  assert.match(backupSh, /^umask 077$/m);
+  assert.match(backupSh, /chmod 700 "\$CACHE_DIR"/);
+  assert.match(backupSh, /chmod 700 "\$REPO_DIR"/);
   assert.match(backupSh, /git -C "\$DATA_DIR\/memory" bundle create "\$tmp_bundle" HEAD --all/);
   assert.match(backupSh, /mv -f "\$tmp_bundle" "\$DEST\/memory\.bundle"/);
   assert.match(backupSh, /rm -f "\$DEST\/memory\.bundle"/);
@@ -76,5 +79,6 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(hmNix, /launchdStartCalendarInterval\s*=\s*lib\.mkOption/);
   assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
+  assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin\s*\{[\s\S]*?Umask\s*=\s*63;/);
   assert.match(hmNix, /AGENT_MEMORY_BACKUP_REPO\s*=\s*cfg\.backup\.repo;/);
 });

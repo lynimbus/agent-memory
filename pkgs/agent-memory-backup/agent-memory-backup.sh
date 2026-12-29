@@ -44,6 +44,7 @@ fi
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15}"
 
 mkdir -p "$CACHE_DIR"
+chmod 700 "$CACHE_DIR"
 exec 9>"$CACHE_DIR/lock"
 flock -n 9 || {
   echo "agent-memory-backup: another instance is already running" >&2
@@ -83,6 +84,7 @@ else
     git -C "$REPO_DIR" clean -fd -- "$SUBDIR"
   fi
 fi
+chmod 700 "$REPO_DIR"
 
 DEST="$REPO_DIR/$SUBDIR"
 
