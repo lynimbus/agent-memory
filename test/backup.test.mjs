@@ -654,9 +654,11 @@ fs.writeFileSync(outPath, output);
       assert.equal(runGit(["--git-dir", bareRepo, "rev-parse", "refs/heads/main"]), headBeforeNoop);
       assert.deepEqual(readLog(), [], "unchanged run must execute zero sqlite3, zstd, or git bundle create commands");
 
-      // --- Run 3: Modifying only RECENT.md & MEMORY.md skips sqlite3, zstd, and git bundle create ---
+      // --- Run 3: Modifying only RECENT.md & MEMORY.md (even with identical size & mtime) skips sqlite3, zstd, and git bundle create ---
+      const prevMemoryStat = fs.statSync(path.join(dataDir, "memory", "MEMORY.md"));
       fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent v2\n");
       fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "# Memory v2\n");
+      fs.utimesSync(path.join(dataDir, "memory", "MEMORY.md"), prevMemoryStat.atime, prevMemoryStat.mtime);
       clearLog();
       const r3 = runBackup();
       assert.equal(r3.status, 0, `run 3 failed: ${r3.stderr}`);

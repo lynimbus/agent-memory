@@ -53,6 +53,7 @@ flock -n 9 || {
 tmp_dir=""
 tmp_bundle=""
 tmp_fp=""
+# shellcheck disable=SC2329
 cleanup() {
   if [[ -n "$tmp_dir" ]]; then
     rm -rf "$tmp_dir"
@@ -66,17 +67,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if stat -c '%s:%Y:%y' / >/dev/null 2>&1; then
+if stat -c '%i:%s:%Y:%y:%Z:%z' / >/dev/null 2>&1; then
   STAT_FLAVOR="gnu"
+elif stat -f '%i:%z:%Fm:%Fc' / >/dev/null 2>&1; then
+  STAT_FLAVOR="bsd_ns"
 else
   STAT_FLAVOR="bsd"
 fi
 
 stat_meta() {
   if [[ "$STAT_FLAVOR" == "gnu" ]]; then
-    stat -c '%s:%Y:%y' "$1"
+    stat -c '%i:%s:%Y:%y:%Z:%z' "$1"
+  elif [[ "$STAT_FLAVOR" == "bsd_ns" ]]; then
+    stat -f '%i:%z:%Fm:%Fc' "$1"
   else
-    stat -f '%z:%m' "$1"
+    stat -f '%i:%z:%m:%c' "$1"
   fi
 }
 
@@ -156,7 +161,7 @@ collect_memory_tree_meta() {
       printf 'D\t%s\n' "$rel"
       collect_memory_tree_meta "$base" "$rel"
     elif [[ -f "$entry" ]]; then
-      printf 'F\t%s\t%s\n' "$rel" "$(stat_meta "$entry")"
+      printf 'F\t%s\t%s\n' "$rel" "$(hash_stdin <"$entry")"
     fi
   done
 }
@@ -198,7 +203,7 @@ compute_files_fp() {
     local f
     for f in "${STATE_FILES[@]}"; do
       if [[ -f "$DATA_DIR/$f" ]]; then
-        printf 'state\t%s\tpresent\t%s\n' "$f" "$(stat_meta "$DATA_DIR/$f")"
+        printf 'state\t%s\tpresent\t%s\n' "$f" "$(hash_stdin <"$DATA_DIR/$f")"
       else
         printf 'state\t%s\tabsent\n' "$f"
       fi
@@ -314,7 +319,7 @@ stage_snapshot() {
   if ! (( fp_valid )) || [[ "$saved_files_fp" != "$FILES_FP" ]] || ! files_dest_ready; then
     if [[ -d "$DATA_DIR/memory" ]]; then
       mkdir -p "$DEST/memory"
-      rsync -a --delete --exclude='.git' --exclude='*.lock' --exclude='*.tmp' "$DATA_DIR/memory/" "$DEST/memory/"
+      rsync -ac --delete --exclude='.git' --exclude='*.lock' --exclude='*.tmp' "$DATA_DIR/memory/" "$DEST/memory/"
     else
       rm -rf "${DEST:?}/memory"
     fi
