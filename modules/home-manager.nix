@@ -705,9 +705,8 @@ in
       '';
 
       home.activation.agentMemoryTargets = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-        if ! XDG_CONFIG_HOME="${config.xdg.configHome}" XDG_STATE_HOME="${config.xdg.stateHome}" $DRY_RUN_CMD "${pkg}/bin/agent-memory" install-targets \
-          --mcp-cmd "${pkg}/bin/agent-memory-mcp" \
-          >/dev/null; then
+        if ! XDG_CONFIG_HOME="${config.xdg.configHome}" XDG_STATE_HOME="${config.xdg.stateHome}" run --quiet "${pkg}/bin/agent-memory" install-targets \
+          --mcp-cmd "${pkg}/bin/agent-memory-mcp"; then
           echo "agent-memory: error: target setup failed during Home Manager activation" >&2
           exit 1
         fi
