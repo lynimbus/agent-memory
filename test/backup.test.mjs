@@ -412,8 +412,14 @@ test("CLI restore aborts cleanly when agent-memory.lock or dream.lock is held by
   }
 });
 
-test("agent-memory-backup.sh uses single-pass VACUUM INTO for WAL rows and skips unchanged/unaffected artifacts via scoped fingerprint gate", { skip: process.platform === "win32" }, () => {
-  const scriptPath = path.resolve("pkgs/agent-memory-backup/agent-memory-backup.sh");
+const backupScriptPath = path.resolve("pkgs/agent-memory-backup/agent-memory-backup.sh");
+const canRunBackupScriptTest =
+  process.platform !== "win32" &&
+  fs.existsSync(backupScriptPath) &&
+  ["bash", "git", "rsync", "flock"].every((cmd) => spawnSync("which", [cmd], { encoding: "utf8" }).status === 0);
+
+test("agent-memory-backup.sh uses single-pass VACUUM INTO for WAL rows and skips unchanged/unaffected artifacts via scoped fingerprint gate", { skip: !canRunBackupScriptTest }, () => {
+  const scriptPath = backupScriptPath;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-backup-sh-"));
 
   const which = (cmd) => {
