@@ -442,7 +442,7 @@ function listExplicit(ctx, opts = {}) {
   return listExplicitWithProviders(ctx, opts, syncReadProviders);
 }
 
-function editExplicit({ archiveDbPath }, opts = {}) {
+function editExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
   const cleanId = opts?.id ? String(opts.id).trim() : "";
   if (!cleanId) {
     throw new Error("Explicit memory 'id' is required to edit a memory");
@@ -459,7 +459,9 @@ function editExplicit({ archiveDbPath }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) {
     throw new Error(`Explicit memory not found: ${cleanId}`);
   }
-  return withArchiveDb(archiveDbPath, (db) => editExplicitMemory(db, opts));
+  return withArchiveDb(archiveDbPath, (db) =>
+    editExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
+  );
 }
 
 function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
@@ -482,7 +484,7 @@ function forgetExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, o
   );
 }
 
-function restoreExplicit({ archiveDbPath }, opts = {}) {
+function restoreExplicit({ archiveDbPath, excludedProjects, stripPrivateTags }, opts = {}) {
   if (!fs.existsSync(archiveDbPath)) {
     const cleanId = opts?.id ? String(opts.id).trim() : "";
     const cleanQuery = opts?.query ? String(opts.query).trim() : "";
@@ -491,7 +493,9 @@ function restoreExplicit({ archiveDbPath }, opts = {}) {
     }
     return { restored: false, count: 0, ids: [], memories: [] };
   }
-  return withArchiveDb(archiveDbPath, (db) => restoreExplicitMemory(db, opts));
+  return withArchiveDb(archiveDbPath, (db) =>
+    restoreExplicitMemory(db, { ...opts, excludedProjects, stripPrivateTags }),
+  );
 }
 
 function recentForgotten({ archiveDbPath, excludedProjects, isExcludedProject }, opts = {}) {

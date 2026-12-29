@@ -1131,18 +1131,29 @@ export function listRecentForgottenMemories(db, { sinceMs = null, limit = 25, ex
 
 function matchExplicitRowsByCriteria(
   db,
-  { status, id = null, query = null, category = null, project = null, useFtsFallback = false },
+  {
+    status,
+    id = null,
+    query = null,
+    category = null,
+    project = null,
+    useFtsFallback = false,
+    excludedProjects = [],
+  },
 ) {
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
   const cleanCategory = normalizeOptionalTag(category);
   const cleanProject = normalizeOptionalTag(project);
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const filterAllowed = (rows) => (isExcluded ? rows.filter((row) => !isExcluded(row.project)) : rows);
 
   if (cleanId) {
     const row = db.prepare(
       `SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ? AND status = ?`,
     ).get(cleanId, status);
-    return row ? [row] : [];
+    if (!row || (isExcluded && isExcluded(row.project))) return [];
+    return [row];
   }
 
   const extraWhere = ["e.status = ?"];
@@ -1157,25 +1168,29 @@ function matchExplicitRowsByCriteria(
   }
 
   const likePattern = `%${escapeSqlLike(cleanQuery.toLowerCase())}%`;
-  let matchedRows = db.prepare(
-    `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
-     WHERE ${extraWhere.join(" AND ")} AND LOWER(e.content) LIKE ? ESCAPE '\\'
-     ORDER BY e.updated_at_ms DESC, e.id DESC`,
-  ).all(...extraParams, likePattern);
+  let matchedRows = filterAllowed(
+    db.prepare(
+      `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
+       WHERE ${extraWhere.join(" AND ")} AND LOWER(e.content) LIKE ? ESCAPE '\\'
+       ORDER BY e.updated_at_ms DESC, e.id DESC`,
+    ).all(...extraParams, likePattern),
+  );
 
   if (matchedRows.length === 0) {
     if (useFtsFallback) {
       const ftsExpr = buildSafeFtsQuery(cleanQuery, { mode: "and" }) || buildSafeFtsQuery(cleanQuery, { mode: "or" });
       if (ftsExpr) {
-        matchedRows = db.prepare(
-          `SELECT e.id, e.content, e.category, e.project, e.source, e.status,
-                  e.created_at, e.created_at_ms, e.updated_at, e.updated_at_ms,
-                  e.forgotten_at, e.forgotten_at_ms
-           FROM explicit_memories_fts f
-           JOIN explicit_memories e ON e.id = f.memory_id
-           WHERE explicit_memories_fts MATCH ? AND ${extraWhere.join(" AND ")}
-           ORDER BY bm25(explicit_memories_fts) ASC, e.updated_at_ms DESC`,
-        ).all(ftsExpr, ...extraParams);
+        matchedRows = filterAllowed(
+          db.prepare(
+            `SELECT e.id, e.content, e.category, e.project, e.source, e.status,
+                    e.created_at, e.created_at_ms, e.updated_at, e.updated_at_ms,
+                    e.forgotten_at, e.forgotten_at_ms
+             FROM explicit_memories_fts f
+             JOIN explicit_memories e ON e.id = f.memory_id
+             WHERE explicit_memories_fts MATCH ? AND ${extraWhere.join(" AND ")}
+             ORDER BY bm25(explicit_memories_fts) ASC, e.updated_at_ms DESC`,
+          ).all(ftsExpr, ...extraParams),
+        );
       }
     } else {
       const terms = extractQueryTerms(cleanQuery);
@@ -1186,11 +1201,13 @@ function matchExplicitRowsByCriteria(
           "e.project",
           "e.search_text",
         ]);
-        matchedRows = db.prepare(
-          `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
-           WHERE ${extraWhere.join(" AND ")} AND ${litClause}
-           ORDER BY e.updated_at_ms DESC, e.id DESC`,
-        ).all(...extraParams, ...litParams);
+        matchedRows = filterAllowed(
+          db.prepare(
+            `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
+             WHERE ${extraWhere.join(" AND ")} AND ${litClause}
+             ORDER BY e.updated_at_ms DESC, e.id DESC`,
+          ).all(...extraParams, ...litParams),
+        );
       }
     }
   }
@@ -1209,6 +1226,8 @@ export function editExplicitMemory(
     clearProject = false,
     expectedUpdatedAt = null,
     now = new Date(),
+    excludedProjects = [],
+    stripPrivateTags = true,
   } = {},
 ) {
   const cleanId = normalizeOptionalTag(id);
@@ -1221,6 +1240,8 @@ export function editExplicitMemory(
   if (!hasContent && !hasCategory && !hasProject) {
     throw new Error("At least one of 'content', 'category', or 'project' must be provided to edit a memory");
   }
+  const shouldStripPrivate = stripPrivateTags !== false;
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const cleanExpected = expectedUpdatedAt !== null && expectedUpdatedAt !== undefined
     ? String(expectedUpdatedAt).trim()
     : "";
@@ -1229,7 +1250,7 @@ export function editExplicitMemory(
   let updatedRow = null;
   runImmediateTx(db, () => {
     const existing = db.prepare(`SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ?`).get(cleanId);
-    if (!existing) {
+    if (!existing || (isExcluded && isExcluded(existing.project))) {
       throw new Error(`Explicit memory not found: ${cleanId}`);
     }
     if (existing.status !== "active") {
@@ -1244,17 +1265,28 @@ export function editExplicitMemory(
     }
 
     const nextContent = hasContent
-      ? stripSystemWrappers(String(content ?? ""), { source: existing.source || "explicit", role: "explicit" }).trim()
+      ? stripSystemWrappers(String(content ?? ""), {
+          source: existing.source || "explicit",
+          role: "explicit",
+          stripPrivateTags: shouldStripPrivate,
+        }).trim()
       : existing.content;
     if (hasContent && (content === null || !nextContent)) {
       throw new Error("Explicit memory content must be a non-empty string");
     }
+    const rawCategory =
+      shouldStripPrivate && category !== null && category !== undefined ? stripPrivateTagBlocks(category) : category;
+    const rawProject =
+      shouldStripPrivate && project !== null && project !== undefined ? stripPrivateTagBlocks(project) : project;
     const nextCategory = hasCategory
-      ? (clearCategory || category === null ? null : normalizeOptionalTag(category))
+      ? (clearCategory || category === null ? null : normalizeOptionalTag(rawCategory))
       : (existing.category || null);
     const nextProject = hasProject
-      ? (clearProject || project === null ? null : normalizeOptionalTag(project))
+      ? (clearProject || project === null ? null : normalizeOptionalTag(rawProject))
       : (existing.project || null);
+    if (isExcluded && nextProject && isExcluded(nextProject)) {
+      throw new Error("Cannot assign explicit memory to an excluded project");
+    }
     const searchText = segmentForFts([nextContent, nextCategory, nextProject].filter(Boolean).join(" "));
 
     db.prepare(
@@ -1277,7 +1309,7 @@ export function editExplicitMemory(
 
 export function forgetExplicitMemory(
   db,
-  { id = null, query = null, category = null, project = null, dryRun = false, now = new Date() } = {},
+  { id = null, query = null, category = null, project = null, dryRun = false, now = new Date(), excludedProjects = [] } = {},
 ) {
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
@@ -1293,6 +1325,7 @@ export function forgetExplicitMemory(
       category,
       project,
       useFtsFallback: true,
+      excludedProjects,
     });
     const memories = matchedRows.map(formatExplicitRow);
     return {
@@ -1315,6 +1348,7 @@ export function forgetExplicitMemory(
       category,
       project,
       useFtsFallback: true,
+      excludedProjects,
     });
 
     if (matchedRows.length > 0) {
@@ -1352,7 +1386,7 @@ export function forgetExplicitMemory(
 
 export function restoreExplicitMemory(
   db,
-  { id = null, query = null, category = null, project = null, now = new Date() } = {},
+  { id = null, query = null, category = null, project = null, now = new Date(), excludedProjects = [] } = {},
 ) {
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
@@ -1370,6 +1404,7 @@ export function restoreExplicitMemory(
       category,
       project,
       useFtsFallback: false,
+      excludedProjects,
     });
 
     if (matchedRows.length > 0) {

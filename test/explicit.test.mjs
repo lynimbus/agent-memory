@@ -1343,3 +1343,164 @@ test("CLI edit, forget --dry-run, and restore commands work with --json, flags, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Explicit memory mutations enforce excludedProjects and stripPrivateTags consistently", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-explicit-mutation-privacy-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const seedCfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      privacy: { excludedProjects: [], stripPrivateTags: true },
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+    });
+    const seedStore = createStoreApi(seedCfg);
+
+    const t0 = new Date("2026-12-20T10:00:00.000Z");
+    const t1 = new Date("2026-12-20T10:05:00.000Z");
+    const t2 = new Date("2026-12-20T10:10:00.000Z");
+
+    const excludedActive = seedStore.saveExplicit({
+      id: "mem_excl_active",
+      content: "CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA staging caching",
+      category: "ops",
+      project: "/tmp/excluded-proj",
+      now: t0,
+    });
+    const excludedForgotten = seedStore.saveExplicit({
+      id: "mem_excl_forgotten",
+      content: "CANARY_EXCLUDED_FORGOTTEN_EXPLICIT_DATA",
+      category: "ops",
+      project: "/tmp/excluded-proj/sub",
+      now: t0,
+    });
+    seedStore.forgetExplicit({ id: excludedForgotten.id, now: t1 });
+
+    const allowedActive = seedStore.saveExplicit({
+      id: "mem_allowed_active",
+      content: "Keep staging deployments fast with caching",
+      category: "tooling",
+      project: "/tmp/allowed-proj",
+      now: t0,
+    });
+
+    // Now enable excludedProjects
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      privacy: { excludedProjects: ["/tmp/excluded-proj"], stripPrivateTags: true },
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+    });
+    const store = createStoreApi(cfg);
+
+    // 1. forgetExplicit (dryRun and real, by query and by id) ignores excluded-project rows
+    const forgetDryQuery = store.forgetExplicit({ query: "CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA", dryRun: true });
+    assert.deepEqual(forgetDryQuery, { dryRun: true, forgotten: false, count: 0, ids: [], memories: [] });
+
+    const forgetDryId = store.forgetExplicit({ id: excludedActive.id, dryRun: true });
+    assert.deepEqual(forgetDryId, { dryRun: true, forgotten: false, count: 0, ids: [], memories: [] });
+
+    const forgetRealId = store.forgetExplicit({ id: excludedActive.id, now: t2 });
+    assert.deepEqual(forgetRealId, { forgotten: false, count: 0, ids: [], memories: [] });
+
+    // Excluded LIKE match ("staging caching") must not shadow allowed FTS fallback match
+    const fallbackDry = store.forgetExplicit({ query: "staging caching", dryRun: true });
+    assert.equal(fallbackDry.count, 1);
+    assert.deepEqual(fallbackDry.ids, [allowedActive.id]);
+
+    // 2. editExplicit rejects active and forgotten excluded-project rows with non-leaking not-found error
+    for (const targetId of [excludedActive.id, excludedForgotten.id]) {
+      assert.throws(
+        () =>
+          store.editExplicit({
+            id: targetId,
+            project: null,
+            expectedUpdatedAt: "2000-01-01T00:00:00.000Z",
+            now: t2,
+          }),
+        { message: new RegExp(`^Explicit memory not found: ${targetId}$`) },
+      );
+    }
+
+    // Verify excluded active row remained completely unchanged in SQLite
+    const rawExcluded = seedStore.listExplicit({ status: "active" }).find((m) => m.id === excludedActive.id);
+    assert.equal(rawExcluded.project, "/tmp/excluded-proj");
+    assert.equal(rawExcluded.updated_at, t0.toISOString());
+
+    // 3. editExplicit rejects moving an allowed memory into an excluded project (directly or after <private> strip)
+    assert.throws(
+      () => store.editExplicit({ id: allowedActive.id, project: "/tmp/excluded-proj/nested", now: t2 }),
+      /Cannot assign explicit memory to an excluded project/,
+    );
+    assert.throws(
+      () =>
+        store.editExplicit({
+          id: allowedActive.id,
+          project: "<private>HIDDEN</private>/tmp/excluded-proj",
+          now: t2,
+        }),
+      /Cannot assign explicit memory to an excluded project/,
+    );
+
+    // 4. restoreExplicit (by query and by id) ignores forgotten excluded-project rows
+    const restoreQuery = store.restoreExplicit({ query: "CANARY_EXCLUDED_FORGOTTEN_EXPLICIT_DATA", now: t2 });
+    assert.deepEqual(restoreQuery, { restored: false, count: 0, ids: [], memories: [] });
+
+    const restoreId = store.restoreExplicit({ id: excludedForgotten.id, now: t2 });
+    assert.deepEqual(restoreId, { restored: false, count: 0, ids: [], memories: [] });
+
+    const rawForgotten = seedStore.listExplicit({ status: "forgotten" }).find((m) => m.id === excludedForgotten.id);
+    assert.equal(rawForgotten.status, "forgotten");
+
+    // 5. editExplicit strips <private> tags from content, category, and project when stripPrivateTags is true
+    const editedPrivate = store.editExplicit({
+      id: allowedActive.id,
+      content: "Keep <private>PRIVATE_BODY_CANARY</private> caching fast",
+      category: "<private>PRIVATE_CAT_CANARY</private>ops",
+      project: "<private>PRIVATE_PROJ_CANARY</private>/tmp/allowed-proj",
+      now: t2,
+    });
+    assert.equal(editedPrivate.content, "Keep  caching fast");
+    assert.equal(editedPrivate.category, "ops");
+    assert.equal(editedPrivate.project, "/tmp/allowed-proj");
+    assert.equal(store.search({ query: "PRIVATE_BODY_CANARY", source: "explicit" }).length, 0);
+    assert.equal(store.search({ query: "PRIVATE_CAT_CANARY", source: "explicit" }).length, 0);
+    assert.equal(store.search({ query: "PRIVATE_PROJ_CANARY", source: "explicit" }).length, 0);
+
+    // Empty-after-strip metadata normalizes to null; empty-after-strip content is rejected
+    const clearedByStrip = store.editExplicit({
+      id: allowedActive.id,
+      category: "  <private>ONLY_CAT</private>  ",
+      project: "<PRIVATE>ONLY_PROJ</PRIVATE>",
+      now: t2,
+    });
+    assert.equal(clearedByStrip.category, null);
+    assert.equal(clearedByStrip.project, null);
+
+    assert.throws(
+      () => store.editExplicit({ id: allowedActive.id, content: "<private>ONLY_BODY</private>", now: t2 }),
+      /Explicit memory content must be a non-empty string/,
+    );
+
+    // 6. stripPrivateTags: false opt-out preserves <private> tags on editExplicit
+    const cfgNoStrip = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      privacy: { excludedProjects: ["/tmp/excluded-proj"], stripPrivateTags: false },
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+    });
+    const storeNoStrip = createStoreApi(cfgNoStrip);
+    const preserved = storeNoStrip.editExplicit({
+      id: allowedActive.id,
+      content: "body <private>KEEP_EDIT_BODY</private>",
+      category: "ops<private>KEEP_EDIT_CAT</private>",
+      project: "/tmp/allowed-proj<private>KEEP_EDIT_PROJ</private>",
+      now: t2,
+    });
+    assert.equal(preserved.content, "body <private>KEEP_EDIT_BODY</private>");
+    assert.equal(preserved.category, "ops<private>KEEP_EDIT_CAT</private>");
+    assert.equal(preserved.project, "/tmp/allowed-proj<private>KEEP_EDIT_PROJ</private>");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
