@@ -342,6 +342,11 @@ function existingFileMode(filePath) {
   }
 }
 
+function writeTextPreservingMode(filePath, content) {
+  const mode = existingFileMode(filePath);
+  atomicWriteText(filePath, content, mode !== undefined ? { mode } : undefined);
+}
+
 const DEFAULT_CURSOR_MDC_FRONTMATTER = [
   "---",
   "description: Shared long-term memory and recent context from agent-memory",
@@ -364,8 +369,7 @@ function syncMarkerFile(filePath, innerBody, { dryRun = false } = {}) {
     const action = !exists ? "create" : innerBody ? "update" : "clear";
     return { path: filePath, changed: true, dryRun: true, action };
   }
-  const mode = existingFileMode(filePath);
-  atomicWriteText(filePath, next, mode !== undefined ? { mode } : undefined);
+  writeTextPreservingMode(filePath, next);
   return { path: filePath, changed: true };
 }
 
@@ -636,6 +640,17 @@ export function injectTargets(
   };
 }
 
+function createInvalidMcpJsonError(filePath, reason, cause) {
+  const err = new Error(
+    `Failed to parse MCP JSON at ${filePath}: ${reason}`,
+    cause !== undefined ? { cause } : undefined,
+  );
+  err.code = "ERR_INVALID_MCP_JSON";
+  err.filePath = filePath;
+  err.reason = reason;
+  return err;
+}
+
 function readMcpJson(jsonPath) {
   if (!fs.existsSync(jsonPath)) return { mcpServers: {} };
   const raw = fs.readFileSync(jsonPath, "utf8").trim();
@@ -645,19 +660,10 @@ function readMcpJson(jsonPath) {
     doc = JSON.parse(raw);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    const wrapped = new Error(`Failed to parse MCP JSON at ${jsonPath}: ${reason}`, { cause: err });
-    wrapped.code = "ERR_INVALID_MCP_JSON";
-    wrapped.filePath = jsonPath;
-    wrapped.reason = reason;
-    throw wrapped;
+    throw createInvalidMcpJsonError(jsonPath, reason, err);
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
-    const reason = "root JSON value must be an object";
-    const wrapped = new Error(`Failed to parse MCP JSON at ${jsonPath}: ${reason}`);
-    wrapped.code = "ERR_INVALID_MCP_JSON";
-    wrapped.filePath = jsonPath;
-    wrapped.reason = reason;
-    throw wrapped;
+    throw createInvalidMcpJsonError(jsonPath, "root JSON value must be an object");
   }
   return doc;
 }
@@ -692,8 +698,7 @@ function upsertMcpJson(jsonPath, serverName, entry, { removeKeys = [], dryRun = 
   }
   servers[serverName] = entry;
   doc.mcpServers = servers;
-  const mode = existingFileMode(jsonPath);
-  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  writeTextPreservingMode(jsonPath, `${JSON.stringify(doc, null, 2)}\n`);
   return { path: jsonPath, changed: true, ...(removedKeys.length > 0 ? { removedKeys } : {}) };
 }
 
@@ -716,8 +721,7 @@ function removeMcpJsonEntry(jsonPath, serverName, { dryRun = false } = {}) {
   const servers = { ...doc.mcpServers };
   delete servers[serverName];
   doc.mcpServers = servers;
-  const mode = existingFileMode(jsonPath);
-  atomicWriteText(jsonPath, `${JSON.stringify(doc, null, 2)}\n`, mode !== undefined ? { mode } : undefined);
+  writeTextPreservingMode(jsonPath, `${JSON.stringify(doc, null, 2)}\n`);
   return { path: jsonPath, changed: true, removed: true };
 }
 
@@ -749,31 +753,24 @@ function parseTomlDottedKey(raw) {
     if (i >= n) return null;
     const ch = raw[i];
     if (ch === '"') {
-      let val = "";
       i += 1;
+      const start = i;
       let closed = false;
       while (i < n) {
         if (raw[i] === "\\") {
           if (i + 1 >= n) return null;
-          const esc = raw[i + 1];
-          if (esc === '"' || esc === "\\") val += esc;
-          else if (esc === "n") val += "\n";
-          else if (esc === "r") val += "\r";
-          else if (esc === "t") val += "\t";
-          else if (esc === "b") val += "\b";
-          else if (esc === "f") val += "\f";
-          else val += esc;
           i += 2;
         } else if (raw[i] === '"') {
-          i += 1;
           closed = true;
           break;
         } else {
-          val += raw[i];
           i += 1;
         }
       }
       if (!closed) return null;
+      const val = decodeTomlBasicEscapes(raw.slice(start, i));
+      if (val === null) return null;
+      i += 1;
       segments.push(val);
     } else if (ch === "'") {
       const end = raw.indexOf("'", i + 1);
@@ -1200,8 +1197,7 @@ export function upsertCodexMcpToml(tomlPath, serverName, entry, { dryRun = false
       serverName,
     };
   }
-  const mode = existingFileMode(tomlPath);
-  atomicWriteText(tomlPath, next, mode !== undefined ? { mode } : undefined);
+  writeTextPreservingMode(tomlPath, next);
   return { path: tomlPath, changed: true };
 }
 
@@ -1236,8 +1232,7 @@ export function removeCodexMcpToml(tomlPath, serverName, { dryRun = false } = {}
   } else {
     next = `${[...before, "", ...after].join(eol)}${eol}`;
   }
-  const mode = existingFileMode(tomlPath);
-  atomicWriteText(tomlPath, next, mode !== undefined ? { mode } : undefined);
+  writeTextPreservingMode(tomlPath, next);
   return { path: tomlPath, changed: true, removed: true };
 }
 
@@ -1247,73 +1242,31 @@ function resolveAlmaSnapshotPath(cfg) {
   return null;
 }
 
-async function configureAlmaAutoRetrieve(
-  almaCfg,
-  { fetchImpl = fetch, snapshotPath = null, dryRun = false } = {},
-) {
-  const baseUrl = String(almaCfg.apiUrl || "http://127.0.0.1:23001").replace(/\/+$/, "");
+const ALMA_SETTINGS_TIMEOUT_MS = 2500;
+const DEFAULT_ALMA_API_URL = "http://127.0.0.1:23001";
+
+async function withAlmaSettings(apiUrl, { fetchImpl = fetch, dryRun = false }, fn) {
+  const baseUrl = String(apiUrl || DEFAULT_ALMA_API_URL).replace(/\/+$/, "");
   const settingsUrl = `${baseUrl}/api/settings`;
   try {
-    const res = await fetchImpl(settingsUrl, { method: "GET", signal: AbortSignal.timeout(2500) });
-    if (!res.ok) return { skipped: true, ...(dryRun ? { dryRun: true } : {}), reason: `HTTP ${res.status}` };
-    const current = await res.json();
-    const prevMem = current?.memory && typeof current.memory === "object" ? current.memory : {};
-    const desired = {
-      ...prevMem,
-      enabled: true,
-      source: "mcp",
-      mcpServer: almaCfg.mcpServerName || "agent-memory",
-      autoRetrieve: Boolean(almaCfg.autoRetrieve ?? true),
-      autoSummarize: false,
-      maxRetrievedMemories: Math.max(1, Math.min(20, Number(almaCfg.maxRetrievedMemories) || 5)),
-    };
-    if (
-      prevMem.enabled === desired.enabled &&
-      prevMem.source === desired.source &&
-      prevMem.mcpServer === desired.mcpServer &&
-      prevMem.autoRetrieve === desired.autoRetrieve &&
-      prevMem.autoSummarize === desired.autoSummarize &&
-      prevMem.maxRetrievedMemories === desired.maxRetrievedMemories
-    ) {
-      return { skipped: false, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
-    }
-    if (dryRun) {
-      return {
-        skipped: false,
-        changed: true,
-        dryRun: true,
-        action: "update",
-        url: settingsUrl,
-        desired,
-        ...(snapshotPath ? { snapshotPath, wouldSaveSnapshot: !fs.existsSync(snapshotPath) } : {}),
-      };
-    }
-    let snapshotSaved = false;
-    if (snapshotPath && !fs.existsSync(snapshotPath)) {
-      const snapshot = {
-        savedAt: new Date().toISOString(),
-        apiUrl: baseUrl,
-        hadMemory: Object.hasOwn(current ?? {}, "memory"),
-        memory: current?.memory ?? null,
-      };
-      atomicWriteText(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`, {
-        mode: 0o600,
-        dirMode: 0o700,
-      });
-      snapshotSaved = true;
-    }
-    const put = await fetchImpl(settingsUrl, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...current, memory: desired }),
-      signal: AbortSignal.timeout(2500),
+    const res = await fetchImpl(settingsUrl, {
+      method: "GET",
+      signal: AbortSignal.timeout(ALMA_SETTINGS_TIMEOUT_MS),
     });
-    if (!put.ok) return { skipped: true, reason: `PUT HTTP ${put.status}` };
-    return {
-      skipped: false,
-      changed: true,
-      ...(snapshotPath ? { snapshotPath, snapshotSaved } : {}),
+    if (!res.ok) {
+      return { skipped: true, ...(dryRun ? { dryRun: true } : {}), reason: `HTTP ${res.status}` };
+    }
+    const current = await res.json();
+    const putSettings = async (body) => {
+      const put = await fetchImpl(settingsUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(ALMA_SETTINGS_TIMEOUT_MS),
+      });
+      return put.ok ? null : { skipped: true, reason: `PUT HTTP ${put.status}` };
     };
+    return await fn({ baseUrl, settingsUrl, current, putSettings });
   } catch (err) {
     return {
       skipped: true,
@@ -1321,6 +1274,70 @@ async function configureAlmaAutoRetrieve(
       reason: `Alma offline (${err?.message || err})`,
     };
   }
+}
+
+async function configureAlmaAutoRetrieve(
+  almaCfg,
+  { fetchImpl = fetch, snapshotPath = null, dryRun = false } = {},
+) {
+  return withAlmaSettings(
+    almaCfg.apiUrl,
+    { fetchImpl, dryRun },
+    async ({ baseUrl, settingsUrl, current, putSettings }) => {
+      const prevMem = current?.memory && typeof current.memory === "object" ? current.memory : {};
+      const desired = {
+        ...prevMem,
+        enabled: true,
+        source: "mcp",
+        mcpServer: almaCfg.mcpServerName || "agent-memory",
+        autoRetrieve: Boolean(almaCfg.autoRetrieve ?? true),
+        autoSummarize: false,
+        maxRetrievedMemories: Math.max(1, Math.min(20, Number(almaCfg.maxRetrievedMemories) || 5)),
+      };
+      if (
+        prevMem.enabled === desired.enabled &&
+        prevMem.source === desired.source &&
+        prevMem.mcpServer === desired.mcpServer &&
+        prevMem.autoRetrieve === desired.autoRetrieve &&
+        prevMem.autoSummarize === desired.autoSummarize &&
+        prevMem.maxRetrievedMemories === desired.maxRetrievedMemories
+      ) {
+        return { skipped: false, changed: false, ...(dryRun ? { dryRun: true, action: "unchanged" } : {}) };
+      }
+      if (dryRun) {
+        return {
+          skipped: false,
+          changed: true,
+          dryRun: true,
+          action: "update",
+          url: settingsUrl,
+          desired,
+          ...(snapshotPath ? { snapshotPath, wouldSaveSnapshot: !fs.existsSync(snapshotPath) } : {}),
+        };
+      }
+      let snapshotSaved = false;
+      if (snapshotPath && !fs.existsSync(snapshotPath)) {
+        const snapshot = {
+          savedAt: new Date().toISOString(),
+          apiUrl: baseUrl,
+          hadMemory: Object.hasOwn(current ?? {}, "memory"),
+          memory: current?.memory ?? null,
+        };
+        atomicWriteText(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`, {
+          mode: 0o600,
+          dirMode: 0o700,
+        });
+        snapshotSaved = true;
+      }
+      const putErr = await putSettings({ ...current, memory: desired });
+      if (putErr) return putErr;
+      return {
+        skipped: false,
+        changed: true,
+        ...(snapshotPath ? { snapshotPath, snapshotSaved } : {}),
+      };
+    },
+  );
 }
 
 async function restoreAlmaSettingsSnapshot(
@@ -1345,44 +1362,32 @@ async function restoreAlmaSettingsSnapshot(
       error: `Failed to parse Alma settings snapshot at ${snapshotPath}: ${reason}`,
     };
   }
-  const baseUrl = String(almaCfg.apiUrl || snapshot.apiUrl || "http://127.0.0.1:23001").replace(/\/+$/, "");
-  const settingsUrl = `${baseUrl}/api/settings`;
-  try {
-    const res = await fetchImpl(settingsUrl, { method: "GET", signal: AbortSignal.timeout(2500) });
-    if (!res.ok) return { skipped: true, ...(dryRun ? { dryRun: true } : {}), reason: `HTTP ${res.status}` };
-    const current = await res.json();
-    if (dryRun) {
-      return {
-        skipped: false,
-        changed: true,
-        dryRun: true,
-        action: "restore",
-        url: settingsUrl,
-        snapshotPath,
-      };
-    }
-    const restored = { ...(current && typeof current === "object" ? current : {}) };
-    if (snapshot.hadMemory === false) {
-      delete restored.memory;
-    } else {
-      restored.memory = snapshot.memory;
-    }
-    const put = await fetchImpl(settingsUrl, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(restored),
-      signal: AbortSignal.timeout(2500),
-    });
-    if (!put.ok) return { skipped: true, reason: `PUT HTTP ${put.status}` };
-    fs.unlinkSync(snapshotPath);
-    return { skipped: false, changed: true, restored: true, snapshotPath };
-  } catch (err) {
-    return {
-      skipped: true,
-      ...(dryRun ? { dryRun: true } : {}),
-      reason: `Alma offline (${err?.message || err})`,
-    };
-  }
+  return withAlmaSettings(
+    almaCfg.apiUrl || snapshot.apiUrl,
+    { fetchImpl, dryRun },
+    async ({ settingsUrl, current, putSettings }) => {
+      if (dryRun) {
+        return {
+          skipped: false,
+          changed: true,
+          dryRun: true,
+          action: "restore",
+          url: settingsUrl,
+          snapshotPath,
+        };
+      }
+      const restored = { ...(current && typeof current === "object" ? current : {}) };
+      if (snapshot.hadMemory === false) {
+        delete restored.memory;
+      } else {
+        restored.memory = snapshot.memory;
+      }
+      const putErr = await putSettings(restored);
+      if (putErr) return putErr;
+      fs.unlinkSync(snapshotPath);
+      return { skipped: false, changed: true, restored: true, snapshotPath };
+    },
+  );
 }
 
 const PI_EXTENSION_TIMEOUT_HEADROOM_MS = 2500;
@@ -1463,8 +1468,7 @@ const TARGET_DESCRIPTORS = Object.freeze([
       if (ctx.dryRun) {
         return { path: extDest, changed: true, dryRun: true, action: prev === null ? "create" : "update" };
       }
-      const mode = existingFileMode(extDest);
-      atomicWriteText(extDest, raw, mode !== undefined ? { mode } : undefined);
+      writeTextPreservingMode(extDest, raw);
       return { path: extDest, changed: true };
     },
     uninstall: (extDest, _targetCfg, ctx) => {

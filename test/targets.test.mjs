@@ -25,6 +25,7 @@ import {
   buildSharedMemoryBlockWithMeta,
   formatTargetReadinessLabel,
   injectTargets,
+  inspectCodexMcpToml,
   inspectTarget,
   inspectTargets,
   installTargetIntegrations,
@@ -445,6 +446,41 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
     const warnOut = JSON.parse(warnRun.stdout);
     assert.ok(warnOut.almaMcp.error.includes(almaMcpPath));
     assert.equal(warnOut.antigravityMcp.changed, true);
+
+    // 6b. Non-object root JSON in mcp.json produces the same structured error without corrupting the file
+    fs.writeFileSync(almaMcpPath, "[]\n");
+    const nonObjInstall = await installTargetIntegrations(
+      {
+        ...cfg,
+        targets: {
+          ...cfg.targets,
+          alma: { ...cfg.targets.alma, apiUrl },
+        },
+      },
+      { mcpCommand: "/bin/mock-mcp", targets: ["alma", "antigravity"] },
+    );
+    assert.equal(nonObjInstall.almaMcp.changed, false);
+    assert.equal(
+      nonObjInstall.almaMcp.error,
+      `Failed to parse MCP JSON at ${almaMcpPath}: root JSON value must be an object`,
+    );
+    assert.equal(fs.readFileSync(almaMcpPath, "utf8"), "[]\n");
+    const nonObjUninstall = await uninstallTargetIntegrations(
+      {
+        ...cfg,
+        targets: {
+          ...cfg.targets,
+          alma: { ...cfg.targets.alma, apiUrl },
+        },
+      },
+      { targets: ["alma"] },
+    );
+    assert.equal(nonObjUninstall.almaMcp.changed, false);
+    assert.equal(
+      nonObjUninstall.almaMcp.error,
+      `Failed to parse MCP JSON at ${almaMcpPath}: root JSON value must be an object`,
+    );
+    assert.equal(fs.readFileSync(almaMcpPath, "utf8"), "[]\n");
 
     // 7. Verify Home Manager activation hook surfaces warnings on stderr instead of silent `|| true`
     const hmNixPath = path.resolve("modules/home-manager.nix");
@@ -1399,6 +1435,43 @@ test("upsertCodexMcpToml and removeCodexMcpToml handle comments, unrelated table
     assert.equal(removed.changed, true);
     assert.equal(removed.removed, true);
     assert.equal(fs.readFileSync(tomlPath, "utf8"), "[other]\nenabled = true\n");
+
+    // 5. Double-quoted TOML keys with unicode (\uXXXX) and backslash/quote escapes
+    const unicodeQuoted = [
+      '[mcp_servers."agent\\u002dmemory"]',
+      'command = "old-unicode"',
+      "",
+      '[mcp_servers."srv\\"\\\\1"]',
+      'command = "escaped-cmd"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(tomlPath, unicodeQuoted);
+    assert.deepEqual(inspectCodexMcpToml(unicodeQuoted, "agent-memory"), {
+      found: true,
+      command: "old-unicode",
+    });
+    assert.deepEqual(inspectCodexMcpToml(unicodeQuoted, 'srv"\\1'), {
+      found: true,
+      command: "escaped-cmd",
+    });
+    const updatedUnicode = upsertCodexMcpToml(tomlPath, "agent-memory", {
+      command: "new-unicode",
+      args: [],
+    });
+    assert.equal(updatedUnicode.changed, true);
+    const afterUnicodeUpdate = fs.readFileSync(tomlPath, "utf8");
+    assert.equal(afterUnicodeUpdate.match(/\[mcp_servers\./g)?.length, 2);
+    assert.deepEqual(inspectCodexMcpToml(afterUnicodeUpdate, "agent-memory"), {
+      found: true,
+      command: "new-unicode",
+    });
+    const removedEscaped = removeCodexMcpToml(tomlPath, 'srv"\\1');
+    assert.equal(removedEscaped.changed, true);
+    assert.equal(removedEscaped.removed, true);
+    assert.deepEqual(inspectCodexMcpToml(fs.readFileSync(tomlPath, "utf8"), 'srv"\\1'), {
+      found: false,
+      command: null,
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
