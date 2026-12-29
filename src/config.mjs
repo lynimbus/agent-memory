@@ -40,9 +40,29 @@ export function getDefaultCursorStorageDir(platform = process.platform, env = pr
 
 export function normalizeProjectPath(raw) {
   if (typeof raw !== "string") return "";
-  let s = expandHome(raw.trim()).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  let s = expandHome(trimmed.replace(/\\/g, "/")).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  if (!s) return "";
+
+  const driveMatch = s.match(/^([A-Za-z]:)(\/.*)?$/);
+  if (driveMatch) {
+    const drive = driveMatch[1];
+    const rest = driveMatch[2] || "";
+    if (!rest) return drive;
+    let normalizedRest = path.posix.normalize(rest);
+    if (normalizedRest.length > 1 && normalizedRest.endsWith("/")) {
+      normalizedRest = normalizedRest.replace(/\/+$/, "");
+    }
+    return normalizedRest === "/" ? drive : `${drive}${normalizedRest}`;
+  }
+
+  s = path.posix.normalize(s);
   if (s.length > 1 && s.endsWith("/")) {
     s = s.replace(/\/+$/, "");
+  }
+  if (s === "." || s === ".." || /^(?:\.\.\/)+\.\.$/.test(s)) {
+    return "";
   }
   return s;
 }

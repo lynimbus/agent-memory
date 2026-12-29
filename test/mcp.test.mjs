@@ -4035,3 +4035,185 @@ test("MCP schemas and CLI help document plain agent source names without obelisk
   assert.ok(!formatCommandHelp("search").includes("obelisk:pi"));
   assert.ok(!formatCommandHelp("sessions").includes("obelisk:pi"));
 });
+
+test("MCP memory_save, memory_list, and memory_search enforce excludedProjects for dot-segment paths", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-dot-segments-"));
+  const cfgPath = path.join(root, "config.json");
+  const dataDir = path.join(root, "state");
+  const mcpBinPath = path.resolve("bin/agent-memory-mcp.mjs");
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          privacy: {
+            excludedProjects: ["/tmp/secret-project"],
+          },
+          sources: {
+            alma: { enable: false },
+            obelisk: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+          },
+          targets: {
+            alma: { enable: false },
+            pi: { enable: false },
+            antigravity: { enable: false },
+            claude: { enable: false },
+            codex: { enable: false },
+            cursor: { enable: false },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const requests = [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: { content: "canary-dotdot-bypass", project: "/tmp/public/../secret-project" },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: { content: "canary-dot-bypass", project: "/tmp/./secret-project" },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_save",
+          arguments: { content: "canary-allowed-visible", project: "/tmp/public/./allowed-project" },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "memory_list",
+          arguments: { status: "active", limit: 50 },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "canary", cwd: "/tmp/public/../secret-project", mode: "heuristic" },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "canary", cwd: "/tmp/./secret-project", mode: "heuristic" },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: { query: "canary", project: "/tmp/secret-project/.", mode: "heuristic" },
+        },
+      },
+    ];
+
+    const child = spawn(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", mcpBinPath],
+      {
+        env: {
+          ...process.env,
+          AGENT_MEMORY_CONFIG: cfgPath,
+          HOME: root,
+          XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+          XDG_STATE_HOME: path.join(root, "xdg-state"),
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    const pending = new Map();
+    const stderrChunks = [];
+    child.stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")));
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      const entry = pending.get(msg.id);
+      if (entry) {
+        pending.delete(msg.id);
+        entry.resolve(msg);
+      }
+    });
+
+    const rpc = (req) =>
+      new Promise((resolve, reject) => {
+        pending.set(req.id, { resolve, reject });
+        child.stdin.write(`${JSON.stringify(req)}\n`);
+      });
+
+    const responses = new Map();
+    try {
+      for (const req of requests) {
+        const resp = await rpc(req);
+        responses.set(req.id, resp);
+      }
+    } finally {
+      child.stdin.end();
+      rl.close();
+      await new Promise((resolve) => child.once("close", resolve));
+    }
+
+    assert.equal(child.exitCode, 0, `MCP server exited with ${child.exitCode}: ${stderrChunks.join("")}`);
+
+    const saveDotDot = responses.get(2).result.structuredContent;
+    const saveDot = responses.get(3).result.structuredContent;
+    const saveAllowed = responses.get(4).result.structuredContent;
+    assert.equal(saveDotDot.memory.project, "/tmp/secret-project");
+    assert.equal(saveDot.memory.project, "/tmp/secret-project");
+    assert.equal(saveAllowed.memory.project, "/tmp/public/allowed-project");
+
+    const listData = responses.get(5).result.structuredContent;
+    const listedContents = listData.memories.map((m) => m.content);
+    assert.ok(!listedContents.includes("canary-dotdot-bypass"), "memory_list must exclude '..' bypass canary");
+    assert.ok(!listedContents.includes("canary-dot-bypass"), "memory_list must exclude '.' bypass canary");
+    assert.ok(listedContents.includes("canary-allowed-visible"), "memory_list must retain allowed project memory");
+
+    for (const id of [6, 7, 8]) {
+      const searchData = responses.get(id).result.structuredContent;
+      assert.equal(searchData.mode, "skipped");
+      assert.equal(searchData.skipReason, "excluded_project");
+      assert.equal(searchData.memories.length, 0);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
