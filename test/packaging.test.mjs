@@ -14,6 +14,12 @@ test("default.nix suppresses SQLite ExperimentalWarning and modules/home-manager
   const autoDefaults = hmNix.match(/type\s*=\s*targetEnableType;\s*\n\s*default\s*=\s*"auto";/g) || [];
   assert.equal(autoDefaults.length, 3, "alma, pi, and antigravity targets must default to \"auto\"");
   assert.doesNotMatch(hmNix, />\/dev\/null\s*\|\|\s*true/);
+  assert.doesNotMatch(hmNix, /DRY_RUN_CMD/, "Home Manager activation must use run helper instead of deprecated DRY_RUN_CMD");
+  assert.match(
+    hmNix,
+    /XDG_CONFIG_HOME="\$\{config\.xdg\.configHome\}"\s+XDG_STATE_HOME="\$\{config\.xdg\.stateHome\}"\s+run --quiet "\$\{pkg\}\/bin\/agent-memory" install-targets \\\n\s+--mcp-cmd "\$\{pkg\}\/bin\/agent-memory-mcp"; then/,
+    "Home Manager activation must invoke install-targets via run --quiet without >/dev/null",
+  );
   assert.match(hmNix, /exit 1/);
   assert.match(hmNix, /systemd\.user\.services\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isLinux/);
   assert.match(hmNix, /systemd\.user\.timers\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isLinux/);
