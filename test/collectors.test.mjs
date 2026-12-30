@@ -4,7 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { collectAll, collectAlma, collectAntigravity, formatToolResultForL2, TOOL_RESULT_MAX_BYTES } from "../src/collectors.mjs";
+import { performance } from "node:perf_hooks";
+import {
+  collectAll,
+  collectAlma,
+  collectAntigravity,
+  formatToolResultForL2,
+  TOOL_RESULT_MAX_BYTES,
+  truncateUtf8HeadTail,
+} from "../src/collectors.mjs";
 import { formatTranscriptForDreaming } from "../src/dreaming.mjs";
 import { loadConfig } from "../src/config.mjs";
 import * as messageClean from "../src/message-clean.mjs";
@@ -2321,6 +2329,111 @@ test("formatToolResultForL2 filters benign verbose output, captures errors/key o
   assert.ok(Buffer.byteLength(capped, "utf8") <= TOOL_RESULT_MAX_BYTES, `exceeded cap: ${Buffer.byteLength(capped, "utf8")}`);
   assert.match(capped, /truncated/);
   assert.match(capped, /FINAL_ROOT_CAUSE_BOOM/);
+});
+
+test("truncateUtf8HeadTail matches reference full-buffer algorithm across CJK, emoji surrogate pairs, lone surrogates, and all modes", () => {
+  function referenceTruncateUtf8HeadTail(text, maxBytes, { preferTail = false } = {}) {
+    const buf = Buffer.from(text, "utf8");
+    if (buf.length <= maxBytes) return text;
+    const marker = "\n… (truncated)\n";
+    const markerBytes = Buffer.byteLength(marker, "utf8");
+    if (maxBytes <= markerBytes + 32) {
+      return buf.subarray(0, Math.max(0, maxBytes)).toString("utf8").replace(/\uFFFD+$/, "");
+    }
+    const usable = maxBytes - markerBytes;
+    if (!preferTail) {
+      return `${buf.subarray(0, usable).toString("utf8").replace(/\uFFFD+$/, "").trimEnd()}\n… (truncated)`;
+    }
+    const headBytes = Math.floor(usable * 0.4);
+    const tailBytes = usable - headBytes;
+    const head = buf.subarray(0, headBytes).toString("utf8").replace(/\uFFFD+$/, "").trimEnd();
+    const tail = buf.subarray(buf.length - tailBytes).toString("utf8").replace(/^\uFFFD+/, "").trimStart();
+    return `${head}${marker}${tail}`;
+  }
+
+  const samples = [
+    "",
+    "short ascii",
+    "a".repeat(2500),
+    "éüñПривет".repeat(300),
+    "日志行填充内容".repeat(400),
+    "🚀🔥🎉🧪🛠️".repeat(300),
+    `HEAD_日志🚀  ${"中间内容🔥ABC ".repeat(250)}  尾端🎉END`,
+    // Surrogate pairs placed at shifting offsets to hit high/low surrogate cut boundaries
+    ...Array.from({ length: 8 }, (_, offset) => `${"x".repeat(offset)}${"🚀".repeat(120)}${"y".repeat(offset)}`),
+    // Lone surrogates and replacement chars near boundaries
+    `${"a".repeat(15)}\uD800${"b".repeat(40)}\uDC00${"c".repeat(15)}`,
+    `${"🚀".repeat(20)}\uD800\uDC00\uDC00${"🔥".repeat(20)}`,
+    `${"a".repeat(25)}\uFFFD\uFFFD${"日志".repeat(60)}\uFFFD${"b".repeat(25)}`,
+  ];
+
+  const budgets = [0, 1, 2, 3, 4, 5, 16, 48, 49, 50, 51, 60, 61, 62, 63, 64, 128, 256, TOOL_RESULT_MAX_BYTES];
+
+  for (const sample of samples) {
+    for (const maxBytes of budgets) {
+      for (const preferTail of [false, true]) {
+        const expected = referenceTruncateUtf8HeadTail(sample, maxBytes, { preferTail });
+        const actual = truncateUtf8HeadTail(sample, maxBytes, { preferTail });
+        assert.equal(
+          actual,
+          expected,
+          `mismatch for len=${sample.length} maxBytes=${maxBytes} preferTail=${preferTail}`,
+        );
+        assert.ok(
+          Buffer.byteLength(actual, "utf8") <= maxBytes,
+          `byte cap exceeded for maxBytes=${maxBytes} preferTail=${preferTail}`,
+        );
+      }
+    }
+  }
+});
+
+test("formatToolResultForL2 preserves empty-error behavior and head-only multi-byte truncation", () => {
+  // Empty outputs
+  assert.equal(formatToolResultForL2("", { toolName: "bash", exitCode: 0 }), null);
+  assert.equal(formatToolResultForL2("<private>secret</private>", { toolName: "bash", exitCode: 0 }), null);
+  assert.equal(
+    formatToolResultForL2("", { toolName: "bash", isError: true }),
+    "[tool_result:error:bash] (empty error output)",
+  );
+  assert.equal(
+    formatToolResultForL2("<private>secret</private>", { toolName: "bash", exitCode: 2 }),
+    "[tool_result:error:bash exit=2] (empty error output)",
+  );
+
+  // Compact key output with multi-byte CJK + 4-byte emoji triggers preferTail: false truncation
+  const compactMultiByte = `passed ${"日志🚀".repeat(110)}`;
+  assert.ok(compactMultiByte.length <= 600);
+  const formatted = formatToolResultForL2(compactMultiByte, { toolName: "test", exitCode: 0, maxBytes: 256 });
+  assert.ok(formatted);
+  assert.ok(Buffer.byteLength(formatted, "utf8") <= 256);
+  assert.match(formatted, /^\[tool_result:test\] passed /);
+  assert.ok(formatted.endsWith("\n… (truncated)"));
+});
+
+test("formatToolResultForL2 short-circuits failure checks and bounds UTF-8 slicing on large explicit-error payloads", () => {
+  // Large payload with no error keywords in the middle: full-string regex scanning or
+  // full-payload Buffer.from encoding would make 400 calls over 512KB (~200MB total) slow.
+  const largePayload = `START_HEADER\n${"0123456789abcdef".repeat(32 * 1024)}\nFINAL_ROOT_CAUSE`;
+
+  // Warmup
+  const sampleErr = formatToolResultForL2(largePayload, { toolName: "bash", isError: true, source: "claude" });
+  const sampleExit = formatToolResultForL2(largePayload, { toolName: "bash", exitCode: 1, source: "claude" });
+  assert.ok(sampleErr && sampleErr.includes("[tool_result:error:bash]") && sampleErr.includes("FINAL_ROOT_CAUSE"));
+  assert.ok(sampleExit && sampleExit.includes("[tool_result:error:bash exit=1]") && sampleExit.includes("FINAL_ROOT_CAUSE"));
+  assert.ok(Buffer.byteLength(sampleErr, "utf8") <= TOOL_RESULT_MAX_BYTES);
+  assert.ok(Buffer.byteLength(sampleExit, "utf8") <= TOOL_RESULT_MAX_BYTES);
+
+  const t0 = performance.now();
+  for (let i = 0; i < 200; i++) {
+    formatToolResultForL2(largePayload, { toolName: "bash", isError: true, source: "claude" });
+    formatToolResultForL2(largePayload, { toolName: "bash", exitCode: 1, source: "claude" });
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 500,
+    `expected 400 large explicit-error format calls to stay bounded (<500ms), took ${elapsedMs.toFixed(1)}ms`,
+  );
 });
 
 test("L2 collectors store high-signal tool_result as role='tool' searchable in L2 but excluded from RECENT.md and dreaming", () => {
