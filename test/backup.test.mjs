@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { formatOutput } from "../bin/agent-memory.mjs";
@@ -408,3 +409,101 @@ test("CLI restore aborts cleanly when agent-memory.lock or dream.lock is held by
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "pkgs/agent-memory-backup/agent-memory-backup.sh enforces owner-only permissions under umask 0022 and tightens pre-existing 0755 cache dirs",
+  {
+    skip:
+      process.platform === "win32" ||
+      !fs.existsSync(path.resolve("pkgs/agent-memory-backup/agent-memory-backup.sh")) ||
+      spawnSync("flock", ["--version"]).status !== 0,
+  },
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-backup-perms-"));
+    const scriptPath = path.resolve("pkgs/agent-memory-backup/agent-memory-backup.sh");
+    const bareRepo = path.join(root, "remote.git");
+    const seedClone = path.join(root, "seed");
+    const dataDir = path.join(root, "data");
+    const cacheDir = path.join(root, "cache");
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test-runner",
+      GIT_AUTHOR_EMAIL: "test-runner@local",
+      GIT_COMMITTER_NAME: "test-runner",
+      GIT_COMMITTER_EMAIL: "test-runner@local",
+    };
+
+    try {
+      // Seed a bare git repository on branch main
+      let res = spawnSync("git", ["init", "--bare", "-b", "main", bareRepo], { encoding: "utf8", env: gitEnv });
+      assert.equal(res.status, 0, res.stderr);
+      res = spawnSync("git", ["clone", bareRepo, seedClone], { encoding: "utf8", env: gitEnv });
+      assert.equal(res.status, 0, res.stderr);
+      fs.writeFileSync(path.join(seedClone, "README.md"), "# Backup repo\n", { mode: 0o600 });
+      res = spawnSync("git", ["-C", seedClone, "add", "README.md"], { encoding: "utf8", env: gitEnv });
+      assert.equal(res.status, 0, res.stderr);
+      res = spawnSync("git", ["-C", seedClone, "commit", "-m", "init"], { encoding: "utf8", env: gitEnv });
+      assert.equal(res.status, 0, res.stderr);
+      res = spawnSync("git", ["-C", seedClone, "push", "origin", "main"], { encoding: "utf8", env: gitEnv });
+      assert.equal(res.status, 0, res.stderr);
+
+      // Seed mode 0o600 source files in dataDir
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dataDir, 0o700);
+      fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent private memory\n", { mode: 0o600 });
+      fs.chmodSync(path.join(dataDir, "RECENT.md"), 0o600);
+      fs.writeFileSync(path.join(dataDir, "state.json"), '{"ok":true}\n', { mode: 0o600 });
+      fs.chmodSync(path.join(dataDir, "state.json"), 0o600);
+
+      const backupEnv = {
+        ...gitEnv,
+        AGENT_MEMORY_DATA_DIR: dataDir,
+        AGENT_MEMORY_BACKUP_CACHE: cacheDir,
+        AGENT_MEMORY_BACKUP_REPO: `file://${bareRepo}`,
+        AGENT_MEMORY_BACKUP_BRANCH: "main",
+        AGENT_MEMORY_BACKUP_SUBDIR: "agent-memory",
+        AGENT_MEMORY_BACKUP_RETRY_DELAY: "0",
+      };
+
+      // 1. Fresh run under permissive umask 0022
+      res = spawnSync("bash", ["-c", 'umask 0022 && exec bash "$1"', "_", scriptPath], {
+        encoding: "utf8",
+        env: backupEnv,
+      });
+      assert.equal(res.status, 0, `backup script failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+
+      const repoDir = path.join(cacheDir, "repo");
+      const lockFile = path.join(cacheDir, "lock");
+      const gitDir = path.join(repoDir, ".git");
+      const shaRes = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD:agent-memory/RECENT.md"], {
+        encoding: "utf8",
+        env: gitEnv,
+      });
+      assert.equal(shaRes.status, 0, shaRes.stderr);
+      const blobSha = shaRes.stdout.trim();
+      assert.match(blobSha, /^[0-9a-f]{40}$/);
+      const blobPath = path.join(gitDir, "objects", blobSha.slice(0, 2), blobSha.slice(2));
+
+      for (const targetPath of [cacheDir, lockFile, repoDir, gitDir, blobPath]) {
+        const mode = fs.statSync(targetPath).mode & 0o777;
+        assert.equal(mode & 0o077, 0, `${targetPath} should have no group/other bits, got 0o${mode.toString(8)}`);
+      }
+      assert.equal(fs.statSync(cacheDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(repoDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(lockFile).mode & 0o777, 0o600);
+
+      // 2. Pre-existing 0o755 cache/repo directories are remediated to 0o700 on the next run
+      fs.chmodSync(cacheDir, 0o755);
+      fs.chmodSync(repoDir, 0o755);
+      res = spawnSync("bash", ["-c", 'umask 0022 && exec bash "$1"', "_", scriptPath], {
+        encoding: "utf8",
+        env: backupEnv,
+      });
+      assert.equal(res.status, 0, `second backup run failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+      assert.equal(fs.statSync(cacheDir).mode & 0o777, 0o700, "pre-existing CACHE_DIR should be hardened to 0o700");
+      assert.equal(fs.statSync(repoDir).mode & 0o777, 0o700, "pre-existing REPO_DIR should be hardened to 0o700");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
