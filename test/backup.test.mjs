@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { formatOutput } from "../bin/agent-memory.mjs";
-import { restoreBackup, runBackup } from "../src/backup.mjs";
+import { restoreBackup, runBackup, sha256File, verifySqliteIntegrity } from "../src/backup.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import { getHeadCommit, runDreaming } from "../src/dreaming.mjs";
 import { refreshRecentConversations } from "../src/recent.mjs";
@@ -708,6 +708,10 @@ test("CLI restore --out resolves latest and snapshot IDs from custom backup dire
     assert.match(helpRes.stdout, /--out <dir>/);
     assert.match(helpRes.stdout, /manifest-less backup directory only/i);
     assert.doesNotMatch(helpRes.stdout, /Force target refresh/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("restoreBackup rejects symlinks in snapshots (RECENT.md, memory/, manifest.json) and Git bundles, while allowing a symlinked parent of snapshotDir", async () => {
   const { root, cfg } = makeFixture();
@@ -734,7 +738,7 @@ test("restoreBackup rejects symlinks in snapshots (RECENT.md, memory/, manifest.
 
     const baselineMemory = fs.readFileSync(cfg.memoryMdPath, "utf8");
     const baselineRecent = fs.readFileSync(cfg.recentMdPath, "utf8");
-    const backup = runBackup(cfg);
+    const backup = await runBackup(cfg);
     const validSnapDir = backup.snapshot.path;
 
     const canaryOutside = path.join(root, "outside-canary.txt");
@@ -849,6 +853,148 @@ test("restoreBackup rejects symlinks in snapshots (RECENT.md, memory/, manifest.
     assert.equal(okRes.restored.archiveSqlite, true);
     assert.equal(okRes.restored.gitHistory, true);
     assert.equal(fs.lstatSync(cfg.memoryMdPath).isSymbolicLink(), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sha256File streams empty, multi-MiB, and >2 GiB sparse files with exact digests and sizes", () => {
+  const { root } = makeFixture();
+  try {
+    // 1. Empty file
+    const emptyPath = path.join(root, "empty.bin");
+    fs.writeFileSync(emptyPath, Buffer.alloc(0));
+    const emptyHash = sha256File(emptyPath);
+    assert.equal(emptyHash.size, 0);
+    assert.equal(emptyHash.sha256, crypto.createHash("sha256").update(Buffer.alloc(0)).digest("hex"));
+
+    // 2. Multi-MiB file crossing many 64 KiB chunk boundaries (with trailing partial chunk)
+    const multiPath = path.join(root, "multi.bin");
+    const multiBuf = Buffer.alloc(3 * 1024 * 1024 + 12345);
+    for (let i = 0; i < multiBuf.length; i += 4096) {
+      multiBuf[i] = (i / 4096) & 0xff;
+    }
+    fs.writeFileSync(multiPath, multiBuf);
+    const multiHash = sha256File(multiPath);
+    assert.equal(multiHash.size, multiBuf.length);
+    assert.equal(multiHash.sha256, crypto.createHash("sha256").update(multiBuf).digest("hex"));
+
+    // 3. >2 GiB sparse file (exceeds fs.readFileSync 2 GiB buffer limit)
+    const largeSize = 2 * 1024 * 1024 * 1024 + 65536;
+    const largePath = path.join(root, "sparse-over-2gib.bin");
+    const fd = fs.openSync(largePath, "w");
+    try {
+      fs.ftruncateSync(fd, largeSize);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const largeHash = sha256File(largePath);
+    assert.equal(largeHash.size, largeSize);
+    assert.match(largeHash.sha256, /^[0-9a-f]{64}$/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restoreBackup runs verifySqliteIntegrity once outside locks, supports --force staging, rejects corrupted/truncated staged copies, and leaves no temp files", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    const backup = await runBackup(cfg);
+    const snapDir = backup.snapshot.path;
+    const expectedArchiveDigest = sha256File(path.join(snapDir, "archive.sqlite"));
+
+    // 1. Normal restore calls verifySqliteIntegrity exactly once and never while locks are held
+    const verifyCalls = [];
+    const res = await restoreBackup(cfg, snapDir, {
+      noInject: true,
+      verifySqlite: (dbPath) => {
+        verifyCalls.push({
+          dbPath,
+          dreamLockHeld: fs.existsSync(cfg.dreamLockPath),
+          mainLockHeld: fs.existsSync(cfg.lockPath),
+        });
+        return verifySqliteIntegrity(dbPath);
+      },
+    });
+    assert.equal(res.restored.archiveSqlite, true);
+    assert.equal(verifyCalls.length, 1, "verifySqliteIntegrity should run exactly once");
+    assert.equal(verifyCalls[0].dreamLockHeld, false, "dream.lock must not be held during verifySqliteIntegrity");
+    assert.equal(verifyCalls[0].mainLockHeld, false, "agent-memory.lock must not be held during verifySqliteIntegrity");
+    assert.deepEqual(sha256File(cfg.archiveDbPath), expectedArchiveDigest);
+
+    // 2. --dry-run is strictly read-only and creates no directories or staged files
+    const freshDataDir = path.join(root, "fresh-dry-run-data");
+    const freshCfg = {
+      ...cfg,
+      dataDir: freshDataDir,
+      archiveDbPath: path.join(freshDataDir, "archive.sqlite"),
+      repoDir: path.join(freshDataDir, "memory"),
+      memoryMdPath: path.join(freshDataDir, "memory", "MEMORY.md"),
+      indexMdPath: path.join(freshDataDir, "memory", "INDEX.md"),
+      recentMdPath: path.join(freshDataDir, "RECENT.md"),
+      statePath: path.join(freshDataDir, "state.json"),
+      lockPath: path.join(freshDataDir, "agent-memory.lock"),
+      dreamLockPath: path.join(freshDataDir, "dream.lock"),
+    };
+    const dryRes = await restoreBackup(freshCfg, snapDir, { dryRun: true, noInject: true });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(fs.existsSync(freshDataDir), false, "--dry-run must not create target directories or staged files");
+
+    // 3. Corrupted staged copy is rejected before replacing live archive.sqlite and leaves no orphaned temp files
+    const sentinelBytes = Buffer.from("live-archive-sentinel-before-failed-restore");
+    fs.writeFileSync(cfg.archiveDbPath, sentinelBytes, { mode: 0o600 });
+    await assert.rejects(
+      () =>
+        restoreBackup(cfg, snapDir, {
+          noInject: true,
+          stageCopy: (_srcPath, destPath) => {
+            const corrupted = Buffer.from("corrupted staged bytes");
+            fs.writeFileSync(destPath, corrupted, { mode: 0o600 });
+            return {
+              sha256: crypto.createHash("sha256").update(corrupted).digest("hex"),
+              size: corrupted.length,
+            };
+          },
+        }),
+      /Staged archive\.sqlite verification failed/,
+    );
+    assert.equal(fs.readFileSync(cfg.archiveDbPath).equals(sentinelBytes), true, "live archive.sqlite must remain untouched");
+    const leftoversAfterCorrupt = fs
+      .readdirSync(path.dirname(cfg.archiveDbPath))
+      .filter((name) => name.startsWith(`${path.basename(cfg.archiveDbPath)}.tmp.`));
+    assert.deepEqual(leftoversAfterCorrupt, [], "corrupted staged file must be cleaned up");
+
+    // 4. Truncated staged copy is rejected before replacing live archive.sqlite and leaves no orphaned temp files
+    await assert.rejects(
+      () =>
+        restoreBackup(cfg, snapDir, {
+          noInject: true,
+          stageCopy: (srcPath, destPath) => {
+            const truncated = fs.readFileSync(srcPath).subarray(0, 128);
+            fs.writeFileSync(destPath, truncated, { mode: 0o600 });
+            return {
+              sha256: crypto.createHash("sha256").update(truncated).digest("hex"),
+              size: truncated.length,
+            };
+          },
+        }),
+      /Staged archive\.sqlite verification failed/,
+    );
+    assert.equal(fs.readFileSync(cfg.archiveDbPath).equals(sentinelBytes), true, "live archive.sqlite must remain untouched");
+    const leftoversAfterTruncate = fs
+      .readdirSync(path.dirname(cfg.archiveDbPath))
+      .filter((name) => name.startsWith(`${path.basename(cfg.archiveDbPath)}.tmp.`));
+    assert.deepEqual(leftoversAfterTruncate, [], "truncated staged file must be cleaned up");
+
+    // 5. --force restore without manifest.json computes Phase 1 archive digest and verifies staged copy
+    const manifestlessDir = path.join(root, "manifestless-snap");
+    fs.cpSync(snapDir, manifestlessDir, { recursive: true });
+    fs.rmSync(path.join(manifestlessDir, "manifest.json"), { force: true });
+    const forceRes = await restoreBackup(cfg, manifestlessDir, { force: true, noInject: true });
+    assert.equal(forceRes.manifestVerified, false);
+    assert.equal(forceRes.restored.archiveSqlite, true);
+    assert.deepEqual(sha256File(cfg.archiveDbPath), expectedArchiveDigest);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -27,6 +27,7 @@ const MANIFEST_VERSION = 1;
 const MANIFEST_FILENAME = "manifest.json";
 const BUNDLE_FILENAME = "memory.bundle";
 const PRE_RESTORE_SUFFIX = "-pre-restore";
+const IO_CHUNK_BYTES = 64 * 1024;
 
 function formatTimestampId(date = new Date()) {
   return date.toISOString().replace(/[:.]/g, "-");
@@ -42,13 +43,64 @@ function uniqueSnapshotId(baseDir, baseId) {
   return candidate;
 }
 
-function sha256File(filePath) {
+export function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
-  const buf = fs.readFileSync(filePath);
-  hash.update(buf);
+  const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+  const fd = fs.openSync(filePath, "r");
+  let size = 0;
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      size += bytesRead;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return {
     sha256: hash.digest("hex"),
-    size: buf.length,
+    size,
+  };
+}
+
+function copyFileChunkedAndHash(srcPath, destPath) {
+  const hash = crypto.createHash("sha256");
+  const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+  let srcFd = null;
+  let destFd = null;
+  let size = 0;
+  assertRegularSourceFile(srcPath);
+  try {
+    srcFd = fs.openSync(srcPath, "r");
+    destFd = fs.openSync(destPath, "wx", 0o600);
+    while (true) {
+      const bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        const bytesWritten = fs.writeSync(destFd, buf, offset, bytesRead - offset);
+        if (bytesWritten === 0) {
+          throw new Error(`Short write while staging ${destPath}`);
+        }
+        offset += bytesWritten;
+      }
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      size += bytesRead;
+    }
+    fs.fsyncSync(destFd);
+  } finally {
+    if (destFd !== null) {
+      try { fs.closeSync(destFd); } catch {}
+    }
+    if (srcFd !== null) {
+      try { fs.closeSync(srcFd); } catch {}
+    }
+  }
+  safeChmodSync(destPath, 0o600);
+  return {
+    sha256: hash.digest("hex"),
+    size,
   };
 }
 
@@ -577,12 +629,18 @@ function resolveSnapshotEntry(snapshotRealRoot, relPath, { mustExist = false, al
   return realTarget;
 }
 
-export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir = null } = {}) {
+export function validateBackupSnapshot(
+  cfg,
+  snapshotRef,
+  { force = false, outDir = null, verifySqlite = verifySqliteIntegrity } = {},
+) {
   const snapshotDir = resolveSnapshotPath(cfg, snapshotRef, { outDir });
   const snapshotRealRoot = fs.realpathSync(snapshotDir);
   const manifestPath = resolveSnapshotEntry(snapshotRealRoot, MANIFEST_FILENAME);
+  const resolvedArchivePath = path.resolve(path.join(snapshotRealRoot, "archive.sqlite"));
   const warnings = [];
   let manifest = null;
+  let archiveDigest = null;
 
   if (manifestPath) {
     try {
@@ -607,6 +665,9 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
       if (typeof expected?.sha256 === "string" && actual.sha256 !== expected.sha256) {
         throw new Error(`Checksum mismatch for ${relPath}: expected ${expected.sha256}, got ${actual.sha256}`);
       }
+      if (path.resolve(absPath) === resolvedArchivePath) {
+        archiveDigest = actual;
+      }
     }
   } else if (!force) {
     throw new Error(
@@ -624,7 +685,10 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
   const hasArchive = Boolean(archivePath);
   let sqliteCheck = { ok: true, status: "skipped", details: [] };
   if (hasArchive) {
-    sqliteCheck = verifySqliteIntegrity(archivePath);
+    if (!archiveDigest) {
+      archiveDigest = sha256File(archivePath);
+    }
+    sqliteCheck = verifySqlite(archivePath);
     if (!sqliteCheck.ok) {
       throw new Error(`Snapshot archive.sqlite failed PRAGMA quick_check: ${sqliteCheck.details.join("; ")}`);
     }
@@ -692,6 +756,7 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
     snapshotDir,
     createdAt: manifest?.createdAt ?? null,
     manifestVerified: Boolean(manifest),
+    archiveDigest: hasArchive ? archiveDigest : null,
     sqliteCheck,
     bundleCheck,
     warnings,
@@ -828,10 +893,18 @@ function restoreMemoryDirectory(cfg, sources) {
 export async function restoreBackup(
   cfg,
   snapshotRef,
-  { dryRun = false, force = false, noInject = false, outDir = null, now = new Date() } = {},
+  {
+    dryRun = false,
+    force = false,
+    noInject = false,
+    outDir = null,
+    now = new Date(),
+    verifySqlite = verifySqliteIntegrity,
+    stageCopy = copyFileChunkedAndHash,
+  } = {},
 ) {
   // Phase 1: Validate snapshot before acquiring locks or touching live files.
-  const validated = validateBackupSnapshot(cfg, snapshotRef, { force, outDir });
+  const validated = validateBackupSnapshot(cfg, snapshotRef, { force, outDir, verifySqlite });
 
   if (dryRun) {
     const injectPreview = noInject ? null : injectTargets(cfg, { dryRun: true, force: false });
@@ -848,84 +921,102 @@ export async function restoreBackup(
     };
   }
 
-  // Phase 2: Acquire both dream.lock and agent-memory.lock (matching runDreamCommand lock order).
-  return await withLock(cfg.dreamLockPath, async () => {
-    return await withLock(cfg.lockPath, () => {
-      ensurePrivateDir(cfg.dataDir);
+  // Stage and verify archive.sqlite on the target filesystem before acquiring locks.
+  let stagedArchivePath = null;
+  try {
+    if (validated.sources.archivePath) {
+      const targetDir = path.dirname(cfg.archiveDbPath);
+      ensurePrivateDir(targetDir);
+      stagedArchivePath = `${cfg.archiveDbPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+      const staged = stageCopy(validated.sources.archivePath, stagedArchivePath);
+      const expected = validated.archiveDigest;
+      if (!expected || staged.size !== expected.size || staged.sha256 !== expected.sha256) {
+        throw new Error(
+          `Staged archive.sqlite verification failed: expected ${expected?.size ?? "unknown"} bytes (${expected?.sha256 ?? "unknown"}), got ${staged.size} bytes (${staged.sha256})`,
+        );
+      }
+    }
 
-      // Save pre-restore safety copy before modifying any live file.
-      const preRestoreDir = resolveBackupDir(cfg, outDir);
-      const preRestore = captureSnapshot(cfg, {
-        backupDir: preRestoreDir,
-        preRestore: true,
-        now,
-      });
+    // Phase 2: Acquire both dream.lock and agent-memory.lock (matching runDreamCommand lock order).
+    return await withLock(cfg.dreamLockPath, async () => {
+      return await withLock(cfg.lockPath, () => {
+        ensurePrivateDir(cfg.dataDir);
 
-      const { archivePath, recentMdSrc, stateJsonSrc } = validated.sources;
+        // Save pre-restore safety copy before modifying any live file.
+        const preRestoreDir = resolveBackupDir(cfg, outDir);
+        const preRestore = captureSnapshot(cfg, {
+          backupDir: preRestoreDir,
+          preRestore: true,
+          now,
+        });
 
-      // Replace archive.sqlite atomically and remove stale WAL/SHM sidecars.
-      let removedSidecars = [];
-      let archiveRestored = false;
-      if (archivePath) {
-        atomicCopyPrivateFile(archivePath, cfg.archiveDbPath);
-        removedSidecars = removeWalSidecars(cfg.archiveDbPath);
-        safeChmodSync(cfg.archiveDbPath, 0o600);
-        const postCheck = verifySqliteIntegrity(cfg.archiveDbPath);
-        if (!postCheck.ok) {
-          throw new Error(`Restored archive.sqlite failed post-swap PRAGMA quick_check: ${postCheck.details.join("; ")}`);
+        const { archivePath, recentMdSrc, stateJsonSrc } = validated.sources;
+
+        // Remove stale WAL/SHM sidecars and atomically swap pre-verified staged archive.sqlite.
+        let removedSidecars = [];
+        let archiveRestored = false;
+        if (archivePath) {
+          removedSidecars = removeWalSidecars(cfg.archiveDbPath);
+          fs.renameSync(stagedArchivePath, cfg.archiveDbPath);
+          stagedArchivePath = null;
+          safeChmodSync(cfg.archiveDbPath, 0o600);
+          archiveRestored = true;
         }
-        archiveRestored = true;
-      }
 
-      // Restore memory/ directory and memory/.git history from memory.bundle.
-      const memoryResult = restoreMemoryDirectory(cfg, validated.sources);
+        // Restore memory/ directory and memory/.git history from memory.bundle.
+        const memoryResult = restoreMemoryDirectory(cfg, validated.sources);
 
-      // Restore RECENT.md and state.json.
-      let recentRestored = false;
-      if (recentMdSrc) {
-        atomicCopyPrivateFile(recentMdSrc, cfg.recentMdPath);
-        recentRestored = true;
-      } else if (fs.existsSync(cfg.recentMdPath)) {
-        fs.rmSync(cfg.recentMdPath, { force: true });
-      }
+        // Restore RECENT.md and state.json.
+        let recentRestored = false;
+        if (recentMdSrc) {
+          atomicCopyPrivateFile(recentMdSrc, cfg.recentMdPath);
+          recentRestored = true;
+        } else if (fs.existsSync(cfg.recentMdPath)) {
+          fs.rmSync(cfg.recentMdPath, { force: true });
+        }
 
-      let stateRestored = false;
-      if (stateJsonSrc) {
-        atomicCopyPrivateFile(stateJsonSrc, cfg.statePath);
-        stateRestored = true;
-      } else if (fs.existsSync(cfg.statePath)) {
-        fs.rmSync(cfg.statePath, { force: true });
-      }
+        let stateRestored = false;
+        if (stateJsonSrc) {
+          atomicCopyPrivateFile(stateJsonSrc, cfg.statePath);
+          stateRestored = true;
+        } else if (fs.existsSync(cfg.statePath)) {
+          fs.rmSync(cfg.statePath, { force: true });
+        }
 
-      // Refresh configured agent targets unless --no-inject is set.
-      const inject = noInject ? null : injectTargets(cfg, { force: false });
+        // Refresh configured agent targets unless --no-inject is set.
+        const inject = noInject ? null : injectTargets(cfg, { force: false });
 
-      return {
-        dryRun: false,
-        snapshotId: validated.snapshotId,
-        snapshotDir: validated.snapshotDir,
-        createdAt: validated.createdAt,
-        manifestVerified: validated.manifestVerified,
-        sqliteCheck: validated.sqliteCheck.status,
-        warnings: validated.warnings,
-        preRestore: {
-          snapshotId: preRestore.snapshotId,
-          path: preRestore.path,
-          totalBytes: preRestore.totalBytes,
-        },
-        restored: {
-          archiveSqlite: archiveRestored,
-          memory: memoryResult.restored,
-          gitHistory: memoryResult.gitRestored,
-          gitHead: memoryResult.head,
-          recentMd: recentRestored,
-          stateJson: stateRestored,
-        },
-        removedSidecars,
-        inject,
-      };
+        return {
+          dryRun: false,
+          snapshotId: validated.snapshotId,
+          snapshotDir: validated.snapshotDir,
+          createdAt: validated.createdAt,
+          manifestVerified: validated.manifestVerified,
+          sqliteCheck: validated.sqliteCheck.status,
+          warnings: validated.warnings,
+          preRestore: {
+            snapshotId: preRestore.snapshotId,
+            path: preRestore.path,
+            totalBytes: preRestore.totalBytes,
+          },
+          restored: {
+            archiveSqlite: archiveRestored,
+            memory: memoryResult.restored,
+            gitHistory: memoryResult.gitRestored,
+            gitHead: memoryResult.head,
+            recentMd: recentRestored,
+            stateJson: stateRestored,
+          },
+          removedSidecars,
+          inject,
+        };
+      });
     });
-  });
+  } finally {
+    if (stagedArchivePath) {
+      try { fs.rmSync(stagedArchivePath, { force: true }); } catch {}
+    }
+  }
 }
 
 export { formatBackupTty, formatRestoreTty } from "./backup-format.mjs";
