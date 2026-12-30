@@ -100,6 +100,11 @@ export const MCP_TOOLS = [
           description:
             "Search mode ('auto', 'llm', 'heuristic', or 'raw'). Use 'raw' for direct FTS5 or filter-only scans (query may be empty/omitted only when mode is 'raw' and at least one of project, source, since, or until is set).",
         },
+        automatic: {
+          type: "boolean",
+          description:
+            "Optional flag indicating automatic background recall (honors recommender.enabled: false and low-information filtering).",
+        },
       },
       additionalProperties: false,
     },
@@ -496,11 +501,15 @@ function parseDateRangeArgs(args) {
 }
 
 function handleMemorySearch({ cfg, store, args, fetchImpl }) {
-  rejectUnknownKeys(args, new Set(["query", "cwd", "project", "source", "since", "until", "limit", "mode"]));
+  rejectUnknownKeys(
+    args,
+    new Set(["query", "cwd", "project", "source", "since", "until", "limit", "mode", "automatic"]),
+  );
   const mode = parseStringArg(args.mode, "mode", {
     defaultValue: cfg.recommender.mode,
     enumValues: ["auto", "llm", "heuristic", "off", "raw"],
   });
+  const automatic = parseBoolArg(args.automatic, "automatic", { defaultValue: false });
   const { since, until } = parseDateRangeArgs(args);
   const prompt =
     mode === "raw"
@@ -528,7 +537,7 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
     }),
     mode,
     fetchImpl,
-    explicit: true,
+    explicit: !automatic,
     store,
     useReadWorker: true,
   });

@@ -4853,3 +4853,95 @@ test("MCP schema and runtime contract parity: filter-only raw search, canonical 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP memory_search automatic parameter honors recommender.enabled: false while preserving explicit search", async () => {
+  const searchTool = MCP_TOOLS.find((t) => t.name === "memory_search");
+  assert.ok(searchTool);
+  assert.equal(searchTool.inputSchema.properties.automatic?.type, "boolean");
+
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+
+    const disabledCfg = {
+      ...cfg,
+      recommender: { ...cfg.recommender, enabled: false, mode: "heuristic" },
+    };
+
+    // 1. automatic: true respects recommender.enabled: false
+    const autoDisabled = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "valgrind", automatic: true } },
+      },
+      { cfg: disabledCfg },
+    );
+    assert.equal(autoDisabled.result.isError, undefined);
+    assert.equal(autoDisabled.result.structuredContent.mode, "skipped");
+    assert.equal(autoDisabled.result.structuredContent.skipReason, "disabled");
+    assert.deepEqual(autoDisabled.result.structuredContent.memories, []);
+    assert.equal(autoDisabled.result.structuredContent.rendered, "");
+
+    // 2. Omitting automatic (and automatic: false) still runs explicit search
+    const explicitDefault = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "valgrind" } },
+      },
+      { cfg: disabledCfg },
+    );
+    assert.equal(explicitDefault.result.isError, undefined);
+    assert.equal(explicitDefault.result.structuredContent.mode, "heuristic");
+    assert.ok(explicitDefault.result.structuredContent.memories.length >= 1);
+
+    const explicitFalse = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "valgrind", automatic: false } },
+      },
+      { cfg: disabledCfg },
+    );
+    assert.equal(explicitFalse.result.isError, undefined);
+    assert.equal(explicitFalse.result.structuredContent.mode, "heuristic");
+    assert.ok(explicitFalse.result.structuredContent.memories.length >= 1);
+
+    // 3. automatic: true also honors low-information filtering when enabled
+    const enabledCfg = {
+      ...cfg,
+      recommender: { ...cfg.recommender, enabled: true, mode: "heuristic" },
+    };
+    const autoLowInfo = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "ok", automatic: true } },
+      },
+      { cfg: enabledCfg },
+    );
+    assert.equal(autoLowInfo.result.structuredContent.mode, "skipped");
+    assert.equal(autoLowInfo.result.structuredContent.skipReason, "low_information");
+
+    // 4. Non-boolean automatic returns validation error
+    const invalidAuto = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "valgrind", automatic: "yes" } },
+      },
+      { cfg: enabledCfg },
+    );
+    assert.equal(invalidAuto.result.isError, true);
+    assert.match(invalidAuto.result.content[0].text, /Invalid parameter 'automatic': expected boolean/);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

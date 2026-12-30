@@ -21,6 +21,7 @@ const DEFAULT_MAX_COOLDOWN_MS = 300_000;
 const DEFAULT_STDERR_MAX_BYTES = 4096;
 const DEFAULT_STDERR_MAX_LINES = 20;
 const STDERR_EXCERPT_MAX_CHARS = 240;
+const TOOL_ERROR_MAX_CHARS = 300;
 const MAX_RECALLED_SUMMARIES = 3;
 const RECALLED_SUMMARY_MAX_CHARS = 160;
 const LAST_RENDERED_MAX_CHARS = 2400;
@@ -55,6 +56,22 @@ function formatSingleLineSummary(raw: unknown, maxChars = RECALLED_SUMMARY_MAX_C
   if (!normalized) return "";
   if (normalized.length <= maxChars) return normalized;
   return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function extractMcpToolErrorMessage(result: any, maxChars = TOOL_ERROR_MAX_CHARS): string {
+  const content = Array.isArray(result?.content) ? result.content : [];
+  const parts = content
+    .map((item: any) =>
+      item &&
+      typeof item === "object" &&
+      (item.type === undefined || item.type === "text") &&
+      typeof item.text === "string"
+        ? item.text.trim()
+        : "",
+    )
+    .filter(Boolean);
+  const joined = formatSingleLineSummary(parts.join(" | "), maxChars);
+  return joined || "Memory recall tool error";
 }
 
 function truncateText(raw: string, maxChars = LAST_RENDERED_MAX_CHARS): string {
@@ -159,6 +176,7 @@ type RecallHealthState =
   | "idle"
   | "healthy"
   | "degraded"
+  | "disabled"
   | "cooldown"
   | "fatal"
   | "paused"
@@ -314,7 +332,7 @@ function createMcpWorker(
       if (msg.error) {
         entry.reject(new Error(msg.error.message || "Memory recall error"));
       } else if (msg.result?.isError) {
-        entry.reject(new Error("Memory recall tool error"));
+        entry.reject(new Error(extractMcpToolErrorMessage(msg.result)));
       } else {
         entry.resolve(msg.result);
       }
@@ -361,7 +379,7 @@ function createMcpWorker(
 
       pending.set(id, { resolve, reject, timer });
 
-      const args: Record<string, string> = { query: prompt };
+      const args: Record<string, string | boolean> = { query: prompt, automatic: true };
       if (cwd) args.cwd = cwd;
 
       const payload = `${JSON.stringify({
@@ -457,7 +475,11 @@ export default function agentMemoryExtension(
     if (hostUnsupported) return "unsupported";
     if (fatalReason) return "fatal";
     if (cooldownUntil > currentNow) return "cooldown";
-    if (lastRecall) return lastRecall.fallback ? "degraded" : "healthy";
+    if (lastRecall) {
+      if (lastRecall.skipReason === "disabled") return "disabled";
+      if (lastRecall.mode === "skipped") return "idle";
+      return lastRecall.fallback ? "degraded" : "healthy";
+    }
     return "idle";
   }
 
@@ -466,6 +488,7 @@ export default function agentMemoryExtension(
     if (hostUnsupported) return "memory: unsupported";
     if (fatalReason) return "memory: error";
     if (cooldownUntil > now()) return "memory: cooldown";
+    if (health === "disabled" || lastRecall?.skipReason === "disabled") return "memory: disabled";
     if (health === "degraded") {
       return lastRecall && lastRecall.recalledCount > 0
         ? `memory: fallback (${lastRecall.recalledCount})`
@@ -477,6 +500,24 @@ export default function agentMemoryExtension(
         : "memory: ok";
     }
     return "memory: idle";
+  }
+
+  function recordSkipped(skipReason: string, ui: any, { updateUi = true } = {}) {
+    lastRecall = {
+      mode: "skipped",
+      fallback: false,
+      fallbackReason: null,
+      candidateCount: null,
+      recalledCount: 0,
+      skipReason,
+      summaries: [],
+      rendered: "",
+      updatedAt: now(),
+    };
+    health = !enabled ? "paused" : deriveActiveHealth();
+    if (updateUi) {
+      updateStatus(ui);
+    }
   }
 
   function updateStatus(ui: any) {
@@ -513,8 +554,9 @@ export default function agentMemoryExtension(
     lastError = reason;
     const stderr = formatStderrExcerpt(worker.getLastStderr());
     if (stderr) lastStderrExcerpt = stderr;
-    health = "fatal";
     cooldownUntil = Number.POSITIVE_INFINITY;
+    recordSkipped("fatal_error", ui, { updateUi: false });
+    health = "fatal";
     updateStatus(ui);
     notifyWarningOnce(ui, formatFatalWarning(reason));
   }
@@ -533,6 +575,7 @@ export default function agentMemoryExtension(
     if (stderr) lastStderrExcerpt = stderr;
 
     if (fatalReason) {
+      recordSkipped("fatal_error", ui, { updateUi: false });
       health = "fatal";
       updateStatus(ui);
       notifyWarningOnce(ui, formatFatalWarning(fatalReason));
@@ -551,6 +594,7 @@ export default function agentMemoryExtension(
       openCount += 1;
       const cooldownMs = Math.min(maxCooldownMs, baseCooldownMs * 2 ** (openCount - 1));
       cooldownUntil = now() + cooldownMs;
+      recordSkipped("cooldown", ui, { updateUi: false });
       health = "cooldown";
       updateStatus(ui);
       const secs = Math.max(1, Math.round(cooldownMs / 1000));
@@ -562,7 +606,7 @@ export default function agentMemoryExtension(
       return;
     }
 
-    updateStatus(ui);
+    recordSkipped("error", ui);
   }
 
   function recordSuccess(result: any, ui: any): string {
@@ -612,7 +656,14 @@ export default function agentMemoryExtension(
       rendered: boundedRendered,
       updatedAt: now(),
     };
-    health = fallback ? "degraded" : "healthy";
+    health =
+      skipReason === "disabled"
+        ? "disabled"
+        : mode === "skipped"
+          ? "idle"
+          : fallback
+            ? "degraded"
+            : "healthy";
     updateStatus(ui);
     return rendered;
   }
@@ -666,6 +717,13 @@ export default function agentMemoryExtension(
         `Cooldown: Temporarily paused for ${Math.ceil(remainingMs / 1000)}s after ${consecutiveFailures} consecutive failure${consecutiveFailures === 1 ? "" : "s"}.`,
       );
       lines.push("Next step: Wait for cooldown to finish or run /memory-recall reset to retry now.");
+    } else if (effectiveState === "disabled") {
+      lines.push(
+        "Config: Automatic recall is disabled in agent-memory config (recommender.enabled: false).",
+      );
+      lines.push(
+        "Next step: Set recommender.enabled to true in config.json to re-enable automatic recall.",
+      );
     } else if (consecutiveFailures > 0) {
       lines.push(
         `Recent failures: ${consecutiveFailures} (will retry on the next turn, or run /memory-recall reset now).`,
@@ -673,19 +731,24 @@ export default function agentMemoryExtension(
     }
 
     if (lastRecall) {
-      const methodLabel = lastRecall.fallback
-        ? "heuristic fallback"
-        : lastRecall.mode === "llm"
-          ? "LLM recommender"
-          : lastRecall.mode || "default";
-      const memoryWord = lastRecall.recalledCount === 1 ? "memory" : "memories";
-      const candidatePart =
-        lastRecall.candidateCount !== null
-          ? `, ${lastRecall.candidateCount} candidates checked`
-          : "";
-      lines.push(
-        `Last recall: ${lastRecall.recalledCount} ${memoryWord} recalled (${methodLabel}${candidatePart})`,
-      );
+      if (lastRecall.mode === "skipped") {
+        const reasonPart = lastRecall.skipReason ? ` (${lastRecall.skipReason})` : "";
+        lines.push(`Last recall: skipped${reasonPart}`);
+      } else {
+        const methodLabel = lastRecall.fallback
+          ? "heuristic fallback"
+          : lastRecall.mode === "llm"
+            ? "LLM recommender"
+            : lastRecall.mode || "default";
+        const memoryWord = lastRecall.recalledCount === 1 ? "memory" : "memories";
+        const candidatePart =
+          lastRecall.candidateCount !== null
+            ? `, ${lastRecall.candidateCount} candidates checked`
+            : "";
+        lines.push(
+          `Last recall: ${lastRecall.recalledCount} ${memoryWord} recalled (${methodLabel}${candidatePart})`,
+        );
+      }
       if (lastRecall.fallbackReason) {
         lines.push(`Fallback reason: ${lastRecall.fallbackReason}`);
       }
@@ -792,24 +855,26 @@ export default function agentMemoryExtension(
       hostUnsupported = false;
     }
 
-    if (!enabled) {
+    if (event.messageType !== "user") {
       delete sections.recalled_memory;
-      updateStatus(ui);
       return;
     }
 
-    if (
-      event.messageType !== "user" ||
-      typeof event.prompt !== "string" ||
-      isLowInformationQuery(event.prompt)
-    ) {
+    if (!enabled) {
       delete sections.recalled_memory;
+      recordSkipped("paused", ui);
+      return;
+    }
+
+    if (typeof event.prompt !== "string" || isLowInformationQuery(event.prompt)) {
+      delete sections.recalled_memory;
+      recordSkipped("low_information", ui);
       return;
     }
 
     if (fatalReason) {
       delete sections.recalled_memory;
-      updateStatus(ui);
+      recordSkipped("fatal_error", ui);
       return;
     }
 
@@ -822,7 +887,7 @@ export default function agentMemoryExtension(
 
     if (cooldownUntil > now()) {
       delete sections.recalled_memory;
-      updateStatus(ui);
+      recordSkipped("cooldown", ui);
       return;
     }
 
