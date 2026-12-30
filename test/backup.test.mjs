@@ -507,3 +507,207 @@ test(
     }
   },
 );
+
+test("CLI backup run aborts cleanly when agent-memory.lock or dream.lock is held by a live process", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "backup-lock-config.json");
+  const backupsDir = path.join(cfg.dataDir, "backups");
+
+  try {
+    collectAll(cfg);
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
+      }),
+    );
+
+    // 1. Hold agent-memory.lock with current live PID
+    fs.writeFileSync(cfg.lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { mode: 0o600 });
+    const res1 = spawnSync(process.execPath, [cliPath, "backup", "run", "--config", cfgPath], { encoding: "utf8" });
+    assert.notEqual(res1.status, 0);
+    assert.match(res1.stderr, new RegExp(`lock is held by PID ${process.pid}`));
+    assert.equal(fs.existsSync(backupsDir), false, "locked backup run must not create snapshot directory");
+    fs.rmSync(cfg.lockPath, { force: true });
+
+    // 2. Hold dream.lock with current live PID
+    fs.writeFileSync(cfg.dreamLockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { mode: 0o600 });
+    const res2 = spawnSync(process.execPath, [cliPath, "backup", "run", "--config", cfgPath], { encoding: "utf8" });
+    assert.notEqual(res2.status, 0);
+    assert.match(res2.stderr, new RegExp(`lock is held by PID ${process.pid}`));
+    assert.equal(fs.existsSync(backupsDir), false, "dream-locked backup run must not create snapshot directory");
+    fs.rmSync(cfg.dreamLockPath, { force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI restore --force allows manifest-less snapshots without creating missing auto targets in dry-run or live mode", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "restore-force-auto-config.json");
+  const missingPiDir = path.join(root, "uninstalled-pi");
+  const missingPiFile = path.join(missingPiDir, "AGENTS.md");
+
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Legacy manifest-less memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] legacy",
+        summary: "legacy commit",
+      }),
+    });
+    fs.writeFileSync(cfg.statePath, JSON.stringify({ marker: "legacy" }), { mode: 0o600 });
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: false },
+          pi: { enable: "auto", dir: missingPiDir, agentsFile: missingPiFile },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    const bakRes = spawnSync(process.execPath, [cliPath, "backup", "run", "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(bakRes.status, 0, bakRes.stderr);
+    const snapDir = JSON.parse(bakRes.stdout).snapshot.path;
+
+    // Create a manifest-less copy of the snapshot
+    const legacyDir = path.join(root, "manifestless-snap");
+    fs.cpSync(snapDir, legacyDir, { recursive: true });
+    fs.rmSync(path.join(legacyDir, "manifest.json"), { force: true });
+
+    // Mutate live memory after backup
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Overwritten live memory\n", { mode: 0o600 });
+
+    // Without --force, manifest-less snapshot is rejected
+    const noForceRes = spawnSync(process.execPath, [cliPath, "restore", legacyDir, "--config", cfgPath], { encoding: "utf8" });
+    assert.notEqual(noForceRes.status, 0);
+    assert.match(noForceRes.stderr, /missing manifest\.json/i);
+
+    // Dry-run with --force succeeds, skips missing auto target, and does not create directory
+    const dryRes = spawnSync(process.execPath, [cliPath, "restore", legacyDir, "--dry-run", "--force", "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(dryRes.status, 0, dryRes.stderr);
+    const dryData = JSON.parse(dryRes.stdout);
+    assert.equal(dryData.dryRun, true);
+    assert.equal(dryData.manifestVerified, false);
+    assert.equal(dryData.inject.results.pi.skipped, true);
+    assert.equal(fs.existsSync(missingPiDir), false, "dry-run --force must not create missing auto target directory");
+
+    // Live restore with --force restores memory files, skips same auto target, and does not create directory
+    const liveRes = spawnSync(process.execPath, [cliPath, "restore", legacyDir, "--force", "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(liveRes.status, 0, liveRes.stderr);
+    const liveData = JSON.parse(liveRes.stdout);
+    assert.equal(liveData.dryRun, false);
+    assert.equal(liveData.manifestVerified, false);
+    assert.equal(liveData.inject.results.pi.skipped, true);
+    assert.equal(liveData.inject.results.pi.reason, dryData.inject.results.pi.reason);
+    assert.equal(fs.existsSync(missingPiDir), false, "live restore --force must not create missing auto target directory");
+    assert.match(fs.readFileSync(cfg.memoryMdPath, "utf8"), /Legacy manifest-less memory/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI restore --out resolves latest and snapshot IDs from custom backup directory and stores pre-restore copies there", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "restore-out-config.json");
+  const customOut = path.join(root, "custom-backups");
+
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Custom dir v1 memory",
+        index_md: "- [2026-12-22 | alma | alma:t1] custom v1",
+        summary: "custom v1",
+      }),
+    });
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
+      }),
+    );
+
+    const bak1 = spawnSync(process.execPath, [cliPath, "backup", "run", "--out", customOut, "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(bak1.status, 0, bak1.stderr);
+    const snap1Id = JSON.parse(bak1.stdout).snapshot.snapshotId;
+
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Custom dir v2 memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] custom v2",
+        summary: "custom v2",
+      }),
+    });
+    const bak2 = spawnSync(process.execPath, [cliPath, "backup", "run", "--out", customOut, "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(bak2.status, 0, bak2.stderr);
+    const snap2Id = JSON.parse(bak2.stdout).snapshot.snapshotId;
+
+    // Overwrite live MEMORY.md
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Diverged live memory\n", { mode: 0o600 });
+
+    // 1. restore latest --out <customOut> resolves snap2 and saves -pre-restore inside <customOut>
+    const latestRes = spawnSync(process.execPath, [cliPath, "restore", "latest", "--out", customOut, "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(latestRes.status, 0, latestRes.stderr);
+    const latestData = JSON.parse(latestRes.stdout);
+    assert.equal(latestData.snapshotId, snap2Id);
+    assert.equal(path.dirname(latestData.preRestore.path), customOut);
+    assert.equal(fs.existsSync(path.join(cfg.dataDir, "backups")), false, "default backups dir should remain unused when --out is given");
+    assert.match(fs.readFileSync(cfg.memoryMdPath, "utf8"), /Custom dir v2 memory/);
+
+    // 2. restore <snap1Id> --out <customOut> resolves snap1 and saves -pre-restore inside <customOut>
+    const byIdRes = spawnSync(process.execPath, [cliPath, "restore", snap1Id, "--out", customOut, "--json", "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(byIdRes.status, 0, byIdRes.stderr);
+    const byIdData = JSON.parse(byIdRes.stdout);
+    assert.equal(byIdData.snapshotId, snap1Id);
+    assert.equal(path.dirname(byIdData.preRestore.path), customOut);
+    assert.match(fs.readFileSync(cfg.memoryMdPath, "utf8"), /Custom dir v1 memory/);
+
+    // 3. restore --help documents --out and scoped --force description
+    const helpRes = spawnSync(process.execPath, [cliPath, "restore", "--help"], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /--out <dir>/);
+    assert.match(helpRes.stdout, /manifest-less backup directory only/i);
+    assert.doesNotMatch(helpRes.stdout, /Force target refresh/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
