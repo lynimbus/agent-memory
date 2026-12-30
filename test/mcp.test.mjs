@@ -4217,3 +4217,143 @@ test("MCP memory_save, memory_list, and memory_search enforce excludedProjects f
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP memory_edit, memory_forget, and memory_restore enforce excludedProjects and stripPrivateTags", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-mutation-privacy-"));
+  try {
+    const dataDir = path.join(root, "state");
+    const claudeDir = path.join(root, ".claude");
+    const claudeFile = path.join(claudeDir, "CLAUDE.md");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(claudeFile, "# Claude Instructions\n", "utf8");
+
+    const baseTargets = {
+      alma: { enable: false },
+      pi: { enable: false },
+      antigravity: { enable: false },
+      claude: { enable: true, dir: claudeDir, claudeFile, mcpConfigPath: path.join(root, ".claude.json") },
+      codex: { enable: false },
+      cursor: { enable: false },
+    };
+    const baseSources = {
+      alma: { enable: false },
+      obelisk: { enable: false },
+      antigravity: { enable: false },
+    };
+
+    // Seed active + forgotten excluded-project memories and a normal allowed memory before enabling exclusion
+    const seedCfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      privacy: { excludedProjects: [], stripPrivateTags: true },
+      sources: baseSources,
+      targets: baseTargets,
+    });
+    const seedStore = createStoreApi(seedCfg);
+    const activeExcluded = seedStore.saveExplicit({
+      content: "CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA",
+      category: "ops",
+      project: "/tmp/excluded-proj",
+    });
+    const forgottenExcluded = seedStore.saveExplicit({
+      content: "CANARY_EXCLUDED_FORGOTTEN_EXPLICIT_DATA",
+      category: "ops",
+      project: "/tmp/excluded-proj",
+    });
+    seedStore.forgetExplicit({ id: forgottenExcluded.id });
+    const normal = seedStore.saveExplicit({
+      content: "Normal allowed explicit memory",
+      category: "general",
+      project: "/tmp/allowed-proj",
+    });
+
+    // Enable privacy.excludedProjects
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir,
+      privacy: { excludedProjects: ["/tmp/excluded-proj"], stripPrivateTags: true },
+      sources: baseSources,
+      targets: baseTargets,
+    });
+
+    const callTool = async (id, name, args) =>
+      await handleMcpMessage(
+        { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+        { cfg },
+      );
+
+    // 1. memory_forget (dry_run + real, query + id) returns 0 matches for excluded-project rows
+    const forgetDry = await callTool(1, "memory_forget", {
+      query: "CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA",
+      dry_run: true,
+    });
+    assert.equal(forgetDry.result.isError, undefined);
+    assert.equal(forgetDry.result.structuredContent.count, 0);
+    assert.deepEqual(forgetDry.result.structuredContent.memories, []);
+    assert.ok(!forgetDry.result.content[0].text.includes("CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA"));
+
+    const forgetById = await callTool(2, "memory_forget", { id: activeExcluded.id });
+    assert.equal(forgetById.result.isError, undefined);
+    assert.equal(forgetById.result.structuredContent.count, 0);
+    assert.equal(forgetById.result.structuredContent.forgotten, false);
+
+    // 2. memory_edit rejects un-excluding an excluded-project row without leaking content
+    const editExcluded = await callTool(3, "memory_edit", { id: activeExcluded.id, project: null });
+    assert.equal(editExcluded.result.isError, true);
+    assert.match(editExcluded.result.content[0].text, new RegExp(`Explicit memory not found: ${activeExcluded.id}`));
+    assert.ok(!editExcluded.result.content[0].text.includes("CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA"));
+
+    // memory_edit rejects moving an allowed memory into an excluded project
+    const editToExcluded = await callTool(4, "memory_edit", {
+      id: normal.id,
+      project: "/tmp/excluded-proj",
+    });
+    assert.equal(editToExcluded.result.isError, true);
+    assert.match(editToExcluded.result.content[0].text, /Cannot assign explicit memory to an excluded project/);
+
+    // 3. memory_restore (query + id) returns count: 0 and does not restore excluded-project rows
+    const restoreQuery = await callTool(5, "memory_restore", {
+      query: "CANARY_EXCLUDED_FORGOTTEN_EXPLICIT_DATA",
+    });
+    assert.equal(restoreQuery.result.isError, undefined);
+    assert.equal(restoreQuery.result.structuredContent.count, 0);
+    assert.equal(restoreQuery.result.structuredContent.restored, false);
+
+    const restoreById = await callTool(6, "memory_restore", { id: forgottenExcluded.id });
+    assert.equal(restoreById.result.isError, undefined);
+    assert.equal(restoreById.result.structuredContent.count, 0);
+    assert.equal(restoreById.result.structuredContent.restored, false);
+
+    // 4. memory_edit strips <private> blocks from category, project, and content
+    const editPrivate = await callTool(7, "memory_edit", {
+      id: normal.id,
+      content: "Updated <private>PRIVATE_BODY_CANARY</private> allowed memory",
+      category: "<private>PRIVATE_CAT_CANARY</private>ops",
+      project: "<private>PRIVATE_PROJ_CANARY</private>/tmp/allowed-proj",
+    });
+    assert.equal(editPrivate.result.isError, undefined);
+    assert.equal(editPrivate.result.structuredContent.memory.category, "ops");
+    assert.equal(editPrivate.result.structuredContent.memory.project, "/tmp/allowed-proj");
+    assert.ok(!editPrivate.result.structuredContent.memory.content.includes("PRIVATE_BODY_CANARY"));
+    assert.ok(!editPrivate.result.content[0].text.includes("PRIVATE_CAT_CANARY"));
+    assert.ok(!editPrivate.result.content[0].text.includes("PRIVATE_PROJ_CANARY"));
+
+    // Verify memory_list and injected target file contain neither excluded nor private canaries
+    const listed = await callTool(8, "memory_list", { status: "all" });
+    const listText = listed.result.content[0].text;
+    const claudeText = fs.readFileSync(claudeFile, "utf8");
+    for (const canary of [
+      "CANARY_EXCLUDED_ACTIVE_EXPLICIT_DATA",
+      "CANARY_EXCLUDED_FORGOTTEN_EXPLICIT_DATA",
+      "PRIVATE_BODY_CANARY",
+      "PRIVATE_CAT_CANARY",
+      "PRIVATE_PROJ_CANARY",
+    ]) {
+      assert.ok(!listText.includes(canary), `memory_list must not leak ${canary}`);
+      assert.ok(!claudeText.includes(canary), `CLAUDE.md must not leak ${canary}`);
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
