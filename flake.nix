@@ -475,14 +475,16 @@
 
                 # 10. CLI flags (--help, --status, --dry-run, invalid flags) do not commit or push, and credentials are redacted.
                 HEAD_CLI_BEFORE="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
-                agent-memory-backup --help | grep -q "Usage: agent-memory-backup"
+                HELP_OUT="$(agent-memory-backup --help)"
+                grep -q "Usage: agent-memory-backup" <<< "$HELP_OUT"
                 STATUS_OUT="$(AGENT_MEMORY_BACKUP_REPO="https://alice:super-secret@example.com/backup.git" agent-memory-backup --status)"
-                echo "$STATUS_OUT" | grep -q "https://<REDACTED>@example.com/backup.git"
-                if echo "$STATUS_OUT" | grep -q "super-secret"; then
+                grep -q "https://<REDACTED>@example.com/backup.git" <<< "$STATUS_OUT"
+                if grep -q "super-secret" <<< "$STATUS_OUT"; then
                   echo "Expected --status to redact credentials" >&2
                   exit 1
                 fi
-                agent-memory-backup --dry-run | grep -q "\[dry-run\]"
+                DRY_RUN_OUT="$(agent-memory-backup --dry-run)"
+                grep -q "\[dry-run\]" <<< "$DRY_RUN_OUT"
                 if agent-memory-backup --unknown-flag 2>"$TMPDIR/badflag.err"; then
                   echo "Expected unknown flag to fail" >&2
                   exit 1
@@ -494,19 +496,24 @@
                 EMPTY_BARE="$TMPDIR/empty-backup.git"
                 EMPTY_CACHE="$TMPDIR/empty-cache"
                 git init --bare "$EMPTY_BARE" >/dev/null
-                AGENT_MEMORY_BACKUP_REPO="file://$EMPTY_BARE" AGENT_MEMORY_BACKUP_CACHE="$EMPTY_CACHE" agent-memory-backup | grep -q "pushed to"
-                AGENT_MEMORY_BACKUP_REPO="file://$EMPTY_BARE" AGENT_MEMORY_BACKUP_CACHE="$EMPTY_CACHE" agent-memory-backup verify | grep -q "verify ok"
+                BOOT_OUT="$(AGENT_MEMORY_BACKUP_REPO="file://$EMPTY_BARE" AGENT_MEMORY_BACKUP_CACHE="$EMPTY_CACHE" agent-memory-backup)"
+                grep -q "pushed to" <<< "$BOOT_OUT"
+                BOOT_VERIFY_OUT="$(AGENT_MEMORY_BACKUP_REPO="file://$EMPTY_BARE" AGENT_MEMORY_BACKUP_CACHE="$EMPTY_CACHE" agent-memory-backup verify)"
+                grep -q "verify ok" <<< "$BOOT_VERIFY_OUT"
 
                 # 12. verify & restore (--ref, stale WAL/SHM cleanup, PRAGMA quick_check, pre-restore copy).
                 GOOD_REF="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
-                agent-memory-backup verify --ref "$GOOD_REF" | grep -q "verify ok"
+                VERIFY_OUT="$(agent-memory-backup verify --ref "$GOOD_REF")"
+                grep -q "verify ok" <<< "$VERIFY_OUT"
                 CLI_RESTORE_DIR="$TMPDIR/cli-restore-data"
                 mkdir -p "$CLI_RESTORE_DIR"
                 printf 'stale-wal' > "$CLI_RESTORE_DIR/archive.sqlite-wal"
                 printf 'stale-shm' > "$CLI_RESTORE_DIR/archive.sqlite-shm"
-                AGENT_MEMORY_DATA_DIR="$CLI_RESTORE_DIR" agent-memory-backup restore --dry-run --ref "$GOOD_REF" | grep -q "\[dry-run\]"
+                RESTORE_DRY_OUT="$(AGENT_MEMORY_DATA_DIR="$CLI_RESTORE_DIR" agent-memory-backup restore --dry-run --ref "$GOOD_REF")"
+                grep -q "\[dry-run\]" <<< "$RESTORE_DRY_OUT"
                 test -f "$CLI_RESTORE_DIR/archive.sqlite-wal"
-                AGENT_MEMORY_DATA_DIR="$CLI_RESTORE_DIR" agent-memory-backup restore --ref "$GOOD_REF" | grep -q "restored snapshot"
+                RESTORE_OUT="$(AGENT_MEMORY_DATA_DIR="$CLI_RESTORE_DIR" agent-memory-backup restore --ref "$GOOD_REF")"
+                grep -q "restored snapshot" <<< "$RESTORE_OUT"
                 test ! -e "$CLI_RESTORE_DIR/archive.sqlite-wal"
                 test ! -e "$CLI_RESTORE_DIR/archive.sqlite-shm"
                 test "$(sqlite3 "$CLI_RESTORE_DIR/archive.sqlite" "PRAGMA quick_check;")" = "ok"
