@@ -9,6 +9,7 @@
  *      ranking on timeout or network error.
  */
 
+import fs from "node:fs";
 import {
   isEnabled,
   isProjectExcluded,
@@ -17,7 +18,6 @@ import {
   normalizeProjectPath,
 } from "./config.mjs";
 import { scoreCandidates } from "./decision-model.mjs";
-import { readCurrentMemory } from "./dreaming.mjs";
 import {
   DEFAULT_LANGUAGE,
   formatHeuristicReason,
@@ -212,7 +212,31 @@ export function parseIndexEntries(indexMd, { maxEntries = DEFAULT_L1_MAX_ENTRIES
   return entries;
 }
 
-async function resolveSessionForIndexEntry(store, entry, { useReadWorker = false } = {}) {
+function readIndexMd(cfg) {
+  const indexPath = cfg?.indexMdPath;
+  if (!indexPath || !fs.existsSync(indexPath)) return "";
+  return fs.readFileSync(indexPath, "utf8").trim();
+}
+
+function createSessionsListGetter(store, { useReadWorker = false } = {}) {
+  let sessionsListPromise = null;
+  return () => {
+    if (!sessionsListPromise) {
+      const sessionsFn =
+        useReadWorker && typeof store.sessionsAsync === "function"
+          ? (opts) => store.sessionsAsync(opts)
+          : (opts) => store.sessions(opts);
+      sessionsListPromise = Promise.resolve().then(() => sessionsFn({ limit: 100 }));
+    }
+    return sessionsListPromise;
+  };
+}
+
+async function resolveSessionForIndexEntry(
+  store,
+  entry,
+  { useReadWorker = false, getSessionsList = null } = {},
+) {
   const turnsFn =
     useReadWorker && typeof store.turnsAsync === "function"
       ? (sid, opts) => store.turnsAsync(sid, opts)
@@ -227,11 +251,11 @@ async function resolveSessionForIndexEntry(store, entry, { useReadWorker = false
   const targetKey = canonicalSessionKey(entry.sessionId);
   if (targetKey.length < 4) return null;
 
-  const sessionsFn =
-    useReadWorker && typeof store.sessionsAsync === "function"
-      ? (opts) => store.sessionsAsync(opts)
-      : (opts) => store.sessions(opts);
-  const candidates = await sessionsFn({ limit: 100 });
+  const candidates = getSessionsList
+    ? await getSessionsList()
+    : await (useReadWorker && typeof store.sessionsAsync === "function"
+        ? store.sessionsAsync({ limit: 100 })
+        : store.sessions({ limit: 100 }));
   const matched = (candidates || []).find(
     (s) =>
       s.id === entry.sessionId ||
@@ -246,102 +270,42 @@ async function resolveSessionForIndexEntry(store, entry, { useReadWorker = false
   return null;
 }
 
+function buildHitFromIndexTurnRes(turnRes, entry, score, project) {
+  if (!turnRes || !turnRes.session) return null;
+  const session = turnRes.session;
+  if (project && !matchesProjectFilter(session.project, project)) return null;
+
+  const msgs = turnRes.messages.filter((m) => m.role !== "tool");
+  const chosen = msgs.length > 0 ? msgs : turnRes.messages;
+  const anchorMsg = chosen[chosen.length - 1] || turnRes.messages[0];
+  const combinedContent = chosen
+    .slice(0, 4)
+    .map((m) => `${m.role}: ${sanitizeSingleLine(m.content)}`)
+    .join(" | ");
+  const ts = toIsoAndMs(anchorMsg.created_at || entry.date || undefined);
+
+  return {
+    id: anchorMsg.id || `${session.id}:l1`,
+    session_id: session.id,
+    session_title: session.title || entry.text.slice(0, 60),
+    project: session.project || null,
+    turn_index: Number(anchorMsg.turn_index ?? 0),
+    source: session.source || entry.source || "l1",
+    role: anchorMsg.role || "assistant",
+    content: combinedContent || entry.text,
+    created_at: ts.iso,
+    created_at_ms: ts.ms,
+    rank: 0,
+    _l1Score: score,
+    _l1Fallback: true,
+  };
+}
+
 function resolveRecommenderEndpoint(cfg) {
   return {
     apiUrl: cfg.recommender?.apiUrl || cfg.apiUrl,
     apiKey: cfg.recommender?.apiKey ?? cfg.apiKey ?? null,
     model: cfg.recommender?.model,
-  };
-}
-
-async function runL1IndexFallback({
-  cfg,
-  store,
-  indexMd,
-  cleanPrompt,
-  cwd,
-  project,
-  maxPicks,
-  language,
-  timeoutMs,
-  fetchImpl,
-  decisionAdapter,
-  useReadWorker,
-}) {
-  const entries = parseIndexEntries(indexMd);
-  if (entries.length === 0) {
-    return { hits: [], protocol: null, model: null, latencyMs: 0, attempted: false };
-  }
-
-  const endpoint = resolveRecommenderEndpoint(cfg);
-  const decisionRes = await scoreCandidates(
-    {
-      prompt: cleanPrompt,
-      cwd,
-      project,
-      candidates: entries.map((e) => ({
-        idx: e.idx,
-        source: e.source,
-        date: e.date,
-        title: e.sessionId,
-        text: e.text,
-      })),
-      maxSelected: Math.min(DEFAULT_L1_MAX_PICKS, maxPicks),
-      minScore: cfg.recommender?.minScore ?? 0.25,
-      language,
-    },
-    {
-      apiUrl: endpoint.apiUrl,
-      apiKey: endpoint.apiKey,
-      model: endpoint.model,
-      timeoutMs,
-      fetchImpl,
-      adapter: decisionAdapter,
-    },
-  );
-
-  const hits = [];
-  for (const pick of decisionRes.scores) {
-    const entry = entries[pick.idx];
-    if (!entry) continue;
-    const turnRes = await resolveSessionForIndexEntry(store, entry, { useReadWorker });
-    if (!turnRes || !turnRes.session) continue;
-    const session = turnRes.session;
-    if (project && !matchesProjectFilter(session.project, project)) continue;
-
-    const msgs = turnRes.messages.filter((m) => m.role !== "tool");
-    const chosen = msgs.length > 0 ? msgs : turnRes.messages;
-    const anchorMsg = chosen[chosen.length - 1] || turnRes.messages[0];
-    const combinedContent = chosen
-      .slice(0, 4)
-      .map((m) => `${m.role}: ${sanitizeSingleLine(m.content)}`)
-      .join(" | ");
-    const ts = toIsoAndMs(anchorMsg.created_at || entry.date || undefined);
-
-    hits.push({
-      id: anchorMsg.id || `${session.id}:l1`,
-      session_id: session.id,
-      session_title: session.title || entry.text.slice(0, 60),
-      project: session.project || null,
-      turn_index: Number(anchorMsg.turn_index ?? 0),
-      source: session.source || entry.source || "l1",
-      role: anchorMsg.role || "assistant",
-      content: combinedContent || entry.text,
-      created_at: ts.iso,
-      created_at_ms: ts.ms,
-      rank: 0,
-      _l1Score: pick.score,
-      _l1Fallback: true,
-    });
-  }
-
-  return {
-    hits,
-    protocol: decisionRes.protocol,
-    model: decisionRes.model,
-    latencyMs: decisionRes.latencyMs,
-    usage: decisionRes.usage ?? null,
-    attempted: true,
   };
 }
 
@@ -542,9 +506,14 @@ async function retrieveCandidates(
 
 async function selectWithLlmOrFallback({
   cfg,
+  store,
   rawHits,
-  hitByIdx,
-  manifest,
+  descriptors,
+  candidates,
+  indexSnippet = "",
+  hasL1Candidates = false,
+  initialUniqueCount = 0,
+  ftsSessionKeys = new Set(),
   cleanPrompt,
   terms,
   cwd,
@@ -552,9 +521,12 @@ async function selectWithLlmOrFallback({
   limit,
   mode,
   language,
-  timeoutMs,
+  remainingTimeoutMs,
+  effectiveTimeoutMs,
   fetchImpl,
   decisionAdapter = null,
+  useReadWorker = false,
+  onWarning = null,
 }) {
   let selectedItems = null;
   let usedMode = mode;
@@ -564,34 +536,33 @@ async function selectWithLlmOrFallback({
   let decisionModel = null;
   let decisionLatencyMs = null;
   let decisionUsage = null;
+  let resolvedL1Count = 0;
 
   if (mode === "auto" || mode === "llm") {
     try {
-      const { indexMd } = readCurrentMemory(cfg);
+      const budgetMs = remainingTimeoutMs();
+      if (budgetMs <= 0) {
+        throw new Error(`Recommender timeout budget exhausted (${effectiveTimeoutMs}ms)`);
+      }
       const endpoint = resolveRecommenderEndpoint(cfg);
+      const l1MinScore = cfg.recommender?.minScore ?? 0.25;
+      const isL1Only = initialUniqueCount === 0 && hasL1Candidates;
       const scoreRes = await scoreCandidates(
         {
           prompt: cleanPrompt,
           cwd,
           project,
-          indexSnippet: indexMd,
-          candidates: manifest.map((m) => ({
-            idx: m.idx,
-            source: m.source,
-            date: m.date,
-            title: m.title,
-            project: m.project,
-            text: m.snippet,
-          })),
-          maxSelected: limit,
-          minScore: 0,
+          ...(indexSnippet ? { indexSnippet } : {}),
+          candidates,
+          maxSelected: isL1Only ? Math.min(DEFAULT_L1_MAX_PICKS, limit) : limit,
+          minScore: isL1Only ? l1MinScore : 0,
           language,
         },
         {
           apiUrl: endpoint.apiUrl,
           apiKey: endpoint.apiKey,
           model: endpoint.model,
-          timeoutMs,
+          timeoutMs: budgetMs,
           fetchImpl,
           adapter: decisionAdapter,
         },
@@ -601,23 +572,96 @@ async function selectWithLlmOrFallback({
       decisionLatencyMs = scoreRes.latencyMs;
       decisionUsage = scoreRes.usage ?? null;
 
-      selectedItems = scoreRes.scores
-        .map((p) => {
-          const hit = hitByIdx[Number(p.idx)];
-          if (!hit) return null;
-          return formatMemoryItem(hit, {
-            summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
-            reason: getRecommenderFallbackReason(language),
-            score: typeof p.score === "number" ? p.score : 0.9,
-          });
-        })
-        .filter(Boolean);
+      // Resolve only picked INDEX.md entries concurrently with a single shared lazy sessions(limit=100) cache.
+      const indexPicks = [];
+      for (let i = 0; i < scoreRes.scores.length; i += 1) {
+        const p = scoreRes.scores[i];
+        const desc = descriptors[Number(p.idx)];
+        if (!desc || desc.kind !== "index") continue;
+        const pickScore = typeof p.score === "number" ? p.score : 0.8;
+        if (pickScore < l1MinScore) continue;
+        indexPicks.push({ scoreIdx: i, entry: desc.entry, score: pickScore });
+      }
+
+      const resolvedByScoreIdx = new Map();
+      if (indexPicks.length > 0) {
+        const getSessionsList = createSessionsListGetter(store, { useReadWorker });
+        const resolvedList = await Promise.all(
+          indexPicks.map(async (item) => {
+            try {
+              const turnRes = await resolveSessionForIndexEntry(store, item.entry, {
+                useReadWorker,
+                getSessionsList,
+              });
+              return {
+                scoreIdx: item.scoreIdx,
+                hit: buildHitFromIndexTurnRes(turnRes, item.entry, item.score, project),
+              };
+            } catch (err) {
+              if (onWarning) {
+                onWarning(`L1 session resolution skipped (${item.entry.sessionId}): ${err?.message || String(err)}`);
+              }
+              return { scoreIdx: item.scoreIdx, hit: null };
+            }
+          }),
+        );
+        for (const r of resolvedList) {
+          if (r.hit) resolvedByScoreIdx.set(r.scoreIdx, r.hit);
+        }
+      }
+
+      selectedItems = [];
+      const seenSessions = new Set();
+      for (let i = 0; i < scoreRes.scores.length; i += 1) {
+        if (selectedItems.length >= limit) break;
+        const p = scoreRes.scores[i];
+        const desc = descriptors[Number(p.idx)];
+        if (!desc) continue;
+
+        if (desc.kind === "fts") {
+          const hit = desc.hit;
+          const sessKey = canonicalSessionKey(hit.session_id);
+          if (seenSessions.has(sessKey)) continue;
+          seenSessions.add(sessKey);
+          selectedItems.push(
+            formatMemoryItem(hit, {
+              summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
+              reason: getRecommenderFallbackReason(language),
+              score: typeof p.score === "number" ? p.score : 0.9,
+            }),
+          );
+        } else {
+          const hit = resolvedByScoreIdx.get(i);
+          if (!hit) continue;
+          const sessKey = canonicalSessionKey(hit.session_id);
+          if (seenSessions.has(sessKey)) continue;
+          seenSessions.add(sessKey);
+          if (!ftsSessionKeys.has(sessKey)) {
+            resolvedL1Count += 1;
+          }
+          selectedItems.push(
+            formatMemoryItem(hit, {
+              summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
+              reason: getRecommenderFallbackReason(language),
+              score: typeof p.score === "number" ? p.score : 0.8,
+            }),
+          );
+        }
+      }
       usedMode = "llm";
     } catch (err) {
       if (mode === "llm") throw err;
-      fallback = true;
-      fallbackReason = err?.message || String(err);
-      usedMode = "heuristic";
+      if (rawHits.length === 0) {
+        if (onWarning) {
+          onWarning(`L1 INDEX fallback skipped: ${err?.message || String(err)}`);
+        }
+        selectedItems = [];
+        usedMode = mode;
+      } else {
+        fallback = true;
+        fallbackReason = err?.message || String(err);
+        usedMode = "heuristic";
+      }
     }
   }
 
@@ -644,6 +688,7 @@ async function selectWithLlmOrFallback({
     decisionModel,
     decisionLatencyMs,
     decisionUsage,
+    resolvedL1Count,
   };
 }
 
@@ -769,56 +814,122 @@ export async function recommendContext(
     };
   }
 
+  const rawTimeout = timeoutMs ?? cfg.recommender.timeoutMs ?? 4500;
+  const effectiveTimeoutMs = Math.max(
+    1,
+    Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0 ? Number(rawTimeout) : 4500,
+  );
+  const deadlineAt = Date.now() + effectiveTimeoutMs;
+  const remainingTimeoutMs = () => Math.max(0, deadlineAt - Date.now());
+
   const l1FallbackThreshold = Math.max(
     0,
     Math.trunc(Number(cfg.recommender?.l1FallbackThreshold ?? DEFAULT_L1_FALLBACK_THRESHOLD)),
   );
   const initialUniqueCount = countUniqueCandidates(rawHits);
-  let l1Fallback = false;
-  let l1FallbackMeta = null;
+  const needsLlmScoring = effectiveMode === "auto" || effectiveMode === "llm";
+  const terms = resolveScoringTerms(cleanPrompt);
 
-  if (
-    (effectiveMode === "auto" || effectiveMode === "llm") &&
-    initialUniqueCount < l1FallbackThreshold
-  ) {
-    const { indexMd } = readCurrentMemory(cfg);
+  if (!needsLlmScoring) {
+    if (rawHits.length === 0) {
+      return {
+        memories: [],
+        rendered: "",
+        mode: effectiveMode,
+        skipReason: "no_candidates",
+        fallback: false,
+        candidateCount: 0,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
+    const candidateCount = countUniqueCandidates(rawHits);
+    if (candidateCount === 0) {
+      return {
+        memories: [],
+        rendered: "",
+        mode: effectiveMode,
+        skipReason: "no_candidates",
+        fallback: false,
+        candidateCount: 0,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
+    const heur = scoreHeuristic(rawHits, cleanPrompt, {
+      maxSelected: safeLimit,
+      minScore: cfg.recommender.minScore,
+      snippetChars: cfg.recommender.snippetChars,
+      cwd: cleanCwd,
+      project: cleanProject,
+      language,
+      terms,
+    });
+    const selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
+    return {
+      memories: selectedItems,
+      rendered: renderRecalledBlock(selectedItems, { language }),
+      mode: "heuristic",
+      fallback: false,
+      candidateCount,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  let cachedIndexMd = null;
+  const getIndexMd = () => {
+    if (cachedIndexMd === null) {
+      cachedIndexMd = readIndexMd(cfg);
+    }
+    return cachedIndexMd;
+  };
+
+  const {
+    hitByIdx: ftsHits,
+    manifest: ftsManifest,
+    candidateCount: ftsCandidateCount,
+  } = buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap);
+
+  const ftsSessionKeys = new Set(rawHits.map((h) => canonicalSessionKey(h.session_id)));
+  const descriptors = [];
+  const candidates = [];
+
+  for (let i = 0; i < ftsManifest.length; i += 1) {
+    const m = ftsManifest[i];
+    const idx = descriptors.length;
+    descriptors.push({ kind: "fts", hit: ftsHits[i] });
+    candidates.push({
+      idx,
+      source: m.source,
+      date: m.date,
+      title: m.title,
+      project: m.project,
+      text: m.snippet,
+    });
+  }
+
+  let hasL1Candidates = false;
+  if (initialUniqueCount < l1FallbackThreshold) {
+    const indexMd = getIndexMd();
     if (indexMd) {
-      try {
-        const l1Res = await runL1IndexFallback({
-          cfg,
-          store: resolvedStore,
-          indexMd,
-          cleanPrompt,
-          cwd: cleanCwd,
-          project: cleanProject,
-          maxPicks: Math.min(DEFAULT_L1_MAX_PICKS, safeLimit),
-          language,
-          timeoutMs,
-          fetchImpl,
-          decisionAdapter,
-          useReadWorker,
+      const indexEntries = parseIndexEntries(indexMd);
+      for (const entry of indexEntries) {
+        if (descriptors.length >= MAX_CANDIDATE_CAP) break;
+        const entryKey = canonicalSessionKey(entry.sessionId);
+        if (ftsSessionKeys.has(entryKey)) continue;
+        const idx = descriptors.length;
+        descriptors.push({ kind: "index", entry });
+        candidates.push({
+          idx,
+          source: entry.source,
+          date: entry.date,
+          title: entry.sessionId,
+          text: entry.text,
         });
-        if (l1Res.hits.length > 0) {
-          l1Fallback = true;
-          l1FallbackMeta = l1Res;
-          const seenSess = new Set(rawHits.map((h) => canonicalSessionKey(h.session_id)));
-          const merged = [...rawHits];
-          for (const h of l1Res.hits) {
-            const key = canonicalSessionKey(h.session_id);
-            if (seenSess.has(key)) continue;
-            seenSess.add(key);
-            merged.push(h);
-          }
-          rawHits = merged;
-        }
-      } catch (err) {
-        if (effectiveMode === "llm" && rawHits.length === 0) throw err;
-        onWarning(`L1 INDEX fallback skipped: ${err?.message || String(err)}`);
+        hasL1Candidates = true;
       }
     }
   }
 
-  if (rawHits.length === 0) {
+  if (descriptors.length === 0) {
     return {
       memories: [],
       rendered: "",
@@ -830,46 +941,7 @@ export async function recommendContext(
     };
   }
 
-  const terms = resolveScoringTerms(cleanPrompt);
-  // If FTS5 returned 0 hits and L1 fallback resolved 1..2 sessions directly, return them without a redundant second LLM call.
-  if (l1Fallback && initialUniqueCount === 0 && l1FallbackMeta) {
-    const selectedItems = rawHits.slice(0, safeLimit).map((hit) =>
-      formatMemoryItem(hit, {
-        summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
-        reason: getRecommenderFallbackReason(language),
-        score: typeof hit._l1Score === "number" ? hit._l1Score : 0.8,
-      }),
-    );
-    return {
-      memories: selectedItems,
-      rendered: renderRecalledBlock(selectedItems, { language }),
-      mode: "llm",
-      fallback: false,
-      l1Fallback: true,
-      decisionProtocol: l1FallbackMeta.protocol,
-      decisionModel: l1FallbackMeta.model,
-      decisionLatencyMs: l1FallbackMeta.latencyMs,
-      ...(l1FallbackMeta.usage ? { decisionUsage: l1FallbackMeta.usage } : {}),
-      candidateCount: selectedItems.length,
-      ...(warnings.length > 0 ? { warnings } : {}),
-    };
-  }
-
-  const needsManifest = effectiveMode === "auto" || effectiveMode === "llm";
-  const { hitByIdx, manifest, candidateCount } = needsManifest
-    ? buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap)
-    : { hitByIdx: [], manifest: [], candidateCount: countUniqueCandidates(rawHits) };
-  if (candidateCount === 0) {
-    return {
-      memories: [],
-      rendered: "",
-      mode: effectiveMode,
-      skipReason: "no_candidates",
-      fallback: false,
-      candidateCount: 0,
-      ...(warnings.length > 0 ? { warnings } : {}),
-    };
-  }
+  const indexSnippet = hasL1Candidates ? "" : getIndexMd();
 
   const {
     selectedItems,
@@ -880,11 +952,17 @@ export async function recommendContext(
     decisionModel,
     decisionLatencyMs,
     decisionUsage,
+    resolvedL1Count,
   } = await selectWithLlmOrFallback({
     cfg,
+    store: resolvedStore,
     rawHits,
-    hitByIdx,
-    manifest,
+    descriptors,
+    candidates,
+    indexSnippet,
+    hasL1Candidates,
+    initialUniqueCount,
+    ftsSessionKeys,
     cleanPrompt,
     terms,
     cwd: cleanCwd,
@@ -892,10 +970,28 @@ export async function recommendContext(
     limit: safeLimit,
     mode: effectiveMode,
     language,
-    timeoutMs,
+    remainingTimeoutMs,
+    effectiveTimeoutMs,
     fetchImpl,
     decisionAdapter,
+    useReadWorker,
+    onWarning,
   });
+
+  if (initialUniqueCount === 0 && selectedItems.length === 0) {
+    return {
+      memories: [],
+      rendered: "",
+      mode: effectiveMode,
+      skipReason: "no_candidates",
+      fallback: false,
+      candidateCount: 0,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  const l1Fallback = resolvedL1Count > 0;
+  const candidateCount = ftsCandidateCount + resolvedL1Count;
 
   return {
     memories: selectedItems,

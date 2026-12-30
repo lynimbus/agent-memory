@@ -2530,3 +2530,310 @@ test("recommendContext prevents a chatty 25-turn session from starving other ses
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("recommendContext scores one-hit FTS5 + deduplicated INDEX.md in a single pass without reading MEMORY.md", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    fs.mkdirSync(path.dirname(cfg.indexMdPath), { recursive: true });
+    fs.writeFileSync(cfg.memoryMdPath, "# Memory\nDo not read during recommendContext\n", "utf8");
+    fs.writeFileSync(
+      cfg.indexMdPath,
+      [
+        "- [2026-12-29 | alma | alma:t1] 代理内存泄露排查复现命令",
+        "- [2026-12-29 | antigravity | agy:conv] 记忆模块接入本地网关",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const readPaths = [];
+    const origReadFileSync = fs.readFileSync;
+    const readSpy = mock.method(fs, "readFileSync", (...args) => {
+      readPaths.push(String(args[0]));
+      return origReadFileSync(...args);
+    });
+
+    try {
+      let adapterCalls = 0;
+      let capturedCandidates = [];
+      const res = await recommendContext(cfg, {
+        prompt: "valgrind",
+        mode: "auto",
+        decisionAdapter: async ({ candidates }) => {
+          adapterCalls += 1;
+          capturedCandidates = candidates;
+          // Rank the L1 INDEX.md candidate (idx 1) above the FTS5 hit (idx 0)
+          return [
+            { idx: 0, score: 0.81 },
+            { idx: 1, score: 0.93 },
+          ];
+        },
+      });
+
+      assert.equal(adapterCalls, 1, "one-hit query must issue at most one scoreCandidates call");
+      assert.equal(capturedCandidates.length, 2, "duplicate alma:t1 entry from INDEX.md must be excluded");
+      assert.equal(capturedCandidates[1].title, "agy:conv");
+      assert.equal(res.mode, "llm");
+      assert.equal(res.l1Fallback, true);
+      assert.equal(res.candidateCount, 2);
+      assert.equal(res.memories.length, 2);
+      assert.equal(res.memories[0].session_id, "agy:conv-1", "score order must be preserved");
+      assert.equal(res.memories[1].session_id, "alma:t1");
+
+      const indexReads = readPaths.filter((p) => p === cfg.indexMdPath).length;
+      const memoryReads = readPaths.filter((p) => p === cfg.memoryMdPath).length;
+      assert.equal(indexReads, 1, `expected INDEX.md to be read once, got ${indexReads}`);
+      assert.equal(memoryReads, 0, `expected MEMORY.md not to be read, got ${memoryReads}`);
+    } finally {
+      readSpy.mock.restore();
+    }
+
+    // Project filter must still filter out resolved L1 entries from other projects
+    let projectAdapterCalls = 0;
+    const filteredRes = await recommendContext(cfg, {
+      prompt: "valgrind",
+      project: "/work/dotfiles",
+      mode: "llm",
+      decisionAdapter: async ({ candidates }) => {
+        projectAdapterCalls += 1;
+        return candidates.map((c) => ({ idx: c.idx, score: 0.9 }));
+      },
+    });
+    assert.equal(projectAdapterCalls, 1);
+    assert.ok(filteredRes.memories.every((m) => m.session_id === "alma:t1"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext matches single-RTT latency on one-hit queries and enforces one timeoutMs budget in auto mode", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    collectAll(cfg);
+    fs.mkdirSync(path.dirname(cfg.indexMdPath), { recursive: true });
+    fs.writeFileSync(
+      cfg.indexMdPath,
+      [
+        "- [2026-12-29 | alma | alma:t1] 代理内存泄露排查复现命令",
+        "- [2026-12-29 | antigravity | agy:conv] 记忆模块接入本地网关",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const decisionCfg = {
+      ...cfg,
+      recommender: {
+        ...cfg.recommender,
+        apiUrl: "http://127.0.0.1:3425/v1/systemone",
+        model: "gemini-decision-2",
+        l1FallbackThreshold: 2,
+      },
+    };
+
+    const makeDelayedFetch = (delayMs) => {
+      let calls = 0;
+      const fetchImpl = async (_url, opts) => {
+        calls += 1;
+        const body = JSON.parse(opts.body);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const answers = {};
+        for (const key of Object.keys(body.questions || {})) {
+          answers[key] = { type: "noul", noul: 0.9, confidence: 0.9 };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ answers, model: "gemini-decision-2" }),
+        };
+      };
+      return { fetchImpl, getCalls: () => calls };
+    };
+
+    // 1. Simulated 300ms RTT: one-hit latency matches zero-hit latency (~300ms, not ~600ms)
+    const zeroStub = makeDelayedFetch(300);
+    const t0Zero = Date.now();
+    const zeroRes = await recommendContext(decisionCfg, {
+      prompt: "怎么定位网络组件 OOM",
+      mode: "auto",
+      fetchImpl: zeroStub.fetchImpl,
+    });
+    const zeroElapsedMs = Date.now() - t0Zero;
+
+    const oneStub = makeDelayedFetch(300);
+    const t0One = Date.now();
+    const oneRes = await recommendContext(decisionCfg, {
+      prompt: "valgrind",
+      mode: "auto",
+      fetchImpl: oneStub.fetchImpl,
+    });
+    const oneElapsedMs = Date.now() - t0One;
+
+    assert.equal(zeroStub.getCalls(), 1);
+    assert.equal(oneStub.getCalls(), 1);
+    assert.equal(zeroRes.l1Fallback, true);
+    assert.equal(oneRes.l1Fallback, true);
+    assert.ok(oneElapsedMs < 550, `expected single-RTT one-hit latency < 550ms, got ${oneElapsedMs}ms`);
+    assert.ok(
+      Math.abs(oneElapsedMs - zeroElapsedMs) < 200,
+      `expected one-hit (${oneElapsedMs}ms) to match zero-hit (${zeroElapsedMs}ms) latency`,
+    );
+
+    // 2. Unresponsive endpoint with timeoutMs=500 in auto mode returns in ~500ms (never ~1000ms)
+    let hangCalls = 0;
+    const hangingFetch = (_url, opts) => {
+      hangCalls += 1;
+      return new Promise((_resolve, reject) => {
+        if (opts?.signal?.aborted) {
+          reject(opts.signal.reason || new Error("aborted"));
+          return;
+        }
+        // Keep the event loop ref'd like a real open socket until AbortSignal.timeout fires.
+        const keepAlive = setTimeout(() => {}, 10_000);
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(keepAlive);
+            reject(opts.signal.reason || new Error("aborted"));
+          },
+          { once: true },
+        );
+      });
+    };
+
+    const t0Hang = Date.now();
+    const hangRes = await recommendContext(decisionCfg, {
+      prompt: "valgrind",
+      mode: "auto",
+      timeoutMs: 500,
+      fetchImpl: hangingFetch,
+    });
+    const hangElapsedMs = Date.now() - t0Hang;
+
+    assert.equal(hangCalls, 1, "timeout fallback must not trigger a second scoreCandidates call");
+    assert.ok(hangElapsedMs >= 450 && hangElapsedMs < 850, `expected ~500ms timeout budget, got ${hangElapsedMs}ms`);
+    assert.equal(hangRes.mode, "heuristic");
+    assert.equal(hangRes.fallback, true);
+    assert.equal(hangRes.memories.length, 1);
+    assert.equal(hangRes.memories[0].session_id, "alma:t1");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recommendContext resolves multiple short-ID L1 picks concurrently with a single cached sessions(limit=100) scan", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    fs.mkdirSync(path.dirname(cfg.indexMdPath), { recursive: true });
+    fs.writeFileSync(
+      cfg.indexMdPath,
+      [
+        "- [2026-12-29 | antigravity | agy:shortA] Alpha gateway notes",
+        "- [2026-12-29 | antigravity | agy:shortB] Beta deployment notes",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const sessionsById = new Map([
+      [
+        "agy:shortA-full-1111",
+        {
+          session: {
+            id: "agy:shortA-full-1111",
+            title: "Alpha Session",
+            project: "/work/alpha",
+            source: "antigravity",
+          },
+          messages: [
+            {
+              id: "m-alpha-1",
+              role: "assistant",
+              content: "Alpha gateway setup complete",
+              turn_index: 1,
+              created_at: "2026-12-29T10:00:00.000Z",
+            },
+          ],
+        },
+      ],
+      [
+        "agy:shortB-full-2222",
+        {
+          session: {
+            id: "agy:shortB-full-2222",
+            title: "Beta Session",
+            project: "/work/beta",
+            source: "antigravity",
+          },
+          messages: [
+            {
+              id: "m-beta-1",
+              role: "assistant",
+              content: "Beta deployment checklist",
+              turn_index: 1,
+              created_at: "2026-12-29T11:00:00.000Z",
+            },
+          ],
+        },
+      ],
+    ]);
+
+    const runWithStore = async (useReadWorker) => {
+      let sessionsCalls = 0;
+      let inFlightTurns = 0;
+      let maxConcurrentTurns = 0;
+
+      const lookupTurns = async (sid) => {
+        inFlightTurns += 1;
+        if (inFlightTurns > maxConcurrentTurns) maxConcurrentTurns = inFlightTurns;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        inFlightTurns -= 1;
+        return sessionsById.get(sid) || { session: null, messages: [] };
+      };
+
+      const lookupSessions = async (opts) => {
+        assert.equal(opts.limit, 100);
+        sessionsCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return [
+          { id: "agy:shortA-full-1111" },
+          { id: "agy:shortB-full-2222" },
+        ];
+      };
+
+      const mockStore = {
+        search: () => [],
+        searchAsync: async () => [],
+        turns: lookupTurns,
+        turnsAsync: lookupTurns,
+        sessions: lookupSessions,
+        sessionsAsync: lookupSessions,
+      };
+
+      const res = await recommendContext(cfg, {
+        prompt: "completely unrelated semantic prompt",
+        mode: "llm",
+        store: mockStore,
+        useReadWorker,
+        decisionAdapter: async ({ candidates }) => {
+          assert.equal(candidates.length, 2);
+          return [
+            { idx: 1, score: 0.94 },
+            { idx: 0, score: 0.82 },
+          ];
+        },
+      });
+
+      assert.equal(sessionsCalls, 1, `expected 1 sessions(limit=100) scan (useReadWorker=${useReadWorker}), got ${sessionsCalls}`);
+      assert.ok(maxConcurrentTurns >= 2, `expected concurrent L1 turns resolution, maxConcurrentTurns=${maxConcurrentTurns}`);
+      assert.equal(res.l1Fallback, true);
+      assert.equal(res.candidateCount, 2);
+      assert.equal(res.memories.length, 2);
+      assert.equal(res.memories[0].session_id, "agy:shortB-full-2222", "must preserve score order");
+      assert.equal(res.memories[1].session_id, "agy:shortA-full-1111");
+    };
+
+    await runWithStore(true);
+    await runWithStore(false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
