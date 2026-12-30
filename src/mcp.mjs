@@ -18,12 +18,19 @@ import {
   restoreExplicitMemoryAndRefresh,
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
-import { getMcpResourceEmptyState } from "./i18n.mjs";
+import { getMcpResourceDisabledState, getMcpResourceEmptyState } from "./i18n.mjs";
 import { SERVER_INFO } from "./meta.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
 import { shutdownReadWorker } from "./store/read-worker.mjs";
+import {
+  CANONICAL_AGENT_SOURCES,
+  CANONICAL_SEARCH_SOURCES,
+  CANONICAL_SESSION_SOURCES,
+} from "./store/source-filter.mjs";
 import { parseTimeBoundMs } from "./utils.mjs";
+
+const SEARCH_SOURCE_LABELS = [...CANONICAL_AGENT_SOURCES.map((s) => s.label), "explicit pinned memories"].join(", ");
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export { SERVER_INFO };
@@ -53,13 +60,16 @@ export const MCP_TOOLS = [
   {
     name: "memory_search",
     description:
-      "Search unified cross-agent memory (Alma, Pi, Claude, Codex, Antigravity) using FTS5 + fast side-model recommender. Returns Alma-native `memories` (`[{id, content}]`).",
+      `Search unified cross-agent memory (${SEARCH_SOURCE_LABELS}) using FTS5 + fast side-model recommender. Returns Alma-native \`memories\` (\`[{id, content}]\`).`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
-      required: ["query"],
       properties: {
-        query: { type: "string", minLength: 1, description: "Keywords or natural-language question." },
+        query: {
+          type: "string",
+          description:
+            "Keywords or natural-language question. Required unless mode is 'raw' with at least one filter (project, source, since, or until).",
+        },
         cwd: { type: "string", description: "Optional current working directory." },
         project: {
           type: "string",
@@ -68,7 +78,7 @@ export const MCP_TOOLS = [
         },
         source: {
           type: "string",
-          description: "Optional source filter (explicit, alma, pi, claude, codex, antigravity, cursor, obelisk).",
+          description: `Optional source filter (${CANONICAL_SEARCH_SOURCES.join(", ")}).`,
         },
         since: {
           type: "string",
@@ -84,7 +94,12 @@ export const MCP_TOOLS = [
           maximum: 100,
           description: "Maximum number of results (1-20 for recommender modes; 1-100 for mode 'raw').",
         },
-        mode: { type: "string", enum: ["auto", "llm", "heuristic", "off", "raw"] },
+        mode: {
+          type: "string",
+          enum: ["auto", "llm", "heuristic", "raw"],
+          description:
+            "Search mode ('auto', 'llm', 'heuristic', or 'raw'). Use 'raw' for direct FTS5 or filter-only scans (query may be empty/omitted only when mode is 'raw' and at least one of project, source, since, or until is set).",
+        },
       },
       additionalProperties: false,
     },
@@ -98,7 +113,7 @@ export const MCP_TOOLS = [
       properties: {
         source: {
           type: "string",
-          description: "Optional source filter (alma, pi, claude, codex, antigravity, cursor, obelisk).",
+          description: `Optional source filter (${CANONICAL_SESSION_SOURCES.join(", ")}).`,
         },
         since: { type: "string", description: "Optional start date (YYYY-MM-DD) or ISO-8601 timestamp." },
         until: { type: "string", description: "Optional end date (YYYY-MM-DD) or ISO-8601 timestamp." },
@@ -156,10 +171,12 @@ export const MCP_TOOLS = [
     name: "memory_sql",
     description:
       "Run a bounded read-only SQL query (SELECT / WITH / EXPLAIN / PRAGMA table_info; no recursive CTEs or multi-statement SQL) against the local L2 archive or Obelisk SQLite DB. " +
-      "Local tables: sessions(id, source, title, project, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms); " +
+      "Local tables: sessions(id, source, title, project, project_norm, created_at, created_at_ms, updated_at, updated_at_ms, message_count, last_user_at_ms); " +
       "messages(id, session_id, turn_index, source, role, content, search_text, model, created_at, created_at_ms); " +
       "messages_fts(rowid, search_text); " +
-      "ingest_meta(key, value); explicit_memories(id, content, category, project, status, created_at, updated_at). " +
+      "ingest_meta(key, value); " +
+      "explicit_memories(id, content, search_text, category, project, source, status, created_at, created_at_ms, updated_at, updated_at_ms, forgotten_at, forgotten_at_ms); " +
+      "explicit_memories_fts(memory_id, category, project, content, search_text). " +
       "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
       "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
       "Discover full schemas via SELECT name FROM sqlite_master WHERE type='table' or PRAGMA table_info(<table>).",
@@ -412,7 +429,7 @@ async function readOptionalMarkdownFile(filePath) {
 const MCP_RESOURCE_READERS = Object.freeze({
   "memory://EXPLICIT.md": async (cfg) => {
     if (!isEnabled(cfg.explicitMemories, true)) {
-      return "EXPLICIT.md is disabled in config.json (`explicitMemories.enabled: false`). Enable `explicitMemories` in config.json to render explicit pinned memories.";
+      return getMcpResourceDisabledState("memory://EXPLICIT.md", cfg?.language);
     }
     const text = await readExplicitMemoriesMarkdownAsync(cfg);
     return text || getMcpResourceEmptyState("memory://EXPLICIT.md", cfg?.language);
@@ -426,7 +443,7 @@ const MCP_RESOURCE_READERS = Object.freeze({
   },
   "memory://RECENT.md": async (cfg) => {
     if (!isEnabled(cfg.recentConversations)) {
-      return "RECENT.md is disabled in config.json (`recentConversations.enabled: false`). Enable `recentConversations` in config.json to generate recent conversation summaries.";
+      return getMcpResourceDisabledState("memory://RECENT.md", cfg?.language);
     }
     const { exists, text } = await readOptionalMarkdownFile(cfg.recentMdPath);
     if (!exists) {
@@ -489,11 +506,19 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
     mode === "raw"
       ? parseStringArg(args.query, "query", { defaultValue: "" })
       : parseStringArg(args.query, "query", { required: true });
+  const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 });
+  const source = parseStringArg(args.source, "source", { defaultValue: null });
+  const hasRawFilter = Boolean((project && project.trim()) || (source && source.trim()) || since || until);
+  if (mode === "raw" && !prompt.trim() && !hasRawFilter) {
+    throw new Error(
+      "Invalid parameters: 'query' must be a non-empty string unless mode is 'raw' with at least one filter ('project', 'source', 'since', or 'until')",
+    );
+  }
   return recommendContext(cfg, {
     prompt,
     cwd: parseStringArg(args.cwd, "cwd", { defaultValue: null }),
-    project: parseStringArg(args.project, "project", { defaultValue: null, maxLength: 500 }),
-    source: parseStringArg(args.source, "source", { defaultValue: null }),
+    project,
+    source,
     since,
     until,
     limit: parseIntArg(args.limit, "limit", {

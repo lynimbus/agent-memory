@@ -4617,3 +4617,239 @@ test("MCP memory_search (raw and heuristic) and CLI agent-memory search do not l
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP schema and runtime contract parity: filter-only raw search, canonical sources, SQLite tables, and localized resources", async () => {
+  const root = makeTempDir("agent-memory-mcp-parity-");
+  try {
+    const cfg = loadConfig({
+      dataDir: path.join(root, "data"),
+      language: "zh",
+      recommender: { enabled: true, mode: "heuristic" },
+      recentConversations: { enabled: false },
+      explicitMemories: { enabled: false },
+      sources: { alma: { enable: false }, antigravity: { enable: false }, obelisk: { enable: false } },
+    });
+
+    // 1. All 10 MCP tools preserve additionalProperties: false
+    assert.equal(MCP_TOOLS.length, 10);
+    for (const tool of MCP_TOOLS) {
+      assert.equal(
+        tool.inputSchema.additionalProperties,
+        false,
+        `Expected additionalProperties: false on ${tool.name}`,
+      );
+    }
+
+    // 2. memory_search inputSchema accepts filter-only raw queries under strict JSON Schema validation
+    const searchTool = MCP_TOOLS.find((t) => t.name === "memory_search");
+    const sessionsTool = MCP_TOOLS.find((t) => t.name === "memory_sessions");
+    assert.ok(searchTool && sessionsTool);
+    assert.deepEqual(searchTool.inputSchema.properties.mode.enum, ["auto", "llm", "heuristic", "raw"]);
+    assert.equal(searchTool.inputSchema.required, undefined);
+    assert.equal(searchTool.inputSchema.properties.query.minLength, undefined);
+    assert.match(searchTool.inputSchema.properties.query.description, /raw/i);
+    assert.match(searchTool.inputSchema.properties.mode.description, /raw/i);
+
+    assert.deepEqual(
+      validateAgainstJsonSchema(searchTool.inputSchema, { mode: "raw", project: "agent-memory" }),
+      [],
+      "Filter-only raw query with project must pass strict schema validation",
+    );
+    assert.deepEqual(
+      validateAgainstJsonSchema(searchTool.inputSchema, { mode: "raw", since: "2026-01-01" }),
+      [],
+      "Filter-only raw query with since must pass strict schema validation",
+    );
+    assert.ok(
+      validateAgainstJsonSchema(searchTool.inputSchema, { mode: "off", query: "test" }).length > 0,
+      "Schema must reject mode: 'off'",
+    );
+    assert.ok(
+      validateAgainstJsonSchema(searchTool.inputSchema, { mode: "raw", extra: true }).length > 0,
+      "Schema must reject unknown properties",
+    );
+
+    // 3. Canonical source parity between source-filter.mjs and MCP tool metadata
+    for (const { label } of CANONICAL_AGENT_SOURCES) {
+      assert.ok(
+        searchTool.description.includes(label),
+        `Expected memory_search.description to include canonical agent label '${label}'`,
+      );
+    }
+    assert.ok(searchTool.description.includes("Cursor"), "Expected memory_search.description to name Cursor");
+    assert.match(
+      searchTool.description,
+      /explicit pinned memories/i,
+      "Expected memory_search.description to name explicit pinned memories",
+    );
+    for (const src of CANONICAL_SEARCH_SOURCES) {
+      assert.ok(
+        searchTool.inputSchema.properties.source.description.includes(src),
+        `Expected memory_search source filter doc to include '${src}'`,
+      );
+    }
+    for (const src of CANONICAL_SESSION_SOURCES) {
+      assert.ok(
+        sessionsTool.inputSchema.properties.source.description.includes(src),
+        `Expected memory_sessions source filter doc to include '${src}'`,
+      );
+    }
+
+    // 4. Runtime validation: recommender modes reject omitted/blank query; raw mode allows filter-only and rejects filterless empty
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      ingestBatch(db, {
+        sessions: [
+          {
+            id: "s-parity-1",
+            source: "cursor",
+            title: "Agent memory parity check",
+            project: "/repos/agent-memory",
+            created_at: "2026-02-15T10:00:00.000Z",
+            updated_at: "2026-02-15T10:05:00.000Z",
+          },
+        ],
+        messages: [
+          {
+            id: "m-parity-1",
+            session_id: "s-parity-1",
+            source: "cursor",
+            role: "user",
+            content: "Verify filter-only raw memory_search without query field",
+            created_at: "2026-02-15T10:01:00.000Z",
+          },
+        ],
+      });
+    });
+
+    for (const mode of ["auto", "llm", "heuristic"]) {
+      const omittedRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: `omit-${mode}`, method: "tools/call", params: { name: "memory_search", arguments: { mode } } },
+        { cfg },
+      );
+      assert.equal(omittedRes.result.isError, true, `Expected mode '${mode}' to reject omitted query`);
+      assert.match(omittedRes.result.content[0].text, /Missing required parameter 'query'/i);
+
+      const blankRes = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: `blank-${mode}`,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { mode, query: "   " } },
+        },
+        { cfg },
+      );
+      assert.equal(blankRes.result.isError, true, `Expected mode '${mode}' to reject blank query`);
+      assert.match(blankRes.result.content[0].text, /Invalid parameter 'query'.*non-empty string/i);
+    }
+
+    for (const badRawArgs of [
+      { mode: "raw" },
+      { mode: "raw", query: "" },
+      { mode: "raw", query: "   " },
+      { mode: "raw", query: "", project: "   ", source: "   " },
+    ]) {
+      const res = await handleMcpMessage(
+        { jsonrpc: "2.0", id: "bad-raw", method: "tools/call", params: { name: "memory_search", arguments: badRawArgs } },
+        { cfg },
+      );
+      assert.equal(res.result.isError, true, `Expected filterless raw args ${JSON.stringify(badRawArgs)} to error`);
+      assert.match(res.result.content[0].text, /query.*raw.*project.*source.*since.*until/i);
+    }
+
+    const rawByProject = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "raw-project",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { mode: "raw", project: "agent-memory" } },
+      },
+      { cfg },
+    );
+    assert.equal(rawByProject.result.isError, undefined);
+    assert.equal(rawByProject.result.structuredContent.mode, "raw");
+    assert.deepEqual(
+      rawByProject.result.structuredContent.memories.map((m) => m.message_id),
+      ["m-parity-1"],
+    );
+
+    const rawBySince = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: "raw-since",
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { mode: "raw", since: "2026-01-01" } },
+      },
+      { cfg },
+    );
+    assert.equal(rawBySince.result.isError, undefined);
+    assert.equal(rawBySince.result.structuredContent.mode, "raw");
+    assert.deepEqual(
+      rawBySince.result.structuredContent.memories.map((m) => m.message_id),
+      ["m-parity-1"],
+    );
+
+    // 5. memory_sql.description stays < 1200 chars and covers every local table and column in src/store/sqlite.mjs
+    const sqlTool = MCP_TOOLS.find((t) => t.name === "memory_sql");
+    assert.ok(sqlTool);
+    assert.ok(
+      sqlTool.description.length < 1200,
+      `Expected memory_sql.description < 1200 chars, got ${sqlTool.description.length}`,
+    );
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .all()
+        .map((r) => r.name)
+        .filter((name) => !/_(data|idx|docsize|config|content)$/.test(name));
+      assert.ok(tables.includes("explicit_memories_fts"), "Expected explicit_memories_fts in local archive DB");
+      for (const table of tables) {
+        assert.ok(
+          sqlTool.description.includes(`${table}(`),
+          `Expected memory_sql.description to document local table '${table}'`,
+        );
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+        for (const col of cols) {
+          assert.ok(
+            sqlTool.description.includes(col),
+            `Expected memory_sql.description to document column '${table}.${col}'`,
+          );
+        }
+      }
+    });
+
+    // 6. MCP_RESOURCES parity and localized disabled resource notices (zh and en)
+    for (const resource of MCP_RESOURCES) {
+      const readRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: `res-${resource.uri}`, method: "resources/read", params: { uri: resource.uri } },
+        { cfg },
+      );
+      assert.equal(readRes.error, undefined, `Expected reader for ${resource.uri}`);
+      assert.equal(readRes.result.contents[0].uri, resource.uri);
+      assert.ok(readRes.result.contents[0].text.length > 0);
+    }
+
+    for (const [uri, keyName] of [
+      ["memory://EXPLICIT.md", "explicitMemories"],
+      ["memory://RECENT.md", "recentConversations"],
+    ]) {
+      const zhRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: `zh-${uri}`, method: "resources/read", params: { uri } },
+        { cfg: { ...cfg, language: "zh" } },
+      );
+      assert.equal(zhRes.result.contents[0].text, getMcpResourceDisabledState(uri, "zh"));
+      assert.match(zhRes.result.contents[0].text, /禁用/);
+      assert.ok(zhRes.result.contents[0].text.includes(keyName));
+
+      const enRes = await handleMcpMessage(
+        { jsonrpc: "2.0", id: `en-${uri}`, method: "resources/read", params: { uri } },
+        { cfg: { ...cfg, language: "en" } },
+      );
+      assert.equal(enRes.result.contents[0].text, getMcpResourceDisabledState(uri, "en"));
+      assert.match(enRes.result.contents[0].text, /disabled in config\.json/i);
+      assert.ok(enRes.result.contents[0].text.includes(keyName));
+    }
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
