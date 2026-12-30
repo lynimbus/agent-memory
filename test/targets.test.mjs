@@ -23,12 +23,15 @@ import {
   TARGET_HOST_SAFETY_BYTES,
   buildSharedMemoryBlock,
   buildSharedMemoryBlockWithMeta,
+  collectTargetErrors,
   formatTargetReadinessLabel,
   injectTargets,
   inspectTarget,
   inspectTargets,
   installTargetIntegrations,
   removeCodexMcpToml,
+  resolveDefaultMcpCommand,
+  resolveMarkerFilePath,
   uninstallTargetIntegrations,
   upsertCodexMcpToml,
 } from "../src/targets.mjs";
@@ -433,13 +436,14 @@ test("CLI inject --dry-run, install-targets --dry-run, and uninstall-targets pre
     });
     assert.equal(almaSettingsState.theme, "dark");
 
-    // 6. Verify CLI surfaces malformed JSON warning on stderr while still finishing other targets
+    // 6. Verify CLI surfaces malformed JSON error on stderr and exits 1 while still finishing other targets
     fs.writeFileSync(almaMcpPath, "{ broken json");
-    const warnRun = await execFileAsync(
+    const warnRun = spawnSync(
       process.execPath,
       [cliPath, "install-targets", "--mcp-cmd", "/bin/mock-mcp", "--config", cfgPath],
       { encoding: "utf8" },
     );
+    assert.equal(warnRun.status, 1, `expected exit 1 on malformed MCP JSON, got ${warnRun.status}`);
     assert.match(warnRun.stderr, /agent-memory: warning:/);
     assert.ok(warnRun.stderr.includes(almaMcpPath));
     const warnOut = JSON.parse(warnRun.stdout);

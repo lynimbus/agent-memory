@@ -1467,6 +1467,11 @@ test("doctor --fix resolves standalone vs PATH MCP command, preserves mcpCommand
     const emptyBinDir = path.join(root, "empty-bin");
     const execBinDir = path.join(root, "exec-bin");
     fs.mkdirSync(emptyBinDir, { recursive: true });
+    const gitBin = (prevPath || "")
+      .split(path.delimiter)
+      .map((dir) => (dir ? path.join(dir, process.platform === "win32" ? "git.exe" : "git") : ""))
+      .find((candidate) => candidate && fs.existsSync(candidate));
+    if (gitBin) fs.symlinkSync(gitBin, path.join(emptyBinDir, path.basename(gitBin)));
     fs.mkdirSync(execBinDir, { recursive: true });
     fs.writeFileSync(path.join(execBinDir, "agent-memory-mcp"), "#!/bin/sh\n", { mode: 0o755 });
 

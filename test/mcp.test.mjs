@@ -15,6 +15,7 @@ import { collectAll } from "../src/collectors.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { prepareDreaming, runDreaming } from "../src/dreaming.mjs";
 import { readExplicitMemoriesMarkdown } from "../src/explicit.mjs";
+import { getMcpResourceDisabledState } from "../src/i18n.mjs";
 import {
   MCP_PROTOCOL_VERSION,
   MCP_RESOURCES,
@@ -34,10 +35,15 @@ import {
 } from "../src/store.mjs";
 import { getReadWorkerThreadId, shutdownReadWorker, terminateReadWorker } from "../src/store/read-worker.mjs";
 import { OBELISK_VISIBLE_MESSAGE_FILTER, queryObeliskSessions, searchObeliskDb } from "../src/store/obelisk.mjs";
+import {
+  CANONICAL_AGENT_SOURCES,
+  CANONICAL_SEARCH_SOURCES,
+  CANONICAL_SESSION_SOURCES,
+} from "../src/store/source-filter.mjs";
 import { queryLocalSessions, saveExplicitMemory } from "../src/store/sqlite.mjs";
 import { injectTargets, installTargetIntegrations, uninstallTargetIntegrations } from "../src/targets.mjs";
 import { makeTempDir, stripPrivateTags } from "../src/utils.mjs";
-import { execFileAsync, makeFixture, createMinimalObeliskDb } from "./helpers.mjs";
+import { createMinimalObeliskDb, createObeliskDb, execFileAsync, makeFixture } from "./helpers.mjs";
 
 test("Recommender uses side-model when available, falls back to heuristic on failure, and serves MCP", async () => {
   const { root, cfg, piDir, agyDir, almaDir } = makeFixture();
@@ -3027,7 +3033,8 @@ test("handleMemoryRead queries explicit memories once without sync file I/O and 
       { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
       { cfg: disabledCfg },
     );
-    assert.match(disabledResource.result.contents[0].text, /disabled.*config\.json/i);
+    assert.equal(disabledResource.result.contents[0].text, getMcpResourceDisabledState("memory://EXPLICIT.md", disabledCfg.language));
+    assert.match(disabledResource.result.contents[0].text, /config\.json.*禁用/);
     assert.doesNotMatch(disabledResource.result.contents[0].text, /agent-memory remember/);
 
     // Non-ENOENT filesystem error (EISDIR) propagates as tool error and JSON-RPC error
@@ -3417,9 +3424,8 @@ test("MCP memory_search supports since, until, source, and raw mode (multi-hit, 
       },
       { cfg },
     );
-    assert.equal(rawEmptyUnfiltered.result.isError, undefined);
-    assert.equal(rawEmptyUnfiltered.result.structuredContent.mode, "skipped");
-    assert.equal(rawEmptyUnfiltered.result.structuredContent.skipReason, "empty_query");
+    assert.equal(rawEmptyUnfiltered.result.isError, true);
+    assert.match(rawEmptyUnfiltered.result.content[0].text, /query.*raw.*project.*source.*since.*until/i);
 
     // 6. Raw mode skips cfg.recommender.enable guard while heuristic mode still skips as disabled
     const disabledCfg = loadConfig({
@@ -3907,8 +3913,9 @@ test("MCP search validation and config-aware read states handle disabled feature
     // 1. tools/list advertises required: ["query"] and minLength: 1 on memory_search
     const toolsResp = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { cfg });
     const searchTool = toolsResp.result.tools.find((t) => t.name === "memory_search");
-    assert.deepEqual(searchTool.inputSchema.required, ["query"]);
-    assert.equal(searchTool.inputSchema.properties.query.minLength, 1);
+    assert.equal(searchTool.inputSchema.required, undefined);
+    assert.equal(searchTool.inputSchema.properties.query.minLength, undefined);
+    assert.deepEqual(searchTool.inputSchema.properties.mode.enum, ["auto", "llm", "heuristic", "raw"]);
 
     // 2. Missing {} and whitespace-only { query: "   " } calls return isError: true
     const missingQuery = await handleMcpMessage(
@@ -3995,21 +4002,23 @@ test("MCP search validation and config-aware read states handle disabled feature
     assert.deepEqual(readData.disabledFiles, ["RECENT.md"]);
     assert.equal(readData.recentMd, "");
 
-    // 6. resources/read for memory://RECENT.md and memory://EXPLICIT.md return config.json disabled notices
-    const recentRes = await handleMcpMessage(
+    // 6. resources/read for memory://RECENT.md and memory://EXPLICIT.md return localized config.json disabled notices
+    const recentResZh = await handleMcpMessage(
       { jsonrpc: "2.0", id: 8, method: "resources/read", params: { uri: "memory://RECENT.md" } },
       { cfg },
     );
-    assert.match(recentRes.result.contents[0].text, /disabled.*config\.json/i);
-    assert.doesNotMatch(recentRes.result.contents[0].text, /agent-memory recent/);
+    assert.equal(recentResZh.result.contents[0].text, getMcpResourceDisabledState("memory://RECENT.md", "zh"));
+    assert.match(recentResZh.result.contents[0].text, /config\.json.*禁用/);
+    assert.doesNotMatch(recentResZh.result.contents[0].text, /agent-memory recent/);
 
     const explicitDisabledCfg = { ...cfg, explicitMemories: { enabled: false } };
-    const explicitRes = await handleMcpMessage(
+    const explicitResZh = await handleMcpMessage(
       { jsonrpc: "2.0", id: 9, method: "resources/read", params: { uri: "memory://EXPLICIT.md" } },
       { cfg: explicitDisabledCfg },
     );
-    assert.match(explicitRes.result.contents[0].text, /disabled.*config\.json/i);
-    assert.doesNotMatch(explicitRes.result.contents[0].text, /agent-memory remember/);
+    assert.equal(explicitResZh.result.contents[0].text, getMcpResourceDisabledState("memory://EXPLICIT.md", "zh"));
+    assert.match(explicitResZh.result.contents[0].text, /config\.json.*禁用/);
+    assert.doesNotMatch(explicitResZh.result.contents[0].text, /agent-memory remember/);
   } finally {
     await shutdownReadWorker();
     fs.rmSync(root, { recursive: true, force: true });
@@ -4617,6 +4626,68 @@ test("MCP memory_search (raw and heuristic) and CLI agent-memory search do not l
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+function validateAgainstJsonSchema(schema, value) {
+  const errors = [];
+  if (schema.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return ["Expected object"];
+    }
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (!Object.hasOwn(value, reqKey)) {
+          errors.push(`Missing required property '${reqKey}'`);
+        }
+      }
+    }
+    const props = schema.properties || {};
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (!Object.hasOwn(props, key)) {
+          errors.push(`Unexpected property '${key}'`);
+        }
+      }
+    }
+    for (const [key, propSchema] of Object.entries(props)) {
+      if (!Object.hasOwn(value, key)) continue;
+      const v = value[key];
+      const allowedTypes = Array.isArray(propSchema.type) ? propSchema.type : [propSchema.type];
+      const typeOk = allowedTypes.some((t) => {
+        if (t === "string") return typeof v === "string";
+        if (t === "integer") return typeof v === "number" && Number.isInteger(v);
+        if (t === "number") return typeof v === "number" && Number.isFinite(v);
+        if (t === "boolean") return typeof v === "boolean";
+        if (t === "null") return v === null;
+        if (t === "array") return Array.isArray(v);
+        return false;
+      });
+      if (!typeOk) {
+        errors.push(`Property '${key}' has invalid type`);
+        continue;
+      }
+      if (typeof v === "string") {
+        if (propSchema.minLength !== undefined && v.length < propSchema.minLength) {
+          errors.push(`Property '${key}' shorter than minLength ${propSchema.minLength}`);
+        }
+        if (propSchema.maxLength !== undefined && v.length > propSchema.maxLength) {
+          errors.push(`Property '${key}' longer than maxLength ${propSchema.maxLength}`);
+        }
+      }
+      if (typeof v === "number") {
+        if (propSchema.minimum !== undefined && v < propSchema.minimum) {
+          errors.push(`Property '${key}' below minimum ${propSchema.minimum}`);
+        }
+        if (propSchema.maximum !== undefined && v > propSchema.maximum) {
+          errors.push(`Property '${key}' above maximum ${propSchema.maximum}`);
+        }
+      }
+      if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(v)) {
+        errors.push(`Property '${key}' value '${v}' not in enum [${propSchema.enum.join(", ")}]`);
+      }
+    }
+  }
+  return errors;
+}
 
 test("MCP schema and runtime contract parity: filter-only raw search, canonical sources, SQLite tables, and localized resources", async () => {
   const root = makeTempDir("agent-memory-mcp-parity-");
