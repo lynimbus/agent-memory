@@ -1755,3 +1755,112 @@ test("Explicit memory list, forget, and restore unify project filtering with sea
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("searchExplicitMemoriesDb and store search respect includeGlobalExplicit flag across sync and worker paths", async () => {
+  const { root, cfg } = makeFixture();
+  try {
+    const store = createStoreApi(cfg);
+    const activeProject = "/work/alpha-app";
+    const otherProject = "/work/beta-app";
+
+    const globalMem = store.saveExplicit({
+      content: "Global pinned rule: always run zigbuild with release-safe flags",
+      category: "convention",
+      project: null,
+    });
+    const projectMem = store.saveExplicit({
+      content: "Alpha pinned rule: zigbuild target is x86_64-linux-musl",
+      category: "convention",
+      project: activeProject,
+    });
+    const otherMem = store.saveExplicit({
+      content: "Beta pinned rule: zigbuild target is aarch64-macos",
+      category: "convention",
+      project: otherProject,
+    });
+
+    // Also insert a legacy/whitespace project row directly to verify TRIM(e.project) = '' handling
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      db.prepare("UPDATE explicit_memories SET project = '   ' WHERE id = ?").run(globalMem.id);
+    });
+    const blankGlobalMem = store.saveExplicit({
+      content: "Null-project global rule: zigbuild cache lives in tmpfs",
+      category: "convention",
+      project: null,
+    });
+
+    withArchiveDb(cfg.archiveDbPath, (db) => {
+      // 1. Default (includeGlobalExplicit omitted / false) excludes global rows
+      const strictHits = searchExplicitMemoriesDb(db, {
+        query: "zigbuild",
+        project: activeProject,
+      });
+      assert.deepEqual(
+        strictHits.map((h) => h.id),
+        [projectMem.id],
+      );
+
+      // 2. includeGlobalExplicit: true returns project-scoped + NULL/blank global rows, omitting unrelated projects
+      const inclusiveHits = searchExplicitMemoriesDb(db, {
+        query: "zigbuild",
+        project: activeProject,
+        includeGlobalExplicit: true,
+      });
+      const inclusiveIds = new Set(inclusiveHits.map((h) => h.id));
+      assert.ok(inclusiveIds.has(projectMem.id), "should include active project explicit memory");
+      assert.ok(inclusiveIds.has(globalMem.id), "should include whitespace-project global explicit memory");
+      assert.ok(inclusiveIds.has(blankGlobalMem.id), "should include NULL-project global explicit memory");
+      assert.equal(inclusiveIds.has(otherMem.id), false, "should omit unrelated project explicit memory");
+
+      // 3. Also works on empty-query (recent) path
+      const recentInclusive = searchExplicitMemoriesDb(db, {
+        query: "",
+        project: activeProject,
+        includeGlobalExplicit: true,
+      });
+      const recentIds = new Set(recentInclusive.map((h) => h.id));
+      assert.ok(recentIds.has(projectMem.id));
+      assert.ok(recentIds.has(globalMem.id));
+      assert.ok(recentIds.has(blankGlobalMem.id));
+      assert.equal(recentIds.has(otherMem.id), false);
+    });
+
+    // 4. store.search and store.searchAsync (read-worker) forward includeGlobalExplicit
+    const syncStrict = store.search({ query: "zigbuild", project: activeProject });
+    assert.deepEqual(
+      syncStrict.filter((h) => h.source === "explicit").map((h) => h.id),
+      [projectMem.id],
+    );
+
+    const syncInclusive = store.search({
+      query: "zigbuild",
+      project: activeProject,
+      includeGlobalExplicit: true,
+    });
+    const syncInclusiveIds = new Set(syncInclusive.filter((h) => h.source === "explicit").map((h) => h.id));
+    assert.ok(syncInclusiveIds.has(projectMem.id));
+    assert.ok(syncInclusiveIds.has(globalMem.id));
+    assert.ok(syncInclusiveIds.has(blankGlobalMem.id));
+    assert.equal(syncInclusiveIds.has(otherMem.id), false);
+
+    const workerStrict = await store.searchAsync({ query: "zigbuild", project: activeProject });
+    assert.deepEqual(
+      workerStrict.filter((h) => h.source === "explicit").map((h) => h.id),
+      [projectMem.id],
+    );
+
+    const workerInclusive = await store.searchAsync({
+      query: "zigbuild",
+      project: activeProject,
+      includeGlobalExplicit: true,
+    });
+    const workerInclusiveIds = new Set(workerInclusive.filter((h) => h.source === "explicit").map((h) => h.id));
+    assert.ok(workerInclusiveIds.has(projectMem.id));
+    assert.ok(workerInclusiveIds.has(globalMem.id));
+    assert.ok(workerInclusiveIds.has(blankGlobalMem.id));
+    assert.equal(workerInclusiveIds.has(otherMem.id), false);
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
