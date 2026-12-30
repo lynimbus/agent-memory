@@ -4486,3 +4486,126 @@ test("MCP memory_list, memory_forget, and memory_restore unify project filtering
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP memory_search (raw and heuristic) and CLI agent-memory search do not leak Obelisk <private> tokens", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-mcp-ob-priv-"));
+  const cleanEnv = {
+    ...process.env,
+    HOME: root,
+    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+    XDG_STATE_HOME: path.join(root, "xdg-state"),
+  };
+  try {
+    const dataDir = path.join(root, "state");
+    const obeliskDbPath = path.join(root, "obelisk.sqlite");
+    createObeliskDb(obeliskDbPath, {
+      sessions: [
+        {
+          id: "ob-sess-1",
+          source: "pi",
+          title: "Obelisk Status",
+          project_path: "/repo/app",
+          started_at: "2026-12-23T10:00:00.000Z",
+          ended_at: "2026-12-23T10:05:00.000Z",
+          message_count: 1,
+        },
+      ],
+      messages: [
+        {
+          uuid: "ob-msg-1",
+          session_id: "ob-sess-1",
+          role: "user",
+          text: "status update <private>canary_secret_token private_second_token</private>",
+          timestamp: "2026-12-23T10:01:00.000Z",
+        },
+      ],
+    });
+
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify(
+        {
+          dataDir,
+          privacy: { stripPrivateTags: true, excludedProjects: [] },
+          sources: {
+            alma: { enable: false, dbPath: path.join(root, "no-alma.db") },
+            obelisk: { enable: true, dbPath: obeliskDbPath },
+            antigravity: { enable: false, brainDir: path.join(root, "no-agy") },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const cfg = loadConfig({ configPath: cfgPath });
+
+    // 1. MCP memory_search control: public term returns 1 redacted row without private tokens
+    const rawControlResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "status", mode: "raw", limit: 10 } },
+      },
+      { cfg },
+    );
+    const rawControl = rawControlResp.result.structuredContent;
+    assert.equal(rawControl.memories.length, 1);
+    assert.equal(rawControl.memories[0].session_id, "ob-sess-1");
+    assert.ok(!JSON.stringify(rawControl).includes("canary_secret_token"));
+    assert.ok(!JSON.stringify(rawControl).includes("private_second_token"));
+
+    // 2. MCP memory_search private probes in raw and heuristic modes return 0 memories and candidateCount === 0
+    for (const [id, query, mode] of [
+      [2, "canary_secret_token", "raw"],
+      [3, "canary_secret_token private_second_token", "raw"],
+      [4, "canary_secret_token", "heuristic"],
+      [5, "canary_secret_token private_second_token", "heuristic"],
+    ]) {
+      const resp = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query, mode, limit: 10 } },
+        },
+        { cfg },
+      );
+      const data = resp.result.structuredContent;
+      assert.equal(data.memories.length, 0, `memory_search(${mode}, "${query}") must return 0 memories`);
+      assert.equal(data.candidateCount, 0, `memory_search(${mode}, "${query}") must report candidateCount === 0`);
+    }
+
+    // 3. CLI `agent-memory search` private probes return no matching ob-sess-1 row while public query succeeds
+    const cliBin = path.resolve("bin/agent-memory.mjs");
+    const cliPrivate = spawnSync(process.execPath, [cliBin, "search", "canary_secret_token", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(cliPrivate.status, 0, `CLI private search failed: ${cliPrivate.stderr}`);
+    assert.deepEqual(JSON.parse(cliPrivate.stdout), []);
+
+    const cliPrivateMulti = spawnSync(
+      process.execPath,
+      [cliBin, "search", "canary_secret_token private_second_token", "--config", cfgPath],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.equal(cliPrivateMulti.status, 0, `CLI multi-term private search failed: ${cliPrivateMulti.stderr}`);
+    assert.deepEqual(JSON.parse(cliPrivateMulti.stdout), []);
+
+    const cliPublic = spawnSync(process.execPath, [cliBin, "search", "status", "--config", cfgPath], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(cliPublic.status, 0, `CLI public search failed: ${cliPublic.stderr}`);
+    const cliPublicRows = JSON.parse(cliPublic.stdout);
+    assert.equal(cliPublicRows.length, 1);
+    assert.equal(cliPublicRows[0].session_id, "ob-sess-1");
+    assert.equal(cliPublicRows[0].content, "status update");
+  } finally {
+    await shutdownReadWorker();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

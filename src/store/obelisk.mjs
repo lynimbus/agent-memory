@@ -4,6 +4,7 @@
  */
 
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 
 import { buildProjectFilterSql, compileProjectMatcher, matchesProjectFilter, normalizeProjectPath } from "../config.mjs";
 import {
@@ -265,25 +266,73 @@ function buildObeliskSearchWhere({ since, until, subSource, sessionIds = null })
   return { where, params };
 }
 
-function matchesLiteralTerms(normalized, literalTerms) {
+function matchesLiteralTerms(normalized, literalTerms, matchMode = "all") {
   if (!literalTerms || literalTerms.length === 0) return true;
   const contentLower = String(normalized.content || "").toLowerCase();
   const titleLower = String(normalized.session_title || "").toLowerCase();
-  return literalTerms.every((term) => {
+  const matchesTerm = (term) => {
     const needle = String(term).toLowerCase();
     return contentLower.includes(needle) || titleLower.includes(needle);
-  });
+  };
+  return matchMode === "any" ? literalTerms.some(matchesTerm) : literalTerms.every(matchesTerm);
 }
 
-function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTags, safeLimit, literalTerms = null }) {
+function createRedactedRawFtsMatcher(ftsExpr) {
+  let memDb = null;
+  let clearStmt = null;
+  let insStmt = null;
+  let matchStmt = null;
+  let failed = false;
+
+  return {
+    matches(redactedContent) {
+      if (failed) return false;
+      try {
+        if (!memDb) {
+          memDb = new DatabaseSync(":memory:");
+          memDb.exec("CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize = 'unicode61');");
+          clearStmt = memDb.prepare("DELETE FROM messages_fts");
+          insStmt = memDb.prepare("INSERT INTO messages_fts(rowid, text) VALUES (1, ?)");
+          matchStmt = memDb.prepare("SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1");
+        }
+        clearStmt.run();
+        insStmt.run(redactedContent);
+        return Boolean(matchStmt.get(ftsExpr));
+      } catch {
+        failed = true;
+        return false;
+      }
+    },
+    close() {
+      if (memDb) {
+        try { memDb.close(); } catch {}
+        memDb = null;
+      }
+    },
+  };
+}
+
+function normalizeAndFilterObeliskSearchRows(
+  rows,
+  { isExcluded, stripPrivateTags: shouldStripPrivate, safeLimit, literalTerms = null, matchMode = "all", rawFtsExpr = null },
+) {
   const out = [];
-  for (const r of rows) {
-    if (isExcluded && isExcluded(r.project)) continue;
-    const normalized = normalizeObeliskMessage(r, { stripPrivateTags });
-    if (!normalized.content) continue;
-    if (stripPrivateTags && literalTerms && !matchesLiteralTerms(normalized, literalTerms)) continue;
-    out.push({ ...normalized, turn_index: 0, rank: Number(r.rank ?? 0) });
-    if (out.length >= safeLimit) break;
+  const rawFtsMatcher = shouldStripPrivate && rawFtsExpr ? createRedactedRawFtsMatcher(rawFtsExpr) : null;
+  try {
+    for (const r of rows) {
+      if (isExcluded && isExcluded(r.project)) continue;
+      const normalized = normalizeObeliskMessage(r, { stripPrivateTags: shouldStripPrivate });
+      if (!normalized.content) continue;
+      if (shouldStripPrivate && literalTerms && !matchesLiteralTerms(normalized, literalTerms, matchMode)) continue;
+      if (rawFtsMatcher) {
+        const rawText = String(r.content ?? "");
+        if (stripPrivateTags(rawText) !== rawText && !rawFtsMatcher.matches(normalized.content)) continue;
+      }
+      out.push({ ...normalized, turn_index: 0, rank: Number(r.rank ?? 0) });
+      if (out.length >= safeLimit) break;
+    }
+  } finally {
+    rawFtsMatcher?.close();
   }
   return out;
 }
@@ -291,28 +340,45 @@ function normalizeAndFilterObeliskSearchRows(rows, { isExcluded, stripPrivateTag
 function runObeliskFtsPhase(
   db,
   ftsExpr,
-  { where, params, safeLimit, candidateLimit, stripPrivateTags = true, skipCtePass = false },
+  {
+    where,
+    params,
+    safeLimit,
+    candidateLimit,
+    stripPrivateTags = true,
+    skipCtePass = false,
+    literalTerms = null,
+    matchMode = "all",
+    rawFtsExpr = null,
+  },
 ) {
-  const fallbackLimit = Math.min(Math.max(safeLimit * 4, safeLimit + 16), 400);
   if (!skipCtePass) {
     const fetchLimit = Math.min(Math.max(safeLimit * 2, safeLimit + 8), candidateLimit);
     const rawRows = db.prepare(buildObeliskFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, fetchLimit);
-    const rows = normalizeAndFilterObeliskSearchRows(rawRows, { isExcluded: null, stripPrivateTags, safeLimit });
-    if (rows.length >= safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+    const rows = normalizeAndFilterObeliskSearchRows(rawRows, {
+      isExcluded: null,
+      stripPrivateTags,
+      safeLimit,
+      literalTerms,
+      matchMode,
+      rawFtsExpr,
+    });
+    if (rows.length >= safeLimit || (rawRows.length < fetchLimit && !ftsReachedCandidateCap(db, ftsExpr, candidateLimit))) {
       return rows;
     }
   }
-  const rawFallbackRows = db
-    .prepare(
-      `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
-       FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
-       WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC LIMIT ?`,
-    )
-    .all(ftsExpr, ...params, fallbackLimit);
-  return normalizeAndFilterObeliskSearchRows(rawFallbackRows, {
+  const fallbackStmt = db.prepare(
+    `SELECT ${OBELISK_SEARCH_COLS}, bm25(messages_fts) AS rank
+     FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
+     WHERE messages_fts MATCH ? AND ${where.join(" AND ")} ORDER BY rank ASC, m.timestamp DESC`,
+  );
+  return normalizeAndFilterObeliskSearchRows(fallbackStmt.iterate(ftsExpr, ...params), {
     isExcluded: null,
     stripPrivateTags,
     safeLimit,
+    literalTerms,
+    matchMode,
+    rawFtsExpr,
   });
 }
 
@@ -534,6 +600,8 @@ export function searchObeliskWithDb(
 
   let andExpr = "";
   let orExpr = "";
+  let andTerms = [];
+  let orTerms = [];
   let useLiteralFallback = false;
   let literalTerms = [];
   const cleanQuery = sanitizeSingleLine(query);
@@ -542,8 +610,8 @@ export function searchObeliskWithDb(
     orExpr = String(query || "").trim();
   } else if (cleanQuery) {
     if (isStopwordOnlyQuery(cleanQuery)) return [];
-    const andTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
-    const orTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: true });
+    andTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: false });
+    orTerms = extractQueryTerms(cleanQuery, { includeCjkBigrams: true });
     if (orTerms.length === 0 || hasSymbolBearingTerms(orTerms)) {
       useLiteralFallback = true;
       literalTerms = andTerms;
@@ -579,19 +647,41 @@ export function searchObeliskWithDb(
   }
   if (andExpr) {
     const andRows = runObeliskFtsPhase(db, andExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
+      where,
+      params,
+      safeLimit,
+      candidateLimit,
+      stripPrivateTags,
+      skipCtePass,
+      literalTerms: andTerms,
+      matchMode: "all",
     });
     if (andRows.length >= safeLimit || !orExpr) {
       return andRows;
     }
     const orRows = runObeliskFtsPhase(db, orExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
+      where,
+      params,
+      safeLimit,
+      candidateLimit,
+      stripPrivateTags,
+      skipCtePass,
+      literalTerms: orTerms,
+      matchMode: "any",
     });
     return mergeFtsPhaseRows(andRows, orRows, safeLimit);
   }
   if (orExpr) {
     return runObeliskFtsPhase(db, orExpr, {
-      where, params, safeLimit, candidateLimit, stripPrivateTags, skipCtePass,
+      where,
+      params,
+      safeLimit,
+      candidateLimit,
+      stripPrivateTags,
+      skipCtePass,
+      literalTerms: rawFts ? null : orTerms,
+      matchMode: "any",
+      rawFtsExpr: rawFts ? orExpr : null,
     });
   }
   const stmt = db.prepare(
