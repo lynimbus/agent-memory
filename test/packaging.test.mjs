@@ -92,6 +92,13 @@ test("pkgs/agent-memory-backup/agent-memory-backup.sh exports memory.bundle and 
   assert.match(hmNix, /backup\s*=\s*\{[\s\S]*?dir\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*null;/);
   assert.match(hmNix, /backup\s*=\s*\{[\s\S]*?keep\s*=\s*lib\.mkOption\s*\{[\s\S]*?default\s*=\s*null;/);
   assert.match(hmNix, /launchdStartCalendarInterval\s*=\s*lib\.mkOption/);
+  assert.match(hmNix, /hasEmbeddedCredentials\s*=/);
+  assert.match(hmNix, /assertion\s*=\s*!hasEmbeddedCredentials;/);
+  assert.match(hmNix, /systemd\.user\.services\.agent-memory-backup[\s\S]*?NoNewPrivileges\s*=\s*true;/);
+  assert.match(hmNix, /standardOutPath\s*=\s*lib\.mkOption/);
+  assert.match(hmNix, /standardErrorPath\s*=\s*lib\.mkOption/);
+  assert.match(hmNix, /StandardOutPath\s*=\s*cfg\.backup\.launchd\.standardOutPath;/);
+  assert.match(hmNix, /StandardErrorPath\s*=\s*cfg\.backup\.launchd\.standardErrorPath;/);
   assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin/);
   assert.match(hmNix, /StartCalendarInterval\s*=\s*cfg\.backup\.launchdStartCalendarInterval;/);
   assert.match(hmNix, /launchd\.agents\.agent-memory-backup\s*=\s*lib\.mkIf\s+pkgs\.stdenv\.hostPlatform\.isDarwin\s*\{[\s\S]*?Umask\s*=\s*63;/);

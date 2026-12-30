@@ -413,13 +413,25 @@ Configure defaults in `~/.config/agent-memory/config.json` (or declaratively in 
 
 ### Home Manager Git Hot Backup (`programs.agent-memory.backup`)
 
-Enable `programs.agent-memory.backup` in Home Manager (or run `agent-memory-backup` directly) to periodically back up your memory store to a Git repository subdirectory:
+Enable `programs.agent-memory.backup` in Home Manager (or run `agent-memory-backup` directly) to periodically back up, verify, and restore your memory store via a Git repository subdirectory:
 
 - Uses single-pass `sqlite3` `VACUUM INTO` + `PRAGMA quick_check` + `zstd` compression to safely hot-backup `archive.sqlite` as `archive.sqlite.zst` (including active WAL entries) without copying live WAL/SHM files.
 - Computes a scoped source fingerprint (metadata for `archive.sqlite`, `archive.sqlite-wal`, `RECENT.md`, `state.json`, synced files under `memory/`, and `memory/.git` refs, keyed to repo/branch/subdir/commit) before exporting, so unchanged runs exit immediately without running SQLite export, `zstd`, or `git bundle create`, and partial updates skip untouched artifacts.
 - Syncs `memory/` (`MEMORY.md`, `INDEX.md`, excluding nested `.git` and lock/temp files), exports `memory.bundle` for Git history, copies `RECENT.md` and `state.json` (if present), and writes a version 1 `manifest.json` with byte sizes and SHA-256 checksums.
 - Uses `git sparse-checkout` and `git add -A -- <subdir>` inside a reusable local cache (`~/.cache/agent-memory-backup`) guarded by `flock`, so sibling directories in a shared backup repo (e.g. `alma/`) are never touched.
-- Commits and pushes only when changes exist, recording the updated fingerprint only after push (or remote parity) succeeds, with automatic fetch + rebase retries on non-fast-forward pushes.
+- Bootstraps empty remote branches automatically, redacts embedded credentials from any logged URLs, and retries non-fast-forward pushes with automatic fetch + rebase.
+- Home Manager hardening rejects embedded credentials in `programs.agent-memory.backup.repo`, sets `NoNewPrivileges = true` on Linux systemd units, and supports optional `programs.agent-memory.backup.launchd.standardOutPath` / `standardErrorPath` log paths on macOS.
+
+```bash
+agent-memory-backup --help                         # Show usage and environment/config options
+agent-memory-backup --status                       # Print resolved config (with redacted repo URL) and directory status
+agent-memory-backup --dry-run                      # Preview planned Git backup changes without committing or pushing
+agent-memory-backup [backup]                       # Run an incremental Git backup (default when invoked with no arguments)
+agent-memory-backup verify [--ref <commit>]        # Verify manifest checksums, symlinks, memory.bundle, and archive.sqlite.zst
+agent-memory-backup restore --dry-run [--ref <c>]  # Preview a Git restore without modifying DATA_DIR
+agent-memory-backup restore [--ref <commit>]       # Verify, save a pre-restore safety copy, restore atomically, and roll back on error
+agent-memory-backup --config ~/.config/agent-memory-backup/config.env --status
+```
 
 ### Restoring from Local or Git Backups (`agent-memory restore`)
 

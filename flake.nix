@@ -150,6 +150,10 @@
                 backup = {
                   enable = true;
                   repo = backupRepo;
+                  launchd = {
+                    standardOutPath = "/tmp/agent-memory-backup.out.log";
+                    standardErrorPath = "/tmp/agent-memory-backup.err.log";
+                  };
                 };
               };
             }
@@ -158,6 +162,24 @@
           hmEmptyBackupRepoEval = mkHmEval pkgs [
             {
               programs.agent-memory.backup.enable = true;
+            }
+          ];
+
+          hmEmbeddedCredsRepoEval = mkHmEval pkgs [
+            {
+              programs.agent-memory.backup = {
+                enable = true;
+                repo = "https://user:secret@github.com/example/backup.git";
+              };
+            }
+          ];
+
+          hmEmbeddedSshCredsRepoEval = mkHmEval pkgs [
+            {
+              programs.agent-memory.backup = {
+                enable = true;
+                repo = "ssh://user:secret@github.com/example/backup.git";
+              };
             }
           ];
 
@@ -179,6 +201,8 @@
           linuxConfigJson = hmLinuxEval.config.xdg.configFile."agent-memory/config.json".text;
           darwinConfigJson = hmDarwinEval.config.xdg.configFile."agent-memory/config.json".text;
           emptyRepoErrors = failedAssertions hmEmptyBackupRepoEval;
+          embeddedCredsErrors = failedAssertions hmEmbeddedCredsRepoEval;
+          embeddedSshCredsErrors = failedAssertions hmEmbeddedSshCredsRepoEval;
           apiKeyErrors = failedAssertions hmRemovedApiKeyEval;
         in
         {
@@ -208,6 +232,7 @@
             assert linuxServices.agent-memory-archive.Service.UMask == "0077";
             assert linuxServices.agent-memory-dream.Service.UMask == "0077";
             assert linuxServices.agent-memory-backup.Service.UMask == "0077";
+            assert linuxServices.agent-memory-backup.Service.NoNewPrivileges == true;
             assert linuxTimers ? agent-memory-archive;
             assert linuxTimers ? agent-memory-dream;
             assert linuxTimers ? agent-memory-backup;
@@ -223,9 +248,13 @@
             assert darwinBackupCfg.ProcessType == "Background";
             assert darwinBackupCfg.Umask == 63;
             assert darwinBackupCfg.StartCalendarInterval == expectedBackupSchedule;
+            assert darwinBackupCfg.StandardOutPath == "/tmp/agent-memory-backup.out.log";
+            assert darwinBackupCfg.StandardErrorPath == "/tmp/agent-memory-backup.err.log";
             assert darwinBackupEnv.AGENT_MEMORY_BACKUP_REPO == backupRepo;
             assert !(hmDarwinEval.config.systemd.user.services ? agent-memory-backup);
             assert lib.any (a: lib.hasInfix "backup.repo" a.message) emptyRepoErrors;
+            assert lib.any (a: lib.hasInfix "embed credentials" a.message) embeddedCredsErrors;
+            assert lib.any (a: lib.hasInfix "embed credentials" a.message) embeddedSshCredsErrors;
             assert lib.any (a: lib.hasInfix "apiKey" a.message) apiKeyErrors;
             pkgs.runCommandLocal "home-manager-eval" { nativeBuildInputs = [ jq ]; } ''
               set -euo pipefail
@@ -442,6 +471,49 @@
                   exit 1
                 fi
                 grep -q "auth/network/remote error" "$TMPDIR/auth.err"
+                git -C "$CACHE_DIR/repo" remote set-url --push origin "file://$BARE_REPO"
+
+                # 10. CLI flags (--help, --status, --dry-run, invalid flags) do not commit or push, and credentials are redacted.
+                HEAD_CLI_BEFORE="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
+                agent-memory-backup --help | grep -q "Usage: agent-memory-backup"
+                STATUS_OUT="$(AGENT_MEMORY_BACKUP_REPO="https://alice:super-secret@example.com/backup.git" agent-memory-backup --status)"
+                echo "$STATUS_OUT" | grep -q "https://<REDACTED>@example.com/backup.git"
+                if echo "$STATUS_OUT" | grep -q "super-secret"; then
+                  echo "Expected --status to redact credentials" >&2
+                  exit 1
+                fi
+                agent-memory-backup --dry-run | grep -q "\[dry-run\]"
+                if agent-memory-backup --unknown-flag 2>"$TMPDIR/badflag.err"; then
+                  echo "Expected unknown flag to fail" >&2
+                  exit 1
+                fi
+                grep -q "unknown option" "$TMPDIR/badflag.err"
+                test "$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)" = "$HEAD_CLI_BEFORE"
+
+                # 11. Empty remote branch bootstrap pushes initial snapshot with manifest.json and archive.sqlite.zst.
+                EMPTY_BARE="$TMPDIR/empty-backup.git"
+                EMPTY_CACHE="$TMPDIR/empty-cache"
+                git init --bare "$EMPTY_BARE" >/dev/null
+                AGENT_MEMORY_BACKUP_REPO="file://$EMPTY_BARE" AGENT_MEMORY_BACKUP_CACHE="$EMPTY_CACHE" agent-memory-backup | grep -q "pushed to"
+                AGENT_MEMORY_BACKUP_REPO="file://$EMPTY_BARE" AGENT_MEMORY_BACKUP_CACHE="$EMPTY_CACHE" agent-memory-backup verify | grep -q "verify ok"
+
+                # 12. verify & restore (--ref, stale WAL/SHM cleanup, PRAGMA quick_check, pre-restore copy).
+                GOOD_REF="$(git --git-dir="$BARE_REPO" rev-parse refs/heads/main)"
+                agent-memory-backup verify --ref "$GOOD_REF" | grep -q "verify ok"
+                CLI_RESTORE_DIR="$TMPDIR/cli-restore-data"
+                mkdir -p "$CLI_RESTORE_DIR"
+                printf 'stale-wal' > "$CLI_RESTORE_DIR/archive.sqlite-wal"
+                printf 'stale-shm' > "$CLI_RESTORE_DIR/archive.sqlite-shm"
+                AGENT_MEMORY_DATA_DIR="$CLI_RESTORE_DIR" agent-memory-backup restore --dry-run --ref "$GOOD_REF" | grep -q "\[dry-run\]"
+                test -f "$CLI_RESTORE_DIR/archive.sqlite-wal"
+                AGENT_MEMORY_DATA_DIR="$CLI_RESTORE_DIR" agent-memory-backup restore --ref "$GOOD_REF" | grep -q "restored snapshot"
+                test ! -e "$CLI_RESTORE_DIR/archive.sqlite-wal"
+                test ! -e "$CLI_RESTORE_DIR/archive.sqlite-shm"
+                test "$(sqlite3 "$CLI_RESTORE_DIR/archive.sqlite" "PRAGMA quick_check;")" = "ok"
+                test "$(sqlite3 "$CLI_RESTORE_DIR/archive.sqlite" "SELECT body FROM t WHERE id = 1;")" = "hello-backup"
+                test -d "$CLI_RESTORE_DIR/memory/.git"
+                test -f "$CLI_RESTORE_DIR/RECENT.md"
+                test -f "$CLI_RESTORE_DIR/state.json"
 
                 touch $out
               '';

@@ -15,6 +15,10 @@ let
     "compact"
   ];
 
+  hasEmbeddedCredentials =
+    builtins.match "^https?://[^/@]+@.*" cfg.backup.repo != null
+    || builtins.match "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/@]*:[^/@]+@.*" cfg.backup.repo != null;
+
   configJson = builtins.toJSON {
     dataDir = cfg.dataDir;
     apiUrl = cfg.apiUrl;
@@ -701,6 +705,20 @@ in
         description = "macOS launchd StartCalendarInterval entries for periodic agent-memory-backup.";
       };
 
+      launchd = {
+        standardOutPath = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional path for the macOS launchd agent StandardOutPath log file.";
+        };
+
+        standardErrorPath = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional path for the macOS launchd agent StandardErrorPath log file.";
+        };
+      };
+
       cacheDir = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -826,6 +844,10 @@ in
           assertion = cfg.backup.repo != "";
           message = "programs.agent-memory.backup.repo must be set when programs.agent-memory.backup.enable is true.";
         }
+        {
+          assertion = !hasEmbeddedCredentials;
+          message = "programs.agent-memory.backup.repo must not embed credentials in the URL because it is stored in the Nix store and service configuration; use SSH keys or a Git credential helper instead.";
+        }
       ];
 
       home.packages = [ cfg.backup.package ];
@@ -840,6 +862,7 @@ in
         Service = {
           Type = "oneshot";
           UMask = "0077";
+          NoNewPrivileges = true;
           ExecStart = "${cfg.backup.package}/bin/agent-memory-backup";
           Restart = "on-failure";
           RestartSec = "10min";
@@ -886,6 +909,12 @@ in
           StartCalendarInterval = cfg.backup.launchdStartCalendarInterval;
           ProcessType = "Background";
           Umask = 63;
+        }
+        // lib.optionalAttrs (cfg.backup.launchd.standardOutPath != null) {
+          StandardOutPath = cfg.backup.launchd.standardOutPath;
+        }
+        // lib.optionalAttrs (cfg.backup.launchd.standardErrorPath != null) {
+          StandardErrorPath = cfg.backup.launchd.standardErrorPath;
         };
       };
     })
