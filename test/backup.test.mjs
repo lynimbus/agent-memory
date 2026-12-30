@@ -999,3 +999,104 @@ test("restoreBackup runs verifySqliteIntegrity once outside locks, supports --fo
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("CLI restore completes backup restoration, omits 'Targets refreshed.' in TTY output, logs to stderr, and exits 1 when target refresh fails", async () => {
+  const { root, cfg } = makeFixture();
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const cfgPath = path.join(root, "restore-target-err-config.json");
+  const almaDir = cfg.targets.alma.dir;
+  const almaMemoryPath = cfg.targets.alma.memoryFile;
+  const piDir = cfg.targets.pi.dir;
+  const piAgentsPath = cfg.targets.pi.agentsFile;
+
+  try {
+    collectAll(cfg);
+    await runDreaming(cfg, {
+      callApi: async () => ({
+        memory_md: "## Profile\n- Restored snapshot memory",
+        index_md: "- [2026-12-23 | alma | alma:t1] restored",
+        summary: "snapshot commit",
+      }),
+    });
+
+    fs.mkdirSync(almaDir, { recursive: true });
+    fs.mkdirSync(piDir, { recursive: true });
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        sources: {
+          alma: { enable: false },
+          obelisk: { enable: false },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+        targets: {
+          alma: { enable: true, dir: almaDir, memoryFile: almaMemoryPath },
+          pi: { enable: true, dir: piDir, agentsFile: piAgentsPath },
+          antigravity: { enable: false },
+          claude: { enable: false },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    const bakRes = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "backup", "run", "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(bakRes.status, 0, bakRes.stderr);
+    const snapDir = JSON.parse(bakRes.stdout).snapshot.path;
+
+    // Overwrite live MEMORY.md to verify restore completes even when target refresh fails
+    fs.writeFileSync(cfg.memoryMdPath, "## Profile\n- Corrupted live state\n", { mode: 0o600 });
+
+    // Point almaMemoryPath to a directory so target refresh fails deterministically
+    fs.rmSync(almaMemoryPath, { recursive: true, force: true });
+    fs.mkdirSync(almaMemoryPath, { recursive: true });
+
+    const restoreErrRes = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "restore", snapDir, "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(restoreErrRes.status, 1);
+    assert.ok(
+      restoreErrRes.stderr.includes(almaMemoryPath),
+      `expected stderr to include ${almaMemoryPath}, got: ${restoreErrRes.stderr}`,
+    );
+
+    // Primary restore mutation must succeed despite target refresh failure
+    assert.match(fs.readFileSync(cfg.memoryMdPath, "utf8"), /Restored snapshot memory/);
+    assert.match(fs.readFileSync(piAgentsPath, "utf8"), /Restored snapshot memory/);
+
+    const restoreErrJson = JSON.parse(restoreErrRes.stdout);
+    assert.ok(restoreErrJson.inject.results.alma.error);
+
+    const errTty = formatOutput("restore", restoreErrJson, { isTTY: true });
+    assert.match(errTty, /^Restore complete/m);
+    assert.doesNotMatch(errTty, /  Targets refreshed\./);
+    assert.match(errTty, /  Target refresh errors:/);
+    assert.ok(errTty.includes(almaMemoryPath));
+    assert.ok(errTty.includes(restoreErrJson.inject.results.alma.error));
+
+    // Clean restore exits 0 and prints "  Targets refreshed."
+    fs.rmSync(almaMemoryPath, { recursive: true, force: true });
+    const cleanRestoreRes = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "restore", snapDir, "--json", "--config", cfgPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(cleanRestoreRes.status, 0, cleanRestoreRes.stderr);
+    const cleanTty = formatOutput("restore", JSON.parse(cleanRestoreRes.stdout), { isTTY: true });
+    assert.match(cleanTty, /  Targets refreshed\./);
+    assert.doesNotMatch(cleanTty, /Target refresh errors:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

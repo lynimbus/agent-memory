@@ -1,5 +1,38 @@
 import path from "node:path";
 
+/**
+ * Inspects any target result tree returned by `runTargetStep`, `injectTargets`,
+ * `installTargetIntegrations`, or `uninstallTargetIntegrations` and returns
+ * structured error records `{ target, path, message }`.
+ *
+ * Skipped targets (such as offline Alma settings `{ skipped: true, reason }`)
+ * without an `.error` string are ignored.
+ */
+export function collectTargetErrors(resultTree, prefix = "") {
+  const errors = [];
+  const walk = (node, currentPrefix) => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return;
+    if (typeof node.error === "string" && node.error.trim()) {
+      errors.push({
+        target: currentPrefix || null,
+        path: typeof node.path === "string" && node.path ? node.path : null,
+        message: node.error.trim(),
+      });
+      return;
+    }
+    for (const [key, val] of Object.entries(node)) {
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      if (key === "results" && !currentPrefix) {
+        walk(val, "");
+      } else {
+        walk(val, currentPrefix ? `${currentPrefix}.${key}` : key);
+      }
+    }
+  };
+  walk(resultTree, prefix);
+  return errors;
+}
+
 function formatBytes(n) {
   const num = Number(n) || 0;
   if (num < 1024) return `${num} B`;
@@ -95,7 +128,16 @@ export function formatRestoreTty(data) {
     lines.push(`  Removed WAL/SHM sidecars: ${data.removedSidecars.map((f) => path.basename(f)).join(", ")}`);
   }
   if (data?.inject) {
-    lines.push("  Targets refreshed.");
+    const targetErrors = collectTargetErrors(data.inject.results ?? data.inject);
+    if (targetErrors.length > 0) {
+      lines.push("  Target refresh errors:");
+      for (const err of targetErrors) {
+        const targetLabel = err.target || "target";
+        lines.push(`    - ${targetLabel}: error (${err.message})${err.path ? ` [${err.path}]` : ""}`);
+      }
+    } else {
+      lines.push("  Targets refreshed.");
+    }
   } else {
     lines.push("  Targets: skipped (--no-inject)");
   }
