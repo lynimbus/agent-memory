@@ -10,10 +10,15 @@ import { runRollbackCommand } from "../bin/agent-memory.mjs";
 import { collectAll } from "../src/collectors.mjs";
 import {
   DEFAULT_CONFIG,
+  buildNormalizedProjectFilterSql,
+  buildProjectFilterSql,
+  compileProjectMatcher,
   isEnabled,
   isProjectExcluded,
   loadConfig,
+  matchesProjectFilter,
   normalizeExcludedProjects,
+  normalizeProjectPath,
 } from "../src/config.mjs";
 import { formatConfigView } from "../src/doctor-format.mjs";
 import { runDreaming, synthesizeDreaming } from "../src/dreaming.mjs";
@@ -1234,4 +1239,72 @@ test("dreaming and recommender share symmetric apiUrl/apiKeyFile/model overrides
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("normalizeProjectPath canonicalizes dot segments, preserves globs and Windows drive prefixes, and rejects bare dot collapses", () => {
+  const home = normalizeProjectPath(os.homedir());
+
+  // 1. Canonicalizes '.' and '..' segments and mixed separators
+  assert.equal(normalizeProjectPath("/tmp/public/../secret-project"), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("/tmp/./secret-project"), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("/tmp/secret-project/."), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("/tmp/secret-project/./"), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("/tmp//public///../secret-project/"), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("\\tmp\\public\\..\\secret-project"), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("/tmp\\public/..\\secret-project/."), "/tmp/secret-project");
+  assert.equal(normalizeProjectPath("~/work/public/../secret-repo"), `${home}/work/secret-repo`);
+  assert.equal(normalizeProjectPath("~\\work\\./secret-repo\\"), `${home}/work/secret-repo`);
+  assert.equal(normalizeProjectPath("/"), "/");
+  assert.equal(normalizeProjectPath("/.."), "/");
+  assert.equal(normalizeProjectPath("/."), "/");
+
+  // 2. Preserves Windows drive-letter prefixes
+  assert.equal(normalizeProjectPath("C:/repo"), "C:/repo");
+  assert.equal(normalizeProjectPath("C:\\repo\\"), "C:/repo");
+  assert.equal(normalizeProjectPath("C:\\repo\\sub\\..\\secret"), "C:/repo/secret");
+  assert.equal(normalizeProjectPath("C:/public/../secret-project"), "C:/secret-project");
+  assert.equal(normalizeProjectPath("C:/../secret-project"), "C:/secret-project");
+  assert.equal(normalizeProjectPath("C:/"), "C:");
+
+  // 3. Preserves valid glob patterns and relative basenames
+  assert.equal(normalizeProjectPath("**/secret/**"), "**/secret/**");
+  assert.equal(normalizeProjectPath("foo/*/bar"), "foo/*/bar");
+  assert.equal(normalizeProjectPath("/srv/clients/acme-*"), "/srv/clients/acme-*");
+  assert.equal(normalizeProjectPath("secret-project"), "secret-project");
+  assert.equal(normalizeProjectPath("foo/?/bar"), "foo/?/bar");
+  assert.equal(normalizeProjectPath("./secret-project"), "secret-project");
+
+  // 4. Bare '.' / '..'-only / empty collapses return "" and cannot match arbitrary projects
+  for (const degenerate of ["", "   ", ".", "./", "./.", "a/..", "./a/..", "..", "../", "../..", "a/../.."]) {
+    assert.equal(normalizeProjectPath(degenerate), "", `expected empty string for ${JSON.stringify(degenerate)}`);
+  }
+  assert.deepEqual(normalizeExcludedProjects([".", "..", "a/..", "../..", ""]), []);
+  assert.equal(isProjectExcluded("/tmp/anything", [".", "..", "a/.."]), false);
+  assert.equal(isProjectExcluded(".", ["/tmp/secret-project"]), false);
+
+  // 5. isProjectExcluded and compileProjectMatcher enforce canonicalized dot-segment paths
+  assert.equal(isProjectExcluded("/tmp/public/../secret-project", ["/tmp/secret-project"]), true);
+  assert.equal(isProjectExcluded("/tmp/./secret-project", ["/tmp/secret-project"]), true);
+  assert.equal(isProjectExcluded("/tmp/secret-project/.", ["/tmp/secret-project"]), true);
+  assert.equal(isProjectExcluded("/tmp/secret-project/sub/..", ["/tmp/secret-project"]), true);
+  assert.equal(isProjectExcluded("\\tmp\\public\\..\\secret-project", ["/tmp/secret-project"]), true);
+  assert.equal(isProjectExcluded("/tmp/secret-project", ["/tmp/public/../secret-project"]), true);
+  assert.equal(isProjectExcluded("C:\\public\\..\\secret-repo\\src", ["C:/secret-repo"]), true);
+  assert.equal(isProjectExcluded("/opt/a/public/../secret/notes", ["**/secret/**"]), true);
+  assert.equal(isProjectExcluded("/home/dev/public/../secret-project", ["secret-project"]), true);
+  assert.equal(isProjectExcluded("../secret-project", ["secret-project"]), true);
+  assert.equal(isProjectExcluded("/tmp/secret-project/../public", ["/tmp/secret-project"]), false);
+
+  const matcher = compileProjectMatcher(["/tmp/secret-project", "C:/private-repo", "secret-base"]);
+  assert.equal(matcher("/tmp/public/../secret-project/nested"), true);
+  assert.equal(matcher("C:\\work\\..\\private-repo"), true);
+  assert.equal(matcher("/var/repos/x/../secret-base"), true);
+  assert.equal(matcher("/tmp/secret-project/../allowed"), false);
+
+  // 6. matchesProjectFilter and SQL builders canonicalize dot-segment paths
+  assert.equal(matchesProjectFilter("/repos/public/../alpha", "/repos/alpha"), true);
+  assert.equal(matchesProjectFilter("/repos/alpha", "/repos/public/../alpha"), true);
+  assert.equal(matchesProjectFilter("/repos/./alpha/sub", "/repos/alpha"), true);
+  assert.equal(buildProjectFilterSql("project", "/repos/public/../alpha").params[0], "/repos/alpha");
+  assert.equal(buildNormalizedProjectFilterSql("project_norm", "/repos/public/../alpha").params[0], "/repos/alpha");
 });

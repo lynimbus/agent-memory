@@ -1059,7 +1059,7 @@ export function saveExplicitMemory(
   const rawProject =
     shouldStripPrivate && project !== null && project !== undefined ? stripPrivateTagBlocks(project) : project;
   const cleanCategory = normalizeOptionalTag(rawCategory);
-  const cleanProject = normalizeOptionalTag(rawProject);
+  const cleanProject = normalizeProjectPath(normalizeOptionalTag(rawProject)) || null;
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
   const memId = id ? sanitizeSingleLine(id) : `mem_${crypto.randomBytes(6).toString("hex")}`;
   const searchText = segmentForFts([cleanContent, cleanCategory, cleanProject].filter(Boolean).join(" "));
@@ -1102,7 +1102,7 @@ export function listExplicitMemories(
     where.push("LOWER(category) = LOWER(?)");
     params.push(cleanCategory);
   }
-  const cleanProject = normalizeOptionalTag(project);
+  const cleanProject = normalizeProjectPath(normalizeOptionalTag(project)) || null;
   if (cleanProject) {
     where.push("LOWER(project) = LOWER(?)");
     params.push(cleanProject);
@@ -1136,7 +1136,7 @@ function matchExplicitRowsByCriteria(
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
   const cleanCategory = normalizeOptionalTag(category);
-  const cleanProject = normalizeOptionalTag(project);
+  const cleanProject = normalizeProjectPath(normalizeOptionalTag(project)) || null;
 
   if (cleanId) {
     const row = db.prepare(
@@ -1253,7 +1253,7 @@ export function editExplicitMemory(
       ? (clearCategory || category === null ? null : normalizeOptionalTag(category))
       : (existing.category || null);
     const nextProject = hasProject
-      ? (clearProject || project === null ? null : normalizeOptionalTag(project))
+      ? (clearProject || project === null ? null : (normalizeProjectPath(normalizeOptionalTag(project)) || null))
       : (existing.project || null);
     const searchText = segmentForFts([nextContent, nextCategory, nextProject].filter(Boolean).join(" "));
 
