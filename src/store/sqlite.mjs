@@ -414,8 +414,30 @@ export function ingestBatch(
 const LOCAL_SEARCH_COLS =
   "m.id, m.session_id, m.turn_index, m.source, m.role, m.content, m.created_at, m.created_at_ms, s.title AS session_title, s.project";
 
-export function buildLocalFtsSearchSql(whereClauses = []) {
+export function normalizeMaxPerSession(value) {
+  if (value === null || value === undefined || value === false) return null;
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function buildLocalFtsSearchSql(whereClauses = [], { maxPerSession = null } = {}) {
   const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+  if (normalizeMaxPerSession(maxPerSession) !== null) {
+    return `WITH hits AS (
+             SELECT rowid, bm25(messages_fts) AS rank FROM messages_fts
+             WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?
+           ),
+           ranked AS (
+             SELECT ${LOCAL_SEARCH_COLS}, hits.rank,
+                    ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY hits.rank ASC, m.created_at_ms DESC) AS session_rn
+             FROM hits JOIN messages m ON m.rowid = hits.rowid LEFT JOIN sessions s ON s.id = m.session_id
+             ${whereSql}
+           )
+           SELECT id, session_id, turn_index, source, role, content, created_at, created_at_ms, session_title, project, rank
+           FROM ranked
+           WHERE session_rn <= ?
+           ORDER BY rank ASC, created_at_ms DESC LIMIT ?`;
+  }
   return `WITH hits AS (
            SELECT rowid, bm25(messages_fts) AS rank FROM messages_fts
            WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?
@@ -519,16 +541,46 @@ function buildLocalSearchWhere({ since, until, source, sessionIds = null }) {
   return { where, params, hasDateFilter: sinceMs !== null || untilMs !== null };
 }
 
-export function mergeFtsPhaseRows(primaryRows, fallbackRows, safeLimit) {
-  if (primaryRows.length === 0) return fallbackRows.slice(0, safeLimit);
-  const merged = primaryRows.slice(0, safeLimit);
-  if (merged.length >= safeLimit) return merged;
-  const seen = new Set(merged.map((r) => r.id));
-  for (const row of fallbackRows) {
-    if (seen.has(row.id)) continue;
+export function mergeFtsPhaseRows(primaryRows, fallbackRows, safeLimit, { maxPerSession = null } = {}) {
+  const sessionCap = normalizeMaxPerSession(maxPerSession);
+  if (sessionCap === null) {
+    if (primaryRows.length === 0) return fallbackRows.slice(0, safeLimit);
+    const merged = primaryRows.slice(0, safeLimit);
+    if (merged.length >= safeLimit) return merged;
+    const seen = new Set(merged.map((r) => r.id));
+    for (const row of fallbackRows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      merged.push(row);
+      if (merged.length >= safeLimit) break;
+    }
+    return merged;
+  }
+
+  const merged = [];
+  const seen = new Set();
+  const sessionCounts = new Map();
+  const tryPush = (row) => {
+    if (seen.has(row.id)) return false;
+    const sid = row.session_id;
+    if (sid !== undefined && sid !== null) {
+      const count = sessionCounts.get(sid) ?? 0;
+      if (count >= sessionCap) return false;
+      sessionCounts.set(sid, count + 1);
+    }
     seen.add(row.id);
     merged.push(row);
+    return true;
+  };
+
+  for (const row of primaryRows) {
     if (merged.length >= safeLimit) break;
+    tryPush(row);
+  }
+  if (merged.length >= safeLimit) return merged;
+  for (const row of fallbackRows) {
+    if (merged.length >= safeLimit) break;
+    tryPush(row);
   }
   return merged;
 }
@@ -624,6 +676,7 @@ function runLocalFtsPhase(
     where,
     params,
     safeLimit,
+    maxPerSession = null,
     skipCtePass = false,
     sparseSessionIds = null,
     rowidBounds = null,
@@ -631,6 +684,8 @@ function runLocalFtsPhase(
     baseParams = [],
   },
 ) {
+  const safeMaxPerSession = normalizeMaxPerSession(maxPerSession);
+
   // Fast FTS5 rowid pre-check for tiny eligible session sets (e.g., sparse cwd):
   // avoids scanning 40k+ FTS5 postings when 0 or 1 rows match in the eligible sessions.
   if (sparseSessionIds) {
@@ -657,10 +712,14 @@ function runLocalFtsPhase(
   }
 
   const hasFilters = where.length > 0;
+  const needsWidenedCte = hasFilters || safeMaxPerSession !== null;
   if (!skipCtePass) {
-    const candidateLimit = hasFilters ? Math.min(safeLimit * 10, 1000) : safeLimit;
-    const rows = db.prepare(buildLocalFtsSearchSql(where)).all(ftsExpr, candidateLimit, ...params, safeLimit);
-    if (!hasFilters || rows.length >= safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
+    const candidateLimit = needsWidenedCte ? Math.min(safeLimit * 10, 1000) : safeLimit;
+    const sql = buildLocalFtsSearchSql(where, { maxPerSession: safeMaxPerSession });
+    const rows = safeMaxPerSession !== null
+      ? db.prepare(sql).all(ftsExpr, candidateLimit, ...params, safeMaxPerSession, safeLimit)
+      : db.prepare(sql).all(ftsExpr, candidateLimit, ...params, safeLimit);
+    if (!needsWidenedCte || rows.length >= safeLimit || !ftsReachedCandidateCap(db, ftsExpr, candidateLimit)) {
       return rows;
     }
   }
@@ -676,6 +735,25 @@ function runLocalFtsPhase(
     fallbackParams.push(...params);
   }
   const fallbackWhere = fallbackWhereClauses.length > 0 ? ` AND ${fallbackWhereClauses.join(" AND ")}` : "";
+  if (safeMaxPerSession !== null) {
+    return db
+      .prepare(
+        `WITH matched AS (
+           SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
+           FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid LEFT JOIN sessions s ON s.id = m.session_id
+           WHERE messages_fts MATCH ?${fallbackWhere}
+         ),
+         ranked AS (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY rank ASC, created_at_ms DESC) AS session_rn
+           FROM matched
+         )
+         SELECT id, session_id, turn_index, source, role, content, created_at, created_at_ms, session_title, project, rank
+         FROM ranked
+         WHERE session_rn <= ?
+         ORDER BY rank ASC, created_at_ms DESC LIMIT ?`,
+      )
+      .all(...fallbackParams, safeMaxPerSession, safeLimit);
+  }
   return db
     .prepare(
       `SELECT ${LOCAL_SEARCH_COLS}, bm25(messages_fts) AS rank
@@ -826,6 +904,7 @@ export function searchLocalDb(
     project = null,
     allowAncestor = false,
     limit = 15,
+    maxPerSession = null,
     rawFts = false,
     excludedProjects = [],
   } = {},
@@ -839,6 +918,7 @@ export function searchLocalDb(
   }
 
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+  const safeMaxPerSession = normalizeMaxPerSession(maxPerSession);
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const sessionFilter = resolveEligibleLocalSessionIds(db, { project, allowAncestor, isExcluded });
   if (sessionFilter.active && sessionFilter.ids.length === 0) {
@@ -858,7 +938,7 @@ export function searchLocalDb(
     } else {
       const ftsPlan = resolveLocalFtsFilterPlan(db, { baseWhere, baseParams, hasDateFilter, sessionFilter });
       if (ftsPlan.empty) return [];
-      const ftsOpts = { where, params, safeLimit, ...ftsPlan, baseWhere, baseParams };
+      const ftsOpts = { where, params, safeLimit, maxPerSession: safeMaxPerSession, ...ftsPlan, baseWhere, baseParams };
       rows = runLocalFtsPhase(db, ftsExpr, ftsOpts);
     }
   } else if (!cleanQuery) {
@@ -871,7 +951,7 @@ export function searchLocalDb(
     } else {
       const ftsPlan = resolveLocalFtsFilterPlan(db, { baseWhere, baseParams, hasDateFilter, sessionFilter });
       if (ftsPlan.empty) return [];
-      const ftsOpts = { where, params, safeLimit, ...ftsPlan, baseWhere, baseParams };
+      const ftsOpts = { where, params, safeLimit, maxPerSession: safeMaxPerSession, ...ftsPlan, baseWhere, baseParams };
       if (terms.length === 1) {
         rows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
       } else {
@@ -880,7 +960,7 @@ export function searchLocalDb(
           rows = andRows;
         } else {
           const orRows = runLocalFtsPhase(db, formatFtsTerms(terms, "or"), ftsOpts);
-          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit, { maxPerSession: safeMaxPerSession });
         }
       }
     }
@@ -1636,8 +1716,19 @@ export function searchExplicitMemoriesDb(
       const terms = extractQueryTerms(cleanQuery);
       if (terms.length === 0 || hasSymbolBearingTerms(terms)) {
         rows = runLiteralFallbackWithSymbols(cleanQuery, literalTerms, safeLimit, runLiteralPhase);
-      } else {
+      } else if (terms.length === 1) {
         rows = runFts(formatFtsTerms(terms, "or"));
+      } else {
+        const andRows = runFts(formatFtsTerms(terms, "and"));
+        if (andRows.length >= safeLimit) {
+          rows = andRows;
+        } else {
+          const orRows = runFts(formatFtsTerms(terms, "or")).map((row) => ({
+            ...row,
+            _orFallback: true,
+          }));
+          rows = mergeFtsPhaseRows(andRows, orRows, safeLimit);
+        }
       }
     }
   }
@@ -1658,5 +1749,6 @@ export function searchExplicitMemoriesDb(
     updated_at_ms: Number(r.updated_at_ms),
     rank: Number(r.rank ?? 0),
     explicit: true,
+    ...(r._orFallback ? { _ftsFallback: true } : {}),
   }));
 }

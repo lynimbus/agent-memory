@@ -278,6 +278,7 @@ function listSessions(ctx, opts = {}) {
 
 const RRF_K = 60;
 const RRF_EXPLICIT_WEIGHT = 1.02;
+const RRF_EXPLICIT_FALLBACK_WEIGHT = 0.75;
 const RRF_ARCHIVE_WEIGHT = 1;
 
 function fuseFederatedSearchHits({ explicitHits, localHits, obHits, hasQuery, limit }) {
@@ -292,9 +293,11 @@ function fuseFederatedSearchHits({ explicitHits, localHits, obHits, hasQuery, li
   });
 
   const entries = [];
-  const pushProviderHits = (hits, providerOrder, weight) => {
+  const pushProviderHits = (hits, providerOrder, resolveWeight) => {
     for (let providerRank = 0; providerRank < hits.length; providerRank += 1) {
-      const hit = hits[providerRank];
+      const rawHit = hits[providerRank];
+      const weight = typeof resolveWeight === "function" ? resolveWeight(rawHit) : resolveWeight;
+      const { _ftsFallback, ...hit } = rawHit;
       entries.push({
         hit: { ...hit, provider_rank: providerRank },
         providerOrder,
@@ -305,7 +308,11 @@ function fuseFederatedSearchHits({ explicitHits, localHits, obHits, hasQuery, li
     }
   };
 
-  pushProviderHits(explicitHits, 0, RRF_EXPLICIT_WEIGHT);
+  pushProviderHits(
+    explicitHits,
+    0,
+    (hit) => (hit._ftsFallback ? RRF_EXPLICIT_FALLBACK_WEIGHT : RRF_EXPLICIT_WEIGHT),
+  );
   pushProviderHits(localHits, 1, RRF_ARCHIVE_WEIGHT);
   pushProviderHits(dedupedObHits, 2, RRF_ARCHIVE_WEIGHT);
 
@@ -340,6 +347,7 @@ export function searchArchiveWithProviders(
     allowAncestor = false,
     includeGlobalExplicit = false,
     limit = 15,
+    maxPerSession = null,
     includeObelisk = true,
     rawFts = false,
     onWarning = null,
@@ -377,6 +385,7 @@ export function searchArchiveWithProviders(
                 project,
                 allowAncestor,
                 limit: safeLimit,
+                maxPerSession,
                 rawFts,
                 excludedProjects,
               })
@@ -399,6 +408,7 @@ export function searchArchiveWithProviders(
               project,
               allowAncestor,
               limit: safeLimit,
+              maxPerSession,
               rawFts,
               excludedProjects,
               stripPrivateTags,

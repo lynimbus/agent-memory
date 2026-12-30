@@ -2438,10 +2438,18 @@ test("MCP read worker auto-restarts on unexpected exit while rejecting only in-f
     const tid1 = getReadWorkerThreadId();
     assert.ok(Number.isInteger(tid1) && tid1 > 0);
 
-    // Queue an in-flight request and immediately terminate the worker unexpectedly
-    const inFlight = store.sessionsAsync({ limit: 5 });
+    // Queue a burst of in-flight requests and immediately terminate the worker unexpectedly.
+    // Using a burst avoids a race where a single tiny query completes before worker.terminate()
+    // interrupts the already-warm worker thread, and Promise.allSettled prevents unhandled rejections.
+    const inFlight = Array.from({ length: 64 }, () => store.sessionsAsync({ limit: 5 }));
+    const settledPromise = Promise.allSettled(inFlight);
     await terminateReadWorker();
-    await assert.rejects(() => inFlight, /Read worker exited unexpectedly/i);
+    const settled = await settledPromise;
+    const rejected = settled.filter((r) => r.status === "rejected");
+    assert.ok(rejected.length >= 1, "Expected at least one in-flight request to reject on unexpected worker exit");
+    for (const r of rejected) {
+      assert.match(r.reason?.message || "", /Read worker exited unexpectedly/i);
+    }
     assert.equal(getReadWorkerThreadId(), null);
 
     // Next read call must auto-restart the worker on a new threadId and succeed
