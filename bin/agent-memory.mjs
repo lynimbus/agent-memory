@@ -903,6 +903,8 @@ async function handleRecommend({ cfg, positional, flags }) {
     project: parseProjectFlag(flags),
     limit: optNum(flags, "limit", cfg.recommender.maxSelected),
     mode: optStr(flags, "mode", cfg.recommender.mode),
+    neighborTurns: optNum(flags, "neighbors", cfg.recommender.neighborTurns ?? 0),
+    neighborMaxChars: optNum(flags, "neighbor-max-chars", cfg.recommender.neighborMaxChars ?? 800),
   });
 }
 
@@ -917,6 +919,8 @@ async function handleSearch({ cfg, positional, flags }) {
     since: optStr(flags, "since"),
     until: optStr(flags, "until"),
     limit: optNum(flags, "limit", 15),
+    neighborTurns: optNum(flags, "neighbors", 0),
+    neighborMaxChars: optNum(flags, "neighbor-max-chars", cfg.recommender.neighborMaxChars ?? 800),
   });
 }
 

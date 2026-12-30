@@ -242,6 +242,8 @@
                 and .recommender.apiUrl == null
                 and .recommender.apiKeyFile == null
                 and .recommender.l1FallbackThreshold == 2
+                and .recommender.neighborTurns == 0
+                and .recommender.neighborMaxChars == 800
                 and .recentConversations.maxMsgsPerSession == 5
                 and .recentConversations.maxTotalChars == 4500
                 and .targets.alma.enable == "auto"

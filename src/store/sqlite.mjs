@@ -1752,3 +1752,86 @@ export function searchExplicitMemoriesDb(
     ...(r._orFallback ? { _ftsFallback: true } : {}),
   }));
 }
+
+/**
+ * Batch-fetch ±radius adjacent conversation turns for matched local archive hits
+ * using a single open DB connection and the `(session_id, turn_index)` index.
+ * Respects `excludedProjects`; callers apply privacy redaction and budgets.
+ */
+export function queryLocalNeighborsDb(
+  db,
+  hits = [],
+  { radius = 1, excludedProjects = [] } = {},
+) {
+  const safeRadius = clampNonNegativeInt(radius);
+  const candidatesByHitId = new Map();
+  if (safeRadius === 0 || !Array.isArray(hits) || hits.length === 0) {
+    return candidatesByHitId;
+  }
+  if (!hasTable(db, "sessions") || !hasTable(db, "messages")) {
+    return candidatesByHitId;
+  }
+
+  const sessionIds = [...new Set(hits.map((h) => h?.session_id).filter(Boolean))];
+  if (sessionIds.length === 0) return candidatesByHitId;
+
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const sessSql = buildSessionIdFilterSql("id", sessionIds);
+  const sessionRows = db.prepare(`SELECT id, project FROM sessions WHERE ${sessSql.clause}`).all(...sessSql.params);
+  const allowedSessions = new Set();
+  for (const row of sessionRows) {
+    if (isExcluded && isExcluded(row.project)) continue;
+    allowedSessions.add(row.id);
+  }
+  if (allowedSessions.size === 0) return candidatesByHitId;
+
+  const cols = "id, turn_index, source, role, content, created_at";
+  const beforeStmt = db.prepare(
+    `SELECT ${cols} FROM messages
+     WHERE session_id = ? AND turn_index < ?
+     ORDER BY turn_index DESC, id DESC
+     LIMIT ?`,
+  );
+  const afterStmt = db.prepare(
+    `SELECT ${cols} FROM messages
+     WHERE session_id = ? AND turn_index > ?
+     ORDER BY turn_index ASC, id ASC
+     LIMIT ?`,
+  );
+  const anchorStmt = db.prepare(
+    "SELECT turn_index FROM messages WHERE session_id = ? AND id = ? LIMIT 1",
+  );
+
+  for (const hit of hits) {
+    if (!hit || !hit.id || !hit.session_id || !allowedSessions.has(hit.session_id)) continue;
+    let turnIndex = Number(hit.turn_index);
+    if (!Number.isFinite(turnIndex)) {
+      const anchor = anchorStmt.get(hit.session_id, hit.id);
+      if (!anchor) continue;
+      turnIndex = Number(anchor.turn_index);
+    }
+
+    const beforeRows = beforeStmt.all(hit.session_id, turnIndex, safeRadius).reverse();
+    const afterRows = afterStmt.all(hit.session_id, turnIndex, safeRadius);
+    const candidates = [];
+    for (let i = 0; i < beforeRows.length; i += 1) {
+      candidates.push({
+        row: beforeRows[i],
+        relation: "before",
+        distance: beforeRows.length - i,
+        order: i,
+      });
+    }
+    for (let i = 0; i < afterRows.length; i += 1) {
+      candidates.push({
+        row: afterRows[i],
+        relation: "after",
+        distance: i + 1,
+        order: i,
+      });
+    }
+    candidatesByHitId.set(hit.id, candidates);
+  }
+
+  return candidatesByHitId;
+}

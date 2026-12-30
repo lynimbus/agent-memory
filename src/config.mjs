@@ -361,6 +361,8 @@ export const DEFAULT_CONFIG = {
     maxSelected: 3,
     minScore: 0.28,
     snippetChars: 240,
+    neighborTurns: 0, // 0 = disabled; 1..5 = ±N adjacent turns per hit
+    neighborMaxChars: 800, // per-hit character budget for expanded neighbor context
   },
   privacy: {
     stripPrivateTags: true,

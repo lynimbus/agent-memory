@@ -205,6 +205,18 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "config recommender.mode",
         description: "Recommender mode (auto, llm, heuristic)",
       }),
+      neighbors: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.neighborTurns",
+        description: "Adjacent turns (±N) to include around each matched conversation turn (0 disables)",
+      }),
+      "neighbor-max-chars": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.neighborMaxChars",
+        description: "Per-hit character budget for expanded neighbor context",
+      }),
     }),
     examples: Object.freeze([
       'agent-memory recommend --prompt "redis sentinel setup"',
@@ -245,6 +257,18 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<n>",
         defaultLabel: "15",
         description: "Maximum number of search results",
+      }),
+      neighbors: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "0",
+        description: "Adjacent turns (±N) to include around each matched conversation turn (0 disables)",
+      }),
+      "neighbor-max-chars": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.neighborMaxChars",
+        description: "Per-hit character budget for expanded neighbor context",
       }),
     }),
     examples: Object.freeze([

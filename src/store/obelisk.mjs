@@ -1100,3 +1100,85 @@ export function queryObeliskTurnsDb(
     has_more: safeOffset + slice.length < totalMessages,
   };
 }
+
+/**
+ * Batch-fetch ±radius adjacent visible conversation turns for matched Obelisk hits.
+ * Enforces `OBELISK_VISIBLE_MESSAGE_FILTER` and `excludedProjects`.
+ */
+export function queryObeliskNeighborsDb(
+  db,
+  hits = [],
+  { radius = 1, excludedProjects = [] } = {},
+) {
+  const safeRadius = clampNonNegativeInt(radius);
+  const candidatesByHitId = new Map();
+  if (safeRadius === 0 || !Array.isArray(hits) || hits.length === 0) {
+    return candidatesByHitId;
+  }
+
+  const sessionIds = [...new Set(hits.map((h) => h?.session_id).filter(Boolean))];
+  if (sessionIds.length === 0) return candidatesByHitId;
+
+  const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
+  const sessSql = buildSessionIdFilterSql("id", sessionIds);
+  const sessionRows = db
+    .prepare(`SELECT id, source, project_path FROM sessions WHERE ${sessSql.clause}`)
+    .all(...sessSql.params);
+  const sessionSourceById = new Map();
+  for (const row of sessionRows) {
+    if (isExcluded && isExcluded(row.project_path)) continue;
+    sessionSourceById.set(row.id, `obelisk:${row.source || "unknown"}`);
+  }
+  if (sessionSourceById.size === 0) return candidatesByHitId;
+
+  const where = `m.session_id = ? AND ${OBELISK_VISIBLE_MESSAGE_FILTER}`;
+  const cols = "m.rowid, m.uuid AS id, m.role, m.text AS content, m.timestamp AS created_at";
+  const anchorStmt = db.prepare(
+    `SELECT m.rowid, m.timestamp AS created_at FROM messages m WHERE ${where} AND m.uuid = ? LIMIT 1`,
+  );
+  const beforeStmt = db.prepare(
+    `SELECT ${cols} FROM messages m
+     WHERE ${where} AND (m.timestamp < ? OR (m.timestamp = ? AND m.rowid < ?))
+     ORDER BY m.timestamp DESC, m.rowid DESC
+     LIMIT ?`,
+  );
+  const afterStmt = db.prepare(
+    `SELECT ${cols} FROM messages m
+     WHERE ${where} AND (m.timestamp > ? OR (m.timestamp = ? AND m.rowid > ?))
+     ORDER BY m.timestamp ASC, m.rowid ASC
+     LIMIT ?`,
+  );
+
+  for (const hit of hits) {
+    if (!hit || !hit.id || !hit.session_id) continue;
+    const obSource = sessionSourceById.get(hit.session_id);
+    if (!obSource) continue;
+    const anchor = anchorStmt.get(hit.session_id, hit.id);
+    if (!anchor) continue;
+
+    const beforeRows = beforeStmt
+      .all(hit.session_id, anchor.created_at, anchor.created_at, anchor.rowid, safeRadius)
+      .reverse();
+    const afterRows = afterStmt.all(hit.session_id, anchor.created_at, anchor.created_at, anchor.rowid, safeRadius);
+    const candidates = [];
+    for (let i = 0; i < beforeRows.length; i += 1) {
+      candidates.push({
+        row: { ...beforeRows[i], source: obSource, turn_index: 0 },
+        relation: "before",
+        distance: beforeRows.length - i,
+        order: i,
+      });
+    }
+    for (let i = 0; i < afterRows.length; i += 1) {
+      candidates.push({
+        row: { ...afterRows[i], source: obSource, turn_index: 0 },
+        relation: "after",
+        distance: i + 1,
+        order: i,
+      });
+    }
+    candidatesByHitId.set(hit.id, candidates);
+  }
+
+  return candidatesByHitId;
+}

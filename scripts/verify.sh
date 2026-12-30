@@ -51,8 +51,8 @@ for mjs_file in "${mjs_files[@]}"; do
 done
 echo "    ok (${#mjs_files[@]} files)"
 
-step "2/6 TypeScript syntax check (extensions/*.ts)"
-ts_files=(extensions/*.ts)
+step "2/6 TypeScript syntax check (extensions/*.ts, scripts/*.ts)"
+ts_files=(extensions/*.ts scripts/*.ts)
 for ts_file in "${ts_files[@]}"; do
   node --disable-warning=ExperimentalWarning --input-type=module -e '
     import fs from "node:fs";

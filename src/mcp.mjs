@@ -105,6 +105,20 @@ export const MCP_TOOLS = [
           description:
             "Optional flag indicating automatic background recall (honors recommender.enabled: false and low-information filtering).",
         },
+        neighbor_turns: {
+          type: "integer",
+          minimum: 0,
+          maximum: 5,
+          description:
+            "Optional number of adjacent turns (±N) to include before and after each matched conversation turn (0 disables expansion).",
+        },
+        neighbor_max_chars: {
+          type: "integer",
+          minimum: 100,
+          maximum: 4000,
+          description:
+            "Optional per-hit character budget for expanded neighbor turn context.",
+        },
       },
       additionalProperties: false,
     },
@@ -503,7 +517,19 @@ function parseDateRangeArgs(args) {
 function handleMemorySearch({ cfg, store, args, fetchImpl }) {
   rejectUnknownKeys(
     args,
-    new Set(["query", "cwd", "project", "source", "since", "until", "limit", "mode", "automatic"]),
+    new Set([
+      "query",
+      "cwd",
+      "project",
+      "source",
+      "since",
+      "until",
+      "limit",
+      "mode",
+      "automatic",
+      "neighbor_turns",
+      "neighbor_max_chars",
+    ]),
   );
   const mode = parseStringArg(args.mode, "mode", {
     defaultValue: cfg.recommender.mode,
@@ -540,6 +566,16 @@ function handleMemorySearch({ cfg, store, args, fetchImpl }) {
     explicit: !automatic,
     store,
     useReadWorker: true,
+    neighborTurns: parseIntArg(args.neighbor_turns, "neighbor_turns", {
+      defaultValue: cfg.recommender?.neighborTurns ?? 0,
+      min: 0,
+      max: 5,
+    }),
+    neighborMaxChars: parseIntArg(args.neighbor_max_chars, "neighbor_max_chars", {
+      defaultValue: cfg.recommender?.neighborMaxChars ?? 800,
+      min: 100,
+      max: 4000,
+    }),
   });
 }
 

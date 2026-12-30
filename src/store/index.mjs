@@ -14,6 +14,17 @@ import {
   toIsoAndMs,
 } from "../utils.mjs";
 import {
+  cleanNeighborContent,
+  formatExpandedContext,
+  isExpandableHit,
+  isObeliskHit,
+  normalizeNeighborMaxBytes,
+  normalizeNeighborMaxChars,
+  normalizeNeighborTurns,
+  selectNeighborsWithinBudget,
+} from "./neighbors.mjs";
+import {
+  queryObeliskNeighborsDb,
   queryObeliskOverview,
   queryObeliskRecentMessages,
   queryObeliskSessionsDb,
@@ -36,6 +47,7 @@ import {
   forgetExplicitMemory,
   listExplicitMemories,
   listRecentForgottenMemories,
+  queryLocalNeighborsDb,
   queryLocalOverview,
   queryLocalRecentMessages,
   queryLocalSessionsDb,
@@ -350,6 +362,9 @@ export function searchArchiveWithProviders(
     maxPerSession = null,
     includeObelisk = true,
     rawFts = false,
+    neighborTurns = 0,
+    neighborMaxChars = null,
+    neighborMaxBytes = null,
     onWarning = null,
   } = {},
   providers = syncReadProviders,
@@ -418,12 +433,82 @@ export function searchArchiveWithProviders(
       : [];
   const filterExcluded = (hits) =>
     typeof isExcludedProject === "function" ? hits.filter((hit) => !isExcludedProject(hit.project)) : hits;
-  return fuseFederatedSearchHits({
+  const fused = fuseFederatedSearchHits({
     explicitHits: filterExcluded(explicitHits),
     localHits: filterExcluded(localHits),
     obHits: filterExcluded(obHits),
     hasQuery,
     limit: safeLimit,
+  });
+
+  const safeNeighborTurns = normalizeNeighborTurns(neighborTurns);
+  if (safeNeighborTurns === 0 || fused.length === 0) {
+    return fused;
+  }
+
+  const maxChars = normalizeNeighborMaxChars(neighborMaxChars);
+  const maxBytes = normalizeNeighborMaxBytes(neighborMaxBytes);
+  const localToExpand = [];
+  const obeliskToExpand = [];
+  for (const hit of fused) {
+    if (!isExpandableHit(hit)) continue;
+    if (isObeliskHit(hit)) obeliskToExpand.push(hit);
+    else localToExpand.push(hit);
+  }
+
+  const localCandidates =
+    localToExpand.length > 0
+      ? providers.withArchiveRead(
+          archiveDbPath,
+          (db) => queryLocalNeighborsDb(db, localToExpand, { radius: safeNeighborTurns, excludedProjects }),
+          { fallback: new Map() },
+        )
+      : new Map();
+  const obeliskCandidates =
+    obeliskToExpand.length > 0
+      ? providers.withObeliskRead(
+          obeliskPath,
+          (db) => queryObeliskNeighborsDb(db, obeliskToExpand, { radius: safeNeighborTurns, excludedProjects }),
+          { fallback: new Map(), onWarning: warningHandler },
+        )
+      : new Map();
+
+  // Deduplicate neighbor message IDs globally across the returned result set
+  // (primary hit IDs are reserved upfront so no hit is repeated as another hit's neighbor).
+  const seenIds = new Set(fused.filter((h) => isExpandableHit(h)).map((h) => h.id));
+  const shouldStripPrivate = stripPrivateTags !== false;
+
+  return fused.map((hit) => {
+    if (!isExpandableHit(hit)) return hit;
+    const rawCandidates = isObeliskHit(hit)
+      ? obeliskCandidates.get(hit.id)
+      : localCandidates.get(hit.id);
+    const neighbors = selectNeighborsWithinBudget(rawCandidates, {
+      hitId: hit.id,
+      source: hit.source,
+      maxChars,
+      maxBytes,
+      seenIds,
+      stripPrivateTags: shouldStripPrivate,
+    });
+    if (neighbors.length === 0) {
+      return { ...hit, neighbors: [] };
+    }
+    const cleanHit = shouldStripPrivate
+      ? {
+          ...hit,
+          content: cleanNeighborContent(hit.content, {
+            source: hit.source,
+            role: hit.role,
+            stripPrivateTags: true,
+          }),
+        }
+      : hit;
+    return {
+      ...hit,
+      neighbors,
+      context_content: formatExpandedContext(cleanHit, neighbors),
+    };
   });
 }
 

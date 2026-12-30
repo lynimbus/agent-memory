@@ -50,6 +50,8 @@ let
       l1FallbackThreshold = cfg.recommender.l1FallbackThreshold;
       timeoutMs = cfg.recommender.timeoutMs;
       maxSelected = cfg.recommender.maxSelected;
+      neighborTurns = cfg.recommender.neighborTurns;
+      neighborMaxChars = cfg.recommender.neighborMaxChars;
     };
     privacy = {
       stripPrivateTags = cfg.privacy.stripPrivateTags;
@@ -347,6 +349,16 @@ in
       maxSelected = lib.mkOption {
         type = lib.types.int;
         default = 3;
+      };
+      neighborTurns = lib.mkOption {
+        type = lib.types.int;
+        default = 0;
+        description = "Number of adjacent turns (±N) to include before and after each matched conversation turn during retrieval (0 disables expansion).";
+      };
+      neighborMaxChars = lib.mkOption {
+        type = lib.types.int;
+        default = 800;
+        description = "Per-hit character budget for expanded neighbor turn context.";
       };
     };
 

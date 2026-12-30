@@ -17,6 +17,7 @@
     "test:recommender": "node --disable-warning=ExperimentalWarning --test test/recommender.test.mjs",
     "test:store": "node --disable-warning=ExperimentalWarning --test test/store.test.mjs",
     "test:targets": "node --disable-warning=ExperimentalWarning --test test/targets.test.mjs",
+    "eval:retrieval": "node --disable-warning=ExperimentalWarning scripts/eval-retrieval.ts",
     "verify": "bash scripts/verify.sh",
     "verify:quick": "bash scripts/verify.sh --quick"
   }
