@@ -57,13 +57,22 @@ function ensurePrivateDir(dirPath) {
   safeChmodSync(dirPath, 0o700);
 }
 
+function assertRegularSourceFile(srcPath) {
+  const st = fs.lstatSync(srcPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refusing to copy non-regular or symlink file: ${srcPath}`);
+  }
+}
+
 function copyPrivateFile(srcPath, destPath) {
+  assertRegularSourceFile(srcPath);
   ensurePrivateDir(path.dirname(destPath));
   fs.copyFileSync(srcPath, destPath);
   safeChmodSync(destPath, 0o600);
 }
 
 function atomicCopyPrivateFile(srcPath, destPath) {
+  assertRegularSourceFile(srcPath);
   ensurePrivateDir(path.dirname(destPath));
   const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {
@@ -504,20 +513,78 @@ function resolveSnapshotPath(cfg, snapshotRef, { outDir = null } = {}) {
   throw new Error(`Backup snapshot not found: ${raw} (checked ${direct} and ${byName})`);
 }
 
+function isWithinRoot(rootPath, targetPath) {
+  const prefix = rootPath.endsWith(path.sep) ? rootPath : `${rootPath}${path.sep}`;
+  return targetPath.startsWith(prefix);
+}
+
 function isSafeRelativePath(snapshotDir, relPath) {
-  if (!relPath || path.isAbsolute(relPath)) return false;
-  const resolved = path.resolve(snapshotDir, relPath);
+  if (typeof relPath !== "string" || !relPath || relPath.includes("\0") || path.isAbsolute(relPath)) {
+    return false;
+  }
+  const rawParts = relPath.split(/[\\/]+/);
+  if (rawParts.some((part) => part === "..")) return false;
   const root = path.resolve(snapshotDir);
-  return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+  const resolved = path.resolve(root, relPath);
+  return isWithinRoot(root, resolved);
+}
+
+function resolveSnapshotEntry(snapshotRealRoot, relPath, { mustExist = false, allowDir = false } = {}) {
+  if (!isSafeRelativePath(snapshotRealRoot, relPath)) {
+    throw new Error(`Unsafe path in backup snapshot: "${relPath}"`);
+  }
+  const targetPath = path.resolve(snapshotRealRoot, relPath);
+  const segments = path.relative(snapshotRealRoot, targetPath).split(path.sep).filter(Boolean);
+  let current = snapshotRealRoot;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]);
+    let st;
+    try {
+      st = fs.lstatSync(current);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        if (mustExist) {
+          throw new Error(`Snapshot file missing: ${relPath}`);
+        }
+        return null;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink in backup snapshot: ${relPath}`);
+    }
+
+    const isLast = i === segments.length - 1;
+    if (!isLast) {
+      if (!st.isDirectory()) {
+        throw new Error(`Invalid parent path in backup snapshot: ${relPath}`);
+      }
+    } else if (allowDir) {
+      if (!st.isDirectory()) {
+        throw new Error(`Expected directory in backup snapshot: ${relPath}`);
+      }
+    } else if (!st.isFile()) {
+      throw new Error(`Refusing non-regular file in backup snapshot: ${relPath}`);
+    }
+  }
+
+  const realTarget = fs.realpathSync(current);
+  if (!isWithinRoot(snapshotRealRoot, realTarget)) {
+    throw new Error(`Snapshot path escapes snapshot directory: ${relPath}`);
+  }
+  return realTarget;
 }
 
 export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir = null } = {}) {
   const snapshotDir = resolveSnapshotPath(cfg, snapshotRef, { outDir });
-  const manifestPath = path.join(snapshotDir, MANIFEST_FILENAME);
+  const snapshotRealRoot = fs.realpathSync(snapshotDir);
+  const manifestPath = resolveSnapshotEntry(snapshotRealRoot, MANIFEST_FILENAME);
   const warnings = [];
   let manifest = null;
 
-  if (fs.existsSync(manifestPath)) {
+  if (manifestPath) {
     try {
       manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     } catch (err) {
@@ -529,13 +596,10 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
 
     // Verify every file listed in manifest.files
     for (const [relPath, expected] of Object.entries(manifest.files)) {
-      if (!isSafeRelativePath(snapshotDir, relPath)) {
+      if (!isSafeRelativePath(snapshotRealRoot, relPath)) {
         throw new Error(`Unsafe path in manifest.json: "${relPath}"`);
       }
-      const absPath = path.join(snapshotDir, relPath);
-      if (!fs.existsSync(absPath)) {
-        throw new Error(`Snapshot file missing: ${relPath}`);
-      }
+      const absPath = resolveSnapshotEntry(snapshotRealRoot, relPath, { mustExist: true });
       const actual = sha256File(absPath);
       if (typeof expected?.size === "number" && actual.size !== expected.size) {
         throw new Error(`Size mismatch for ${relPath}: expected ${expected.size} bytes, got ${actual.size} bytes`);
@@ -552,9 +616,12 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
     warnings.push(`Snapshot is missing ${MANIFEST_FILENAME}; proceeding due to --force.`);
   }
 
+  // Validate optional memory/ subdirectory before inspecting candidate payloads
+  const memoryDirPath = resolveSnapshotEntry(snapshotRealRoot, "memory", { allowDir: true });
+
   // Locate snapshot payloads
-  const archivePath = path.join(snapshotDir, "archive.sqlite");
-  const hasArchive = fs.existsSync(archivePath);
+  const archivePath = resolveSnapshotEntry(snapshotRealRoot, "archive.sqlite");
+  const hasArchive = Boolean(archivePath);
   let sqliteCheck = { ok: true, status: "skipped", details: [] };
   if (hasArchive) {
     sqliteCheck = verifySqliteIntegrity(archivePath);
@@ -563,8 +630,8 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
     }
   }
 
-  const bundlePath = path.join(snapshotDir, BUNDLE_FILENAME);
-  const hasBundle = fs.existsSync(bundlePath);
+  const bundlePath = resolveSnapshotEntry(snapshotRealRoot, BUNDLE_FILENAME);
+  const hasBundle = Boolean(bundlePath);
   let bundleCheck = { ok: true, error: null, heads: [] };
   if (hasBundle) {
     bundleCheck = verifyGitBundle(bundlePath);
@@ -573,22 +640,20 @@ export function validateBackupSnapshot(cfg, snapshotRef, { force = false, outDir
     }
   }
 
-  const memoryMdSrc = fs.existsSync(path.join(snapshotDir, "memory", "MEMORY.md"))
-    ? path.join(snapshotDir, "memory", "MEMORY.md")
-    : fs.existsSync(path.join(snapshotDir, "MEMORY.md"))
-      ? path.join(snapshotDir, "MEMORY.md")
-      : null;
-  const indexMdSrc = fs.existsSync(path.join(snapshotDir, "memory", "INDEX.md"))
-    ? path.join(snapshotDir, "memory", "INDEX.md")
-    : fs.existsSync(path.join(snapshotDir, "INDEX.md"))
-      ? path.join(snapshotDir, "INDEX.md")
-      : null;
-  const recentMdSrc = fs.existsSync(path.join(snapshotDir, "RECENT.md"))
-    ? path.join(snapshotDir, "RECENT.md")
+  const memoryMdInSubdir = memoryDirPath
+    ? resolveSnapshotEntry(snapshotRealRoot, path.join("memory", "MEMORY.md"))
     : null;
-  const stateJsonSrc = fs.existsSync(path.join(snapshotDir, "state.json"))
-    ? path.join(snapshotDir, "state.json")
+  const memoryMdAtRoot = resolveSnapshotEntry(snapshotRealRoot, "MEMORY.md");
+  const memoryMdSrc = memoryMdInSubdir ?? memoryMdAtRoot;
+
+  const indexMdInSubdir = memoryDirPath
+    ? resolveSnapshotEntry(snapshotRealRoot, path.join("memory", "INDEX.md"))
     : null;
+  const indexMdAtRoot = resolveSnapshotEntry(snapshotRealRoot, "INDEX.md");
+  const indexMdSrc = indexMdInSubdir ?? indexMdAtRoot;
+
+  const recentMdSrc = resolveSnapshotEntry(snapshotRealRoot, "RECENT.md");
+  const stateJsonSrc = resolveSnapshotEntry(snapshotRealRoot, "state.json");
 
   if (!hasArchive && !hasBundle && !memoryMdSrc && !indexMdSrc && !recentMdSrc && !stateJsonSrc) {
     throw new Error(`Snapshot directory contains no restorable agent-memory files: ${snapshotDir}`);
@@ -654,6 +719,37 @@ function removeWalSidecars(archiveDbPath) {
   return removed;
 }
 
+function assertNoSymlinksInGitTree(repoDir) {
+  if (!hasGitCommits(repoDir)) return;
+  const out = runGit(["-C", repoDir, "ls-tree", "-r", "-z", "HEAD"]);
+  for (const entry of out.split("\0")) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf("\t");
+    const header = tabIdx >= 0 ? entry.slice(0, tabIdx) : entry;
+    const entryPath = tabIdx >= 0 ? entry.slice(tabIdx + 1) : entry;
+    const mode = header.split(" ")[0];
+    if (mode === "120000") {
+      throw new Error(`Refusing symlink entry in restored Git bundle: ${entryPath}`);
+    }
+  }
+}
+
+function assertNoSymlinksInDir(dirPath, { skipNames = new Set([".git"]), relPrefix = "" } = {}) {
+  const entries = fs.readdirSync(dirPath);
+  for (const name of entries) {
+    if (relPrefix === "" && skipNames.has(name)) continue;
+    const fullPath = path.join(dirPath, name);
+    const relPath = relPrefix ? path.join(relPrefix, name) : name;
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink in staged memory directory: ${relPath}`);
+    }
+    if (st.isDirectory()) {
+      assertNoSymlinksInDir(fullPath, { skipNames, relPrefix: relPath });
+    }
+  }
+}
+
 function restoreMemoryDirectory(cfg, sources) {
   const { bundlePath, memoryMdSrc, indexMdSrc } = sources;
   if (!bundlePath && !memoryMdSrc && !indexMdSrc) {
@@ -667,7 +763,9 @@ function restoreMemoryDirectory(cfg, sources) {
 
   try {
     if (bundlePath) {
-      runGit(["clone", "--quiet", bundlePath, stageDir]);
+      runGit(["-c", "core.symlinks=false", "clone", "--quiet", bundlePath, stageDir]);
+      assertNoSymlinksInGitTree(stageDir);
+      assertNoSymlinksInDir(stageDir);
       safeChmodSync(stageDir, 0o700);
       safeChmodSync(path.join(stageDir, ".git"), 0o700);
       try {
@@ -693,6 +791,7 @@ function restoreMemoryDirectory(cfg, sources) {
       safeChmodSync(path.join(stageDir, "INDEX.md"), 0o600);
     }
 
+    assertNoSymlinksInDir(stageDir);
     safeChmodSync(stageDir, 0o700);
     if (fs.existsSync(path.join(stageDir, ".git"))) {
       safeChmodSync(path.join(stageDir, ".git"), 0o700);
