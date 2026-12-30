@@ -1102,10 +1102,10 @@ export function listExplicitMemories(
     where.push("LOWER(category) = LOWER(?)");
     params.push(cleanCategory);
   }
-  const cleanProject = normalizeProjectPath(normalizeOptionalTag(project)) || null;
-  if (cleanProject) {
-    where.push("LOWER(project) = LOWER(?)");
-    params.push(cleanProject);
+  const projectSql = buildProjectFilterSql("project", project);
+  if (projectSql) {
+    where.push(projectSql.clause);
+    params.push(...projectSql.params);
   }
 
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -1145,26 +1145,38 @@ function matchExplicitRowsByCriteria(
   const cleanQuery = String(query ?? "").trim();
   const cleanCategory = normalizeOptionalTag(category);
   const cleanProject = normalizeProjectPath(normalizeOptionalTag(project)) || null;
+  const projectSql = buildProjectFilterSql("e.project", cleanProject);
   const isExcluded = excludedProjects && excludedProjects.length > 0 ? compileProjectMatcher(excludedProjects) : null;
   const filterAllowed = (rows) => (isExcluded ? rows.filter((row) => !isExcluded(row.project)) : rows);
 
-  if (cleanId) {
-    const row = db.prepare(
-      `SELECT ${EXPLICIT_COLS} FROM explicit_memories WHERE id = ? AND status = ?`,
-    ).get(cleanId, status);
-    if (!row || (isExcluded && isExcluded(row.project))) return [];
-    return [row];
+
+  if (!cleanId && !cleanQuery && !cleanCategory && !projectSql) {
+    return [];
   }
 
   const extraWhere = ["e.status = ?"];
   const extraParams = [status];
+  if (cleanId) {
+    extraWhere.push("e.id = ?");
+    extraParams.push(cleanId);
+  }
   if (cleanCategory) {
     extraWhere.push("LOWER(e.category) = LOWER(?)");
     extraParams.push(cleanCategory);
   }
-  if (cleanProject) {
-    extraWhere.push("LOWER(e.project) = LOWER(?)");
-    extraParams.push(cleanProject);
+  if (projectSql) {
+    extraWhere.push(projectSql.clause);
+    extraParams.push(...projectSql.params);
+  }
+
+  if (!cleanQuery) {
+    return filterAllowed(
+      db.prepare(
+        `SELECT ${EXPLICIT_COLS} FROM explicit_memories e
+         WHERE ${extraWhere.join(" AND ")}
+         ORDER BY e.updated_at_ms DESC, e.id DESC`,
+      ).all(...extraParams),
+    );
   }
 
   const likePattern = `%${escapeSqlLike(cleanQuery.toLowerCase())}%`;
@@ -1313,8 +1325,10 @@ export function forgetExplicitMemory(
 ) {
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
-  if (!cleanId && !cleanQuery) {
-    throw new Error("Either 'id' or 'query' is required to forget a memory");
+  const cleanCategory = normalizeOptionalTag(category);
+  const cleanProject = normalizeOptionalTag(project);
+  if (!cleanId && !cleanQuery && !cleanCategory && !cleanProject) {
+    throw new Error("At least one of 'id', 'query', 'category', or 'project' is required to forget a memory");
   }
 
   if (dryRun) {
@@ -1390,8 +1404,10 @@ export function restoreExplicitMemory(
 ) {
   const cleanId = normalizeOptionalTag(id);
   const cleanQuery = String(query ?? "").trim();
-  if (!cleanId && !cleanQuery) {
-    throw new Error("Either 'id' or 'query' is required to restore a memory");
+  const cleanCategory = normalizeOptionalTag(category);
+  const cleanProject = normalizeOptionalTag(project);
+  if (!cleanId && !cleanQuery && !cleanCategory && !cleanProject) {
+    throw new Error("At least one of 'id', 'query', 'category', or 'project' is required to restore a memory");
   }
   const ts = toIsoAndMs(now instanceof Date ? now.getTime() : now);
 

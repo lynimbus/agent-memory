@@ -244,15 +244,27 @@ export const MCP_TOOLS = [
   {
     name: "memory_forget",
     description:
-      "Forget (soft-delete) one or more active explicit memories by ID or text match, removing them immediately from target prompt files and search. Pass dry_run: true to preview matching rows without mutating the database or target files.",
+      "Forget (soft-delete) one or more active explicit memories by any combination of ID, text query, category, or project (matching exact paths, basenames, and child paths), removing them immediately from target prompt files and search. Pass dry_run: true to preview matching rows without mutating the database or target files.",
     annotations: DESTRUCTIVE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", maxLength: 128, description: "Exact explicit memory ID to forget." },
+        id: {
+          type: "string",
+          maxLength: 128,
+          description: "Exact explicit memory ID to forget (still guarded by category/project filters when provided).",
+        },
         query: { type: "string", maxLength: 500, description: "Text query to match active explicit memories to forget." },
-        category: { type: "string", maxLength: 100, description: "Optional category filter when forgetting by query." },
-        project: { type: "string", maxLength: 200, description: "Optional project filter when forgetting by query." },
+        category: {
+          type: "string",
+          maxLength: 100,
+          description: "Category filter (can be used alone for scoped bulk forget or combined with id/query/project).",
+        },
+        project: {
+          type: "string",
+          maxLength: 200,
+          description: "Project filter matching exact paths, basenames, and child paths (can be used alone or combined with id/query/category).",
+        },
         dry_run: {
           type: "boolean",
           description: "When true, preview matching active memories without modifying rows or refreshing target files.",
@@ -264,15 +276,27 @@ export const MCP_TOOLS = [
   {
     name: "memory_restore",
     description:
-      "Restore one or more forgotten explicit memories by ID or text query (with optional category/project filters), returning them to active status, full-text search, and target prompt files.",
+      "Restore one or more forgotten explicit memories by any combination of ID, text query, category, or project (matching exact paths, basenames, and child paths), returning them to active status, full-text search, and target prompt files.",
     annotations: WRITE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", maxLength: 128, description: "Exact forgotten explicit memory ID to restore." },
+        id: {
+          type: "string",
+          maxLength: 128,
+          description: "Exact forgotten explicit memory ID to restore (still guarded by category/project filters when provided).",
+        },
         query: { type: "string", maxLength: 500, description: "Text query to match forgotten explicit memories to restore." },
-        category: { type: "string", maxLength: 100, description: "Optional category filter when restoring by query." },
-        project: { type: "string", maxLength: 200, description: "Optional project filter when restoring by query." },
+        category: {
+          type: "string",
+          maxLength: 100,
+          description: "Category filter (can be used alone for scoped bulk restore or combined with id/query/project).",
+        },
+        project: {
+          type: "string",
+          maxLength: 200,
+          description: "Project filter matching exact paths, basenames, and child paths (can be used alone or combined with id/query/category).",
+        },
       },
       additionalProperties: false,
     },
@@ -280,13 +304,17 @@ export const MCP_TOOLS = [
   {
     name: "memory_list",
     description:
-      "List explicit memories (active by default) with optional filtering by category, project, or status.",
+      "List explicit memories (active by default) with optional filtering by category, project (matching exact paths, basenames, and child paths), or status.",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
         category: { type: "string", maxLength: 100, description: "Optional category filter." },
-        project: { type: "string", maxLength: 200, description: "Optional project filter." },
+        project: {
+          type: "string",
+          maxLength: 200,
+          description: "Optional project filter (matches exact paths, basenames, and child paths).",
+        },
         status: { type: "string", enum: ["active", "forgotten", "all"], description: "Filter by status (default: active)." },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 },
@@ -623,11 +651,16 @@ async function handleMemoryForget({ cfg, args }) {
   rejectUnknownKeys(args, new Set(["id", "query", "category", "project", "dry_run"]));
   const id = parseStringArg(args.id, "id", { defaultValue: null, maxLength: 128 });
   const query = parseStringArg(args.query, "query", { defaultValue: null, maxLength: 500 });
-  if ((!id || !id.trim()) && (!query || !query.trim())) {
-    throw new Error("Either 'id' or 'query' is required");
-  }
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  if (
+    (!id || !id.trim()) &&
+    (!query || !query.trim()) &&
+    (!category || !category.trim()) &&
+    (!project || !project.trim())
+  ) {
+    throw new Error("At least one of 'id', 'query', 'category', or 'project' is required");
+  }
   const dryRun = parseBoolArg(args.dry_run, "dry_run", { defaultValue: false });
   return await forgetExplicitMemoryAndRefresh(cfg, { id, query, category, project, dryRun });
 }
@@ -636,11 +669,16 @@ async function handleMemoryRestore({ cfg, args }) {
   rejectUnknownKeys(args, new Set(["id", "query", "category", "project"]));
   const id = parseStringArg(args.id, "id", { defaultValue: null, maxLength: 128 });
   const query = parseStringArg(args.query, "query", { defaultValue: null, maxLength: 500 });
-  if ((!id || !id.trim()) && (!query || !query.trim())) {
-    throw new Error("Either 'id' or 'query' is required");
-  }
   const category = parseStringArg(args.category, "category", { defaultValue: null, maxLength: 100 });
   const project = parseStringArg(args.project, "project", { defaultValue: null, maxLength: 200 });
+  if (
+    (!id || !id.trim()) &&
+    (!query || !query.trim()) &&
+    (!category || !category.trim()) &&
+    (!project || !project.trim())
+  ) {
+    throw new Error("At least one of 'id', 'query', 'category', or 'project' is required");
+  }
   return await restoreExplicitMemoryAndRefresh(cfg, { id, query, category, project });
 }
 
