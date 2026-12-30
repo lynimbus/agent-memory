@@ -15,8 +15,10 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import zlib from "node:zlib";
 
 import { expandHome } from "./config.mjs";
 import { getHeadCommit } from "./dreaming.mjs";
@@ -25,6 +27,8 @@ import { atomicWriteText, safeChmodSync, withLock } from "./utils.mjs";
 
 const MANIFEST_VERSION = 1;
 const MANIFEST_FILENAME = "manifest.json";
+const ARCHIVE_FILENAME = "archive.sqlite";
+const ARCHIVE_ZST_FILENAME = "archive.sqlite.zst";
 const BUNDLE_FILENAME = "memory.bundle";
 const PRE_RESTORE_SUFFIX = "-pre-restore";
 const IO_CHUNK_BYTES = 64 * 1024;
@@ -164,6 +168,47 @@ export function snapshotSqliteDatabase(srcDbPath, destDbPath) {
     throw new Error(`SQLite snapshot failed PRAGMA quick_check: ${check.details.join("; ")}`);
   }
   return check;
+}
+
+/**
+ * Decompress a zstd-compressed SQLite archive into a private temporary file (0o700 dir, 0o600 file).
+ * Callers must invoke `cleanup()` in a `finally` block.
+ */
+function decompressZstArchive(zstPath) {
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    throw new Error(
+      "Cannot decompress archive.sqlite.zst: current Node.js runtime does not support node:zlib zstd decompression.",
+    );
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-restore-"));
+  const tmpArchivePath = path.join(tmpDir, ARCHIVE_FILENAME);
+  const cleanup = () => {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  };
+
+  try {
+    safeChmodSync(tmpDir, 0o700);
+    const compressed = fs.readFileSync(zstPath);
+    let decompressed;
+    try {
+      decompressed = zlib.zstdDecompressSync(compressed);
+    } catch (err) {
+      throw new Error(
+        `Failed to decompress ${ARCHIVE_ZST_FILENAME}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    fs.writeFileSync(tmpArchivePath, decompressed, { mode: 0o600 });
+    safeChmodSync(tmpArchivePath, 0o600);
+    return {
+      tmpDir,
+      archivePath: tmpArchivePath,
+      size: decompressed.length,
+      cleanup,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }
 
 /**
@@ -681,16 +726,48 @@ export function validateBackupSnapshot(
   const memoryDirPath = resolveSnapshotEntry(snapshotRealRoot, "memory", { allowDir: true });
 
   // Locate snapshot payloads
-  const archivePath = resolveSnapshotEntry(snapshotRealRoot, "archive.sqlite");
-  const hasArchive = Boolean(archivePath);
-  let sqliteCheck = { ok: true, status: "skipped", details: [] };
-  if (hasArchive) {
-    if (!archiveDigest) {
-      archiveDigest = sha256File(archivePath);
+  const rawArchivePath = resolveSnapshotEntry(snapshotRealRoot, ARCHIVE_FILENAME);
+  const zstArchivePath = rawArchivePath ? null : resolveSnapshotEntry(snapshotRealRoot, ARCHIVE_ZST_FILENAME);
+  const hasRawArchive = Boolean(rawArchivePath);
+  const hasZstArchive = Boolean(zstArchivePath);
+  const hasArchive = hasRawArchive || hasZstArchive;
+  const archivePath = rawArchivePath || zstArchivePath || null;
+  const archiveCompressed = hasZstArchive;
+
+  if (!hasArchive) {
+    const unsupportedArchives = fs
+      .readdirSync(snapshotRealRoot)
+      .filter((name) => name.startsWith(`${ARCHIVE_FILENAME}.`) && name !== ARCHIVE_ZST_FILENAME)
+      .sort();
+    if (unsupportedArchives.length > 0) {
+      throw new Error(
+        `Unsupported SQLite archive format in snapshot ${snapshotDir}: ${unsupportedArchives.join(", ")}. Expected ${ARCHIVE_FILENAME} or ${ARCHIVE_ZST_FILENAME}.`,
+      );
     }
-    sqliteCheck = verifySqlite(archivePath);
+  }
+  let sqliteCheck = { ok: true, status: "skipped", details: [] };
+  let archiveSize = 0;
+  let archiveCompressedSize = null;
+  if (hasRawArchive) {
+    if (!archiveDigest) {
+      archiveDigest = sha256File(rawArchivePath);
+    }
+    sqliteCheck = verifySqlite(rawArchivePath);
     if (!sqliteCheck.ok) {
-      throw new Error(`Snapshot archive.sqlite failed PRAGMA quick_check: ${sqliteCheck.details.join("; ")}`);
+      throw new Error(`Snapshot ${ARCHIVE_FILENAME} failed PRAGMA quick_check: ${sqliteCheck.details.join("; ")}`);
+    }
+    archiveSize = fs.statSync(rawArchivePath).size;
+  } else if (hasZstArchive) {
+    archiveCompressedSize = fs.statSync(zstArchivePath).size;
+    const decompressed = decompressZstArchive(zstArchivePath);
+    try {
+      sqliteCheck = verifySqlite(decompressed.archivePath);
+      if (!sqliteCheck.ok) {
+        throw new Error(`Snapshot ${ARCHIVE_ZST_FILENAME} failed PRAGMA quick_check: ${sqliteCheck.details.join("; ")}`);
+      }
+      archiveSize = decompressed.size;
+    } finally {
+      decompressed.cleanup();
     }
   }
 
@@ -725,7 +802,13 @@ export function validateBackupSnapshot(
 
   const plan = {
     archiveSqlite: hasArchive
-      ? { action: fs.existsSync(cfg.archiveDbPath) ? "replace" : "create", size: fs.statSync(archivePath).size }
+      ? {
+          action: fs.existsSync(cfg.archiveDbPath) ? "replace" : "create",
+          size: archiveSize,
+          source: archiveCompressed ? ARCHIVE_ZST_FILENAME : ARCHIVE_FILENAME,
+          compressed: archiveCompressed,
+          ...(archiveCompressed ? { compressedSize: archiveCompressedSize } : {}),
+        }
       : { action: "none" },
     memoryGit: hasBundle
       ? { action: fs.existsSync(path.join(cfg.repoDir, ".git")) ? "replace" : "create", heads: bundleCheck.heads.length }
@@ -761,7 +844,8 @@ export function validateBackupSnapshot(
     bundleCheck,
     warnings,
     sources: {
-      archivePath: hasArchive ? archivePath : null,
+      archivePath,
+      archiveCompressed,
       bundlePath: hasBundle ? bundlePath : null,
       memoryMdSrc,
       indexMdSrc,
@@ -928,12 +1012,25 @@ export async function restoreBackup(
       const targetDir = path.dirname(cfg.archiveDbPath);
       ensurePrivateDir(targetDir);
       stagedArchivePath = `${cfg.archiveDbPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-      const staged = stageCopy(validated.sources.archivePath, stagedArchivePath);
-      const expected = validated.archiveDigest;
-      if (!expected || staged.size !== expected.size || staged.sha256 !== expected.sha256) {
-        throw new Error(
-          `Staged archive.sqlite verification failed: expected ${expected?.size ?? "unknown"} bytes (${expected?.sha256 ?? "unknown"}), got ${staged.size} bytes (${staged.sha256})`,
-        );
+      if (validated.sources.archiveCompressed) {
+        const decompressed = decompressZstArchive(validated.sources.archivePath);
+        try {
+          const check = verifySqlite(decompressed.archivePath);
+          if (!check.ok) {
+            throw new Error(`Snapshot ${ARCHIVE_ZST_FILENAME} failed PRAGMA quick_check: ${check.details.join("; ")}`);
+          }
+          stageCopy(decompressed.archivePath, stagedArchivePath);
+        } finally {
+          decompressed.cleanup();
+        }
+      } else {
+        const staged = stageCopy(validated.sources.archivePath, stagedArchivePath);
+        const expected = validated.archiveDigest;
+        if (!expected || staged.size !== expected.size || staged.sha256 !== expected.sha256) {
+          throw new Error(
+            `Staged archive.sqlite verification failed: expected ${expected?.size ?? "unknown"} bytes (${expected?.sha256 ?? "unknown"}), got ${staged.size} bytes (${staged.sha256})`,
+          );
+        }
       }
     }
 
