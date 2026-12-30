@@ -51,11 +51,52 @@ flock -n 9 || {
   exit 0
 }
 
-tmp_db=""
-tmp_zst=""
+tmp_dir=""
 tmp_bundle=""
 tmp_manifest=""
-trap 'if [[ -n "$tmp_db" ]]; then rm -f "$tmp_db"; fi; if [[ -n "$tmp_zst" ]]; then rm -f "$tmp_zst"; fi; if [[ -n "$tmp_bundle" ]]; then rm -f "$tmp_bundle"; fi; if [[ -n "$tmp_manifest" ]]; then rm -f "$tmp_manifest"; fi' EXIT
+tmp_fp=""
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ -n "$tmp_manifest" ]]; then
+    rm -f "$tmp_manifest"
+  fi
+  if [[ -n "$tmp_dir" ]]; then
+    rm -rf "$tmp_dir"
+  fi
+  if [[ -n "$tmp_bundle" ]]; then
+    rm -f "$tmp_bundle"
+  fi
+  if [[ -n "$tmp_fp" ]]; then
+    rm -f "$tmp_fp"
+  fi
+}
+trap cleanup EXIT
+
+if stat -c '%i:%s:%Y:%y:%Z:%z' / >/dev/null 2>&1; then
+  STAT_FLAVOR="gnu"
+elif stat -f '%i:%z:%Fm:%Fc' / >/dev/null 2>&1; then
+  STAT_FLAVOR="bsd_ns"
+else
+  STAT_FLAVOR="bsd"
+fi
+
+stat_meta() {
+  if [[ "$STAT_FLAVOR" == "gnu" ]]; then
+    stat -c '%i:%s:%Y:%y:%Z:%z' "$1"
+  elif [[ "$STAT_FLAVOR" == "bsd_ns" ]]; then
+    stat -f '%i:%z:%Fm:%Fc' "$1"
+  else
+    stat -f '%i:%z:%m:%c' "$1"
+  fi
+}
+
+hash_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
 
 abort_stale_rebase() {
   if [[ -d "$REPO_DIR/.git/rebase-merge" || -d "$REPO_DIR/.git/rebase-apply" ]]; then
@@ -85,15 +126,198 @@ else
     git -C "$REPO_DIR" clean -fd -- "$SUBDIR"
   fi
 fi
+
 chmod 700 "$REPO_DIR"
 
 DEST="$REPO_DIR/$SUBDIR"
+REMOTE_HEAD="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
+SCOPE_KEY="$(printf '%s\0%s\0%s' "$REPO_URL" "$BRANCH" "$SUBDIR" | hash_stdin)"
+FINGERPRINT_FILE="$CACHE_DIR/fingerprint-${SCOPE_KEY}.state"
 
 # Explicit whitelist of additional persisted state files; excludes locks, WAL/SHM, and rebuildable caches.
 STATE_FILES=(
   RECENT.md
   state.json
 )
+
+collect_memory_tree_meta() {
+  local base="$1"
+  local rel_prefix="$2"
+  local dir="$base"
+  if [[ -n "$rel_prefix" ]]; then
+    dir="$base/$rel_prefix"
+  fi
+
+  local entry name rel target
+  for entry in "$dir"/*; do
+    name="${entry##*/}"
+    case "$name" in
+      .git|*.lock|*.tmp)
+        continue
+        ;;
+    esac
+    if [[ -n "$rel_prefix" ]]; then
+      rel="$rel_prefix/$name"
+    else
+      rel="$name"
+    fi
+    if [[ -L "$entry" ]]; then
+      target="$(readlink "$entry")"
+      printf 'L\t%s\t%s\n' "$rel" "$target"
+    elif [[ -d "$entry" ]]; then
+      printf 'D\t%s\n' "$rel"
+      collect_memory_tree_meta "$base" "$rel"
+    elif [[ -f "$entry" ]]; then
+      printf 'F\t%s\t%s\n' "$rel" "$(hash_stdin <"$entry")"
+    fi
+  done
+}
+
+has_memory_git() {
+  [[ -d "$DATA_DIR/memory/.git" ]] && git -C "$DATA_DIR/memory" rev-parse --verify HEAD >/dev/null 2>&1
+}
+
+compute_sqlite_fp() {
+  {
+    if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
+      printf 'archive.sqlite\tpresent\t%s\n' "$(stat_meta "$DATA_DIR/archive.sqlite")"
+    else
+      printf 'archive.sqlite\tabsent\n'
+    fi
+    if [[ -f "$DATA_DIR/archive.sqlite-wal" ]]; then
+      printf 'archive.sqlite-wal\tpresent\t%s\n' "$(stat_meta "$DATA_DIR/archive.sqlite-wal")"
+    else
+      printf 'archive.sqlite-wal\tabsent\n'
+    fi
+  } | hash_stdin
+}
+
+compute_bundle_fp() {
+  {
+    if has_memory_git; then
+      printf 'memory_git\tpresent\n'
+      printf 'HEAD\t%s\n' "$(git -C "$DATA_DIR/memory" rev-parse HEAD)"
+      { git -C "$DATA_DIR/memory" show-ref 2>/dev/null || true; } | LC_ALL=C sort
+    else
+      printf 'memory_git\tabsent\n'
+    fi
+  } | hash_stdin
+}
+
+compute_files_fp() {
+  (
+    shopt -s nullglob dotglob
+    local f
+    for f in "${STATE_FILES[@]}"; do
+      if [[ -f "$DATA_DIR/$f" ]]; then
+        printf 'state\t%s\tpresent\t%s\n' "$f" "$(hash_stdin <"$DATA_DIR/$f")"
+      else
+        printf 'state\t%s\tabsent\n' "$f"
+      fi
+    done
+    if [[ -d "$DATA_DIR/memory" ]]; then
+      printf 'memory_dir\tpresent\n'
+      collect_memory_tree_meta "$DATA_DIR/memory" "" | LC_ALL=C sort
+    else
+      printf 'memory_dir\tabsent\n'
+    fi
+  ) | hash_stdin
+}
+
+sqlite_dest_ready() {
+  if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
+    [[ -f "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]]
+  else
+    [[ ! -e "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]]
+  fi
+}
+
+bundle_dest_ready() {
+  if has_memory_git; then
+    [[ -f "$DEST/memory.bundle" ]]
+  else
+    [[ ! -e "$DEST/memory.bundle" ]]
+  fi
+}
+
+files_dest_ready() {
+  local f
+  for f in "${STATE_FILES[@]}"; do
+    if [[ -f "$DATA_DIR/$f" ]]; then
+      [[ -f "$DEST/$f" ]] || return 1
+    else
+      [[ ! -e "$DEST/$f" ]] || return 1
+    fi
+  done
+  if [[ -d "$DATA_DIR/memory" ]]; then
+    [[ -d "$DEST/memory" ]] || return 1
+  else
+    [[ ! -e "$DEST/memory" ]] || return 1
+  fi
+  return 0
+}
+
+saved_version=""
+saved_remote_head=""
+saved_sqlite_fp=""
+saved_bundle_fp=""
+saved_files_fp=""
+fp_valid=0
+
+load_fingerprint() {
+  saved_version=""
+  saved_remote_head=""
+  saved_sqlite_fp=""
+  saved_bundle_fp=""
+  saved_files_fp=""
+  fp_valid=0
+
+  if [[ ! -f "$FINGERPRINT_FILE" ]]; then
+    return 0
+  fi
+
+  local key val
+  while IFS='=' read -r key val; do
+    case "$key" in
+      version) saved_version="$val" ;;
+      remote_head) saved_remote_head="$val" ;;
+      sqlite_fp) saved_sqlite_fp="$val" ;;
+      bundle_fp) saved_bundle_fp="$val" ;;
+      files_fp) saved_files_fp="$val" ;;
+    esac
+  done <"$FINGERPRINT_FILE"
+
+  if [[ "$saved_version" == "1" && -n "$REMOTE_HEAD" && "$saved_remote_head" == "$REMOTE_HEAD" ]]; then
+    fp_valid=1
+  fi
+}
+
+save_fingerprint() {
+  local head_sha="$1"
+  if [[ -z "$head_sha" ]]; then
+    return 0
+  fi
+  tmp_fp="$(mktemp "$CACHE_DIR/fingerprint.tmp.XXXXXX")"
+  {
+    printf 'version=1\n'
+    printf 'remote_head=%s\n' "$head_sha"
+    printf 'sqlite_fp=%s\n' "$SQLITE_FP"
+    printf 'bundle_fp=%s\n' "$BUNDLE_FP"
+    printf 'files_fp=%s\n' "$FILES_FP"
+  } >"$tmp_fp"
+  mv -f "$tmp_fp" "$FINGERPRINT_FILE"
+  tmp_fp=""
+}
+
+SQLITE_FP=""
+BUNDLE_FP=""
+FILES_FP=""
+
+refresh_source_fingerprints() {
+  SQLITE_FP="$(compute_sqlite_fp)"
+  BUNDLE_FP="$(compute_bundle_fp)"
+  FILES_FP="$(compute_files_fp)"
+}
 
 collect_manifest_files() {
   local base="$1"
@@ -105,21 +329,27 @@ collect_manifest_files() {
     if [[ -d "$entry" ]]; then
       collect_manifest_files "$entry" "$rel/"
     elif [[ -f "$entry" && "$rel" != "manifest.json" ]]; then
-      printf '%s\n' "$rel"
+      printf "%s\n" "$rel"
     fi
   done
 }
 
 file_sha256() {
-  local sha
-  read -r sha _ < <(sha256sum "$1")
-  printf '%s\n' "$sha"
+  if command -v sha256sum >/dev/null 2>&1; then
+    local sha
+    read -r sha _ < <(sha256sum "$1")
+    printf "%s\n" "$sha"
+  else
+    local sha
+    read -r sha _ < <(shasum -a 256 "$1")
+    printf "%s\n" "$sha"
+  fi
 }
 
 file_size_bytes() {
   local size
   size="$(wc -c < "$1")"
-  printf '%d\n' "$((size + 0))"
+  printf "%d\n" "$((size + 0))"
 }
 
 write_manifest() {
@@ -127,7 +357,7 @@ write_manifest() {
   local sqlite_size="$2"
   local git_present="$3"
   local git_head="$4"
-  local files_json='{}'
+  local files_json="{}"
   local total_bytes=0
   local rel abs_path sha size
 
@@ -168,7 +398,7 @@ write_manifest() {
     git_json='{"present":false,"bundle":null,"head":null}'
   fi
 
-  created_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  created_at="$(date -u "+%Y-%m-%dT%H:%M:%SZ")"
   tmp_manifest="$(mktemp "$CACHE_DIR/manifest.json.XXXXXX")"
   jq -n \
     --arg snapshotId "$SUBDIR" \
@@ -188,77 +418,90 @@ write_manifest() {
       files: $files,
       totalBytes: $totalBytes
     }' > "$tmp_manifest"
-
-  # Preserve existing manifest.json when all non-timestamp fields are unchanged so no-op runs stay idempotent.
-  if [[ -f "$DEST/manifest.json" ]] && \
-     jq -e -n \
-       --slurpfile existing "$DEST/manifest.json" \
-       --slurpfile candidate "$tmp_manifest" \
-       '($existing[0] | del(.createdAt)) == ($candidate[0] | del(.createdAt))' >/dev/null 2>&1; then
-    rm -f "$tmp_manifest"
-    tmp_manifest=""
-  else
-    mv -f "$tmp_manifest" "$DEST/manifest.json"
-    tmp_manifest=""
-  fi
+  mv -f "$tmp_manifest" "$DEST/manifest.json"
+  tmp_manifest=""
 }
 
 stage_snapshot() {
   mkdir -p "$DEST"
-
-  # Sync Git-versioned L0/L1 Markdown directory (MEMORY.md, INDEX.md, etc.) while excluding nested .git and lock files.
-  if [[ -d "$DATA_DIR/memory" ]]; then
-    mkdir -p "$DEST/memory"
-    rsync -a --delete --exclude='.git' --exclude='*.lock' --exclude='*.tmp' "$DATA_DIR/memory/" "$DEST/memory/"
-  else
-    rm -rf "${DEST:?}/memory"
-  fi
-
-  # Preserve memory/.git commit history as a portable Git bundle alongside the plain Markdown files.
-  local git_present="false"
-  local git_head=""
-  if [[ -d "$DATA_DIR/memory/.git" ]] && git_head="$(git -C "$DATA_DIR/memory" rev-parse --verify HEAD 2>/dev/null)"; then
-    tmp_bundle="$(mktemp "$CACHE_DIR/memory.bundle.XXXXXX")"
-    git -C "$DATA_DIR/memory" bundle create "$tmp_bundle" HEAD --all >/dev/null
-    mv -f "$tmp_bundle" "$DEST/memory.bundle"
-    tmp_bundle=""
-    git_present="true"
-  else
-    rm -f "$DEST/memory.bundle"
-    git_head=""
-  fi
-
-  local f
-  for f in "${STATE_FILES[@]}"; do
-    if [[ -f "$DATA_DIR/$f" ]]; then
-      cp -f "$DATA_DIR/$f" "$DEST/$f"
-    else
-      rm -f "$DEST/$f"
-    fi
-  done
-
-  # Export active SQLite database safely via online backup API, compact via VACUUM, and compress with zstd.
+  local any_updated=0
   local sqlite_present="false"
   local sqlite_size=0
-  if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
-    tmp_db="$(mktemp "$CACHE_DIR/archive.sqlite.XXXXXX")"
-    tmp_zst="$(mktemp "$CACHE_DIR/archive.sqlite.zst.XXXXXX")"
-    sqlite3 "$DATA_DIR/archive.sqlite" ".timeout 10000" ".backup '$tmp_db'"
-    sqlite3 "$tmp_db" "VACUUM;"
-    grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;")
-    zstd -q -f -T0 "$tmp_db" -o "$tmp_zst"
-    rm -f "$tmp_db"
-    tmp_db=""
-    mv -f "$tmp_zst" "$DEST/archive.sqlite.zst"
-    tmp_zst=""
-    rm -f "$DEST/archive.sqlite"
-    sqlite_present="true"
-    sqlite_size="$(file_size_bytes "$DEST/archive.sqlite.zst")"
-  else
-    rm -f "$DEST/archive.sqlite" "$DEST/archive.sqlite.zst"
+  local git_present="false"
+  local git_head=""
+  if [[ -f "$DEST/manifest.json" ]]; then
+    sqlite_size="$(jq -r ".sqlite.size // 0" "$DEST/manifest.json" 2>/dev/null || echo 0)"
+    if [[ ! "$sqlite_size" =~ ^[0-9]+$ ]]; then sqlite_size=0; fi
   fi
 
-  write_manifest "$sqlite_present" "$sqlite_size" "$git_present" "$git_head"
+  # Sync Git-versioned L0/L1 Markdown directory and whitelisted state files unless unchanged.
+  if ! (( fp_valid )) || [[ "$saved_files_fp" != "$FILES_FP" ]] || ! files_dest_ready; then
+    any_updated=1
+    if [[ -d "$DATA_DIR/memory" ]]; then
+      mkdir -p "$DEST/memory"
+      rsync -ac --delete --exclude='.git' --exclude='*.lock' --exclude='*.tmp' "$DATA_DIR/memory/" "$DEST/memory/"
+    else
+      rm -rf "${DEST:?}/memory"
+    fi
+
+    local f
+    for f in "${STATE_FILES[@]}"; do
+      if [[ -f "$DATA_DIR/$f" ]]; then
+        cp -f "$DATA_DIR/$f" "$DEST/$f"
+      else
+        rm -f "$DEST/$f"
+      fi
+    done
+  fi
+
+  # Preserve memory/.git commit history as a portable Git bundle unless refs are unchanged.
+  if ! (( fp_valid )) || [[ "$saved_bundle_fp" != "$BUNDLE_FP" ]] || ! bundle_dest_ready; then
+    any_updated=1
+    if has_memory_git; then
+      tmp_bundle="$(mktemp "$CACHE_DIR/memory.bundle.XXXXXX")"
+      git -C "$DATA_DIR/memory" bundle create "$tmp_bundle" HEAD --all >/dev/null
+      mv -f "$tmp_bundle" "$DEST/memory.bundle"
+      tmp_bundle=""
+    else
+      rm -f "$DEST/memory.bundle"
+    fi
+  fi
+
+  # Export active SQLite database in a single compacted pass via VACUUM INTO, verify integrity, and compress with zstd.
+  if ! (( fp_valid )) || [[ "$saved_sqlite_fp" != "$SQLITE_FP" ]] || ! sqlite_dest_ready; then
+    any_updated=1
+    if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
+      local tmp_db tmp_zst escaped_tmp_db sq
+      tmp_dir="$(mktemp -d "$CACHE_DIR/archive.XXXXXX")"
+      tmp_db="$tmp_dir/archive.sqlite"
+      tmp_zst="$tmp_dir/archive.sqlite.zst"
+      sq="'"
+      escaped_tmp_db="${tmp_db//"$sq"/"$sq$sq"}"
+      sqlite3 "$DATA_DIR/archive.sqlite" ".timeout 10000" "VACUUM INTO '$escaped_tmp_db';"
+      grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;")
+      sqlite_size="$(file_size_bytes "$tmp_db")"
+      zstd -q -f -T0 "$tmp_db" -o "$tmp_zst"
+      mv -f "$tmp_zst" "$DEST/archive.sqlite.zst"
+      rm -rf "$tmp_dir"
+      tmp_dir=""
+      rm -f "$DEST/archive.sqlite"
+    else
+      rm -f "$DEST/archive.sqlite" "$DEST/archive.sqlite.zst"
+    fi
+  fi
+
+  if [[ -f "$DEST/archive.sqlite.zst" ]]; then
+    sqlite_present="true"
+  else
+    sqlite_size=0
+  fi
+  if [[ -f "$DEST/memory.bundle" ]] && has_memory_git; then
+    git_present="true"
+    git_head="$(git -C "$DATA_DIR/memory" rev-parse --verify HEAD 2>/dev/null || true)"
+  fi
+  if (( any_updated )) || [[ ! -f "$DEST/manifest.json" ]]; then
+    write_manifest "$sqlite_present" "$sqlite_size" "$git_present" "$git_head"
+  fi
 
   # Stage only the target subdirectory so sibling directories (e.g. alma/) are never touched.
   git -C "$REPO_DIR" add -A -- "$SUBDIR"
@@ -283,9 +526,22 @@ is_non_fast_forward() {
   grep -Eqi '(\[rejected\]|non-fast-forward|fetch first|cannot lock ref)' <<<"$err"
 }
 
+load_fingerprint
+refresh_source_fingerprints
+
+if (( fp_valid )) \
+  && [[ "$saved_sqlite_fp" == "$SQLITE_FP" ]] && sqlite_dest_ready \
+  && [[ "$saved_bundle_fp" == "$BUNDLE_FP" ]] && bundle_dest_ready \
+  && [[ "$saved_files_fp" == "$FILES_FP" ]] && files_dest_ready \
+  && [[ -f "$DEST/manifest.json" ]]; then
+  echo "agent-memory-backup: no changes"
+  exit 0
+fi
+
 stage_snapshot
 
 if git -C "$REPO_DIR" diff --cached --quiet -- "$SUBDIR"; then
+  save_fingerprint "$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
   echo "agent-memory-backup: no changes"
   exit 0
 fi
@@ -295,6 +551,7 @@ commit_snapshot
 for attempt in 1 2 3; do
   push_output=""
   if push_output="$(git -C "$REPO_DIR" push origin "$BRANCH" 2>&1)"; then
+    save_fingerprint "$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
     echo "agent-memory-backup: pushed to $REPO_URL ($BRANCH:$SUBDIR)"
     exit 0
   fi
@@ -317,8 +574,11 @@ for attempt in 1 2 3; do
       git -C "$REPO_DIR" checkout -B "$BRANCH" "origin/$BRANCH"
       git -C "$REPO_DIR" reset --hard "origin/$BRANCH"
       git -C "$REPO_DIR" clean -fd -- "$SUBDIR"
+      fp_valid=0
+      refresh_source_fingerprints
       stage_snapshot
       if git -C "$REPO_DIR" diff --cached --quiet -- "$SUBDIR"; then
+        save_fingerprint "$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
         echo "agent-memory-backup: no changes after resync"
         exit 0
       fi

@@ -415,10 +415,11 @@ Configure defaults in `~/.config/agent-memory/config.json` (or declaratively in 
 
 Enable `programs.agent-memory.backup` in Home Manager (or run `agent-memory-backup` directly) to periodically back up your memory store to a Git repository subdirectory:
 
-- Uses `sqlite3 .backup` + `VACUUM` + `PRAGMA quick_check` + `zstd` to safely hot-backup `archive.sqlite` as `archive.sqlite.zst` without copying live WAL/SHM files.
+- Uses single-pass `sqlite3` `VACUUM INTO` + `PRAGMA quick_check` + `zstd` compression to safely hot-backup `archive.sqlite` as `archive.sqlite.zst` (including active WAL entries) without copying live WAL/SHM files.
+- Computes a scoped source fingerprint (metadata for `archive.sqlite`, `archive.sqlite-wal`, `RECENT.md`, `state.json`, synced files under `memory/`, and `memory/.git` refs, keyed to repo/branch/subdir/commit) before exporting, so unchanged runs exit immediately without running SQLite export, `zstd`, or `git bundle create`, and partial updates skip untouched artifacts.
 - Syncs `memory/` (`MEMORY.md`, `INDEX.md`, excluding nested `.git` and lock/temp files), exports `memory.bundle` for Git history, copies `RECENT.md` and `state.json` (if present), and writes a version 1 `manifest.json` with byte sizes and SHA-256 checksums.
 - Uses `git sparse-checkout` and `git add -A -- <subdir>` inside a reusable local cache (`~/.cache/agent-memory-backup`) guarded by `flock`, so sibling directories in a shared backup repo (e.g. `alma/`) are never touched.
-- Commits and pushes only when changes exist, with automatic fetch + rebase retries on non-fast-forward pushes.
+- Commits and pushes only when changes exist, recording the updated fingerprint only after push (or remote parity) succeeds, with automatic fetch + rebase retries on non-fast-forward pushes.
 
 ### Restoring from Local or Git Backups (`agent-memory restore`)
 
