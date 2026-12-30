@@ -196,7 +196,8 @@
           '';
 
           shellcheck = pkgs.runCommandLocal "shellcheck" { nativeBuildInputs = [ shellcheck ]; } ''
-            shellcheck ${self}/pkgs/agent-memory-backup/agent-memory-backup.sh
+            set -euo pipefail
+            find ${self} -type f -name '*.sh' -print0 | xargs -0 shellcheck
             touch $out
           '';
 
