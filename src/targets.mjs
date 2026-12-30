@@ -41,6 +41,33 @@ export {
   KNOWN_TARGETS,
 };
 
+const DEFAULT_MCP_BIN = path.resolve(import.meta.dirname, "../bin/agent-memory-mcp.mjs");
+
+function isExecutableFile(filePath) {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDefaultMcpCommand({
+  commandName = "agent-memory-mcp",
+  envPath = process.env.PATH,
+  fallbackPath = DEFAULT_MCP_BIN,
+} = {}) {
+  const dirs = typeof envPath === "string" ? envPath.split(path.delimiter) : [];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    if (isExecutableFile(path.join(dir, commandName))) {
+      return commandName;
+    }
+  }
+  return fallbackPath;
+}
+
 export const DEFAULT_TARGET_PROFILES = Object.freeze({
   alma: "full",
   pi: "compact",
@@ -458,7 +485,7 @@ export function shouldSkipMissingTarget(name, targetCfg, { force = false } = {})
   return { disabled: false, skip: false, baseDir, reason: null };
 }
 
-function resolveMarkerFilePath(name, targetCfg) {
+export function resolveMarkerFilePath(name, targetCfg) {
   if (!targetCfg || typeof targetCfg !== "object") return null;
   switch (name) {
     case "alma":
@@ -1494,7 +1521,7 @@ const TARGET_DESCRIPTORS = Object.freeze([
 export async function installTargetIntegrations(
   cfg,
   {
-    mcpCommand = "agent-memory-mcp",
+    mcpCommand = null,
     piExtensionSrc = null,
     fetchImpl = fetch,
     dryRun = false,
@@ -1504,11 +1531,12 @@ export async function installTargetIntegrations(
     detect = false,
   } = {},
 ) {
+  const resolvedMcpCommand = mcpCommand ?? resolveDefaultMcpCommand();
   const out = dryRun ? { dryRun: true } : {};
   const ctx = {
     cfg,
-    mcpCommand,
-    mcpEntry: { command: mcpCommand, args: [] },
+    mcpCommand: resolvedMcpCommand,
+    mcpEntry: { command: resolvedMcpCommand, args: [] },
     piExtensionSrc,
     fetchImpl,
     snapshotPath: resolveAlmaSnapshotPath(cfg),

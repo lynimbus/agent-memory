@@ -2818,3 +2818,84 @@ test("Pi extension sends automatic: true, surfaces bounded MCP tool error text, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("resolveDefaultMcpCommand, resolveMarkerFilePath, and installTargetIntegrations centralize MCP command fallback and marker metadata", async () => {
+  const root = makeTempDir("agent-memory-mcp-cmd-resolve-");
+  const expectedFallback = path.resolve("bin/agent-memory-mcp.mjs");
+  const prevPath = process.env.PATH;
+
+  try {
+    // 1. resolveMarkerFilePath maps every known target including Cursor rulesFile
+    assert.equal(resolveMarkerFilePath("alma", { memoryFile: "/a/MEMORY.md" }), "/a/MEMORY.md");
+    assert.equal(resolveMarkerFilePath("pi", { agentsFile: "/p/AGENTS.md" }), "/p/AGENTS.md");
+    assert.equal(resolveMarkerFilePath("antigravity", { geminiFile: "/g/GEMINI.md" }), "/g/GEMINI.md");
+    assert.equal(resolveMarkerFilePath("claude", { claudeFile: "/c/CLAUDE.md" }), "/c/CLAUDE.md");
+    assert.equal(resolveMarkerFilePath("codex", { agentsFile: "/x/AGENTS.md" }), "/x/AGENTS.md");
+    assert.equal(resolveMarkerFilePath("cursor", { rulesFile: "/u/agent-memory.mdc" }), "/u/agent-memory.mdc");
+    assert.equal(resolveMarkerFilePath("cursor", {}), null);
+    assert.equal(resolveMarkerFilePath("unknown", { rulesFile: "/u/agent-memory.mdc" }), null);
+    assert.equal(resolveMarkerFilePath("alma", null), null);
+
+    // 2. resolveDefaultMcpCommand checks executable on PATH and falls back to local bin/agent-memory-mcp.mjs
+    const emptyBinDir = path.join(root, "empty-bin");
+    const nonExecBinDir = path.join(root, "nonexec-bin");
+    const execBinDir = path.join(root, "exec-bin");
+    fs.mkdirSync(emptyBinDir, { recursive: true });
+    fs.mkdirSync(nonExecBinDir, { recursive: true });
+    fs.mkdirSync(execBinDir, { recursive: true });
+    fs.writeFileSync(path.join(nonExecBinDir, "agent-memory-mcp"), "#!/bin/sh\n", { mode: 0o644 });
+    fs.writeFileSync(path.join(execBinDir, "agent-memory-mcp"), "#!/bin/sh\n", { mode: 0o755 });
+
+    assert.equal(resolveDefaultMcpCommand({ envPath: emptyBinDir }), expectedFallback);
+    assert.equal(resolveDefaultMcpCommand({ envPath: nonExecBinDir }), expectedFallback);
+    assert.equal(resolveDefaultMcpCommand({ envPath: `${emptyBinDir}${path.delimiter}${execBinDir}` }), "agent-memory-mcp");
+
+    // 3. installTargetIntegrations defaults omitted/null mcpCommand via resolveDefaultMcpCommand()
+    const cursorDir = path.join(root, ".cursor");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+    const cfg = loadConfig({
+      configPath: path.join(root, "nonexistent.json"),
+      dataDir: path.join(root, "state"),
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: {
+          enable: true,
+          dir: cursorDir,
+          rulesFile: path.join(cursorDir, "rules", "agent-memory.mdc"),
+          mcpConfigPath: cursorMcp,
+        },
+      },
+    });
+
+    // 3a. Standalone (not on PATH): omitted mcpCommand writes absolute bin/agent-memory-mcp.mjs
+    process.env.PATH = emptyBinDir;
+    await installTargetIntegrations(cfg);
+    assert.equal(
+      JSON.parse(fs.readFileSync(cursorMcp, "utf8")).mcpServers["agent-memory"].command,
+      expectedFallback,
+    );
+
+    // 3b. Null mcpCommand also resolves via resolveDefaultMcpCommand()
+    process.env.PATH = execBinDir;
+    await installTargetIntegrations(cfg, { mcpCommand: null });
+    assert.equal(
+      JSON.parse(fs.readFileSync(cursorMcp, "utf8")).mcpServers["agent-memory"].command,
+      "agent-memory-mcp",
+    );
+
+    // 3c. Explicit mcpCommand override is preserved regardless of PATH
+    await installTargetIntegrations(cfg, { mcpCommand: "/custom/bin/agent-memory-mcp" });
+    assert.equal(
+      JSON.parse(fs.readFileSync(cursorMcp, "utf8")).mcpServers["agent-memory"].command,
+      "/custom/bin/agent-memory-mcp",
+    );
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

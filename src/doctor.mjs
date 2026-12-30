@@ -25,6 +25,7 @@ import {
   inspectTargets,
   installTargetIntegrations,
   isTargetConfigDirDetected,
+  resolveMarkerFilePath,
   resolveTargetMaxBytes,
   resolveTargetProfile,
   shouldSkipMissingTarget,
@@ -1648,7 +1649,7 @@ function checkTargets(cfg) {
   if (cfg.targets?.alma) {
     const mcpPath = cfg.targets.alma.dir ? path.join(cfg.targets.alma.dir, "mcp.json") : null;
     const serverName = cfg.targets.alma.mcpServerName || "agent-memory";
-    const markerPath = cfg.targets.alma.memoryFile;
+    const markerPath = resolveMarkerFilePath("alma", cfg.targets.alma);
     const skip = shouldSkipMissingTarget("alma", cfg.targets.alma);
     if (!skip.skip) {
       checks.push(checkMcpConfig("target.alma.mcp", "Alma", mcpPath, serverName));
@@ -1683,7 +1684,7 @@ function checkTargets(cfg) {
   if (cfg.targets?.antigravity) {
     const mcpPath = cfg.targets.antigravity.mcpConfigPath;
     const serverName = cfg.targets.antigravity.mcpServerName || "agent-memory";
-    const markerPath = cfg.targets.antigravity.geminiFile;
+    const markerPath = resolveMarkerFilePath("antigravity", cfg.targets.antigravity);
     const skip = shouldSkipMissingTarget("antigravity", cfg.targets.antigravity);
     if (!skip.skip) {
       checks.push(checkMcpConfig("target.antigravity.mcp", "Antigravity", mcpPath, serverName));
@@ -1725,7 +1726,7 @@ function checkTargets(cfg) {
     const extPath = cfg.targets.pi.dir
       ? path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts")
       : null;
-    const markerPath = cfg.targets.pi.agentsFile;
+    const markerPath = resolveMarkerFilePath("pi", cfg.targets.pi);
     const skip = shouldSkipMissingTarget("pi", cfg.targets.pi);
     if (!skip.skip) {
       checks.push(checkPiExtension(extPath));
@@ -1754,7 +1755,7 @@ function checkTargets(cfg) {
   if (cfg.targets?.claude) {
     const mcpPath = cfg.targets.claude.mcpConfigPath;
     const serverName = cfg.targets.claude.mcpServerName || "agent-memory";
-    const markerPath = cfg.targets.claude.claudeFile;
+    const markerPath = resolveMarkerFilePath("claude", cfg.targets.claude);
     const skip = shouldSkipMissingTarget("claude", cfg.targets.claude);
     if (!skip.skip) {
       checks.push(checkMcpConfig("target.claude.mcp", "Claude", mcpPath, serverName));
@@ -1795,7 +1796,7 @@ function checkTargets(cfg) {
   if (cfg.targets?.codex) {
     const tomlPath = cfg.targets.codex.configPath;
     const serverName = cfg.targets.codex.mcpServerName || "agent-memory";
-    const markerPath = cfg.targets.codex.agentsFile;
+    const markerPath = resolveMarkerFilePath("codex", cfg.targets.codex);
     const skip = shouldSkipMissingTarget("codex", cfg.targets.codex);
     if (!skip.skip) {
       checks.push(checkCodexMcpToml("target.codex.mcp", "Codex", tomlPath, serverName));
@@ -1836,17 +1837,18 @@ function checkTargets(cfg) {
   if (cfg.targets?.cursor) {
     const mcpPath = cfg.targets.cursor.mcpConfigPath;
     const serverName = cfg.targets.cursor.mcpServerName || "agent-memory";
+    const markerPath = resolveMarkerFilePath("cursor", cfg.targets.cursor);
     const skip = shouldSkipMissingTarget("cursor", cfg.targets.cursor);
     if (!skip.skip) {
       checks.push(checkMcpConfig("target.cursor.mcp", "Cursor", mcpPath, serverName));
-      if (cfg.targets.cursor.injectPrompt !== false && cfg.targets.cursor.rulesFile) {
-        checks.push(checkMarkerFile("target.cursor.markers", "Cursor", cfg.targets.cursor.rulesFile));
+      if (cfg.targets.cursor.injectPrompt !== false && markerPath) {
+        checks.push(checkMarkerFile("target.cursor.markers", "Cursor", markerPath));
         const budgetCheck = checkTargetBudget(
           "target.cursor.budget",
           "Cursor",
           "cursor",
           cfg.targets.cursor,
-          cfg.targets.cursor.rulesFile,
+          markerPath,
         );
         if (budgetCheck) checks.push(budgetCheck);
       }
@@ -1860,10 +1862,10 @@ function checkTargets(cfg) {
           ),
         );
       }
-      if (hasMarkerTag(cfg.targets.cursor.rulesFile)) {
+      if (hasMarkerTag(markerPath)) {
         checks.push(
           toUnmanagedTargetCheck(
-            checkMarkerFile("target.cursor.markers", "Cursor", cfg.targets.cursor.rulesFile),
+            checkMarkerFile("target.cursor.markers", "Cursor", markerPath),
             "cursor",
             cfg.configPath,
           ),
@@ -1877,7 +1879,7 @@ function checkTargets(cfg) {
 
 async function applyDoctorFixes(
   cfg,
-  { killFn = process.kill, fetchImpl = fetch, piExtensionSrc = DEFAULT_PI_EXT } = {},
+  { killFn = process.kill, fetchImpl = fetch, mcpCommand = null, piExtensionSrc = DEFAULT_PI_EXT } = {},
 ) {
   const applied = [];
   const skipped = [];
@@ -2002,10 +2004,10 @@ async function applyDoctorFixes(
           cfg.targets.alma.dir ? path.join(cfg.targets.alma.dir, "mcp.json") : null,
           cfg.targets.alma.mcpServerName || "agent-memory",
         ),
-      markerCheck: () =>
-        cfg.targets.alma.memoryFile
-          ? checkMarkerFile("target.alma.markers", "Alma", cfg.targets.alma.memoryFile)
-          : null,
+      markerCheck: () => {
+        const markerPath = resolveMarkerFilePath("alma", cfg.targets.alma);
+        return markerPath ? checkMarkerFile("target.alma.markers", "Alma", markerPath) : null;
+      },
     },
     {
       name: "antigravity",
@@ -2017,14 +2019,12 @@ async function applyDoctorFixes(
           cfg.targets.antigravity.mcpConfigPath,
           cfg.targets.antigravity.mcpServerName || "agent-memory",
         ),
-      markerCheck: () =>
-        cfg.targets.antigravity.geminiFile
-          ? checkMarkerFile(
-              "target.antigravity.markers",
-              "Antigravity",
-              cfg.targets.antigravity.geminiFile,
-            )
-          : null,
+      markerCheck: () => {
+        const markerPath = resolveMarkerFilePath("antigravity", cfg.targets.antigravity);
+        return markerPath
+          ? checkMarkerFile("target.antigravity.markers", "Antigravity", markerPath)
+          : null;
+      },
     },
     {
       name: "pi",
@@ -2035,10 +2035,10 @@ async function applyDoctorFixes(
             ? path.join(cfg.targets.pi.dir, "extensions", "agent-memory.ts")
             : null,
         ),
-      markerCheck: () =>
-        cfg.targets.pi.agentsFile
-          ? checkMarkerFile("target.pi.markers", "Pi", cfg.targets.pi.agentsFile)
-          : null,
+      markerCheck: () => {
+        const markerPath = resolveMarkerFilePath("pi", cfg.targets.pi);
+        return markerPath ? checkMarkerFile("target.pi.markers", "Pi", markerPath) : null;
+      },
     },
     {
       name: "claude",
@@ -2050,10 +2050,12 @@ async function applyDoctorFixes(
           cfg.targets.claude.mcpConfigPath,
           cfg.targets.claude.mcpServerName || "agent-memory",
         ),
-      markerCheck: () =>
-        cfg.targets.claude.injectPrompt !== false && cfg.targets.claude.claudeFile
-          ? checkMarkerFile("target.claude.markers", "Claude", cfg.targets.claude.claudeFile)
-          : null,
+      markerCheck: () => {
+        const markerPath = resolveMarkerFilePath("claude", cfg.targets.claude);
+        return cfg.targets.claude.injectPrompt !== false && markerPath
+          ? checkMarkerFile("target.claude.markers", "Claude", markerPath)
+          : null;
+      },
     },
     {
       name: "codex",
@@ -2065,10 +2067,12 @@ async function applyDoctorFixes(
           cfg.targets.codex.configPath,
           cfg.targets.codex.mcpServerName || "agent-memory",
         ),
-      markerCheck: () =>
-        cfg.targets.codex.injectPrompt !== false && cfg.targets.codex.agentsFile
-          ? checkMarkerFile("target.codex.markers", "Codex", cfg.targets.codex.agentsFile)
-          : null,
+      markerCheck: () => {
+        const markerPath = resolveMarkerFilePath("codex", cfg.targets.codex);
+        return cfg.targets.codex.injectPrompt !== false && markerPath
+          ? checkMarkerFile("target.codex.markers", "Codex", markerPath)
+          : null;
+      },
     },
     {
       name: "cursor",
@@ -2080,7 +2084,12 @@ async function applyDoctorFixes(
           cfg.targets.cursor.mcpConfigPath,
           cfg.targets.cursor.mcpServerName || "agent-memory",
         ),
-      markerCheck: () => null,
+      markerCheck: () => {
+        const markerPath = resolveMarkerFilePath("cursor", cfg.targets.cursor);
+        return cfg.targets.cursor.injectPrompt !== false && markerPath
+          ? checkMarkerFile("target.cursor.markers", "Cursor", markerPath)
+          : null;
+      },
     },
   ];
 
@@ -2135,6 +2144,7 @@ async function applyDoctorFixes(
   if (targetsToInstall.length > 0) {
     const res = await installTargetIntegrations(cfg, {
       targets: targetsToInstall.map((d) => d.name),
+      mcpCommand,
       piExtensionSrc,
       fetchImpl,
     });
@@ -2188,6 +2198,7 @@ export async function runDoctor({
   cfg = null,
   checkApi = false,
   fix = false,
+  mcpCommand = null,
   piExtensionSrc = DEFAULT_PI_EXT,
   fetchImpl = fetch,
   killFn = process.kill,
@@ -2226,7 +2237,12 @@ export async function runDoctor({
 
   let fixes = null;
   if (fix) {
-    fixes = await applyDoctorFixes(resolvedCfg, { killFn, fetchImpl, piExtensionSrc });
+    fixes = await applyDoctorFixes(resolvedCfg, {
+      killFn,
+      fetchImpl,
+      mcpCommand,
+      piExtensionSrc,
+    });
   }
 
   // Kick off async API probe (optional) and memory repo git check before sync local checks

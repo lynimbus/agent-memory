@@ -1456,3 +1456,213 @@ test("runDoctor reports target profile, bytes/chars/tokens, maxBytes overflow, A
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("doctor --fix resolves standalone vs PATH MCP command, preserves mcpCommand override, and gates Cursor on rulesFile markers", async () => {
+  const root = makeTempDir("agent-memory-doctor-mcp-cursor-");
+  const expectedFallback = path.resolve("bin/agent-memory-mcp.mjs");
+  const cliPath = path.resolve("bin/agent-memory.mjs");
+  const prevPath = process.env.PATH;
+
+  try {
+    const emptyBinDir = path.join(root, "empty-bin");
+    const execBinDir = path.join(root, "exec-bin");
+    fs.mkdirSync(emptyBinDir, { recursive: true });
+    fs.mkdirSync(execBinDir, { recursive: true });
+    fs.writeFileSync(path.join(execBinDir, "agent-memory-mcp"), "#!/bin/sh\n", { mode: 0o755 });
+
+    // 1. Standalone CLI `doctor --fix` without agent-memory-mcp on PATH writes absolute bin/agent-memory-mcp.mjs
+    const standaloneRoot = path.join(root, "standalone");
+    const standaloneClaudeDir = path.join(standaloneRoot, ".claude");
+    const standaloneClaudeMcp = path.join(standaloneRoot, ".claude.json");
+    const standaloneCfgPath = path.join(standaloneRoot, "config.json");
+    fs.mkdirSync(standaloneRoot, { recursive: true });
+    fs.writeFileSync(
+      standaloneCfgPath,
+      JSON.stringify({
+        dataDir: path.join(standaloneRoot, "state"),
+        apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+        targets: {
+          alma: { enable: false },
+          pi: { enable: false },
+          antigravity: { enable: false },
+          claude: {
+            enable: true,
+            dir: standaloneClaudeDir,
+            claudeFile: path.join(standaloneClaudeDir, "CLAUDE.md"),
+            mcpConfigPath: standaloneClaudeMcp,
+          },
+          codex: { enable: false },
+          cursor: { enable: false },
+        },
+      }),
+    );
+
+    const standalonePath = [
+      emptyBinDir,
+      ...(prevPath ? prevPath.split(path.delimiter) : []).filter(
+        (dir) => dir && !fs.existsSync(path.join(dir, "agent-memory-mcp")),
+      ),
+    ].join(path.delimiter);
+    const standaloneRes = spawnSync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", cliPath, "doctor", "--fix", "--json", "--config", standaloneCfgPath],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: standalonePath,
+          HOME: standaloneRoot,
+          XDG_CONFIG_HOME: path.join(standaloneRoot, ".config"),
+          XDG_STATE_HOME: path.join(standaloneRoot, ".local", "state"),
+        },
+      },
+    );
+    assert.equal(standaloneRes.status, 0, `standalone doctor --fix failed: ${standaloneRes.stderr}\n${standaloneRes.stdout}`);
+    const standaloneReport = JSON.parse(standaloneRes.stdout);
+    assert.ok(standaloneReport.fixes.applied.some((f) => f.id === "target.claude.mcp"));
+    assert.equal(
+      JSON.parse(fs.readFileSync(standaloneClaudeMcp, "utf8")).mcpServers["agent-memory"].command,
+      expectedFallback,
+    );
+
+    // 2. `doctor --fix` with executable agent-memory-mcp on PATH writes bare "agent-memory-mcp"
+    const pathRoot = path.join(root, "on-path");
+    const pathClaudeDir = path.join(pathRoot, ".claude");
+    const pathClaudeMcp = path.join(pathRoot, ".claude.json");
+    const pathCfg = loadConfig({
+      configPath: path.join(pathRoot, "nonexistent.json"),
+      dataDir: path.join(pathRoot, "state"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: {
+          enable: true,
+          dir: pathClaudeDir,
+          claudeFile: path.join(pathClaudeDir, "CLAUDE.md"),
+          mcpConfigPath: pathClaudeMcp,
+        },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+    });
+    process.env.PATH = `${execBinDir}${path.delimiter}${prevPath || ""}`;
+    const pathReport = await runDoctor({ cfg: pathCfg, fix: true });
+    assert.ok(pathReport.fixes.applied.some((f) => f.id === "target.claude.mcp"));
+    assert.equal(
+      JSON.parse(fs.readFileSync(pathClaudeMcp, "utf8")).mcpServers["agent-memory"].command,
+      "agent-memory-mcp",
+    );
+
+    // 3. Explicit mcpCommand override passed to runDoctor is preserved
+    const overrideRoot = path.join(root, "override");
+    const overrideClaudeDir = path.join(overrideRoot, ".claude");
+    const overrideClaudeMcp = path.join(overrideRoot, ".claude.json");
+    const overrideCfg = loadConfig({
+      configPath: path.join(overrideRoot, "nonexistent.json"),
+      dataDir: path.join(overrideRoot, "state"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: {
+          enable: true,
+          dir: overrideClaudeDir,
+          claudeFile: path.join(overrideClaudeDir, "CLAUDE.md"),
+          mcpConfigPath: overrideClaudeMcp,
+        },
+        codex: { enable: false },
+        cursor: { enable: false },
+      },
+    });
+    const overrideReport = await runDoctor({
+      cfg: overrideCfg,
+      fix: true,
+      mcpCommand: "/opt/custom/agent-memory-mcp",
+    });
+    assert.ok(overrideReport.fixes.applied.some((f) => f.id === "target.claude.mcp"));
+    assert.equal(
+      JSON.parse(fs.readFileSync(overrideClaudeMcp, "utf8")).mcpServers["agent-memory"].command,
+      "/opt/custom/agent-memory-mcp",
+    );
+
+    // 4. Cursor with corrupt marker block in rulesFile skips repair and records skipped reason
+    const cursorRoot = path.join(root, "cursor-corrupt");
+    const cursorDir = path.join(cursorRoot, ".cursor");
+    const cursorRules = path.join(cursorDir, "rules", "agent-memory.mdc");
+    const cursorMcp = path.join(cursorDir, "mcp.json");
+    fs.mkdirSync(path.dirname(cursorRules), { recursive: true });
+    const rawCorruptRules = "---\ndescription: User rule\n---\n<!-- agent-memory:begin -->\nunclosed marker\n";
+    fs.writeFileSync(cursorRules, rawCorruptRules, "utf8");
+
+    const cursorCorruptCfg = loadConfig({
+      configPath: path.join(cursorRoot, "nonexistent.json"),
+      dataDir: path.join(cursorRoot, "state"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: {
+          enable: true,
+          dir: cursorDir,
+          rulesFile: cursorRules,
+          mcpConfigPath: cursorMcp,
+        },
+      },
+    });
+
+    process.env.PATH = standalonePath;
+    const cursorCorruptReport = await runDoctor({ cfg: cursorCorruptCfg, fix: true });
+    assert.equal(fs.readFileSync(cursorRules, "utf8"), rawCorruptRules, "corrupt Cursor rulesFile must not be overwritten");
+    assert.equal(fs.existsSync(cursorMcp), false, "Cursor mcp.json must not be created when rulesFile markers are corrupt");
+    const cursorSkip = cursorCorruptReport.fixes.skipped.find(
+      (s) => s.id === "target.cursor.markers" && s.target === "cursor",
+    );
+    assert.ok(cursorSkip, `expected skipped entry for target.cursor.markers, got: ${JSON.stringify(cursorCorruptReport.fixes.skipped)}`);
+    assert.equal(cursorSkip.reason, "corrupt or unreadable marker file");
+
+    // 5. Cursor with injectPrompt: false does not block MCP repair on corrupt rulesFile markers
+    const cursorNoPromptCfg = loadConfig({
+      configPath: path.join(cursorRoot, "nonexistent.json"),
+      dataDir: path.join(cursorRoot, "state"),
+      apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      sources: { alma: { enable: false }, obelisk: { enable: false }, antigravity: { enable: false } },
+      targets: {
+        alma: { enable: false },
+        pi: { enable: false },
+        antigravity: { enable: false },
+        claude: { enable: false },
+        codex: { enable: false },
+        cursor: {
+          enable: true,
+          dir: cursorDir,
+          rulesFile: cursorRules,
+          mcpConfigPath: cursorMcp,
+          injectPrompt: false,
+        },
+      },
+    });
+
+    const cursorNoPromptReport = await runDoctor({ cfg: cursorNoPromptCfg, fix: true });
+    assert.equal(fs.readFileSync(cursorRules, "utf8"), rawCorruptRules, "rulesFile must remain untouched");
+    assert.ok(cursorNoPromptReport.fixes.applied.some((f) => f.id === "target.cursor.mcp"));
+    assert.equal(
+      JSON.parse(fs.readFileSync(cursorMcp, "utf8")).mcpServers["agent-memory"].command,
+      expectedFallback,
+    );
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
