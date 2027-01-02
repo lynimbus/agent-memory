@@ -215,8 +215,161 @@ export function setMeta(db, key, value) {
   ).run(key, String(value), now);
 }
 
+export function hasSleepStages(row) {
+  if (!row || typeof row !== "object") return false;
+  if (
+    (Number(row.deep_minutes) || 0) > 0 ||
+    (Number(row.light_minutes) || 0) > 0 ||
+    (Number(row.rem_minutes) || 0) > 0
+  ) {
+    return true;
+  }
+  return hasNonAwakeStagesJson(row);
+}
+
+function hasNonAwakeStagesJson(row) {
+  const rawStages = row?.stages_json;
+  if (typeof rawStages !== "string" || rawStages.trim().length === 0) return false;
+  try {
+    const parsed = JSON.parse(rawStages);
+    if (!Array.isArray(parsed)) return false;
+    return parsed.some((seg) => {
+      const st = String(seg?.stage || "").trim().toLowerCase();
+      return Boolean(st && st !== "awake");
+    });
+  } catch {
+    return false;
+  }
+}
+
+function countPopulatedStageMetrics(row) {
+  let count = 0;
+  if ((Number(row?.deep_minutes) || 0) > 0) count += 1;
+  if ((Number(row?.light_minutes) || 0) > 0) count += 1;
+  if ((Number(row?.rem_minutes) || 0) > 0) count += 1;
+  return count;
+}
+
+function compareSleepQualityDesc(a, b) {
+  const aStaged = hasSleepStages(a) ? 1 : 0;
+  const bStaged = hasSleepStages(b) ? 1 : 0;
+  if (aStaged !== bStaged) return bStaged - aStaged;
+
+  const aMetrics = countPopulatedStageMetrics(a);
+  const bMetrics = countPopulatedStageMetrics(b);
+  if (aMetrics !== bMetrics) return bMetrics - aMetrics;
+
+  const aStagesJson = hasNonAwakeStagesJson(a) ? 1 : 0;
+  const bStagesJson = hasNonAwakeStagesJson(b) ? 1 : 0;
+  if (aStagesJson !== bStagesJson) return bStagesJson - aStagesJson;
+
+  const aScore = a?.score !== null && a?.score !== undefined && Number.isFinite(Number(a.score)) ? 1 : 0;
+  const bScore = b?.score !== null && b?.score !== undefined && Number.isFinite(Number(b.score)) ? 1 : 0;
+  if (aScore !== bScore) return bScore - aScore;
+
+  const aAsleep = Number(a?.asleep_minutes) || 0;
+  const bAsleep = Number(b?.asleep_minutes) || 0;
+  if (aAsleep !== bAsleep) return bAsleep - aAsleep;
+
+  const aSpan = Math.max(0, (Number(a?.end_at_ms) || 0) - (Number(a?.start_at_ms) || 0));
+  const bSpan = Math.max(0, (Number(b?.end_at_ms) || 0) - (Number(b?.start_at_ms) || 0));
+  if (aSpan !== bSpan) return bSpan - aSpan;
+
+  return String(a?.id || "").localeCompare(String(b?.id || ""));
+}
+
+function areSleepSessionsOverlapping(a, b, minOverlapRatio = 0.5) {
+  const aStart = Number(a?.start_at_ms);
+  const aEnd = Number(a?.end_at_ms);
+  const bStart = Number(b?.start_at_ms);
+  const bEnd = Number(b?.end_at_ms);
+  if (!Number.isFinite(aStart) || !Number.isFinite(aEnd) || !Number.isFinite(bStart) || !Number.isFinite(bEnd)) {
+    return false;
+  }
+  const aDur = aEnd - aStart;
+  const bDur = bEnd - bStart;
+  if (aDur <= 0 || bDur <= 0) return false;
+  const overlap = Math.min(aEnd, bEnd) - Math.max(aStart, bStart);
+  if (overlap <= 0) return false;
+  const shorter = Math.min(aDur, bDur);
+  return overlap / shorter >= minOverlapRatio;
+}
+
+function partitionOverlappingSleepSessions(rows, { minOverlapRatio = 0.5, order = "asc" } = {}) {
+  if (!Array.isArray(rows) || rows.length <= 1) {
+    return { kept: Array.isArray(rows) ? [...rows] : [], dropped: [] };
+  }
+  const bySource = new Map();
+  for (const row of rows) {
+    const key = String(row?.source || "");
+    let list = bySource.get(key);
+    if (!list) {
+      list = [];
+      bySource.set(key, list);
+    }
+    list.push(row);
+  }
+
+  const kept = [];
+  const dropped = [];
+  for (const group of bySource.values()) {
+    const ranked = [...group].sort(compareSleepQualityDesc);
+    const groupKept = [];
+    for (const candidate of ranked) {
+      if (groupKept.some((existing) => areSleepSessionsOverlapping(candidate, existing, minOverlapRatio))) {
+        dropped.push(candidate);
+      } else {
+        groupKept.push(candidate);
+      }
+    }
+    kept.push(...groupKept);
+  }
+
+  kept.sort((a, b) => {
+    const diff = (Number(a?.start_at_ms) || 0) - (Number(b?.start_at_ms) || 0);
+    if (diff !== 0) return order === "desc" ? -diff : diff;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  });
+  return { kept, dropped };
+}
+
+export function deduplicateOverlappingSleepSessions(rows, opts = {}) {
+  return partitionOverlappingSleepSessions(rows, opts).kept;
+}
+
+export function pruneOverlappingSleepSessions(db, { source = null, minStartMs = null, maxEndMs = null } = {}) {
+  const clauses = [];
+  const params = [];
+  if (source) {
+    clauses.push("source = ?");
+    params.push(String(source));
+  }
+  if (Number.isFinite(minStartMs)) {
+    clauses.push("end_at_ms >= ?");
+    params.push(Number(minStartMs));
+  }
+  if (Number.isFinite(maxEndMs)) {
+    clauses.push("start_at_ms <= ?");
+    params.push(Number(maxEndMs));
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db
+    .prepare(
+      `SELECT id, source, start_at_ms, end_at_ms, duration_minutes, asleep_minutes, deep_minutes, light_minutes, rem_minutes, score, stages_json FROM sleep_sessions ${where}`,
+    )
+    .all(...params);
+  const { dropped } = partitionOverlappingSleepSessions(rows);
+  if (dropped.length === 0) return 0;
+  const delStmt = db.prepare("DELETE FROM sleep_sessions WHERE id = ?");
+  for (const r of dropped) {
+    delStmt.run(r.id);
+  }
+  return dropped.length;
+}
+
 export function upsertSleepSessions(db, rows) {
   if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const deduped = deduplicateOverlappingSleepSessions(rows);
   const now = new Date().toISOString();
   const stmt = db.prepare(`
     INSERT INTO sleep_sessions (
@@ -243,9 +396,10 @@ export function upsertSleepSessions(db, rows) {
       raw_json = excluded.raw_json,
       ingested_at = excluded.ingested_at
   `);
+  const sourceBounds = new Map();
   db.exec("BEGIN");
   try {
-    for (const r of rows) {
+    for (const r of deduped) {
       stmt.run(
         r.id,
         r.source,
@@ -266,9 +420,29 @@ export function upsertSleepSessions(db, rows) {
         r.raw_json ?? null,
         r.ingested_at ?? now,
       );
+      const src = String(r.source || "");
+      const sMs = Number(r.start_at_ms);
+      const eMs = Number(r.end_at_ms);
+      if (src && Number.isFinite(sMs) && Number.isFinite(eMs)) {
+        const b = sourceBounds.get(src);
+        if (!b) {
+          sourceBounds.set(src, { minStartMs: sMs, maxEndMs: eMs });
+        } else {
+          if (sMs < b.minStartMs) b.minStartMs = sMs;
+          if (eMs > b.maxEndMs) b.maxEndMs = eMs;
+        }
+      }
+    }
+    const padMs = 24 * 60 * 60 * 1000;
+    for (const [src, b] of sourceBounds.entries()) {
+      pruneOverlappingSleepSessions(db, {
+        source: src,
+        minStartMs: b.minStartMs - padMs,
+        maxEndMs: b.maxEndMs + padMs,
+      });
     }
     db.exec("COMMIT");
-    return rows.length;
+    return deduped.length;
   } catch (err) {
     try { db.exec("ROLLBACK"); } catch {}
     throw err;
@@ -602,12 +776,13 @@ export function queryLifelogDay(dbPath, { date = formatLocalDate(), topN = 10 } 
   return withLifelogDb(
     dbPath,
     (db) => {
-      // 1. Sleep
-      const sleepRows = db
+      // 1. Sleep (deduplicate overlapping same-source multi-device records, e.g. band + phone coarse estimate)
+      const rawSleepRows = db
         .prepare(
-          "SELECT id, source, start_at, end_at, duration_minutes, asleep_minutes, awake_minutes, deep_minutes, light_minutes, rem_minutes, score, is_nap FROM sleep_sessions WHERE date = ? ORDER BY start_at_ms ASC",
+          "SELECT id, source, start_at, start_at_ms, end_at, end_at_ms, duration_minutes, asleep_minutes, awake_minutes, deep_minutes, light_minutes, rem_minutes, score, is_nap, stages_json FROM sleep_sessions WHERE date = ? ORDER BY start_at_ms ASC",
         )
         .all(date);
+      const sleepRows = deduplicateOverlappingSleepSessions(rawSleepRows, { order: "asc" });
       let totalAsleep = 0;
       let totalAwake = 0;
       let deep = 0;
@@ -891,9 +1066,10 @@ export function queryLifelogEvents(
         }
         addTimeClause("start_at_ms", clauses, params);
         const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-        const rows = db
+        const rawRows = db
           .prepare(`SELECT * FROM sleep_sessions ${where} ORDER BY start_at_ms DESC LIMIT ?`)
           .all(...params, fetchCap);
+        const rows = deduplicateOverlappingSleepSessions(rawRows, { order: "desc" });
         for (const r of rows) {
           events.push({
             kind: "sleep",

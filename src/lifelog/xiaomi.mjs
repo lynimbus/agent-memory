@@ -14,8 +14,10 @@ import path from "node:path";
 import { atomicWriteText, safeChmodSync } from "../utils.mjs";
 import { renderQrTerminal } from "./qr.mjs";
 import {
+  deduplicateOverlappingSleepSessions,
   formatLocalDate,
   getMeta,
+  pruneOverlappingSleepSessions,
   setMeta,
   upsertDailyHealthSummaries,
   upsertHealthSamples,
@@ -451,7 +453,7 @@ export function parseXiaomiSleepRecords(records) {
       raw_json: null,
     });
   }
-  return out;
+  return deduplicateOverlappingSleepSessions(out, { order: "asc" });
 }
 
 export function parseXiaomiHeartRateRecords(records, { resting = false, abnormal = false } = {}) {
@@ -714,6 +716,7 @@ export async function syncXiaomi(cfg, { startDate = null, endDate = null, full =
       dailySummaries: upsertDailyHealthSummaries(db, dailySummaries),
       workouts: upsertWorkouts(db, workouts),
     };
+    pruneOverlappingSleepSessions(db, { source: "xiaomi" });
     setMeta(db, "watermark:xiaomi:last_date", effectiveEnd);
     return {
       source: "xiaomi",

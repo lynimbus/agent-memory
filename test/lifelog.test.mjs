@@ -53,8 +53,11 @@ import {
   runLifelogSqlAsync,
 } from "../src/lifelog/index.mjs";
 import {
+  deduplicateOverlappingSleepSessions,
+  pruneOverlappingSleepSessions,
   upsertBrowserVisits,
   upsertDesktopSessions,
+  upsertSleepSessions,
   withLifelogDb,
 } from "../src/lifelog/store.mjs";
 import {
@@ -1041,4 +1044,249 @@ test("pure-Node QR encoder matches ISO/IEC 18004 format/version bits, EC tables,
   assert.equal(plainLines.length, Math.ceil((qr.size + 4) / 2));
   assert.ok(plainLines.every((l) => l.length === qr.size + 4 && !l.includes("\x1b[")));
   assert.equal(plainLines[0], "█".repeat(qr.size + 4));
+});
+
+test("overlapping multi-device Xiaomi sleep records deduplicate in favor of staged band data while preserving naps", () => {
+  // Real-world Xiaomi cloud overlap:
+  // 1) Band staged sleep: 2027-01-01T09:53Z..20:49Z (asleep=643m, deep=103, light=374, rem=166)
+  // 2) Phone coarse estimate inside the same window: 2027-01-01T13:00Z..20:31Z (asleep=451m, deep=0, light=0, rem=null, awake-only stages)
+  // 3) Separate afternoon nap on the same local day: must NOT be dropped.
+  const bandStartSec = Math.floor(Date.parse("2027-01-01T09:53:00Z") / 1000);
+  const bandEndSec = Math.floor(Date.parse("2027-01-01T20:49:00Z") / 1000);
+  const phoneStartSec = Math.floor(Date.parse("2027-01-01T13:00:00Z") / 1000);
+  const phoneEndSec = Math.floor(Date.parse("2027-01-01T20:31:00Z") / 1000);
+  const napStartSec = Math.floor(Date.parse("2027-01-01T22:30:00Z") / 1000);
+  const napEndSec = Math.floor(Date.parse("2027-01-01T23:15:00Z") / 1000);
+
+  // 1. parseXiaomiSleepRecords deduplicates the overlapping phone coarse record and keeps band + nap
+  const parsed = parseXiaomiSleepRecords([
+    {
+      time: phoneEndSec,
+      value: JSON.stringify({
+        bedtime: phoneStartSec,
+        wake_up_time: phoneEndSec,
+        duration: 451,
+        awake_duration: 0,
+        sleep_deep_duration: 0,
+        sleep_light_duration: 0,
+        items: [{ start_time: phoneStartSec, end_time: phoneStartSec + 600, state: 5 }], // awake-only
+      }),
+    },
+    {
+      time: bandEndSec,
+      value: JSON.stringify({
+        bedtime: bandStartSec,
+        wake_up_time: bandEndSec,
+        duration: 643,
+        awake_duration: 13,
+        sleep_deep_duration: 103,
+        sleep_light_duration: 374,
+        sleep_rem_duration: 166,
+        score: 88,
+        items: [
+          { start_time: bandStartSec, end_time: bandStartSec + 6180, state: 3 },
+          { start_time: bandStartSec + 6180, end_time: bandEndSec, state: 2 },
+        ],
+      }),
+    },
+    {
+      time: napEndSec,
+      value: JSON.stringify({
+        bedtime: napStartSec,
+        wake_up_time: napEndSec,
+        duration: 45,
+        awake_duration: 0,
+        is_nap: true,
+      }),
+    },
+  ]);
+
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].id, `mi_sleep_${bandStartSec}_${bandEndSec}`);
+  assert.equal(parsed[0].asleep_minutes, 643);
+  assert.equal(parsed[0].deep_minutes, 103);
+  assert.equal(parsed[1].id, `mi_sleep_${napStartSec}_${napEndSec}`);
+  assert.equal(parsed[1].is_nap, 1);
+
+  // 2. Staged band record still beats a LONGER unstaged phone estimate
+  const longerPhone = {
+    id: "mi_sleep_phone_long",
+    source: "xiaomi",
+    start_at_ms: Date.parse("2027-01-01T09:00:00Z"),
+    end_at_ms: Date.parse("2027-01-01T21:30:00Z"),
+    asleep_minutes: 750,
+    deep_minutes: 0,
+    light_minutes: 0,
+    rem_minutes: null,
+    score: null,
+    stages_json: null,
+  };
+  const stagedBand = {
+    id: "mi_sleep_band_staged",
+    source: "xiaomi",
+    start_at_ms: bandStartSec * 1000,
+    end_at_ms: bandEndSec * 1000,
+    asleep_minutes: 643,
+    deep_minutes: 103,
+    light_minutes: 374,
+    rem_minutes: 166,
+    score: 88,
+    stages_json: JSON.stringify([{ stage: "deep", startAt: "2027-01-01T09:53:00.000Z", endAt: "2027-01-01T11:36:00.000Z" }]),
+  };
+  const pickedStaged = deduplicateOverlappingSleepSessions([longerPhone, stagedBand]);
+  assert.equal(pickedStaged.length, 1);
+  assert.equal(pickedStaged[0].id, "mi_sleep_band_staged");
+
+  // 3. When both overlapping records have no stages, prefer the longer/more complete one
+  const shorterUnstaged = {
+    ...longerPhone,
+    id: "mi_sleep_phone_short",
+    start_at_ms: phoneStartSec * 1000,
+    end_at_ms: phoneEndSec * 1000,
+    asleep_minutes: 451,
+  };
+  const pickedLonger = deduplicateOverlappingSleepSessions([shorterUnstaged, longerPhone]);
+  assert.equal(pickedLonger.length, 1);
+  assert.equal(pickedLonger[0].id, "mi_sleep_phone_long");
+
+  // 4. Read-time defense on legacy pre-existing SQLite duplicates + write-time pruning
+  const { root, cfg } = makeTmpCfg();
+  try {
+    const sleepDate = formatLocalDate(bandEndSec * 1000);
+    const napDate = formatLocalDate(napEndSec * 1000);
+    withLifelogDb(cfg.lifelogDbPath, (db) => {
+      const rawInsert = db.prepare(`
+        INSERT INTO sleep_sessions (
+          id, source, date, start_at, start_at_ms, end_at, end_at_ms,
+          duration_minutes, asleep_minutes, awake_minutes,
+          deep_minutes, light_minutes, rem_minutes, score, is_nap,
+          stages_json, raw_json, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const now = new Date().toISOString();
+      // Insert BOTH overlapping band & phone records directly (simulating pre-fix SQLite history)
+      rawInsert.run(
+        `mi_sleep_${bandStartSec}_${bandEndSec}`,
+        "xiaomi",
+        sleepDate,
+        new Date(bandStartSec * 1000).toISOString(),
+        bandStartSec * 1000,
+        new Date(bandEndSec * 1000).toISOString(),
+        bandEndSec * 1000,
+        656,
+        643,
+        13,
+        103,
+        374,
+        166,
+        88,
+        0,
+        JSON.stringify([{ stage: "deep", startAt: new Date(bandStartSec * 1000).toISOString(), endAt: new Date(bandEndSec * 1000).toISOString() }]),
+        null,
+        now,
+      );
+      rawInsert.run(
+        `mi_sleep_${phoneStartSec}_${phoneEndSec}`,
+        "xiaomi",
+        sleepDate,
+        new Date(phoneStartSec * 1000).toISOString(),
+        phoneStartSec * 1000,
+        new Date(phoneEndSec * 1000).toISOString(),
+        phoneEndSec * 1000,
+        451,
+        451,
+        0,
+        0,
+        0,
+        null,
+        null,
+        0,
+        null,
+        null,
+        now,
+      );
+      rawInsert.run(
+        `mi_sleep_${napStartSec}_${napEndSec}`,
+        "xiaomi",
+        napDate,
+        new Date(napStartSec * 1000).toISOString(),
+        napStartSec * 1000,
+        new Date(napEndSec * 1000).toISOString(),
+        napEndSec * 1000,
+        45,
+        45,
+        0,
+        null,
+        null,
+        null,
+        null,
+        1,
+        null,
+        null,
+        now,
+      );
+    });
+
+    // Even before pruning, queryLifelogDay and queryLifelogEvents must deduplicate accurately
+    const expectedSameDayAsleep = sleepDate === napDate ? 643 + 45 : 643;
+    const expectedSameDayCount = sleepDate === napDate ? 2 : 1;
+    const day = queryLifelogDay(cfg.lifelogDbPath, { date: sleepDate });
+    assert.equal(day.sleep.totalAsleepMinutes, expectedSameDayAsleep);
+    assert.equal(day.sleep.deepMinutes, 103);
+    assert.equal(day.sleep.lightMinutes, 374);
+    assert.equal(day.sleep.remMinutes, 166);
+    assert.equal(day.sleep.sessions.length, expectedSameDayCount);
+    assert.equal(day.sleep.sessions[0].id, `mi_sleep_${bandStartSec}_${bandEndSec}`);
+
+    const events = queryLifelogEvents(cfg.lifelogDbPath, { source: "sleep", limit: 20 });
+    assert.equal(events.events.length, 2);
+    assert.ok(events.events.some((e) => e.id === `mi_sleep_${bandStartSec}_${bandEndSec}`));
+    assert.ok(events.events.some((e) => e.id === `mi_sleep_${napStartSec}_${napEndSec}`));
+    assert.ok(!events.events.some((e) => e.id === `mi_sleep_${phoneStartSec}_${phoneEndSec}`));
+
+    // Next sync / prune cleans up the overlapping phone duplicate in SQLite itself
+    const removed = withLifelogDb(cfg.lifelogDbPath, (db) => pruneOverlappingSleepSessions(db, { source: "xiaomi" }));
+    assert.equal(removed, 1);
+    const remainingIds = withLifelogDb(cfg.lifelogDbPath, (db) =>
+      db.prepare("SELECT id FROM sleep_sessions ORDER BY start_at_ms ASC").all().map((r) => r.id),
+    );
+    assert.deepEqual(remainingIds, [
+      `mi_sleep_${bandStartSec}_${bandEndSec}`,
+      `mi_sleep_${napStartSec}_${napEndSec}`,
+    ]);
+
+    // Attempting to upsert the overlapping phone record later must not re-introduce it
+    withLifelogDb(cfg.lifelogDbPath, (db) =>
+      upsertSleepSessions(db, [
+        {
+          id: `mi_sleep_${phoneStartSec}_${phoneEndSec}`,
+          source: "xiaomi",
+          date: sleepDate,
+          start_at: new Date(phoneStartSec * 1000).toISOString(),
+          start_at_ms: phoneStartSec * 1000,
+          end_at: new Date(phoneEndSec * 1000).toISOString(),
+          end_at_ms: phoneEndSec * 1000,
+          duration_minutes: 451,
+          asleep_minutes: 451,
+          awake_minutes: 0,
+          deep_minutes: 0,
+          light_minutes: 0,
+          rem_minutes: null,
+          score: null,
+          is_nap: 0,
+          stages_json: null,
+          raw_json: null,
+        },
+      ]),
+    );
+    const afterReUpsert = withLifelogDb(cfg.lifelogDbPath, (db) =>
+      db.prepare("SELECT id FROM sleep_sessions ORDER BY start_at_ms ASC").all().map((r) => r.id),
+    );
+    assert.deepEqual(afterReUpsert, [
+      `mi_sleep_${bandStartSec}_${bandEndSec}`,
+      `mi_sleep_${napStartSec}_${napEndSec}`,
+    ]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
