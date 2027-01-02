@@ -1655,3 +1655,295 @@ fs.writeFileSync(outPath, output);
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+const canRunBackupCliParityTest =
+  process.platform !== "win32" &&
+  fs.existsSync(backupScriptPath) &&
+  ["bash", "git", "rsync", "flock", "jq", "sqlite3"].every((cmd) => Boolean(findBinOnPath(cmd))) &&
+  (Boolean(findBinOnPath("zstd")) || typeof zlib.zstdDecompressSync === "function");
+
+test("agent-memory-backup.sh supports CLI parity (--help/--status/--dry-run/--config/--ref), empty-branch bootstrap, URL redaction, verify, and restore", { skip: !canRunBackupCliParityTest }, () => {
+  const scriptPath = backupScriptPath;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-backup-parity-"));
+
+  try {
+    const realGit = findBinOnPath("git");
+    const realZstd = findBinOnPath("zstd");
+    const shimDir = path.join(root, "bin");
+    fs.mkdirSync(shimDir, { recursive: true });
+
+    if (!realZstd) {
+      fs.writeFileSync(
+        path.join(shimDir, "zstd"),
+        `#!${process.execPath}
+import fs from "node:fs";
+import zlib from "node:zlib";
+const args = process.argv.slice(2);
+let decompress = false;
+let outPath = null;
+let inPath = null;
+let afterDash = false;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (afterDash) {
+    inPath = a;
+  } else if (a === "--") {
+    afterDash = true;
+  } else if (a === "-d") {
+    decompress = true;
+  } else if (a === "-o") {
+    outPath = args[++i];
+  } else if (!a.startsWith("-")) {
+    inPath = a;
+  }
+}
+const input = fs.readFileSync(inPath);
+const output = decompress ? zlib.zstdDecompressSync(input) : zlib.zstdCompressSync(input);
+fs.writeFileSync(outPath, output);
+`,
+        { mode: 0o755 },
+      );
+    }
+
+    const fakeHome = path.join(root, "home");
+    const emptyBareRepo = path.join(root, "empty-backup.git");
+    const dataDir = path.join(root, "data");
+    const cacheDir = path.join(root, "cache");
+    const configEnvPath = path.join(root, "backup.env");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, "memory"), { recursive: true });
+
+    const baseEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      PATH: `${shimDir}:${process.env.PATH || ""}`,
+      AGENT_MEMORY_BACKUP_RETRY_DELAY: "0",
+    };
+    delete baseEnv.AGENT_MEMORY_DATA_DIR;
+    delete baseEnv.AGENT_MEMORY_BACKUP_CACHE;
+    delete baseEnv.AGENT_MEMORY_BACKUP_REPO;
+    delete baseEnv.AGENT_MEMORY_BACKUP_BRANCH;
+    delete baseEnv.AGENT_MEMORY_BACKUP_SUBDIR;
+    delete baseEnv.AGENT_MEMORY_BACKUP_CONFIG;
+
+    const runGit = (args, cwd) => {
+      const r = spawnSync(realGit, args, { cwd, env: baseEnv, encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+    const runScript = (args, extraEnv = {}) =>
+      spawnSync("bash", [scriptPath, ...args], {
+        env: { ...baseEnv, ...extraEnv },
+        encoding: "utf8",
+      });
+
+    runGit(["config", "--global", "user.name", "parity-tester"]);
+    runGit(["config", "--global", "user.email", "parity-tester@local"]);
+    runGit(["config", "--global", "init.defaultBranch", "main"]);
+
+    // Seed empty bare repository (no branches yet)
+    runGit(["init", "--bare", emptyBareRepo]);
+
+    // Seed DATA_DIR with SQLite DB, memory/.git (2 commits), RECENT.md, state.json
+    fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "# Memory v1\n");
+    fs.writeFileSync(path.join(dataDir, "memory", "INDEX.md"), "- [v1] entry\n");
+    runGit(["init"], path.join(dataDir, "memory"));
+    runGit(["add", "MEMORY.md", "INDEX.md"], path.join(dataDir, "memory"));
+    runGit(["commit", "-m", "memory v1"], path.join(dataDir, "memory"));
+    fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent v1\n");
+    fs.writeFileSync(path.join(dataDir, "state.json"), '{"version":1}\n');
+
+    const db = new DatabaseSync(path.join(dataDir, "archive.sqlite"));
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (1, 'snap-v1');");
+    db.close();
+
+    // Write config.env file
+    fs.writeFileSync(
+      configEnvPath,
+      [
+        "# Comment line",
+        `AGENT_MEMORY_BACKUP_REPO="file://${emptyBareRepo}"`,
+        "AGENT_MEMORY_BACKUP_BRANCH=main",
+        "AGENT_MEMORY_BACKUP_SUBDIR='agent-memory'",
+        `AGENT_MEMORY_DATA_DIR=${dataDir}`,
+        `AGENT_MEMORY_BACKUP_CACHE=${cacheDir}`,
+      ].join("\n") + "\n",
+    );
+
+    // 1. --help exits 0 without touching repo
+    const helpRes = runScript(["--help"]);
+    assert.equal(helpRes.status, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /Usage: agent-memory-backup/);
+    assert.match(helpRes.stdout, /verify/);
+    assert.match(helpRes.stdout, /restore/);
+
+    // 2. Invalid flags & option combinations exit 2 without touching repo
+    for (const badArgs of [
+      ["--unknown-flag"],
+      ["backup", "verify"],
+      ["backup", "--ref", "HEAD"],
+      ["verify", "--dry-run"],
+      ["--config"],
+      ["--ref"],
+    ]) {
+      const badRes = runScript(badArgs, { AGENT_MEMORY_BACKUP_REPO: `file://${emptyBareRepo}` });
+      assert.equal(badRes.status, 2, `expected exit 2 for ${badArgs.join(" ")}, got ${badRes.status}`);
+    }
+
+    // 3. --status loads --config and redacts credentials in env override
+    const statusRes = runScript(["--config", configEnvPath, "--status"], {
+      AGENT_MEMORY_BACKUP_REPO: "https://alice:super-secret-token@example.com/backup.git",
+    });
+    assert.equal(statusRes.status, 0, statusRes.stderr);
+    assert.match(statusRes.stdout, /https:\/\/<REDACTED>@example\.com\/backup\.git/);
+    assert.doesNotMatch(statusRes.stdout, /super-secret-token/);
+
+    // 4. --dry-run on empty remote branch previews bootstrap without creating refs
+    const dryBootRes = runScript(["--config", configEnvPath, "--dry-run"]);
+    assert.equal(dryBootRes.status, 0, dryBootRes.stderr);
+    assert.match(dryBootRes.stdout, /\[dry-run\] remote branch main does not exist/);
+    assert.equal(runGit(["--git-dir", emptyBareRepo, "for-each-ref"]), "");
+
+    // 5. Empty-branch bootstrap pushes initial snapshot with manifest.json and archive.sqlite.zst
+    const bootRes = runScript(["--config", configEnvPath]);
+    assert.equal(bootRes.status, 0, bootRes.stderr);
+    assert.match(bootRes.stdout, /pushed to/);
+    const commitV1 = runGit(["--git-dir", emptyBareRepo, "rev-parse", "refs/heads/main"]);
+    assert.match(commitV1, /^[0-9a-f]{40}$/);
+
+    // 6. Push a second commit (v2) to test --ref selection on verify & restore
+    fs.writeFileSync(path.join(dataDir, "memory", "MEMORY.md"), "# Memory v2\n");
+    runGit(["add", "MEMORY.md"], path.join(dataDir, "memory"));
+    runGit(["commit", "-m", "memory v2"], path.join(dataDir, "memory"));
+    fs.writeFileSync(path.join(dataDir, "RECENT.md"), "# Recent v2\n");
+    const db2 = new DatabaseSync(path.join(dataDir, "archive.sqlite"));
+    db2.exec("UPDATE items SET val = 'snap-v2' WHERE id = 1;");
+    db2.close();
+
+    // --dry-run on existing branch previews changes without advancing HEAD
+    const dryExisting = runScript(["--config", configEnvPath, "--dry-run"]);
+    assert.equal(dryExisting.status, 0, dryExisting.stderr);
+    assert.match(dryExisting.stdout, /\[dry-run\] planned changes/);
+    assert.equal(runGit(["--git-dir", emptyBareRepo, "rev-parse", "refs/heads/main"]), commitV1);
+
+    const v2Res = runScript(["--config", configEnvPath, "backup"]);
+    assert.equal(v2Res.status, 0, v2Res.stderr);
+    const commitV2 = runGit(["--git-dir", emptyBareRepo, "rev-parse", "refs/heads/main"]);
+    assert.notEqual(commitV2, commitV1);
+
+    // 7. verify succeeds on HEAD and on older --ref commitV1
+    const verifyHead = runScript(["--config", configEnvPath, "verify"]);
+    assert.equal(verifyHead.status, 0, verifyHead.stderr);
+    assert.match(verifyHead.stdout, /verify ok/);
+
+    const verifyV1 = runScript(["--config", configEnvPath, "verify", "--ref", commitV1]);
+    assert.equal(verifyV1.status, 0, verifyV1.stderr);
+    assert.match(verifyV1.stdout, /verify ok/);
+
+    // 8. restore --dry-run and live restore --ref commitV1 into populated target with stale -wal/-shm
+    const restoreDir = path.join(root, "restore-target");
+    fs.mkdirSync(path.join(restoreDir, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(restoreDir, "memory", "MEMORY.md"), "# Old Local\n");
+    fs.writeFileSync(path.join(restoreDir, "RECENT.md"), "# Old Recent\n");
+    fs.writeFileSync(path.join(restoreDir, "archive.sqlite-wal"), "stale-wal");
+    fs.writeFileSync(path.join(restoreDir, "archive.sqlite-shm"), "stale-shm");
+
+    const dryRestore = runScript(["--config", configEnvPath, "restore", "--dry-run", "--ref", commitV1], {
+      AGENT_MEMORY_DATA_DIR: restoreDir,
+    });
+    assert.equal(dryRestore.status, 0, dryRestore.stderr);
+    assert.match(dryRestore.stdout, /\[dry-run\] planned restore/);
+    assert.equal(fs.readFileSync(path.join(restoreDir, "RECENT.md"), "utf8"), "# Old Recent\n");
+    assert.ok(fs.existsSync(path.join(restoreDir, "archive.sqlite-wal")));
+
+    const liveRestore = runScript(["--config", configEnvPath, "restore", "--ref", commitV1], {
+      AGENT_MEMORY_DATA_DIR: restoreDir,
+    });
+    assert.equal(liveRestore.status, 0, liveRestore.stderr);
+    assert.match(liveRestore.stdout, /restored snapshot/);
+    assert.equal(fs.existsSync(path.join(restoreDir, "archive.sqlite-wal")), false);
+    assert.equal(fs.existsSync(path.join(restoreDir, "archive.sqlite-shm")), false);
+    assert.equal(fs.readFileSync(path.join(restoreDir, "memory", "MEMORY.md"), "utf8"), "# Memory v1\n");
+    assert.equal(fs.readFileSync(path.join(restoreDir, "RECENT.md"), "utf8"), "# Recent v1\n");
+    assert.equal(fs.readFileSync(path.join(restoreDir, "state.json"), "utf8"), '{"version":1}\n');
+    assert.ok(fs.existsSync(path.join(restoreDir, "memory", ".git")));
+
+    const restoredDb = new DatabaseSync(path.join(restoreDir, "archive.sqlite"), { readOnly: true });
+    try {
+      assert.equal(Object.values(restoredDb.prepare("PRAGMA quick_check;").all()[0])[0], "ok");
+      assert.equal(restoredDb.prepare("SELECT val FROM items WHERE id = 1").get().val, "snap-v1");
+    } finally {
+      restoredDb.close();
+    }
+
+    // Verify pre-restore safety copy was created with previous local files
+    const preRestoreDirs = fs.readdirSync(cacheDir).filter((n) => n.startsWith("pre-restore-"));
+    assert.ok(preRestoreDirs.length >= 1, "expected pre-restore safety copy directory");
+    assert.equal(
+      fs.readFileSync(path.join(cacheDir, preRestoreDirs[0], "RECENT.md"), "utf8"),
+      "# Old Recent\n",
+    );
+
+    // 9. verify failure modes: manifest checksum mismatch, corrupt .zst, broken memory.bundle, symlink escape, plus legacy manifest-less commit
+    const tamperClone = path.join(root, "tamper-clone");
+    runGit(["clone", emptyBareRepo, tamperClone]);
+
+    // 9a. Legacy manifest-less commit still passes verify
+    fs.rmSync(path.join(tamperClone, "agent-memory", "manifest.json"));
+    runGit(["add", "-A"], tamperClone);
+    runGit(["commit", "-m", "legacy without manifest"], tamperClone);
+    runGit(["push", "origin", "main"], tamperClone);
+    const legacyRef = runGit(["rev-parse", "HEAD"], tamperClone);
+    const verifyLegacy = runScript(["--config", configEnvPath, "verify", "--ref", legacyRef]);
+    assert.equal(verifyLegacy.status, 0, verifyLegacy.stderr);
+
+    // 9b. Manifest checksum mismatch fails verify
+    runGit(["checkout", commitV2, "--", "agent-memory/manifest.json"], tamperClone);
+    fs.writeFileSync(path.join(tamperClone, "agent-memory", "RECENT.md"), "# Tampered\n");
+    runGit(["add", "-A"], tamperClone);
+    runGit(["commit", "-m", "tamper recent"], tamperClone);
+    runGit(["push", "origin", "main"], tamperClone);
+    const badChecksumRef = runGit(["rev-parse", "HEAD"], tamperClone);
+    const verifyBadChecksum = runScript(["--config", configEnvPath, "verify", "--ref", badChecksumRef]);
+    assert.notEqual(verifyBadChecksum.status, 0);
+    assert.match(verifyBadChecksum.stderr, /mismatch/);
+
+    // 9c. Corrupted archive.sqlite.zst fails verify
+    runGit(["checkout", legacyRef, "--", "agent-memory"], tamperClone);
+    fs.rmSync(path.join(tamperClone, "agent-memory", "manifest.json"), { force: true });
+    fs.writeFileSync(path.join(tamperClone, "agent-memory", "archive.sqlite.zst"), "not-valid-zstd-data");
+    runGit(["add", "-A"], tamperClone);
+    runGit(["commit", "-m", "corrupt zst"], tamperClone);
+    runGit(["push", "origin", "main"], tamperClone);
+    const badZstRef = runGit(["rev-parse", "HEAD"], tamperClone);
+    const verifyBadZst = runScript(["--config", configEnvPath, "verify", "--ref", badZstRef]);
+    assert.notEqual(verifyBadZst.status, 0);
+    assert.match(verifyBadZst.stderr, /could not decompress archive\.sqlite\.zst/);
+
+    // 9d. Broken memory.bundle fails verify
+    runGit(["checkout", legacyRef, "--", "agent-memory"], tamperClone);
+    fs.rmSync(path.join(tamperClone, "agent-memory", "manifest.json"), { force: true });
+    fs.writeFileSync(path.join(tamperClone, "agent-memory", "memory.bundle"), "not-a-git-bundle");
+    runGit(["add", "-A"], tamperClone);
+    runGit(["commit", "-m", "corrupt bundle"], tamperClone);
+    runGit(["push", "origin", "main"], tamperClone);
+    const badBundleRef = runGit(["rev-parse", "HEAD"], tamperClone);
+    const verifyBadBundle = runScript(["--config", configEnvPath, "verify", "--ref", badBundleRef]);
+    assert.notEqual(verifyBadBundle.status, 0);
+    assert.match(verifyBadBundle.stderr, /memory\.bundle is invalid or corrupted/);
+
+    // 9e. Symlink committed inside agent-memory/ fails verify
+    runGit(["checkout", legacyRef, "--", "agent-memory"], tamperClone);
+    fs.rmSync(path.join(tamperClone, "agent-memory", "manifest.json"), { force: true });
+    fs.symlinkSync("/etc/passwd", path.join(tamperClone, "agent-memory", "escape-link"));
+    runGit(["add", "-A"], tamperClone);
+    runGit(["commit", "-m", "symlink escape"], tamperClone);
+    runGit(["push", "origin", "main"], tamperClone);
+    const symlinkRef = runGit(["rev-parse", "HEAD"], tamperClone);
+    const verifySymlink = runScript(["--config", configEnvPath, "verify", "--ref", symlinkRef]);
+    assert.notEqual(verifySymlink.status, 0);
+    assert.match(verifySymlink.stderr, /refusing symlink/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
