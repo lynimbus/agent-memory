@@ -7,6 +7,12 @@ import { collectTargetErrors, formatBackupTty, formatRestoreTty } from "../src/b
 import { COMMAND_ORDER, parseCliArgs } from "../src/cli.mjs";
 import { formatConfigTty, formatConfigView, formatDoctorTty } from "../src/doctor-format.mjs";
 import {
+  formatLifelogDayTty,
+  formatLifelogEventsTty,
+  formatLifelogStatusTty,
+  formatLifelogSyncTty,
+} from "../src/lifelog/format.mjs";
+import {
   formatRecommendTty,
   formatSearchTty,
   formatSessionsTty,
@@ -517,6 +523,12 @@ export function formatOutput(cmd, data, { isTTY = Boolean(process.stdout.isTTY),
       return formatTurnsTty(data);
     case "sql":
       return formatSqlTty(data);
+    case "lifelog":
+      if (data?._lifelogView === "status") return formatLifelogStatusTty(data);
+      if (data?._lifelogView === "day") return formatLifelogDayTty(data);
+      if (data?._lifelogView === "events") return formatLifelogEventsTty(data);
+      if (data?._lifelogView === "sync") return formatLifelogSyncTty(data);
+      return `${JSON.stringify(data, null, 2)}\n`;
     default:
       return `${JSON.stringify(data, null, 2)}\n`;
   }
@@ -903,6 +915,8 @@ async function handleRecommend({ cfg, positional, flags }) {
     project: parseProjectFlag(flags),
     limit: optNum(flags, "limit", cfg.recommender.maxSelected),
     mode: optStr(flags, "mode", cfg.recommender.mode),
+    neighborTurns: optNum(flags, "neighbors", cfg.recommender.neighborTurns ?? 0),
+    neighborMaxChars: optNum(flags, "neighbor-max-chars", cfg.recommender.neighborMaxChars ?? 800),
   });
 }
 
@@ -917,6 +931,8 @@ async function handleSearch({ cfg, positional, flags }) {
     since: optStr(flags, "since"),
     until: optStr(flags, "until"),
     limit: optNum(flags, "limit", 15),
+    neighborTurns: optNum(flags, "neighbors", 0),
+    neighborMaxChars: optNum(flags, "neighbor-max-chars", cfg.recommender.neighborMaxChars ?? 800),
   });
 }
 
@@ -947,10 +963,18 @@ async function handleTurns({ cfg, positional, flags }) {
 
 async function handleSql({ cfg, positional, flags }) {
   const { SQL_LIMITS, createStoreApi } = await import("../src/store.mjs");
-  const store = createStoreApi(cfg);
   const stmt = String(flags.sql ?? positional.join(" "));
+  const target = optStr(flags, "target", "local");
+  if (target === "lifelog") {
+    const { runLifelogSqlAsync } = await import("../src/lifelog/index.mjs");
+    const { rows } = await runLifelogSqlAsync(cfg.lifelogDbPath, stmt, [], {
+      timeoutMs: SQL_LIMITS.timeoutMs,
+    });
+    return rows;
+  }
+  const store = createStoreApi(cfg);
   const { rows } = await store.sqlAsync(stmt, [], {
-    target: optStr(flags, "target", "local"),
+    target,
     timeoutMs: SQL_LIMITS.timeoutMs,
   });
   return rows;
@@ -1265,6 +1289,101 @@ async function handleRestore({ cfg, positional, flags }) {
   return res;
 }
 
+async function handleLifelog({ cfg, positional, flags }) {
+  const lifelog = await import("../src/lifelog/index.mjs");
+  const sub = String(positional[0] || "status").trim().toLowerCase();
+
+  if (sub === "status") {
+    return { _lifelogView: "status", ...lifelog.getLifelogStatus(cfg) };
+  }
+  if (sub === "sync") {
+    const source = positional[1] ? String(positional[1]).trim() : optStr(flags, "source");
+    const res = await lifelog.runLifelogSync(cfg, {
+      source,
+      full: optBool(flags, "full"),
+      startDate: optStr(flags, "from"),
+      endDate: optStr(flags, "to"),
+    });
+    return { _lifelogView: "sync", ...res };
+  }
+  if (sub === "day") {
+    const date = optStr(flags, "date") || (positional[1] ? String(positional[1]).trim() : lifelog.formatLocalDate());
+    const topN = optNum(flags, "top", 10);
+    return { _lifelogView: "day", ...lifelog.queryLifelogDay(cfg.lifelogDbPath, { date, topN }) };
+  }
+  if (sub === "events") {
+    const res = lifelog.queryLifelogEvents(cfg.lifelogDbPath, {
+      source: optStr(flags, "source"),
+      metric: optStr(flags, "metric"),
+      from: optStr(flags, "from"),
+      to: optStr(flags, "to"),
+      limit: optNum(flags, "limit", 100),
+      offset: optNum(flags, "offset", 0),
+    });
+    return { _lifelogView: "events", ...res };
+  }
+  if (sub === "xiaomi-login") {
+    return await lifelog.xiaomiQrLogin(cfg, {
+      region: optStr(flags, "region", cfg.lifelog.xiaomi.region || "cn"),
+      timeoutSeconds: optNum(flags, "timeout", 180),
+      onTicket: ({ loginUrl, qrImagePath, terminalQr, timeoutSeconds }) => {
+        if (terminalQr) {
+          process.stderr.write(`${terminalQr}\n`);
+        }
+        process.stderr.write(`Scan with Xiaomi Mi Fitness app (timeout ${timeoutSeconds}s):\n`);
+        process.stderr.write(`  Login URL: ${loginUrl}\n`);
+        if (qrImagePath) {
+          process.stderr.write(`  QR PNG:    ${qrImagePath}\n`);
+        }
+      },
+    });
+  }
+  if (sub === "import-apple-health") {
+    const filePath = positional[1] ? String(positional[1]).trim() : null;
+    if (!filePath) {
+      throw new Error("Usage: agent-memory lifelog import-apple-health <export.xml|export.zip|json>");
+    }
+    return lifelog.importAppleHealthFile(cfg, filePath);
+  }
+  if (sub === "desktop-watch") {
+    const watcher = lifelog.startDesktopWatcher(cfg, {
+      onError: (err) => {
+        process.stderr.write(`agent-memory lifelog desktop-watch: ${err?.message || err}\n`);
+      },
+    });
+    await new Promise((resolve) => {
+      const finish = () => {
+        watcher.stop();
+        resolve();
+      };
+      process.once("SIGINT", finish);
+      process.once("SIGTERM", finish);
+    });
+    return { ok: true, stopped: true };
+  }
+  if (sub === "apple-health-server") {
+    const host = optStr(flags, "host", cfg.lifelog.appleHealth.ingest.host || "127.0.0.1");
+    const port = optNum(flags, "port", cfg.lifelog.appleHealth.ingest.port || 18790);
+    const server = lifelog.createAppleHealthIngestServer(cfg);
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, host, () => {
+        process.stderr.write(`agent-memory lifelog apple-health-server listening on http://${host}:${port}/ingest\n`);
+      });
+      const shutdown = () => {
+        server.close(() => resolve());
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    });
+    return { ok: true, stopped: true };
+  }
+
+  throw new Error(
+    `Unknown lifelog action "${sub}". Use: status | sync | day | events | xiaomi-login | import-apple-health | desktop-watch | apple-health-server`,
+  );
+}
+
 export const COMMAND_HANDLERS = Object.freeze({
   archive: handleArchive,
   recent: handleRecent,
@@ -1290,6 +1409,7 @@ export const COMMAND_HANDLERS = Object.freeze({
   doctor: handleDoctor,
   backup: handleBackup,
   restore: handleRestore,
+  lifelog: handleLifelog,
 });
 
 async function main() {

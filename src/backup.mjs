@@ -29,6 +29,8 @@ const MANIFEST_VERSION = 1;
 const MANIFEST_FILENAME = "manifest.json";
 const ARCHIVE_FILENAME = "archive.sqlite";
 const ARCHIVE_ZST_FILENAME = "archive.sqlite.zst";
+const LIFELOG_FILENAME = "lifelog.sqlite";
+const LIFELOG_ZST_FILENAME = "lifelog.sqlite.zst";
 const BUNDLE_FILENAME = "memory.bundle";
 const PRE_RESTORE_SUFFIX = "-pre-restore";
 const IO_CHUNK_BYTES = 64 * 1024;
@@ -434,6 +436,30 @@ function captureSnapshot(cfg, { backupDir, preRestore = false, now = new Date() 
       }
     }
 
+    // 1b. Optional lifelog.sqlite (isolated personal lifelog; credentials are never in dataDir)
+    let lifelogMeta = { present: false, quickCheck: "skipped", size: 0 };
+    const shouldBackupLifelog = preRestore || cfg.lifelog?.backup !== false;
+    if (shouldBackupLifelog && cfg.lifelogDbPath && fs.existsSync(cfg.lifelogDbPath)) {
+      const destLifelog = path.join(stageDir, LIFELOG_FILENAME);
+      if (preRestore) {
+        copyPrivateFile(cfg.lifelogDbPath, destLifelog);
+        const stat = recordFile(LIFELOG_FILENAME);
+        for (const suffix of ["-wal", "-shm"]) {
+          const sidecar = `${cfg.lifelogDbPath}${suffix}`;
+          if (fs.existsSync(sidecar)) {
+            const rel = `${LIFELOG_FILENAME}${suffix}`;
+            copyPrivateFile(sidecar, path.join(stageDir, rel));
+            recordFile(rel);
+          }
+        }
+        lifelogMeta = { present: true, quickCheck: "pre-restore-raw-copy", size: stat.size };
+      } else {
+        snapshotSqliteDatabase(cfg.lifelogDbPath, destLifelog);
+        const stat = recordFile(LIFELOG_FILENAME);
+        lifelogMeta = { present: true, quickCheck: "ok", size: stat.size };
+      }
+    }
+
     // 2. L0/L1 Markdown files (MEMORY.md, INDEX.md)
     if (cfg.memoryMdPath && fs.existsSync(cfg.memoryMdPath)) {
       copyPrivateFile(cfg.memoryMdPath, path.join(stageDir, "memory", "MEMORY.md"));
@@ -488,6 +514,7 @@ function captureSnapshot(cfg, { backupDir, preRestore = false, now = new Date() 
       ...(preRestore ? { preRestore: true } : {}),
       sourceDataDir: cfg.dataDir,
       sqlite: sqliteMeta,
+      ...(lifelogMeta.present ? { lifelog: lifelogMeta } : {}),
       git: gitMeta,
       files,
       totalBytes,
@@ -511,6 +538,7 @@ function captureSnapshot(cfg, { backupDir, preRestore = false, now = new Date() 
       createdAt,
       preRestore,
       sqlite: sqliteMeta,
+      lifelog: lifelogMeta,
       git: gitMeta,
       files,
       fileCount: Object.keys(files).length,
@@ -796,7 +824,31 @@ export function validateBackupSnapshot(
   const recentMdSrc = resolveSnapshotEntry(snapshotRealRoot, "RECENT.md");
   const stateJsonSrc = resolveSnapshotEntry(snapshotRealRoot, "state.json");
 
-  if (!hasArchive && !hasBundle && !memoryMdSrc && !indexMdSrc && !recentMdSrc && !stateJsonSrc) {
+  const rawLifelogPath = resolveSnapshotEntry(snapshotRealRoot, LIFELOG_FILENAME);
+  const zstLifelogPath = rawLifelogPath ? null : resolveSnapshotEntry(snapshotRealRoot, LIFELOG_ZST_FILENAME);
+  const lifelogPath = rawLifelogPath || zstLifelogPath || null;
+  const lifelogCompressed = Boolean(zstLifelogPath);
+  let lifelogSize = 0;
+  if (rawLifelogPath) {
+    const lc = verifySqlite(rawLifelogPath);
+    if (!lc.ok) {
+      throw new Error(`Snapshot ${LIFELOG_FILENAME} failed PRAGMA quick_check: ${lc.details.join("; ")}`);
+    }
+    lifelogSize = fs.statSync(rawLifelogPath).size;
+  } else if (zstLifelogPath) {
+    const decompressed = decompressZstArchive(zstLifelogPath);
+    try {
+      const lc = verifySqlite(decompressed.archivePath);
+      if (!lc.ok) {
+        throw new Error(`Snapshot ${LIFELOG_ZST_FILENAME} failed PRAGMA quick_check: ${lc.details.join("; ")}`);
+      }
+      lifelogSize = decompressed.size;
+    } finally {
+      decompressed.cleanup();
+    }
+  }
+
+  if (!hasArchive && !lifelogPath && !hasBundle && !memoryMdSrc && !indexMdSrc && !recentMdSrc && !stateJsonSrc) {
     throw new Error(`Snapshot directory contains no restorable agent-memory files: ${snapshotDir}`);
   }
 
@@ -808,6 +860,14 @@ export function validateBackupSnapshot(
           source: archiveCompressed ? ARCHIVE_ZST_FILENAME : ARCHIVE_FILENAME,
           compressed: archiveCompressed,
           ...(archiveCompressed ? { compressedSize: archiveCompressedSize } : {}),
+        }
+      : { action: "none" },
+    lifelogSqlite: lifelogPath
+      ? {
+          action: cfg.lifelogDbPath && fs.existsSync(cfg.lifelogDbPath) ? "replace" : "create",
+          size: lifelogSize,
+          source: lifelogCompressed ? LIFELOG_ZST_FILENAME : LIFELOG_FILENAME,
+          compressed: lifelogCompressed,
         }
       : { action: "none" },
     memoryGit: hasBundle
@@ -846,6 +906,8 @@ export function validateBackupSnapshot(
     sources: {
       archivePath,
       archiveCompressed,
+      lifelogPath,
+      lifelogCompressed,
       bundlePath: hasBundle ? bundlePath : null,
       memoryMdSrc,
       indexMdSrc,
@@ -1005,8 +1067,9 @@ export async function restoreBackup(
     };
   }
 
-  // Stage and verify archive.sqlite on the target filesystem before acquiring locks.
+  // Stage and verify archive.sqlite (and optional lifelog.sqlite) on the target filesystem before acquiring locks.
   let stagedArchivePath = null;
+  let stagedLifelogPath = null;
   try {
     if (validated.sources.archivePath) {
       const targetDir = path.dirname(cfg.archiveDbPath);
@@ -1034,6 +1097,25 @@ export async function restoreBackup(
       }
     }
 
+    if (validated.sources.lifelogPath && cfg.lifelogDbPath) {
+      ensurePrivateDir(path.dirname(cfg.lifelogDbPath));
+      stagedLifelogPath = `${cfg.lifelogDbPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+      if (validated.sources.lifelogCompressed) {
+        const decompressed = decompressZstArchive(validated.sources.lifelogPath);
+        try {
+          const check = verifySqlite(decompressed.archivePath);
+          if (!check.ok) {
+            throw new Error(`Snapshot ${LIFELOG_ZST_FILENAME} failed PRAGMA quick_check: ${check.details.join("; ")}`);
+          }
+          stageCopy(decompressed.archivePath, stagedLifelogPath);
+        } finally {
+          decompressed.cleanup();
+        }
+      } else {
+        stageCopy(validated.sources.lifelogPath, stagedLifelogPath);
+      }
+    }
+
     // Phase 2: Acquire both dream.lock and agent-memory.lock (matching runDreamCommand lock order).
     return await withLock(cfg.dreamLockPath, async () => {
       return await withLock(cfg.lockPath, () => {
@@ -1047,7 +1129,7 @@ export async function restoreBackup(
           now,
         });
 
-        const { archivePath, recentMdSrc, stateJsonSrc } = validated.sources;
+        const { archivePath, lifelogPath, recentMdSrc, stateJsonSrc } = validated.sources;
 
         // Remove stale WAL/SHM sidecars and atomically swap pre-verified staged archive.sqlite.
         let removedSidecars = [];
@@ -1058,6 +1140,15 @@ export async function restoreBackup(
           stagedArchivePath = null;
           safeChmodSync(cfg.archiveDbPath, 0o600);
           archiveRestored = true;
+        }
+
+        let lifelogRestored = false;
+        if (lifelogPath && stagedLifelogPath && cfg.lifelogDbPath) {
+          removedSidecars.push(...removeWalSidecars(cfg.lifelogDbPath));
+          fs.renameSync(stagedLifelogPath, cfg.lifelogDbPath);
+          stagedLifelogPath = null;
+          safeChmodSync(cfg.lifelogDbPath, 0o600);
+          lifelogRestored = true;
         }
 
         // Restore memory/ directory and memory/.git history from memory.bundle.
@@ -1098,6 +1189,7 @@ export async function restoreBackup(
           },
           restored: {
             archiveSqlite: archiveRestored,
+            lifelogSqlite: lifelogRestored,
             memory: memoryResult.restored,
             gitHistory: memoryResult.gitRestored,
             gitHead: memoryResult.head,
@@ -1112,6 +1204,9 @@ export async function restoreBackup(
   } finally {
     if (stagedArchivePath) {
       try { fs.rmSync(stagedArchivePath, { force: true }); } catch {}
+    }
+    if (stagedLifelogPath) {
+      try { fs.rmSync(stagedLifelogPath, { force: true }); } catch {}
     }
   }
 }

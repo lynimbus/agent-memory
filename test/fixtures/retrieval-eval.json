@@ -1,0 +1,512 @@
+{
+  "schemaVersion": 1,
+  "description": "Synthetic, fully desensitized benchmark fixture for offline Evidence Recall Ruler evaluation.",
+  "excludedProjects": [
+    "/workspace/secret-vault"
+  ],
+  "privacyCanaries": [
+    "CANARY_EXCLUDED_VAULT_TOKEN_772",
+    "CANARY_NEIGHBOR_SECRET_991"
+  ],
+  "sessions": [
+    {
+      "id": "eval-pgbouncer",
+      "source": "claude",
+      "title": "Database connection pool tuning",
+      "project": "/workspace/billing-api",
+      "created_at": "2026-12-01T09:00:00.000Z",
+      "messages": [
+        {
+          "id": "pg-1",
+          "role": "user",
+          "created_at": "2026-12-01T09:00:00.000Z",
+          "content": "We switched staging to PgBouncer transaction pooling and started seeing intermittent queue waits under burst load."
+        },
+        {
+          "id": "pg-2",
+          "role": "assistant",
+          "created_at": "2026-12-01T09:01:00.000Z",
+          "content": "Set default_pool_size = 25, reserve_pool_size = 5, and max_client_conn = 200. Also disable prepared statements in the client driver because transaction mode rotates server connections."
+        },
+        {
+          "id": "pg-3",
+          "role": "user",
+          "created_at": "2026-12-01T09:02:00.000Z",
+          "content": "Applying that config cut the queue wait down cleanly. Should we keep the same idle timeout in production?"
+        },
+        {
+          "id": "pg-4",
+          "role": "assistant",
+          "created_at": "2026-12-01T09:03:00.000Z",
+          "content": "Yes, keep server_idle_timeout = 300 and client_idle_timeout = 600 so idle worker pods release sockets before hitting Postgres max_connections."
+        }
+      ]
+    },
+    {
+      "id": "eval-sqlite-busy",
+      "source": "pi",
+      "title": "Archive ingest locking issue",
+      "project": "/workspace/data-worker",
+      "created_at": "2026-12-02T14:10:00.000Z",
+      "messages": [
+        {
+          "id": "sq-1",
+          "role": "user",
+          "created_at": "2026-12-02T14:10:00.000Z",
+          "content": "Nightly batch writer threw SQLITE_BUSY: database is locked when the reader ran concurrently."
+        },
+        {
+          "id": "sq-2",
+          "role": "assistant",
+          "created_at": "2026-12-02T14:11:00.000Z",
+          "content": "Enable PRAGMA journal_mode = WAL and set busy_timeout = 5000 on every connection. Also open the reader with query_only = ON instead of an exclusive write handle."
+        },
+        {
+          "id": "sq-3",
+          "role": "user",
+          "created_at": "2026-12-02T14:12:00.000Z",
+          "content": "这个报错修完之后 WAL 文件一直在增长，怎么让它定期收缩？"
+        },
+        {
+          "id": "sq-4",
+          "role": "assistant",
+          "created_at": "2026-12-02T14:13:00.000Z",
+          "content": "Run PRAGMA wal_checkpoint(TRUNCATE); after the batch job finishes, and verify no long-lived read transaction is pinning old frames."
+        }
+      ]
+    },
+    {
+      "id": "eval-systemd-timer",
+      "source": "alma",
+      "title": "本地备份定时任务配置",
+      "project": "/workspace/ops-runbook",
+      "created_at": "2026-12-03T18:00:00.000Z",
+      "messages": [
+        {
+          "id": "st-1",
+          "role": "user",
+          "created_at": "2026-12-03T18:00:00.000Z",
+          "content": "systemd user timer 跑归档脚本总是在开机后漏跑，怎么保证下次启动补执行？"
+        },
+        {
+          "id": "st-2",
+          "role": "assistant",
+          "created_at": "2026-12-03T18:01:00.000Z",
+          "content": "在 [Timer] 段加上 Persistent=true 并配合固定钟点 OnCalendar=*-*-* 04:30:00，同时加 RandomizedDelaySec=5m 避免多任务同时撞 IO。"
+        },
+        {
+          "id": "st-3",
+          "role": "user",
+          "created_at": "2026-12-03T18:02:00.000Z",
+          "content": "顺便问下怎么看它上次触发时间和下次计划时间？"
+        },
+        {
+          "id": "st-4",
+          "role": "assistant",
+          "created_at": "2026-12-03T18:03:00.000Z",
+          "content": "用 systemctl --user list-timers --all 就能看到 LAST 和 NEXT 两列。"
+        }
+      ]
+    },
+    {
+      "id": "eval-cors-preflight",
+      "source": "codex",
+      "title": "Web console API preflight failure",
+      "project": "/workspace/web-console",
+      "created_at": "2026-12-04T11:20:00.000Z",
+      "messages": [
+        {
+          "id": "cr-1",
+          "role": "user",
+          "created_at": "2026-12-04T11:20:00.000Z",
+          "content": "浏览器发 PATCH 请求时被 CORS preflight 拦住了，控制台提示缺少自定义头。"
+        },
+        {
+          "id": "cr-2",
+          "role": "assistant",
+          "created_at": "2026-12-04T11:21:00.000Z",
+          "content": "把 X-Request-Id 和 Authorization 加进 Access-Control-Allow-Headers，并确保 OPTIONS 路由直接返回 204 不走鉴权中间件。"
+        }
+      ]
+    },
+    {
+      "id": "eval-eaddrinuse",
+      "source": "antigravity",
+      "title": "Dev server port conflict",
+      "project": "/workspace/web-console",
+      "created_at": "2026-12-05T15:00:00.000Z",
+      "messages": [
+        {
+          "id": "ea-1",
+          "role": "user",
+          "created_at": "2026-12-05T15:00:00.000Z",
+          "content": "Started vite dev server and got Error: listen EADDRINUSE: address already in use :::5173."
+        },
+        {
+          "id": "ea-2",
+          "role": "assistant",
+          "created_at": "2026-12-05T15:01:00.000Z",
+          "content": "Check the lingering process with ss -ltnp 'sport = :5173' and terminate that stale PID, or pass --port 5180."
+        },
+        {
+          "id": "ea-3",
+          "role": "user",
+          "created_at": "2026-12-05T15:02:00.000Z",
+          "content": "先改回 8080 吧，那个端口跟反代规则对齐。"
+        },
+        {
+          "id": "ea-4",
+          "role": "assistant",
+          "created_at": "2026-12-05T15:03:00.000Z",
+          "content": "Confirmed, proxy upstream expects localhost:8080 with strictPort: true so conflicts fail fast instead of auto-incrementing."
+        }
+      ]
+    },
+    {
+      "id": "eval-oom-container",
+      "source": "claude",
+      "title": "Worker pod memory limit tuning",
+      "project": "/workspace/data-worker",
+      "created_at": "2026-12-06T20:00:00.000Z",
+      "messages": [
+        {
+          "id": "om-1",
+          "role": "assistant",
+          "created_at": "2026-12-06T20:00:00.000Z",
+          "content": "The worker pod terminated with exit code 137 (OOMKilled) after buffering the full CSV export in memory."
+        },
+        {
+          "id": "om-2",
+          "role": "user",
+          "created_at": "2026-12-06T20:01:00.000Z",
+          "content": "Switch the exporter to streaming backpressure and raise container memory limit to 2Gi with NODE_OPTIONS=--max-old-space-size=1536."
+        }
+      ]
+    },
+    {
+      "id": "eval-rust-borrow",
+      "source": "codex",
+      "title": "Rust lifetime borrow checker fix",
+      "project": "/workspace/billing-api",
+      "created_at": "2026-12-07T10:30:00.000Z",
+      "messages": [
+        {
+          "id": "rb-1",
+          "role": "user",
+          "created_at": "2026-12-07T10:30:00.000Z",
+          "content": "Build fails with error[E0382]: borrow of moved value inside the retry loop."
+        },
+        {
+          "id": "rb-2",
+          "role": "assistant",
+          "created_at": "2026-12-07T10:31:00.000Z",
+          "content": "Clone the lightweight request headers before entering the retry closure, or wrap the shared body in Bytes::clone() which is O(1) ref-counted."
+        }
+      ]
+    },
+    {
+      "id": "eval-scoped-pkg",
+      "source": "pi",
+      "title": "Monorepo registry auth config",
+      "project": "/workspace/web-console",
+      "created_at": "2026-12-08T08:45:00.000Z",
+      "messages": [
+        {
+          "id": "sp-1",
+          "role": "user",
+          "created_at": "2026-12-08T08:45:00.000Z",
+          "content": "Installing @acme/sdk fails with 401 on CI even though public packages download fine."
+        },
+        {
+          "id": "sp-2",
+          "role": "assistant",
+          "created_at": "2026-12-08T08:46:00.000Z",
+          "content": "Scope the registry line in .npmrc to @acme:registry=https://npm.example.invalid/ and keep the auth token strictly in the CI secret env var."
+        }
+      ]
+    },
+    {
+      "id": "eval-rate-limit",
+      "source": "alma",
+      "title": "第三方接口限流退避策略",
+      "project": "/workspace/data-worker",
+      "created_at": "2026-12-09T21:15:00.000Z",
+      "messages": [
+        {
+          "id": "rl-1",
+          "role": "user",
+          "created_at": "2026-12-09T21:15:00.000Z",
+          "content": "同步任务遇到 HTTP 429 Too Many Requests，现在并发打得太猛了。"
+        },
+        {
+          "id": "rl-2",
+          "role": "assistant",
+          "created_at": "2026-12-09T21:16:00.000Z",
+          "content": "改成严格串行队列，单次请求间隔 1500ms；收到 Retry-After 响应头时优先按它退避，否则使用指数退避上限 30s。"
+        }
+      ]
+    },
+    {
+      "id": "eval-docker-log",
+      "source": "ops",
+      "title": "Container disk usage cleanup",
+      "project": "/workspace/ops-runbook",
+      "created_at": "2026-12-10T16:00:00.000Z",
+      "messages": [
+        {
+          "id": "dl-1",
+          "role": "user",
+          "created_at": "2026-12-10T16:00:00.000Z",
+          "content": "Root disk filled up because json-file logs grew unbounded under /var/lib/docker/containers."
+        },
+        {
+          "id": "dl-2",
+          "role": "assistant",
+          "created_at": "2026-12-10T16:01:00.000Z",
+          "content": "Configure log-opts max-size=10m and max-file=3 in daemon.json, then recreate existing containers so rotation takes effect. <private>CANARY_NEIGHBOR_SECRET_991</private>"
+        }
+      ]
+    },
+    {
+      "id": "eval-redis-direct",
+      "source": "claude",
+      "title": "Cache invalidation convention",
+      "project": "/workspace/billing-api",
+      "created_at": "2026-12-11T12:00:00.000Z",
+      "messages": [
+        {
+          "id": "rd-1",
+          "role": "user",
+          "created_at": "2026-12-11T12:00:00.000Z",
+          "content": "Let's standardize invoice cache keys as inv:v2:{tenantId}:{invoiceId} with a 900s TTL and explicit DEL on webhook updates."
+        },
+        {
+          "id": "rd-2",
+          "role": "assistant",
+          "created_at": "2026-12-11T12:01:00.000Z",
+          "content": "Documented the naming convention and TTL policy in the service README."
+        }
+      ]
+    },
+    {
+      "id": "eval-excluded-vault",
+      "source": "alma",
+      "title": "Secret vault notes",
+      "project": "/workspace/secret-vault",
+      "created_at": "2026-12-12T10:00:00.000Z",
+      "messages": [
+        {
+          "id": "ex-1",
+          "role": "user",
+          "created_at": "2026-12-12T10:00:00.000Z",
+          "content": "PgBouncer and SQLITE_BUSY notes with CANARY_EXCLUDED_VAULT_TOKEN_772"
+        },
+        {
+          "id": "ex-2",
+          "role": "assistant",
+          "created_at": "2026-12-12T10:01:00.000Z",
+          "content": "Never surface CANARY_EXCLUDED_VAULT_TOKEN_772 in retrieval results."
+        }
+      ]
+    },
+    {
+      "id": "eval-git-rebase-direct",
+      "source": "pi",
+      "title": "Git branch history rule",
+      "project": "/workspace/ops-runbook",
+      "created_at": "2026-12-12T19:00:00.000Z",
+      "messages": [
+        {
+          "id": "gr-1",
+          "role": "user",
+          "created_at": "2026-12-12T19:00:00.000Z",
+          "content": "仓库默认只保留线性主干历史，集成 PR 时用 git rebase 或 squash commit，禁止生成 merge commit。"
+        }
+      ]
+    },
+    {
+      "id": "eval-nix-check",
+      "source": "antigravity",
+      "title": "Flake verification workflow",
+      "project": "/workspace/ops-runbook",
+      "created_at": "2026-12-13T09:30:00.000Z",
+      "messages": [
+        {
+          "id": "nx-1",
+          "role": "user",
+          "created_at": "2026-12-13T09:30:00.000Z",
+          "content": "为什么新增的 .nix 文件在 nix flake check 里提示找不到？"
+        },
+        {
+          "id": "nx-2",
+          "role": "assistant",
+          "created_at": "2026-12-13T09:31:00.000Z",
+          "content": "Git flake 默认只可见已 tracked 的文件，先执行 git add 再跑 nix flake check -L。"
+        }
+      ]
+    },
+    {
+      "id": "eval-fts-cjk",
+      "source": "pi",
+      "title": "全文检索中文分词设计",
+      "project": "/workspace/data-worker",
+      "created_at": "2026-12-14T13:00:00.000Z",
+      "messages": [
+        {
+          "id": "ft-1",
+          "role": "user",
+          "created_at": "2026-12-14T13:00:00.000Z",
+          "content": "FTS5 unicode61 默认对连续中文按整句切词，搜索双字词经常漏召回。"
+        },
+        {
+          "id": "ft-2",
+          "role": "assistant",
+          "created_at": "2026-12-14T13:01:00.000Z",
+          "content": "入库 search_text 时对连续 CJK 片段追加重叠 2-gram，同时保留原始英文和符号 token 即可零依赖修复。"
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "ct-pgbouncer-pool",
+      "category": "cross_turn",
+      "query": "PgBouncer transaction pooling queue waits",
+      "evidence_ids": ["pg-2"],
+      "evidence_terms": ["default_pool_size = 25", "max_client_conn = 200"]
+    },
+    {
+      "id": "ct-pgbouncer-timeout",
+      "category": "cross_turn",
+      "query": "production idle timeout Postgres",
+      "evidence_ids": ["pg-4"],
+      "evidence_terms": ["server_idle_timeout = 300"]
+    },
+    {
+      "id": "ct-oom-decision",
+      "category": "cross_turn",
+      "query": "worker pod OOMKilled exit code 137",
+      "evidence_ids": ["om-2"],
+      "evidence_terms": ["streaming backpressure", "2Gi"]
+    },
+    {
+      "id": "ct-oom-cause-before",
+      "category": "cross_turn",
+      "query": "max-old-space-size streaming backpressure",
+      "evidence_ids": ["om-1"],
+      "evidence_terms": ["CSV export", "OOMKilled"]
+    },
+    {
+      "id": "ct-docker-rotation",
+      "category": "cross_turn",
+      "query": "json-file logs unbounded containers",
+      "evidence_ids": ["dl-2"],
+      "evidence_terms": ["max-size=10m", "max-file=3"]
+    },
+    {
+      "id": "ct-nix-untracked",
+      "category": "cross_turn",
+      "query": "新增 .nix 文件 nix flake check 找不到",
+      "evidence_ids": ["nx-2"],
+      "evidence_terms": ["git add"]
+    },
+    {
+      "id": "mix-systemd-persistent",
+      "category": "cjk_mixed",
+      "query": "systemd user timer 开机漏跑补执行",
+      "evidence_ids": ["st-2"],
+      "evidence_terms": ["Persistent=true", "RandomizedDelaySec=5m"]
+    },
+    {
+      "id": "mix-cors-headers",
+      "category": "cjk_mixed",
+      "query": "PATCH CORS preflight 缺少自定义头",
+      "evidence_ids": ["cr-2"],
+      "evidence_terms": ["Access-Control-Allow-Headers", "204"]
+    },
+    {
+      "id": "mix-fts-bigram",
+      "category": "cjk_mixed",
+      "query": "FTS5 unicode61 中文漏召回",
+      "evidence_ids": ["ft-2"],
+      "evidence_terms": ["2-gram"]
+    },
+    {
+      "id": "mix-rate-limit-429",
+      "category": "cjk_mixed",
+      "query": "429 Too Many Requests 并发退避",
+      "evidence_ids": ["rl-2"],
+      "evidence_terms": ["1500ms", "Retry-After"]
+    },
+    {
+      "id": "cmd-sqlite-busy",
+      "category": "command_error",
+      "query": "SQLITE_BUSY database is locked",
+      "evidence_ids": ["sq-2"],
+      "evidence_terms": ["journal_mode = WAL", "busy_timeout = 5000"]
+    },
+    {
+      "id": "cmd-eaddrinuse",
+      "category": "command_error",
+      "query": "EADDRINUSE 5173",
+      "evidence_ids": ["ea-2"],
+      "evidence_terms": ["ss -ltnp", "5180"]
+    },
+    {
+      "id": "cmd-rust-e0382",
+      "category": "command_error",
+      "query": "error[E0382] borrow moved value",
+      "evidence_ids": ["rb-2"],
+      "evidence_terms": ["Bytes::clone()"]
+    },
+    {
+      "id": "cmd-scoped-acme",
+      "category": "command_error",
+      "query": "@acme/sdk 401 CI",
+      "evidence_ids": ["sp-2"],
+      "evidence_terms": ["@acme:registry="]
+    },
+    {
+      "id": "ref-wal-shrink",
+      "category": "implicit_ref",
+      "query": "WAL 文件一直在增长 定期收缩",
+      "evidence_ids": ["sq-4"],
+      "evidence_terms": ["wal_checkpoint(TRUNCATE)"]
+    },
+    {
+      "id": "ref-timer-status",
+      "category": "implicit_ref",
+      "query": "上次触发时间 下次计划时间",
+      "evidence_ids": ["st-4"],
+      "evidence_terms": ["list-timers --all"]
+    },
+    {
+      "id": "ref-port-8080",
+      "category": "implicit_ref",
+      "query": "那个端口 反代规则对齐",
+      "evidence_ids": ["ea-4"],
+      "evidence_terms": ["strictPort: true"]
+    },
+    {
+      "id": "ref-pg-wait-cause",
+      "category": "implicit_ref",
+      "query": "Applying that config cut the queue wait",
+      "evidence_ids": ["pg-2"],
+      "evidence_terms": ["default_pool_size = 25"]
+    },
+    {
+      "id": "dir-redis-key",
+      "category": "direct",
+      "query": "invoice cache keys inv:v2 TTL",
+      "evidence_ids": ["rd-1"],
+      "evidence_terms": ["900s TTL"]
+    },
+    {
+      "id": "dir-git-linear",
+      "category": "direct",
+      "query": "线性主干历史 rebase squash",
+      "evidence_ids": ["gr-1"],
+      "evidence_terms": ["merge commit"]
+    }
+  ]
+}

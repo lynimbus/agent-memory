@@ -100,7 +100,7 @@ test("Recommender uses side-model when available, falls back to heuristic on fai
 test("MCP handleMcpMessage dispatches all 10 tools, 4 resources, notifications, and error contracts", async () => {
   assert.equal(MCP_PROTOCOL_VERSION, "2024-11-05");
   assert.equal(SERVER_INFO.name, "agent-memory");
-  assert.equal(MCP_TOOLS.length, 10);
+  assert.equal(MCP_TOOLS.length, 11);
   assert.equal(MCP_RESOURCES.length, 4);
   assert.equal(typeof startMcpStdioServer, "function");
 
@@ -3801,6 +3801,7 @@ test("CLI and MCP entrypoints keep static import graphs minimal and do not eager
     "src/backup-format.mjs",
     "src/cli.mjs",
     "src/doctor-format.mjs",
+    "src/lifelog/format.mjs",
     "src/meta.mjs",
     "src/query-format.mjs",
   ]);
@@ -4702,7 +4703,7 @@ test("MCP schema and runtime contract parity: filter-only raw search, canonical 
     });
 
     // 1. All 10 MCP tools preserve additionalProperties: false
-    assert.equal(MCP_TOOLS.length, 10);
+    assert.equal(MCP_TOOLS.length, 11);
     for (const tool of MCP_TOOLS) {
       assert.equal(
         tool.inputSchema.additionalProperties,

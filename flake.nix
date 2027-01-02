@@ -159,6 +159,27 @@
             }
           ];
 
+          hmLifelogEval = mkHmEval nixpkgs.legacyPackages.x86_64-linux [
+            {
+              programs.agent-memory = {
+                enable = true;
+                lifelog = {
+                  enable = true;
+                  xiaomi.enable = true;
+                  desktop.enable = true;
+                  browser.enable = true;
+                  appleHealth = {
+                    enable = true;
+                    ingest = {
+                      enable = true;
+                      tokenFile = "/run/secrets/apple-health-token";
+                    };
+                  };
+                };
+              };
+            }
+          ];
+
           hmEmptyBackupRepoEval = mkHmEval pkgs [
             {
               programs.agent-memory.backup.enable = true;
@@ -194,6 +215,8 @@
 
           linuxServices = hmLinuxEval.config.systemd.user.services;
           linuxTimers = hmLinuxEval.config.systemd.user.timers;
+          lifelogServices = hmLifelogEval.config.systemd.user.services;
+          lifelogTimers = hmLifelogEval.config.systemd.user.timers;
           linuxActivation = hmLinuxEval.config.home.activation.agentMemoryTargets;
           darwinAgents = hmDarwinEval.config.launchd.agents;
           darwinBackupCfg = darwinAgents.agent-memory-backup.config;
@@ -236,6 +259,17 @@
             assert linuxTimers ? agent-memory-archive;
             assert linuxTimers ? agent-memory-dream;
             assert linuxTimers ? agent-memory-backup;
+            assert !(hmLinuxEval.config.systemd.user.services ? agent-memory-lifelog-desktop);
+            assert !(hmLinuxEval.config.systemd.user.timers ? agent-memory-lifelog-xiaomi);
+            assert !(hmLinuxEval.config.systemd.user.timers ? agent-memory-lifelog-browser);
+            assert failedAssertions hmLifelogEval == [ ];
+            assert lifelogServices ? agent-memory-lifelog-xiaomi;
+            assert lifelogServices ? agent-memory-lifelog-browser;
+            assert lifelogServices ? agent-memory-lifelog-desktop;
+            assert lifelogServices ? agent-memory-lifelog-apple-health;
+            assert lifelogServices.agent-memory-lifelog-desktop.Service.UMask == "0077";
+            assert lifelogTimers ? agent-memory-lifelog-xiaomi;
+            assert lifelogTimers ? agent-memory-lifelog-browser;
             assert !(hmLinuxEval.config.launchd.agents ? agent-memory-archive);
             assert !(hmLinuxEval.config.launchd.agents ? agent-memory-backup);
             assert linuxActivation.after == [ "writeBoundary" ];
@@ -264,6 +298,15 @@
                 and .privacy.stripPrivateTags == true
                 and .backup.dir == "/home/tester/.local/state/agent-memory-backups"
                 and .backup.keep == 7
+                and .lifelog.enable == false
+                and .lifelog.backup == true
+                and .lifelog.xiaomi.enable == false
+                and .lifelog.appleHealth.enable == false
+                and .lifelog.appleHealth.ingest.enable == false
+                and .lifelog.desktop.enable == false
+                and .lifelog.desktop.backend == "auto"
+                and .lifelog.desktop.pollIntervalSeconds == 5
+                and .lifelog.browser.enable == false
                 and .dreaming.apiUrl == null
                 and .dreaming.apiKeyFile == null
                 and .dreaming.maxMemoryChars == 2000
@@ -271,6 +314,8 @@
                 and .recommender.apiUrl == null
                 and .recommender.apiKeyFile == null
                 and .recommender.l1FallbackThreshold == 2
+                and .recommender.neighborTurns == 0
+                and .recommender.neighborMaxChars == 800
                 and .recentConversations.maxMsgsPerSession == 5
                 and .recentConversations.maxTotalChars == 4500
                 and .targets.alma.enable == "auto"

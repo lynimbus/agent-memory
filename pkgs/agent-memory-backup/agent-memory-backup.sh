@@ -18,6 +18,7 @@ tmp_bundle=""
 tmp_manifest=""
 tmp_fp=""
 VERIFIED_DB=""
+VERIFIED_LIFELOG_DB=""
 RESTORE_IN_PROGRESS=0
 PRE_RESTORE_DIR=""
 REPO_DIR_REAL=""
@@ -87,7 +88,7 @@ rollback_restore() {
   fi
   printf 'agent-memory-backup: restore failed; rolling back %s from %s\n' "$DATA_DIR" "$PRE_RESTORE_DIR" >&2
 
-  for f in "${STATE_FILES[@]}" archive.sqlite archive.sqlite-wal archive.sqlite-shm; do
+  for f in "${STATE_FILES[@]}" archive.sqlite archive.sqlite-wal archive.sqlite-shm lifelog.sqlite lifelog.sqlite-wal lifelog.sqlite-shm; do
     if [[ -f "$PRE_RESTORE_DIR/$f" && ! -L "$PRE_RESTORE_DIR/$f" ]]; then
       cp -f -- "$PRE_RESTORE_DIR/$f" "$DATA_DIR/$f" || true
       chmod 600 -- "$DATA_DIR/$f" || true
@@ -171,6 +172,7 @@ Environment variables (override config file values):
   AGENT_MEMORY_DATA_DIR            Data directory (default: \${XDG_STATE_HOME:-\$HOME/.local/state}/agent-memory)
   AGENT_MEMORY_BACKUP_CACHE        Cache directory (default: \${XDG_CACHE_HOME:-\$HOME/.cache}/agent-memory-backup)
   AGENT_MEMORY_BACKUP_RETRY_DELAY  Base retry delay in seconds for push retries (default: 1)
+  AGENT_MEMORY_BACKUP_LIFELOG      Back up lifelog.sqlite alongside archive.sqlite (default: 1; set 0 to disable)
   AGENT_MEMORY_BACKUP_CONFIG       Path to config.env file
 EOF
 }
@@ -264,6 +266,9 @@ load_config_file() {
         ;;
       AGENT_MEMORY_BACKUP_RETRY_DELAY)
         CFG_RETRY_DELAY="$val"
+        ;;
+      AGENT_MEMORY_BACKUP_LIFELOG)
+        CFG_BACKUP_LIFELOG="$val"
         ;;
       *)
         printf 'agent-memory-backup: ignoring unsupported config key: %s\n' "$key" >&2
@@ -609,6 +614,15 @@ compute_sqlite_fp() {
     else
       printf 'archive.sqlite-wal\tabsent\n'
     fi
+    printf 'backup_lifelog\t%s\n' "$BACKUP_LIFELOG"
+    if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+      printf 'lifelog.sqlite\tpresent\t%s\n' "$(stat_meta "$DATA_DIR/lifelog.sqlite")"
+      if [[ -f "$DATA_DIR/lifelog.sqlite-wal" ]]; then
+        printf 'lifelog.sqlite-wal\tpresent\t%s\n' "$(stat_meta "$DATA_DIR/lifelog.sqlite-wal")"
+      fi
+    else
+      printf 'lifelog.sqlite\tabsent\n'
+    fi
   } | hash_stdin
 }
 
@@ -646,10 +660,16 @@ compute_files_fp() {
 
 sqlite_dest_ready() {
   if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
-    [[ -f "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]]
+    [[ -f "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]] || return 1
   else
-    [[ ! -e "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]]
+    [[ ! -e "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]] || return 1
   fi
+  if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+    [[ -f "$DEST/lifelog.sqlite.zst" && ! -e "$DEST/lifelog.sqlite" ]] || return 1
+  else
+    [[ ! -e "$DEST/lifelog.sqlite.zst" && ! -e "$DEST/lifelog.sqlite" ]] || return 1
+  fi
+  return 0
 }
 
 bundle_dest_ready() {
@@ -890,6 +910,24 @@ stage_snapshot() {
     else
       rm -f "$DEST/archive.sqlite" "$DEST/archive.sqlite.zst"
     fi
+
+    if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+      local tmp_ll_db tmp_ll_zst escaped_tmp_ll sq_ll
+      tmp_dir="$(mktemp -d "$CACHE_DIR/lifelog.XXXXXX")"
+      tmp_ll_db="$tmp_dir/lifelog.sqlite"
+      tmp_ll_zst="$tmp_dir/lifelog.sqlite.zst"
+      sq_ll="'"
+      escaped_tmp_ll="${tmp_ll_db//"$sq_ll"/"$sq_ll$sq_ll"}"
+      sqlite3 "$DATA_DIR/lifelog.sqlite" ".timeout 10000" "VACUUM INTO '$escaped_tmp_ll';"
+      grep -qx "ok" < <(sqlite3 "$tmp_ll_db" "PRAGMA quick_check;")
+      zstd -q -f -T0 "$tmp_ll_db" -o "$tmp_ll_zst"
+      mv -f "$tmp_ll_zst" "$DEST/lifelog.sqlite.zst"
+      rm -rf "$tmp_dir"
+      tmp_dir=""
+      rm -f "$DEST/lifelog.sqlite"
+    else
+      rm -f "$DEST/lifelog.sqlite" "$DEST/lifelog.sqlite.zst"
+    fi
   fi
 
   if [[ -f "$DEST/archive.sqlite.zst" ]]; then
@@ -964,6 +1002,9 @@ cmd_backup() {
       done
       if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
         printf '  A  %s/archive.sqlite.zst\n' "$SUBDIR"
+      fi
+      if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+        printf '  A  %s/lifelog.sqlite.zst\n' "$SUBDIR"
       fi
       printf '  A  %s/manifest.json\n' "$SUBDIR"
       return 0
@@ -1081,6 +1122,7 @@ verify_snapshot_dir() {
   local tmp_bundle_dir tmp_db
 
   VERIFIED_DB=""
+  VERIFIED_LIFELOG_DB=""
   VERIFIED_ITEM_COUNT=0
 
   REPO_DIR_REAL="$(realpath -e -- "$REPO_DIR")"
@@ -1225,6 +1267,45 @@ verify_snapshot_dir() {
     VERIFIED_ITEM_COUNT=$((VERIFIED_ITEM_COUNT + 1))
   fi
 
+  # Verify optional lifelog.sqlite.zst (or uncompressed lifelog.sqlite) with PRAGMA quick_check.
+  if [[ -L "$DEST/lifelog.sqlite.zst" ]]; then
+    printf 'agent-memory-backup: verify failed: unexpected symlink %s\n' "$DEST/lifelog.sqlite.zst" >&2
+    exit 1
+  fi
+  if [[ -L "$DEST/lifelog.sqlite" ]]; then
+    printf 'agent-memory-backup: verify failed: unexpected symlink %s\n' "$DEST/lifelog.sqlite" >&2
+    exit 1
+  fi
+  if [[ -f "$DEST/lifelog.sqlite.zst" ]]; then
+    assert_contained "$DEST_REAL" "$DEST/lifelog.sqlite.zst"
+    tmp_db="$(mktemp "$CACHE_DIR/lifelog.verify.XXXXXX")"
+    TMP_FILES+=("$tmp_db")
+    if ! zstd -q -d -f -o "$tmp_db" -- "$DEST/lifelog.sqlite.zst" >/dev/null 2>&1; then
+      printf 'agent-memory-backup: verify failed: could not decompress lifelog.sqlite.zst\n' >&2
+      exit 1
+    fi
+    if ! grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;" 2>/dev/null || true); then
+      printf 'agent-memory-backup: verify failed: lifelog.sqlite.zst failed PRAGMA quick_check\n' >&2
+      exit 1
+    fi
+    if (( keep_verified_db == 1 )); then
+      VERIFIED_LIFELOG_DB="$tmp_db"
+    else
+      rm -f -- "$tmp_db"
+    fi
+    VERIFIED_ITEM_COUNT=$((VERIFIED_ITEM_COUNT + 1))
+  elif [[ -f "$DEST/lifelog.sqlite" ]]; then
+    assert_contained "$DEST_REAL" "$DEST/lifelog.sqlite"
+    if ! grep -qx "ok" < <(sqlite3 "$DEST/lifelog.sqlite" "PRAGMA quick_check;" 2>/dev/null || true); then
+      printf 'agent-memory-backup: verify failed: lifelog.sqlite failed PRAGMA quick_check\n' >&2
+      exit 1
+    fi
+    if (( keep_verified_db == 1 )); then
+      VERIFIED_LIFELOG_DB="$DEST/lifelog.sqlite"
+    fi
+    VERIFIED_ITEM_COUNT=$((VERIFIED_ITEM_COUNT + 1))
+  fi
+
   if (( VERIFIED_ITEM_COUNT == 0 )); then
     printf 'agent-memory-backup: verify failed: no restorable artifacts found in %s\n' "$SUBDIR" >&2
     exit 1
@@ -1254,7 +1335,7 @@ create_pre_restore_snapshot() {
   mkdir -p -- "$snap_dir"
   chmod 700 -- "$snap_dir"
 
-  for f in "${STATE_FILES[@]}" archive.sqlite archive.sqlite-wal archive.sqlite-shm; do
+  for f in "${STATE_FILES[@]}" archive.sqlite archive.sqlite-wal archive.sqlite-shm lifelog.sqlite lifelog.sqlite-wal lifelog.sqlite-shm; do
     if [[ -f "$DATA_DIR/$f" && ! -L "$DATA_DIR/$f" ]]; then
       cp -f -- "$DATA_DIR/$f" "$snap_dir/$f"
       chmod 600 -- "$snap_dir/$f"
@@ -1283,6 +1364,9 @@ cmd_restore() {
     printf 'agent-memory-backup: [dry-run] planned restore from %s (%s) into %s:\n' "$SAFE_REPO_URL" "$commit_sha" "$DATA_DIR"
     if [[ -n "$VERIFIED_DB" ]]; then
       printf '  restore db:     archive.sqlite (clearing stale -wal/-shm)\n'
+    fi
+    if [[ -n "$VERIFIED_LIFELOG_DB" ]]; then
+      printf '  restore db:     lifelog.sqlite (clearing stale -wal/-shm)\n'
     fi
     if [[ -f "$DEST/memory.bundle" ]]; then
       printf '  restore git:    memory/.git (from memory.bundle)\n'
@@ -1380,6 +1464,20 @@ cmd_restore() {
     rm -f -- "$DATA_DIR/archive.sqlite" "$DATA_DIR/archive.sqlite-wal" "$DATA_DIR/archive.sqlite-shm"
   fi
 
+  # Restore optional lifelog.sqlite atomically and clear stale WAL/SHM sidecars.
+  if [[ -n "$VERIFIED_LIFELOG_DB" ]]; then
+    if [[ -L "$DATA_DIR/lifelog.sqlite" ]]; then
+      rm -f -- "$DATA_DIR/lifelog.sqlite"
+    fi
+    tmp_db="$(mktemp "$DATA_DIR/.lifelog.sqlite.restore.XXXXXX")"
+    TMP_FILES+=("$tmp_db")
+    cp -f -- "$VERIFIED_LIFELOG_DB" "$tmp_db"
+    grep -qx "ok" < <(sqlite3 "$tmp_db" "PRAGMA quick_check;")
+    chmod 600 -- "$tmp_db"
+    rm -f -- "$DATA_DIR/lifelog.sqlite-wal" "$DATA_DIR/lifelog.sqlite-shm"
+    mv -f -- "$tmp_db" "$DATA_DIR/lifelog.sqlite"
+  fi
+
   RESTORE_IN_PROGRESS=0
   printf 'agent-memory-backup: restored snapshot %s into %s (pre-restore copy saved at %s)\n' "$commit_sha" "$DATA_DIR" "$PRE_RESTORE_DIR"
 }
@@ -1459,6 +1557,7 @@ ENV_SUBDIR="${AGENT_MEMORY_BACKUP_SUBDIR:-}"
 ENV_DATA_DIR="${AGENT_MEMORY_DATA_DIR:-}"
 ENV_CACHE_DIR="${AGENT_MEMORY_BACKUP_CACHE:-}"
 ENV_RETRY_DELAY="${AGENT_MEMORY_BACKUP_RETRY_DELAY:-}"
+ENV_BACKUP_LIFELOG="${AGENT_MEMORY_BACKUP_LIFELOG:-}"
 
 CFG_REPO_URL=""
 CFG_BRANCH=""
@@ -1466,6 +1565,7 @@ CFG_SUBDIR=""
 CFG_DATA_DIR=""
 CFG_CACHE_DIR=""
 CFG_RETRY_DELAY=""
+CFG_BACKUP_LIFELOG=""
 
 if [[ -n "$CLI_CONFIG" ]]; then
   CONFIG_FILE="$(expand_home "$CLI_CONFIG")"
@@ -1486,6 +1586,7 @@ SUBDIR="${ENV_SUBDIR:-${CFG_SUBDIR:-agent-memory}}"
 DATA_DIR="$(expand_home "${ENV_DATA_DIR:-${CFG_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-memory}}")"
 CACHE_DIR="$(expand_home "${ENV_CACHE_DIR:-${CFG_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-memory-backup}}")"
 RETRY_DELAY="${ENV_RETRY_DELAY:-${CFG_RETRY_DELAY:-1}}"
+BACKUP_LIFELOG="${ENV_BACKUP_LIFELOG:-${CFG_BACKUP_LIFELOG:-1}}"
 
 REPO_DIR="$CACHE_DIR/repo"
 SAFE_REPO_URL=""

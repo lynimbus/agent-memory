@@ -78,6 +78,12 @@ export function formatSearchTty(data) {
     }
 
     lines.push(...indentMultiline(hit.content, "     ", "(empty message)"));
+    const neighbors = Array.isArray(hit.neighbors) ? hit.neighbors.filter((n) => n && typeof n === "object") : [];
+    for (const n of neighbors) {
+      const rel = sanitizeSingleLine(n.relation, "neighbor");
+      const nRole = sanitizeSingleLine(n.role, "unknown");
+      lines.push(`     [${rel} · ${nRole}] ${sanitizeSingleLine(n.content, "(empty)")}`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }

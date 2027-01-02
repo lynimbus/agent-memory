@@ -27,6 +27,14 @@ import {
 } from "./i18n.mjs";
 import { createStoreApi } from "./store.mjs";
 import {
+  DEFAULT_NEIGHBOR_MAX_CHARS,
+  formatExpandedContext,
+  normalizeNeighborMaxBytes,
+  normalizeNeighborMaxChars,
+  normalizeNeighborTurns,
+  truncateTextToBudget,
+} from "./store/neighbors.mjs";
+import {
   canonicalSessionKey,
   extractFocusedSnippet,
   extractQueryTerms,
@@ -94,6 +102,7 @@ export function scoreHeuristic(
     const titleLower = String(h.session_title || "").toLowerCase();
     const categoryLower = h.category ? String(h.category).toLowerCase() : "";
     const projectLower = h.project ? String(h.project).toLowerCase() : "";
+    const hasNeighbors = Array.isArray(h.neighbors) && h.neighbors.length > 0;
     let contentLower = null;
     let matched = 0;
     let titleHit = false;
@@ -108,7 +117,7 @@ export function scoreHeuristic(
         matched += 1;
       } else {
         if (contentLower === null) {
-          contentLower = String(h.content || "").toLowerCase();
+          contentLower = String((hasNeighbors && h.context_content) ? h.context_content : h.content || "").toLowerCase();
         }
         if (contentLower.includes(t)) {
           matched += 1;
@@ -161,6 +170,21 @@ export function scoreHeuristic(
     selected.push(s);
   }
   return selected;
+}
+
+function buildExpandedSummary(hit, terms, snippetChars, neighborMaxChars, neighborMaxBytes = null) {
+  const hasNeighbors = Array.isArray(hit?.neighbors) && hit.neighbors.length > 0;
+  if (!hasNeighbors) {
+    return terms.length > 0
+      ? extractFocusedSnippet(hit.content, terms, snippetChars)
+      : sanitizeSingleLine(hit.content);
+  }
+  const focusedHit = terms.length > 0
+    ? extractFocusedSnippet(hit.content, terms, snippetChars)
+    : sanitizeSingleLine(hit.content).slice(0, snippetChars);
+  const expanded = formatExpandedContext({ ...hit, content: focusedHit }, hit.neighbors, { singleLine: true });
+  const totalBudget = Math.max(320, snippetChars + normalizeNeighborMaxChars(neighborMaxChars) + 48);
+  return neighborMaxBytes ? truncateTextToBudget(expanded, totalBudget, neighborMaxBytes) : truncateTextToBudget(expanded, totalBudget);
 }
 
 export function parseIndexEntries(indexMd, { maxEntries = DEFAULT_L1_MAX_ENTRIES } = {}) {
@@ -348,14 +372,19 @@ export async function callRecommenderLlm(
  * stay `snake_case`, while top-level recommendation summaries (`candidateCount`, `fallbackReason`)
  * and config objects use `camelCase`.
  */
-function formatMemoryItem(hit, { summary, reason, score = null }) {
+function formatMemoryItem(hit, { summary, reason, score = null, maxBodyChars = 320, maxBodyBytes = null }) {
   const date = String(hit.created_at || "").slice(0, 10) || "unknown";
   const title = sanitizeSingleLine(hit.session_title || "(untitled)").slice(0, 60);
-  const body = sanitizeSingleLine(summary || hit.content).slice(0, 320);
+  const rawBody = sanitizeSingleLine(summary || hit.content);
+  const body =
+    maxBodyBytes !== null && maxBodyBytes > 0
+      ? truncateTextToBudget(rawBody, maxBodyChars, maxBodyBytes)
+      : rawBody.slice(0, maxBodyChars);
   const refSuffix =
     hit.source === "explicit" || hit.explicit
       ? `(memory_id=${hit.id})`
       : `(session=${hit.session_id})`;
+  const hasNeighbors = Array.isArray(hit.neighbors) && hit.neighbors.length > 0;
   return {
     id: candidateId(hit),
     content: `[${hit.source} | ${date} | ${title}] ${body} ${refSuffix}`,
@@ -365,6 +394,7 @@ function formatMemoryItem(hit, { summary, reason, score = null }) {
     timestamp: hit.created_at,
     score,
     reason,
+    ...(hasNeighbors ? { neighbors: hit.neighbors } : {}),
   };
 }
 
@@ -393,7 +423,14 @@ function countUniqueCandidates(rawHits) {
   return count;
 }
 
-function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = Infinity) {
+function buildCandidateManifest(
+  rawHits,
+  terms,
+  snippetChars,
+  maxCandidates = Infinity,
+  neighborMaxChars = DEFAULT_NEIGHBOR_MAX_CHARS,
+  neighborMaxBytes = null,
+) {
   const hitByIdx = [];
   const seenIds = new Set();
   const seenManifestSessions = new Set();
@@ -409,6 +446,7 @@ function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = In
     if (manifest.length >= maxCandidates) continue;
     const idx = hitByIdx.length;
     hitByIdx.push(h);
+    const hasNeighbors = Array.isArray(h.neighbors) && h.neighbors.length > 0;
     manifest.push({
       idx,
       source: h.source,
@@ -416,7 +454,9 @@ function buildCandidateManifest(rawHits, terms, snippetChars, maxCandidates = In
       title: sanitizeSingleLine(h.session_title || "").slice(0, 60),
       ...(h.project ? { project: sanitizeSingleLine(h.project).slice(0, 120) } : {}),
       role: h.role,
-      snippet: extractFocusedSnippet(h.content, terms, snippetChars),
+      snippet: hasNeighbors
+        ? buildExpandedSummary(h, terms, snippetChars, neighborMaxChars, neighborMaxBytes)
+        : extractFocusedSnippet(h.content, terms, snippetChars),
     });
   }
   return { hitByIdx, manifest, candidateCount };
@@ -434,6 +474,9 @@ async function retrieveCandidates(
     safeLimit,
     candidateCap,
     rawMode = false,
+    neighborTurns = 0,
+    neighborMaxChars = DEFAULT_NEIGHBOR_MAX_CHARS,
+    neighborMaxBytes = null,
   },
 ) {
   const filterOpts = {
@@ -441,6 +484,8 @@ async function retrieveCandidates(
     ...(until ? { until } : {}),
     ...(source ? { source } : {}),
     maxPerSession: rawMode ? null : 1,
+    ...(neighborTurns > 0 ? { neighborTurns, neighborMaxChars } : {}),
+    ...(neighborTurns > 0 && neighborMaxBytes ? { neighborMaxBytes } : {}),
   };
   if (cleanProject) {
     return await searchFn({
@@ -526,8 +571,26 @@ async function selectWithLlmOrFallback({
   fetchImpl,
   decisionAdapter = null,
   useReadWorker = false,
+  neighborTurns = 0,
+  neighborMaxChars = DEFAULT_NEIGHBOR_MAX_CHARS,
+  neighborMaxBytes = null,
   onWarning = null,
 }) {
+  const expandedBodyCap =
+    neighborTurns > 0
+      ? Math.max(320, cfg.recommender.snippetChars + normalizeNeighborMaxChars(neighborMaxChars) + 48)
+      : 320;
+  const formatHit = (hit, meta) => {
+    const hasNeighbors = neighborTurns > 0 && Array.isArray(hit.neighbors) && hit.neighbors.length > 0;
+    return formatMemoryItem(hit, {
+      ...meta,
+      summary: hasNeighbors
+        ? buildExpandedSummary(hit, terms, cfg.recommender.snippetChars, neighborMaxChars, neighborMaxBytes)
+        : meta.summary,
+      maxBodyChars: hasNeighbors ? expandedBodyCap : 320,
+      maxBodyBytes: hasNeighbors ? neighborMaxBytes : null,
+    });
+  };
   let selectedItems = null;
   let usedMode = mode;
   let fallback = false;
@@ -624,7 +687,7 @@ async function selectWithLlmOrFallback({
           if (seenSessions.has(sessKey)) continue;
           seenSessions.add(sessKey);
           selectedItems.push(
-            formatMemoryItem(hit, {
+            formatHit(hit, {
               summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
               reason: getRecommenderFallbackReason(language),
               score: typeof p.score === "number" ? p.score : 0.9,
@@ -640,7 +703,7 @@ async function selectWithLlmOrFallback({
             resolvedL1Count += 1;
           }
           selectedItems.push(
-            formatMemoryItem(hit, {
+            formatHit(hit, {
               summary: extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars),
               reason: getRecommenderFallbackReason(language),
               score: typeof p.score === "number" ? p.score : 0.8,
@@ -675,7 +738,7 @@ async function selectWithLlmOrFallback({
       language,
       terms,
     });
-    selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
+    selectedItems = heur.map((s) => formatHit(s.hit, s));
     usedMode = "heuristic";
   }
 
@@ -709,8 +772,14 @@ export async function recommendContext(
     explicit = false,
     store = null,
     useReadWorker = false,
+    neighborTurns = cfg.recommender?.neighborTurns ?? 0,
+    neighborMaxChars = cfg.recommender?.neighborMaxChars ?? DEFAULT_NEIGHBOR_MAX_CHARS,
+    neighborMaxBytes = null,
   } = {},
 ) {
+  const safeNeighborTurns = normalizeNeighborTurns(neighborTurns);
+  const safeNeighborMaxChars = normalizeNeighborMaxChars(neighborMaxChars);
+  const safeNeighborMaxBytes = normalizeNeighborMaxBytes(neighborMaxBytes);
   const excludedProjects = normalizeExcludedProjects(cfg.privacy?.excludedProjects);
   const shouldStripPrivate = cfg.privacy?.stripPrivateTags !== false;
   const sanitizedPrompt = shouldStripPrivate ? stripPrivateTags(prompt) : String(prompt ?? "");
@@ -771,7 +840,15 @@ export async function recommendContext(
     safeLimit,
     candidateCap,
     rawMode: isRawMode,
+    neighborTurns: safeNeighborTurns,
+    neighborMaxChars: safeNeighborMaxChars,
+    neighborMaxBytes: safeNeighborMaxBytes,
   });
+
+  const expandedBodyCap =
+    safeNeighborTurns > 0
+      ? Math.max(320, cfg.recommender.snippetChars + safeNeighborMaxChars + 48)
+      : 320;
 
   if (isRawMode) {
     if (rawHits.length === 0) {
@@ -794,16 +871,20 @@ export async function recommendContext(
       seenIds.add(id);
       dedupedHits.push(hit);
     }
-    const selectedItems = dedupedHits.slice(0, safeLimit).map((hit) =>
-      formatMemoryItem(hit, {
-        summary:
-          terms.length > 0
+    const selectedItems = dedupedHits.slice(0, safeLimit).map((hit) => {
+      const hasNeighbors = safeNeighborTurns > 0 && Array.isArray(hit.neighbors) && hit.neighbors.length > 0;
+      return formatMemoryItem(hit, {
+        summary: hasNeighbors
+          ? buildExpandedSummary(hit, terms, cfg.recommender.snippetChars, safeNeighborMaxChars, safeNeighborMaxBytes)
+          : terms.length > 0
             ? extractFocusedSnippet(hit.content, terms, cfg.recommender.snippetChars)
             : hit.content,
         reason: "raw FTS match",
         score: null,
-      }),
-    );
+        maxBodyChars: hasNeighbors ? expandedBodyCap : 320,
+        maxBodyBytes: hasNeighbors ? safeNeighborMaxBytes : null,
+      });
+    });
     return {
       memories: selectedItems,
       rendered: renderRecalledBlock(selectedItems, { language }),
@@ -863,7 +944,17 @@ export async function recommendContext(
       language,
       terms,
     });
-    const selectedItems = heur.map((s) => formatMemoryItem(s.hit, s));
+    const selectedItems = heur.map((s) => {
+      const hasNeighbors = safeNeighborTurns > 0 && Array.isArray(s.hit.neighbors) && s.hit.neighbors.length > 0;
+      return formatMemoryItem(s.hit, {
+        ...s,
+        summary: hasNeighbors
+          ? buildExpandedSummary(s.hit, terms, cfg.recommender.snippetChars, safeNeighborMaxChars, safeNeighborMaxBytes)
+          : s.summary,
+        maxBodyChars: hasNeighbors ? expandedBodyCap : 320,
+        maxBodyBytes: hasNeighbors ? safeNeighborMaxBytes : null,
+      });
+    });
     return {
       memories: selectedItems,
       rendered: renderRecalledBlock(selectedItems, { language }),
@@ -886,7 +977,14 @@ export async function recommendContext(
     hitByIdx: ftsHits,
     manifest: ftsManifest,
     candidateCount: ftsCandidateCount,
-  } = buildCandidateManifest(rawHits, terms, cfg.recommender.snippetChars, candidateCap);
+  } = buildCandidateManifest(
+    rawHits,
+    terms,
+    cfg.recommender.snippetChars,
+    candidateCap,
+    safeNeighborMaxChars,
+    safeNeighborMaxBytes,
+  );
 
   const ftsSessionKeys = new Set(rawHits.map((h) => canonicalSessionKey(h.session_id)));
   const descriptors = [];
@@ -975,6 +1073,9 @@ export async function recommendContext(
     fetchImpl,
     decisionAdapter,
     useReadWorker,
+    neighborTurns: safeNeighborTurns,
+    neighborMaxChars: safeNeighborMaxChars,
+    neighborMaxBytes: safeNeighborMaxBytes,
     onWarning,
   });
 

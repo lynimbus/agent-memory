@@ -361,6 +361,8 @@ export const DEFAULT_CONFIG = {
     maxSelected: 3,
     minScore: 0.28,
     snippetChars: 240,
+    neighborTurns: 0, // 0 = disabled; 1..5 = ±N adjacent turns per hit
+    neighborMaxChars: 800, // per-hit character budget for expanded neighbor context
   },
   privacy: {
     stripPrivateTags: true,
@@ -369,6 +371,44 @@ export const DEFAULT_CONFIG = {
   backup: {
     dir: null,
     keep: null,
+  },
+  lifelog: {
+    enable: false,
+    backup: true,
+    xiaomi: {
+      enable: false,
+      region: "cn",
+      credentialsFile: "~/.config/agent-memory/lifelog-xiaomi-auth.json",
+      startDate: null,
+      interval: "*-*-* 09,14,22:00:00",
+    },
+    appleHealth: {
+      enable: false,
+      ingest: {
+        enable: false,
+        host: "127.0.0.1",
+        port: 18790,
+        tokenFile: null,
+      },
+    },
+    desktop: {
+      enable: false,
+      backend: "auto", // auto | wayland-wlr | kde-wayland | gnome-wayland | x11 | macos | windows
+      idleTimeoutSeconds: 300,
+      pollIntervalSeconds: 5,
+      flushIntervalSeconds: 30,
+      recordWindowTitle: true,
+      maxTitleChars: 120,
+      redactTitlePatterns: [],
+      excludeApps: [],
+    },
+    browser: {
+      enable: false,
+      stripQuery: true,
+      excludeDomains: [],
+      profiles: null,
+      interval: "*-*-* 00/2:15:00",
+    },
   },
   sources: {
     alma: {
@@ -864,6 +904,7 @@ export function loadConfig(overrides = {}) {
     configDir,
     dataDir,
     archiveDbPath: path.join(dataDir, "archive.sqlite"),
+    lifelogDbPath: path.join(dataDir, "lifelog.sqlite"),
     repoDir: path.join(dataDir, "memory"),
     memoryMdPath: path.join(dataDir, "memory", "MEMORY.md"),
     indexMdPath: path.join(dataDir, "memory", "INDEX.md"),
@@ -872,7 +913,41 @@ export function loadConfig(overrides = {}) {
     almaSettingsSnapshotPath: path.join(dataDir, "alma-settings-snapshot.json"),
     lockPath: path.join(dataDir, "agent-memory.lock"),
     dreamLockPath: path.join(dataDir, "dream.lock"),
+    lifelogLockPath: path.join(dataDir, "lifelog.lock"),
     backupsDir: cfg.backup?.dir ? expandHome(cfg.backup.dir) : path.join(dataDir, "backups"),
+    lifelog: {
+      ...cfg.lifelog,
+      enable: Boolean(cfg.lifelog?.enable),
+      backup: cfg.lifelog?.backup !== false,
+      xiaomi: {
+        ...cfg.lifelog.xiaomi,
+        enable: Boolean(cfg.lifelog?.xiaomi?.enable),
+        credentialsFile: cfg.lifelog?.xiaomi?.credentialsFile
+          ? expandHome(cfg.lifelog.xiaomi.credentialsFile)
+          : path.join(configDir, "lifelog-xiaomi-auth.json"),
+      },
+      appleHealth: {
+        ...cfg.lifelog.appleHealth,
+        enable: Boolean(cfg.lifelog?.appleHealth?.enable),
+        ingest: {
+          ...cfg.lifelog.appleHealth.ingest,
+          enable: Boolean(cfg.lifelog?.appleHealth?.ingest?.enable),
+          tokenFile: cfg.lifelog?.appleHealth?.ingest?.tokenFile
+            ? expandHome(cfg.lifelog.appleHealth.ingest.tokenFile)
+            : null,
+        },
+      },
+      desktop: {
+        ...cfg.lifelog.desktop,
+        enable: Boolean(cfg.lifelog?.desktop?.enable),
+      },
+      browser: {
+        ...cfg.lifelog.browser,
+        enable: Boolean(cfg.lifelog?.browser?.enable),
+        stripQuery: cfg.lifelog?.browser?.stripQuery !== false,
+        excludeDomains: Array.isArray(cfg.lifelog?.browser?.excludeDomains) ? cfg.lifelog.browser.excludeDomains : [],
+      },
+    },
     dreaming: {
       ...cfg.dreaming,
       apiUrl: dreamingApiUrl,

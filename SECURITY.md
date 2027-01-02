@@ -24,10 +24,11 @@
 - **仅同步指定私有子目录**：`agent-memory-backup` 使用 `git sparse-checkout` 与 `git add -A -- <subdir>` 隔离同步范围；严格校验 `AGENT_MEMORY_BACKUP_SUBDIR`（拒绝空值、`.`、`..`、包含 `..` 或绝对路径 `/`），防止路径穿越或误触共享备份仓库中的兄弟目录。
 - **备份内容白名单**：
   - `archive.sqlite.zst`（经 `sqlite3 .backup` + `VACUUM` + `PRAGMA quick_check` 校验后压缩）
+  - `lifelog.sqlite.zst`（可选，独立个人生活日志库；默认随 `AGENT_MEMORY_BACKUP_LIFELOG=1` 备份，凭证文件永远不进入备份）
   - `memory/`（同步 `MEMORY.md`、`INDEX.md` 等，显式排除 `.git`、`*.lock`、`*.tmp`）
   - `memory.bundle`（便携式 Git 历史 bundle）
   - `RECENT.md`、`state.json`
-  - **不包含** `config.json`、`apiKeyFile`、密钥文件或 `archive.sqlite-wal/-shm` 临时文件。
+  - **不包含** `config.json`、`apiKeyFile`、密钥文件（如 `lifelog-xiaomi-auth.json`、`tokenFile`）或 `*.sqlite-wal/-shm` 临时文件。
 - **传输与并发安全**：备份脚本使用非交互式 SSH（`BatchMode=yes -o ConnectTimeout=15`）与 `flock` 文件锁防止并发冲突，并对非 fast-forward 冲突与鉴权/网络错误做明确分类（鉴权或网络错误直接失败，不盲目 rebase）。
 - **仓库可见性**：远端备份仓库必须为**私有仓库**，严禁将本地对话归档或长期记忆推送到公开仓库。
 

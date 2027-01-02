@@ -45,14 +45,14 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 step "1/6 JS syntax check (node --check)"
-mjs_files=(bin/*.mjs src/*.mjs src/store/*.mjs test/*.mjs)
+mjs_files=(bin/*.mjs src/*.mjs src/store/*.mjs src/lifelog/*.mjs test/*.mjs)
 for mjs_file in "${mjs_files[@]}"; do
   node --check "$mjs_file"
 done
 echo "    ok (${#mjs_files[@]} files)"
 
-step "2/6 TypeScript syntax check (extensions/*.ts)"
-ts_files=(extensions/*.ts)
+step "2/6 TypeScript syntax check (extensions/*.ts, scripts/*.ts)"
+ts_files=(extensions/*.ts scripts/*.ts)
 for ts_file in "${ts_files[@]}"; do
   node --disable-warning=ExperimentalWarning --input-type=module -e '
     import fs from "node:fs";

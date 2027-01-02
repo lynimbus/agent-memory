@@ -33,6 +33,7 @@ export const COMMAND_ORDER = Object.freeze([
   "doctor",
   "backup",
   "restore",
+  "lifelog",
 ]);
 
 /**
@@ -205,6 +206,18 @@ export const COMMAND_REGISTRY = Object.freeze({
         defaultLabel: "config recommender.mode",
         description: "Recommender mode (auto, llm, heuristic)",
       }),
+      neighbors: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.neighborTurns",
+        description: "Adjacent turns (±N) to include around each matched conversation turn (0 disables)",
+      }),
+      "neighbor-max-chars": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.neighborMaxChars",
+        description: "Per-hit character budget for expanded neighbor context",
+      }),
     }),
     examples: Object.freeze([
       'agent-memory recommend --prompt "redis sentinel setup"',
@@ -245,6 +258,18 @@ export const COMMAND_REGISTRY = Object.freeze({
         valueLabel: "<n>",
         defaultLabel: "15",
         description: "Maximum number of search results",
+      }),
+      neighbors: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "0",
+        description: "Adjacent turns (±N) to include around each matched conversation turn (0 disables)",
+      }),
+      "neighbor-max-chars": Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "config recommender.neighborMaxChars",
+        description: "Per-hit character budget for expanded neighbor context",
       }),
     }),
     examples: Object.freeze([
@@ -337,12 +362,13 @@ export const COMMAND_REGISTRY = Object.freeze({
         type: "string",
         valueLabel: "<name>",
         defaultLabel: "local",
-        description: "Target archive database (local or obelisk)",
+        description: "Target database (local, obelisk, or lifelog)",
       }),
     }),
     examples: Object.freeze([
       'agent-memory sql "SELECT count(*) FROM sessions"',
       'agent-memory sql --target=obelisk "SELECT count(*) FROM sessions"',
+      'agent-memory sql --target=lifelog "SELECT date, asleep_minutes FROM sleep_sessions ORDER BY date DESC LIMIT 7"',
     ]),
   }),
   inject: Object.freeze({
@@ -726,6 +752,91 @@ export const COMMAND_REGISTRY = Object.freeze({
       "agent-memory restore latest --out /path/to/backups",
       "agent-memory restore /path/to/backups/2026-12-24T12-00-00-000Z",
       "agent-memory restore 2026-12-24T12-00-00-000Z --no-inject",
+    ]),
+  }),
+  lifelog: Object.freeze({
+    summary: "Manage and query the isolated personal lifelog database (Xiaomi, Apple Health, desktop, browser)",
+    usage: "[status|sync|day|events|xiaomi-login|import-apple-health|desktop-watch|apple-health-server]",
+    flags: Object.freeze({
+      date: Object.freeze({
+        type: "string",
+        valueLabel: "<YYYY-MM-DD>",
+        description: "Calendar date for `lifelog day` (defaults to local today)",
+      }),
+      top: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "10",
+        description: "Top N apps/domains for `lifelog day`",
+      }),
+      source: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Source filter for `lifelog sync` or `lifelog events` (xiaomi, apple_health, sleep, health, workouts, desktop, browser)",
+      }),
+      metric: Object.freeze({
+        type: "string",
+        valueLabel: "<name>",
+        description: "Health metric filter for `lifelog events` (heart_rate, spo2, stress, hrv, steps, etc.)",
+      }),
+      from: Object.freeze({
+        type: "string",
+        valueLabel: "<time>",
+        description: "Start date (YYYY-MM-DD) or ISO timestamp for `lifelog sync` or `lifelog events`",
+      }),
+      to: Object.freeze({
+        type: "string",
+        valueLabel: "<time>",
+        description: "End date (YYYY-MM-DD) or ISO timestamp for `lifelog sync` or `lifelog events`",
+      }),
+      limit: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "100",
+        description: "Maximum events returned by `lifelog events`",
+      }),
+      offset: Object.freeze({
+        type: "number",
+        valueLabel: "<n>",
+        defaultLabel: "0",
+        description: "Pagination offset for `lifelog events`",
+      }),
+      full: Object.freeze({
+        type: "boolean",
+        description: "Ignore watermarks and re-sync from configured startDate/full history",
+      }),
+      region: Object.freeze({
+        type: "string",
+        valueLabel: "<region>",
+        defaultLabel: "cn",
+        description: "Xiaomi cloud region for `lifelog xiaomi-login`",
+      }),
+      timeout: Object.freeze({
+        type: "number",
+        valueLabel: "<sec>",
+        defaultLabel: "180",
+        description: "QR login timeout in seconds for `lifelog xiaomi-login`",
+      }),
+      host: Object.freeze({
+        type: "string",
+        valueLabel: "<host>",
+        defaultLabel: "127.0.0.1",
+        description: "Listen host for `lifelog apple-health-server`",
+      }),
+      port: Object.freeze({
+        type: "number",
+        valueLabel: "<port>",
+        defaultLabel: "18790",
+        description: "Listen port for `lifelog apple-health-server`",
+      }),
+    }),
+    examples: Object.freeze([
+      "agent-memory lifelog status",
+      "agent-memory lifelog sync xiaomi",
+      "agent-memory lifelog day --date 2027-01-02",
+      "agent-memory lifelog events --source desktop --from 2027-01-01",
+      "agent-memory lifelog xiaomi-login",
+      "agent-memory lifelog import-apple-health ~/Downloads/export.zip",
     ]),
   }),
 });
