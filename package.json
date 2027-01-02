@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs",
+    "test:alma-plugin": "node --disable-warning=ExperimentalWarning --test test/alma-lifelog-context.test.mjs",
     "test:backup": "node --disable-warning=ExperimentalWarning --test test/backup.test.mjs",
     "test:cli": "node --disable-warning=ExperimentalWarning --test test/cli.test.mjs",
     "test:collectors": "node --disable-warning=ExperimentalWarning --test test/collectors.test.mjs",

@@ -47,6 +47,14 @@
                     type = lib.types.listOf lib.types.package;
                     default = [ ];
                   };
+                  home.homeDirectory = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/home/tester";
+                  };
+                  home.file = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
                   home.activation = lib.mkOption {
                     type = lib.types.attrsOf lib.types.anything;
                     default = { };
@@ -180,6 +188,36 @@
             }
           ];
 
+          hmAlmaPluginDefaultEval = mkHmEval nixpkgs.legacyPackages.x86_64-linux [
+            {
+              programs.agent-memory = {
+                enable = true;
+                lifelog = {
+                  enable = true;
+                  almaPlugin.enable = true;
+                };
+              };
+            }
+          ];
+
+          hmAlmaPluginCustomEval = mkHmEval nixpkgs.legacyPackages.x86_64-linux [
+            {
+              programs.agent-memory = {
+                enable = true;
+                dataDir = "/home/tester/.local/state/custom-agent-memory";
+                targets.alma.dir = "~/.alma-custom";
+                lifelog = {
+                  enable = true;
+                  almaPlugin = {
+                    enable = true;
+                    includeBrowserDomains = false;
+                    throttleMinutes = 15;
+                  };
+                };
+              };
+            }
+          ];
+
           hmEmptyBackupRepoEval = mkHmEval pkgs [
             {
               programs.agent-memory.backup.enable = true;
@@ -223,6 +261,12 @@
           darwinBackupEnv = darwinBackupCfg.EnvironmentVariables;
           linuxConfigJson = hmLinuxEval.config.xdg.configFile."agent-memory/config.json".text;
           darwinConfigJson = hmDarwinEval.config.xdg.configFile."agent-memory/config.json".text;
+          almaPluginDefaultFiles = hmAlmaPluginDefaultEval.config.xdg.configFile;
+          almaPluginDefaultManifestJson =
+            almaPluginDefaultFiles."alma/plugins/lifelog-context/manifest.json".text;
+          almaPluginCustomFiles = hmAlmaPluginCustomEval.config.home.file;
+          almaPluginCustomManifestJson =
+            almaPluginCustomFiles.".alma-custom/plugins/lifelog-context/manifest.json".text;
           emptyRepoErrors = failedAssertions hmEmptyBackupRepoEval;
           embeddedCredsErrors = failedAssertions hmEmbeddedCredsRepoEval;
           embeddedSshCredsErrors = failedAssertions hmEmbeddedSshCredsRepoEval;
@@ -263,7 +307,21 @@
             assert !(hmLinuxEval.config.systemd.user.services ? agent-memory-lifelog-desktop);
             assert !(hmLinuxEval.config.systemd.user.timers ? agent-memory-lifelog-xiaomi);
             assert !(hmLinuxEval.config.systemd.user.timers ? agent-memory-lifelog-browser);
+            assert !(hmLinuxEval.config.xdg.configFile ? "alma/plugins/lifelog-context/manifest.json");
+            assert !(hmLinuxEval.config.xdg.configFile ? "alma/plugins/lifelog-context/main.ts");
             assert failedAssertions hmLifelogEval == [ ];
+            assert !(hmLifelogEval.config.xdg.configFile ? "alma/plugins/lifelog-context/manifest.json");
+            assert !(hmLifelogEval.config.xdg.configFile ? "alma/plugins/lifelog-context/main.ts");
+            assert failedAssertions hmAlmaPluginDefaultEval == [ ];
+            assert almaPluginDefaultFiles ? "alma/plugins/lifelog-context/manifest.json";
+            assert almaPluginDefaultFiles ? "alma/plugins/lifelog-context/main.ts";
+            assert almaPluginDefaultFiles ? "alma/plugins/lifelog-context/core.ts";
+            assert failedAssertions hmAlmaPluginCustomEval == [ ];
+            assert
+              !(hmAlmaPluginCustomEval.config.xdg.configFile ? "alma/plugins/lifelog-context/manifest.json");
+            assert almaPluginCustomFiles ? ".alma-custom/plugins/lifelog-context/manifest.json";
+            assert almaPluginCustomFiles ? ".alma-custom/plugins/lifelog-context/main.ts";
+            assert almaPluginCustomFiles ? ".alma-custom/plugins/lifelog-context/core.ts";
             assert lifelogServices ? agent-memory-lifelog-xiaomi;
             assert lifelogServices ? agent-memory-lifelog-browser;
             assert lifelogServices ? agent-memory-lifelog-desktop;
@@ -340,6 +398,21 @@
               printf '%s' ${lib.escapeShellArg darwinConfigJson} | jq -e '
                 .backup.dir == null
                 and .backup.keep == null
+              ' > /dev/null
+              printf '%s' ${lib.escapeShellArg almaPluginDefaultManifestJson} | jq -e '
+                .id == "lifelog-context"
+                and .main == "main.ts"
+                and .contributes.configuration.properties["lifelogContext.enabled"].default == true
+                and .contributes.configuration.properties["lifelogContext.includeBrowserDomains"].default == true
+                and .contributes.configuration.properties["lifelogContext.throttleMinutes"].default == 10
+                and .contributes.configuration.properties["lifelogContext.dbPath"].default == "/home/tester/.local/state/agent-memory/lifelog.sqlite"
+              ' > /dev/null
+              printf '%s' ${lib.escapeShellArg almaPluginCustomManifestJson} | jq -e '
+                .id == "lifelog-context"
+                and .main == "main.ts"
+                and .contributes.configuration.properties["lifelogContext.includeBrowserDomains"].default == false
+                and .contributes.configuration.properties["lifelogContext.throttleMinutes"].default == 15
+                and .contributes.configuration.properties["lifelogContext.dbPath"].default == "/home/tester/.local/state/custom-agent-memory/lifelog.sqlite"
               ' > /dev/null
               touch $out
             '';

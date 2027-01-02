@@ -19,6 +19,52 @@ let
     builtins.match "^https?://[^/@]+@.*" cfg.backup.repo != null
     || builtins.match "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/@]*:[^/@]+@.*" cfg.backup.repo != null;
 
+  almaPluginEnabled = cfg.lifelog.enable && cfg.lifelog.almaPlugin.enable;
+  almaDirTrimmed = lib.removeSuffix "/" cfg.targets.alma.dir;
+  almaPluginXdgRel =
+    if lib.hasPrefix "~/.config/" almaDirTrimmed then
+      "${lib.removePrefix "~/.config/" almaDirTrimmed}/plugins/lifelog-context"
+    else if lib.hasPrefix "${config.xdg.configHome}/" almaDirTrimmed then
+      "${lib.removePrefix "${config.xdg.configHome}/" almaDirTrimmed}/plugins/lifelog-context"
+    else
+      null;
+  almaPluginHomeRel =
+    if almaPluginXdgRel != null then
+      null
+    else if lib.hasPrefix "~/" almaDirTrimmed then
+      "${lib.removePrefix "~/" almaDirTrimmed}/plugins/lifelog-context"
+    else if lib.hasPrefix "${config.home.homeDirectory}/" almaDirTrimmed then
+      "${lib.removePrefix "${config.home.homeDirectory}/" almaDirTrimmed}/plugins/lifelog-context"
+    else
+      null;
+  almaPluginManifest =
+    let
+      baseManifest = builtins.fromJSON (
+        builtins.readFile "${self}/extensions/alma-lifelog-context/manifest.json"
+      );
+      props = baseManifest.contributes.configuration.properties;
+    in
+    builtins.toJSON (
+      baseManifest
+      // {
+        contributes = baseManifest.contributes // {
+          configuration = baseManifest.contributes.configuration // {
+            properties = props // {
+              "lifelogContext.includeBrowserDomains" = props."lifelogContext.includeBrowserDomains" // {
+                default = cfg.lifelog.almaPlugin.includeBrowserDomains;
+              };
+              "lifelogContext.throttleMinutes" = props."lifelogContext.throttleMinutes" // {
+                default = cfg.lifelog.almaPlugin.throttleMinutes;
+              };
+              "lifelogContext.dbPath" = props."lifelogContext.dbPath" // {
+                default = "${lib.removeSuffix "/" cfg.dataDir}/lifelog.sqlite";
+              };
+            };
+          };
+        };
+      }
+    );
+
   configJson = builtins.toJSON {
     dataDir = cfg.dataDir;
     apiUrl = cfg.apiUrl;
@@ -906,6 +952,20 @@ in
           description = "systemd OnCalendar schedule for browser history sync.";
         };
       };
+
+      almaPlugin = {
+        enable = lib.mkEnableOption "Alma live lifelog context plugin (attaches a concise 1-line summary via chat.message.willSend without modifying systemPrompt)";
+        includeBrowserDomains = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Include top 3 clean website domains (no URLs/paths) when browser activity is present in the last 30 minutes.";
+        };
+        throttleMinutes = lib.mkOption {
+          type = lib.types.ints.unsigned;
+          default = 10;
+          description = "Skip re-injecting an unchanged summary in the same thread within this many minutes (0 disables throttling).";
+        };
+      };
     };
   };
 
@@ -918,11 +978,32 @@ in
             || cfg.lifelog.appleHealth.ingest.tokenFile != null;
           message = "programs.agent-memory.lifelog.appleHealth.ingest.tokenFile must be set when Apple Health HTTP ingest is enabled.";
         }
+        {
+          assertion = !almaPluginEnabled || almaPluginXdgRel != null || almaPluginHomeRel != null;
+          message = "programs.agent-memory.targets.alma.dir must be under ~/, xdg.configHome, or home.homeDirectory when lifelog.almaPlugin.enable is true.";
+        }
       ];
 
       home.packages = [ pkg ];
 
-      xdg.configFile."agent-memory/config.json".text = configJson;
+      xdg.configFile = {
+        "agent-memory/config.json".text = configJson;
+      }
+      // lib.optionalAttrs (almaPluginEnabled && almaPluginXdgRel != null) {
+        "${almaPluginXdgRel}/manifest.json".text = almaPluginManifest;
+        "${almaPluginXdgRel}/main.ts".source =
+          "${pkg}/lib/agent-memory/extensions/alma-lifelog-context/main.ts";
+        "${almaPluginXdgRel}/core.ts".source =
+          "${pkg}/lib/agent-memory/extensions/alma-lifelog-context/core.ts";
+      };
+
+      home.file = lib.mkIf (almaPluginEnabled && almaPluginHomeRel != null) {
+        "${almaPluginHomeRel}/manifest.json".text = almaPluginManifest;
+        "${almaPluginHomeRel}/main.ts".source =
+          "${pkg}/lib/agent-memory/extensions/alma-lifelog-context/main.ts";
+        "${almaPluginHomeRel}/core.ts".source =
+          "${pkg}/lib/agent-memory/extensions/alma-lifelog-context/core.ts";
+      };
 
       warnings = lib.optional (pkgs.stdenv.hostPlatform.isDarwin && cfg.environmentFile != null) ''
         programs.agent-memory.environmentFile is only used by systemd user services on Linux.

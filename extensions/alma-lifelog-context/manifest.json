@@ -1,0 +1,54 @@
+{
+  "id": "lifelog-context",
+  "name": "Lifelog Live Context",
+  "version": "1.0.0",
+  "description": "Attaches a concise, prompt-cache-friendly live summary from agent-memory lifelog (recent activity, browser domains, sleep, steps, heart rate) to outgoing chat messages.",
+  "author": "lynimbus",
+  "main": "main.ts",
+  "engines": {
+    "alma": ">=0.1.0"
+  },
+  "type": ["transform", "ui"],
+  "permissions": ["filesystem:read", "notifications"],
+  "activationEvents": ["onStartup"],
+  "contributes": {
+    "commands": [
+      {
+        "id": "toggle",
+        "title": "Toggle Lifelog Live Context",
+        "category": "Lifelog"
+      },
+      {
+        "id": "preview",
+        "title": "Preview Current Lifelog Summary",
+        "category": "Lifelog"
+      }
+    ],
+    "configuration": {
+      "title": "Lifelog Live Context",
+      "properties": {
+        "lifelogContext.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Attach concise live lifelog context to outgoing messages (does not touch system prompt or break prompt cache)."
+        },
+        "lifelogContext.includeBrowserDomains": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include top clean website domains (no URLs/paths) when browser activity is present."
+        },
+        "lifelogContext.throttleMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Skip re-injecting an unchanged summary in the same thread within this many minutes."
+        },
+        "lifelogContext.dbPath": {
+          "type": "string",
+          "default": "~/.local/state/agent-memory/lifelog.sqlite",
+          "description": "Path to agent-memory lifelog.sqlite database."
+        }
+      }
+    }
+  }
+}

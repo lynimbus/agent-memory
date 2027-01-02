@@ -234,6 +234,28 @@ args = []
 }
 ```
 
+## Alma Live Lifelog Context Plugin (Optional)
+
+`extensions/alma-lifelog-context/` provides an optional, zero-dependency Alma plugin (`lifelog-context`) that appends a concise 1-line `<lifelog-live>` summary (recent foreground activity, Top 3 clean browser domains when browser activity occurred in the last 30 minutes, deduplicated sleep, steps, and latest heart rate) via `chat.message.willSend` without modifying `systemPrompt` (preserving Prompt Cache).
+
+It is **disabled by default** and can be enabled declaratively via Home Manager when `lifelog.enable = true`:
+
+```nix
+programs.agent-memory = {
+  enable = true;
+  lifelog = {
+    enable = true;
+    almaPlugin = {
+      enable = true;                 # default: false
+      includeBrowserDomains = true;  # default: true (clean domains only, no URLs/paths)
+      throttleMinutes = 10;          # default: 10 (skip unchanged summary in same thread)
+    };
+  };
+};
+```
+
+When enabled, Home Manager deploys `manifest.json`, `main.ts`, and `core.ts` into `<targets.alma.dir>/plugins/lifelog-context` (default `~/.config/alma/plugins/lifelog-context`) with `lifelogContext.dbPath` automatically set to `<dataDir>/lifelog.sqlite`. Inside Alma, use the composer status bar button (`Lifelog: ON/OFF`) or the `toggle` / `preview` commands to control it at runtime.
+
 ## Pi Extension (`/memory-recall`)
 
 When installed via `agent-memory install-targets`, the Pi extension automatically injects up to 3 relevant memories into each substantive user turn without blocking on errors.
