@@ -8,12 +8,13 @@ import { isEnabled } from "../config.mjs";
 import { withLock } from "../utils.mjs";
 import { createAppleHealthIngestServer, importAppleHealthFile } from "./apple-health.mjs";
 import { discoverBrowserProfiles, syncBrowserHistory } from "./browser.mjs";
-import { resolveWaylandSocketPath, startDesktopWatcher } from "./desktop.mjs";
+import { detectDesktopBackend, resolveWaylandSocketPath, startDesktopWatcher } from "./desktop.mjs";
 import { formatLocalDate, queryLifelogDay, queryLifelogEvents, queryLifelogOverview, runLifelogSqlAsync } from "./store.mjs";
 import { readXiaomiCredentials, syncXiaomi, xiaomiQrLogin } from "./xiaomi.mjs";
 
 export {
   createAppleHealthIngestServer,
+  detectDesktopBackend,
   formatLocalDate,
   importAppleHealthFile,
   queryLifelogDay,
@@ -33,10 +34,12 @@ export function getLifelogStatus(cfg) {
   const xiaomiCreds = xiaomiCredPath ? readXiaomiCredentials(xiaomiCredPath) : null;
   const ahTokenPath = ll.appleHealth?.ingest?.tokenFile || null;
   const waylandSocket = resolveWaylandSocketPath();
+  const desktopProbe = detectDesktopBackend({ configuredBackend: ll.desktop?.backend || "auto" });
   const browserProfiles = discoverBrowserProfiles(ll.browser?.profiles);
 
   return {
     enabled,
+    platform: process.platform,
     backup: ll.backup !== false,
     dbPath: cfg.lifelogDbPath,
     dbExists: overview.exists,
@@ -63,6 +66,11 @@ export function getLifelogStatus(cfg) {
       desktop: {
         enabled: enabled && isEnabled(ll.desktop, false),
         configured: isEnabled(ll.desktop, false),
+        configuredBackend: ll.desktop?.backend || "auto",
+        backend: desktopProbe.backend,
+        available: desktopProbe.available,
+        degraded: desktopProbe.degraded,
+        reason: desktopProbe.reason,
         waylandAvailable: Boolean(waylandSocket && fs.existsSync(waylandSocket)),
       },
       browser: {
@@ -71,6 +79,7 @@ export function getLifelogStatus(cfg) {
         stripQuery: ll.browser?.stripQuery !== false,
         excludeDomainsCount: Array.isArray(ll.browser?.excludeDomains) ? ll.browser.excludeDomains.length : 0,
         discoveredProfiles: browserProfiles.map((p) => ({
+          kind: p.kind,
           browser: p.browser,
           profile: p.profile,
         })),

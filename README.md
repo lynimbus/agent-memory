@@ -444,14 +444,20 @@ agent-memory restore /path/to/legacy-backup-subdir --force
 
 ## Personal Lifelog (Optional, Opt-In)
 
-`agent-memory` includes an isolated personal lifelog subsystem stored in `<dataDir>/lifelog.sqlite` (physically separated from `archive.sqlite`, never mixed into chat L0/L1/L2 memory or prompt budgets). All four collectors default to `enable: false` and can be toggled independently in `config.json` or Home Manager (`programs.agent-memory.lifelog.*`):
+`agent-memory` includes an isolated, cross-platform personal lifelog subsystem stored in `<dataDir>/lifelog.sqlite` (physically separated from `archive.sqlite`, never mixed into chat L0/L1/L2 memory or prompt budgets). Works standalone with Node.js 24+ on **Linux, macOS, and Windows**, as well as via Home Manager (`programs.agent-memory.lifelog.*`). All four collectors default to `enable: false` and can be toggled independently:
 
 - **Xiaomi Mi Fitness (CN/Global)** (`lifelog.xiaomi.enable`): CLI QR login (`agent-memory lifelog xiaomi-login`) + incremental sync of sleep stages, heart rate / resting / abnormal HR, SpO2, stress, HRV, steps/calories/stand, and workouts. Credentials are stored at `~/.config/agent-memory/lifelog-xiaomi-auth.json` (`chmod 600`, outside `dataDir`, never backed up).
 - **Apple Health / Apple Watch** (`lifelog.appleHealth.enable`): CLI offline import (`agent-memory lifelog import-apple-health <export.xml|export.zip|json>`) plus an optional Bearer-authenticated HTTP ingest server (`127.0.0.1:18790` by default, disabled by default) for Health Auto Export / iOS Shortcuts.
-- **Linux Wayland Desktop Sessions** (`lifelog.desktop.enable`): Event-driven pure-Node Wayland client (`zwlr_foreign_toplevel_manager_v1` + `ext_idle_notifier_v1` + `loginctl` lock check) recording foreground app durations and idle/locked intervals. Never captures keyboard or mouse input.
-- **Browser History** (`lifelog.browser.enable`): Read-only snapshot incremental sync from Chromium, Chrome, BrowserOS neo, Brave, Vivaldi, Edge, and Firefox (`History` / `places.sqlite`). Copies databases before reading, strips URL query/fragment strings by default (`stripQuery: true`), and supports domain exclusion lists (`excludeDomains`).
+- **Cross-Platform Desktop Sessions** (`lifelog.desktop.enable`, `backend: "auto"`): Records foreground application durations and idle/locked intervals with **zero keystroke or mouse capture**:
+  - **Linux Wayland (wlroots)** (`wayland-wlr`): Pure-Node Wayland client (`zwlr_foreign_toplevel_manager_v1` + `ext_idle_notifier_v1` + `loginctl`), covering Sway, Hyprland, Niri, River, LabWC, umbriel, etc., with `hyprctl`/`swaymsg`/`niri` CLI fallback.
+  - **Linux KDE Plasma Wayland** (`kde-wayland`): Pure-Node Wayland client (`org_kde_plasma_window_management` + `ext_idle_notifier_v1` + `loginctl`).
+  - **Linux GNOME Wayland** (`gnome-wayland`): Uses Window Calls D-Bus (`org.gnome.Shell.Extensions.Windows`) + `org.gnome.Mutter.IdleMonitor` + `loginctl`; if the Window Calls extension is not installed, gracefully degrades to active/idle/locked tracking without error spam.
+  - **Linux X11** (`x11`): Standard EWMH (`xprop` / `xdotool`) + `xprintidle` / `loginctl`.
+  - **macOS** (`macos`): Built-in JXA `osascript` + `ioreg` (`HIDIdleTime` & screen lock; grant Accessibility permission for window titles).
+  - **Windows** (`windows`): Single persistent PowerShell Win32 P/Invoke process (`GetForegroundWindow` + `GetLastInputInfo`).
+- **Cross-Platform Browser History** (`lifelog.browser.enable`): Read-only snapshot incremental sync across Linux, macOS, and Windows for Chrome, Chromium, Brave, Edge, Vivaldi, Arc, BrowserOS, Firefox, Zen, and macOS Safari (`History.db`, gracefully skipped with a Full Disk Access hint when permission is denied). Copies databases to a private temp dir before reading, strips URL query/fragment strings by default (`stripQuery: true`), and supports `excludeDomains`.
 
-Query lifelog data via CLI (`agent-memory lifelog status | sync | day | events`) or MCP (`memory_lifelog` with `view: "overview" | "day" | "events"`, and `memory_sql` with `target: "lifelog"`). `lifelog.sqlite` is backed up alongside `archive.sqlite` (`lifelog.backup: true` by default) while all credentials remain strictly excluded.
+Check detected platform/backends with `agent-memory lifelog status`, query via CLI (`agent-memory lifelog sync | day | events`) or MCP (`memory_lifelog` with `view: "overview" | "day" | "events"`, and `memory_sql` with `target: "lifelog"`). `lifelog.sqlite` is backed up alongside `archive.sqlite` (`lifelog.backup: true` by default) while all credentials remain strictly excluded.
 
 ## Acknowledgments
 
@@ -461,5 +467,5 @@ Query lifelog data via CLI (`agent-memory lifelog status | sync | day | events`)
 - **[HUAYUE1024/mi-fitness-mcp-cn](https://github.com/HUAYUE1024/mi-fitness-mcp-cn)** — Protocol reference for Xiaomi Mi Fitness CN cloud QR authentication and health metric API schemas.
 - **Obelisk** — Read-only federated conversation archive design and cross-agent session history inspiration.
 - **Alma**, **Pi**, **Antigravity**, **Claude Code**, **Codex CLI**, and **Cursor** — The AI coding agent ecosystems that `agent-memory` collects from and injects memory into via MCP, instruction markers, and extensions.
-- **Wayland (`wlr-foreign-toplevel-management` & `ext-idle-notify`)** — Standard compositor protocols enabling low-overhead, zero-input-logging desktop session tracking on wlroots compositors (including `umbriel`).
+- **Wayland (`wlr-foreign-toplevel-management`, `ext-idle-notify`, `org_kde_plasma_window_management`), EWMH/X11, macOS JXA/IOKit, and Win32 APIs** — Standard desktop protocols and OS APIs enabling low-overhead, zero-input-logging desktop session tracking across Linux, macOS, and Windows.
 - **Offline Memory Synthesis ("Dreaming") & Bitter Lesson Retrieval** — Architectural inspiration for separating raw L2 SQLite/FTS5 evidence (`memory_sessions`, `memory_turns`, `memory_sql`) from Git-versioned L0/L1 summaries and rolling recent-context windows.

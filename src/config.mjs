@@ -393,7 +393,9 @@ export const DEFAULT_CONFIG = {
     },
     desktop: {
       enable: false,
+      backend: "auto", // auto | wayland-wlr | kde-wayland | gnome-wayland | x11 | macos | windows
       idleTimeoutSeconds: 300,
+      pollIntervalSeconds: 5,
       flushIntervalSeconds: 30,
       recordWindowTitle: true,
       maxTitleChars: 120,

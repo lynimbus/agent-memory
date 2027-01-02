@@ -82,7 +82,9 @@ let
       };
       desktop = {
         enable = cfg.lifelog.desktop.enable;
+        backend = cfg.lifelog.desktop.backend;
         idleTimeoutSeconds = cfg.lifelog.desktop.idleTimeoutSeconds;
+        pollIntervalSeconds = cfg.lifelog.desktop.pollIntervalSeconds;
         flushIntervalSeconds = cfg.lifelog.desktop.flushIntervalSeconds;
         recordWindowTitle = cfg.lifelog.desktop.recordWindowTitle;
         maxTitleChars = cfg.lifelog.desktop.maxTitleChars;
@@ -812,11 +814,29 @@ in
       };
 
       desktop = {
-        enable = lib.mkEnableOption "Wayland foreground app & idle/lock session tracker (no keystroke/mouse logging)";
+        enable = lib.mkEnableOption "cross-platform foreground app & idle/lock session tracker (no keystroke/mouse logging)";
+        backend = lib.mkOption {
+          type = lib.types.enum [
+            "auto"
+            "wayland-wlr"
+            "kde-wayland"
+            "gnome-wayland"
+            "x11"
+            "macos"
+            "windows"
+          ];
+          default = "auto";
+          description = "Desktop session tracker backend (auto detects Wayland wlroots, KDE Plasma Wayland, GNOME Wayland, X11, macOS, or Windows).";
+        };
         idleTimeoutSeconds = lib.mkOption {
           type = lib.types.ints.positive;
           default = 300;
-          description = "Idle threshold in seconds via ext_idle_notifier_v1.";
+          description = "Idle threshold in seconds before recording idle state.";
+        };
+        pollIntervalSeconds = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 5;
+          description = "Polling interval in seconds for polling-based backends (X11, GNOME Wayland, macOS, Windows, or CLI fallback).";
         };
         flushIntervalSeconds = lib.mkOption {
           type = lib.types.ints.positive;
@@ -846,7 +866,7 @@ in
       };
 
       browser = {
-        enable = lib.mkEnableOption "read-only incremental browser history collector (Chromium, Chrome, BrowserOS neo, Firefox)";
+        enable = lib.mkEnableOption "read-only incremental browser history collector (Chrome, Chromium, Brave, Edge, Vivaldi, Arc, BrowserOS, Firefox, Zen, Safari)";
         stripQuery = lib.mkOption {
           type = lib.types.bool;
           default = true;
@@ -967,7 +987,7 @@ in
         // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.desktop.enable) {
           agent-memory-lifelog-desktop = {
             Unit = {
-              Description = "Track Wayland foreground application and idle/lock sessions into lifelog.sqlite";
+              Description = "Track desktop foreground application and idle/lock sessions into lifelog.sqlite";
               PartOf = [ "graphical-session.target" ];
               After = [ "graphical-session.target" ];
             };
@@ -1055,41 +1075,103 @@ in
         }
       );
 
-      launchd.agents = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
-        agent-memory-archive = {
-          enable = true;
-          config = {
-            ProgramArguments = [
-              "${pkg}/bin/agent-memory"
-              "archive"
-            ];
-            EnvironmentVariables = {
-              XDG_CONFIG_HOME = config.xdg.configHome;
-              XDG_STATE_HOME = config.xdg.stateHome;
+      launchd.agents = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin (
+        {
+          agent-memory-archive = {
+            enable = true;
+            config = {
+              ProgramArguments = [
+                "${pkg}/bin/agent-memory"
+                "archive"
+              ];
+              EnvironmentVariables = {
+                XDG_CONFIG_HOME = config.xdg.configHome;
+                XDG_STATE_HOME = config.xdg.stateHome;
+              };
+              StartInterval = cfg.launchd.archiveStartInterval;
+              ProcessType = "Background";
+              Umask = 63;
             };
-            StartInterval = cfg.launchd.archiveStartInterval;
-            ProcessType = "Background";
-            Umask = 63;
           };
-        };
 
-        agent-memory-dream = {
-          enable = true;
-          config = {
-            ProgramArguments = [
-              "${pkg}/bin/agent-memory"
-              "sync"
-            ];
-            EnvironmentVariables = {
-              XDG_CONFIG_HOME = config.xdg.configHome;
-              XDG_STATE_HOME = config.xdg.stateHome;
+          agent-memory-dream = {
+            enable = true;
+            config = {
+              ProgramArguments = [
+                "${pkg}/bin/agent-memory"
+                "sync"
+              ];
+              EnvironmentVariables = {
+                XDG_CONFIG_HOME = config.xdg.configHome;
+                XDG_STATE_HOME = config.xdg.stateHome;
+              };
+              StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
+              ProcessType = "Background";
+              Umask = 63;
             };
-            StartCalendarInterval = cfg.launchd.dreamStartCalendarInterval;
-            ProcessType = "Background";
-            Umask = 63;
           };
-        };
-      };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.xiaomi.enable) {
+          agent-memory-lifelog-xiaomi = {
+            enable = true;
+            config = {
+              ProgramArguments = [
+                "${pkg}/bin/agent-memory"
+                "lifelog"
+                "sync"
+                "xiaomi"
+              ];
+              EnvironmentVariables = {
+                XDG_CONFIG_HOME = config.xdg.configHome;
+                XDG_STATE_HOME = config.xdg.stateHome;
+              };
+              StartInterval = 14400;
+              ProcessType = "Background";
+              Umask = 63;
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.browser.enable) {
+          agent-memory-lifelog-browser = {
+            enable = true;
+            config = {
+              ProgramArguments = [
+                "${pkg}/bin/agent-memory"
+                "lifelog"
+                "sync"
+                "browser"
+              ];
+              EnvironmentVariables = {
+                XDG_CONFIG_HOME = config.xdg.configHome;
+                XDG_STATE_HOME = config.xdg.stateHome;
+              };
+              StartInterval = 7200;
+              ProcessType = "Background";
+              Umask = 63;
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.desktop.enable) {
+          agent-memory-lifelog-desktop = {
+            enable = true;
+            config = {
+              ProgramArguments = [
+                "${pkg}/bin/agent-memory"
+                "lifelog"
+                "desktop-watch"
+              ];
+              EnvironmentVariables = {
+                XDG_CONFIG_HOME = config.xdg.configHome;
+                XDG_STATE_HOME = config.xdg.stateHome;
+              };
+              KeepAlive = true;
+              RunAtLoad = true;
+              ProcessType = "Background";
+              Umask = 63;
+            };
+          };
+        }
+      );
     })
 
     (lib.mkIf cfg.backup.enable {

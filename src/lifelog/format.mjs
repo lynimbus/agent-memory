@@ -21,7 +21,7 @@ function fmtMinutes(min) {
 export function formatLifelogStatusTty(data) {
   const lines = [
     "Lifelog Status",
-    `  Enabled: ${data.enabled ? "yes" : "no"} (backup: ${data.backup ? "yes" : "no"})`,
+    `  Enabled: ${data.enabled ? "yes" : "no"} (platform: ${data.platform || process.platform}, backup: ${data.backup ? "yes" : "no"})`,
     `  Database: ${data.dbPath} (${data.dbExists ? "present" : "not created yet"})`,
   ];
   if (data.dateRange?.earliest || data.dateRange?.latest) {
@@ -39,8 +39,11 @@ export function formatLifelogStatusTty(data) {
   lines.push(
     `    appleHealth:  ${s.appleHealth?.enabled ? "enabled" : "disabled"} (ingest=${s.appleHealth?.ingestEnabled ? `${s.appleHealth.ingestHost}:${s.appleHealth.ingestPort}` : "off"})`,
   );
+  const desktopBackend = s.desktop?.backend || "none";
+  const desktopAvail = s.desktop?.available ? "ready" : "unavailable";
+  const desktopNote = s.desktop?.reason ? ` — ${s.desktop.reason}` : "";
   lines.push(
-    `    desktop:      ${s.desktop?.enabled ? "enabled" : "disabled"} (wayland=${s.desktop?.waylandAvailable ? "available" : "unavailable"})`,
+    `    desktop:      ${s.desktop?.enabled ? "enabled" : "disabled"} (backend=${desktopBackend}, ${desktopAvail}${desktopNote})`,
   );
   lines.push(
     `    browser:      ${s.browser?.enabled ? "enabled" : "disabled"} (profiles=${s.browser?.discoveredProfiles?.length ?? 0}, stripQuery=${s.browser?.stripQuery ? "yes" : "no"})`,

@@ -275,6 +275,8 @@
                 and .lifelog.appleHealth.enable == false
                 and .lifelog.appleHealth.ingest.enable == false
                 and .lifelog.desktop.enable == false
+                and .lifelog.desktop.backend == "auto"
+                and .lifelog.desktop.pollIntervalSeconds == 5
                 and .lifelog.browser.enable == false
                 and .dreaming.apiUrl == null
                 and .dreaming.apiKeyFile == null

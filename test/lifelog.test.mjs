@@ -17,13 +17,30 @@ import {
 } from "../src/lifelog/apple-health.mjs";
 import {
   chromiumTimeToUnixMs,
+  discoverBrowserProfiles,
+  getBrowserRootsForPlatform,
   isDomainExcluded,
+  readSafariHistoryRows,
+  safariTimeToUnixMs,
   sanitizeBrowserUrl,
   syncBrowserHistory,
   unixMsToChromiumTime,
+  unixMsToSafariTime,
 } from "../src/lifelog/browser.mjs";
 import {
   DesktopSessionAggregator,
+  detectDesktopBackend,
+  parseGnomeIdleTimeMs,
+  parseGnomeWindowsListOutput,
+  parseHyprctlActiveWindow,
+  parseMacOsFrontmostOutput,
+  parseMacOsIdleTimeMs,
+  parseMacOsLocked,
+  parseNiriFocusedWindow,
+  parseSwayTreeFocused,
+  parseWindowsSnapshotLine,
+  parseXpropRootActiveWindow,
+  parseXpropWindowInfo,
   sanitizeWindowTitle,
   splitIntervalByLocalDate,
 } from "../src/lifelog/desktop.mjs";
@@ -741,10 +758,208 @@ test("backup and restore include lifelog.sqlite while strictly excluding credent
     assert.equal(noLifelogBackup.snapshot.lifelog.present, false);
     assert.equal(noLifelogBackup.snapshot.files["lifelog.sqlite"], undefined);
 
-    // getLifelogStatus redacts userId
+    // getLifelogStatus redacts userId and reports platform + desktop backend
     const st = getLifelogStatus(cfg);
+    assert.equal(st.platform, process.platform);
     assert.equal(st.sources.xiaomi.authenticated, true);
     assert.equal(st.sources.xiaomi.userId, "999***");
+    assert.equal(st.sources.desktop.configuredBackend, "auto");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cross-platform desktop backend auto-detection and fallback hints", () => {
+  // Linux wlroots Wayland
+  const wlr = detectDesktopBackend({
+    platform: "linux",
+    env: { WAYLAND_DISPLAY: "wayland-0", XDG_RUNTIME_DIR: "/run/user/1000", XDG_CURRENT_DESKTOP: "Hyprland" },
+    existsSync: () => true,
+    hasCommand: () => false,
+  });
+  assert.equal(wlr.backend, "wayland-wlr");
+  assert.equal(wlr.available, true);
+
+  // Linux KDE Plasma Wayland
+  const kde = detectDesktopBackend({
+    platform: "linux",
+    env: { WAYLAND_DISPLAY: "wayland-0", XDG_RUNTIME_DIR: "/run/user/1000", XDG_CURRENT_DESKTOP: "KDE" },
+    existsSync: () => true,
+    hasCommand: () => false,
+  });
+  assert.equal(kde.backend, "kde-wayland");
+  assert.equal(kde.available, true);
+
+  // Linux GNOME Wayland
+  const gnome = detectDesktopBackend({
+    platform: "linux",
+    env: { WAYLAND_DISPLAY: "wayland-0", XDG_RUNTIME_DIR: "/run/user/1000", XDG_CURRENT_DESKTOP: "ubuntu:GNOME" },
+    existsSync: () => true,
+    hasCommand: (cmd) => cmd === "gdbus",
+  });
+  assert.equal(gnome.backend, "gnome-wayland");
+  assert.equal(gnome.available, true);
+
+  // Linux X11 with xprop vs missing tools
+  const x11Ok = detectDesktopBackend({
+    platform: "linux",
+    env: { DISPLAY: ":0" },
+    existsSync: () => false,
+    hasCommand: (cmd) => cmd === "xprop" || cmd === "xprintidle",
+  });
+  assert.equal(x11Ok.backend, "x11");
+  assert.equal(x11Ok.available, true);
+
+  const x11Missing = detectDesktopBackend({
+    platform: "linux",
+    env: { DISPLAY: ":0" },
+    existsSync: () => false,
+    hasCommand: () => false,
+  });
+  assert.equal(x11Missing.backend, "x11");
+  assert.equal(x11Missing.available, false);
+  assert.match(x11Missing.reason, /xprop/);
+
+  // macOS
+  const mac = detectDesktopBackend({
+    platform: "darwin",
+    env: {},
+    existsSync: () => false,
+    hasCommand: () => false,
+  });
+  assert.equal(mac.backend, "macos");
+  assert.equal(mac.available, true);
+
+  // Windows
+  const win = detectDesktopBackend({
+    platform: "win32",
+    env: {},
+    existsSync: () => false,
+    hasCommand: (cmd) => cmd === "powershell.exe",
+  });
+  assert.equal(win.backend, "windows");
+  assert.equal(win.available, true);
+
+  // Headless Linux
+  const headless = detectDesktopBackend({
+    platform: "linux",
+    env: {},
+    existsSync: () => false,
+    hasCommand: () => false,
+  });
+  assert.equal(headless.backend, "none");
+  assert.equal(headless.available, false);
+});
+
+test("cross-platform desktop backend output parsers handle Wayland CLI, GNOME, X11, macOS, and Windows", () => {
+  assert.deepEqual(parseHyprctlActiveWindow('{"class":"kitty","title":"zsh"}'), {
+    appId: "kitty",
+    windowTitle: "zsh",
+  });
+  assert.deepEqual(
+    parseSwayTreeFocused({
+      nodes: [{ focused: false, nodes: [{ focused: true, app_id: "firefox", name: "Docs" }] }],
+    }),
+    { appId: "firefox", windowTitle: "Docs" },
+  );
+  assert.deepEqual(
+    parseNiriFocusedWindow({ Ok: { FocusedWindow: { app_id: "foot", title: "nvim" } } }),
+    { appId: "foot", windowTitle: "nvim" },
+  );
+
+  assert.deepEqual(
+    parseGnomeWindowsListOutput(`('[{"id":1,"wm_class":"org.gnome.Console","title":"bash","focus":true}]',)`,),
+    { appId: "org.gnome.Console", windowTitle: "bash" },
+  );
+  assert.equal(parseGnomeIdleTimeMs("(uint64 42000,)"), 42000);
+
+  assert.equal(parseXpropRootActiveWindow("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2a00004"), "0x2a00004");
+  assert.equal(parseXpropRootActiveWindow("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x0"), null);
+  assert.deepEqual(
+    parseXpropWindowInfo('WM_CLASS(STRING) = "code", "Code"\n_NET_WM_NAME(UTF8_STRING) = "agent-memory"'),
+    { appId: "Code", windowTitle: "agent-memory" },
+  );
+
+  assert.equal(parseMacOsIdleTimeMs('    "HIDIdleTime" = 15000000000\n'), 15000);
+  assert.equal(parseMacOsLocked('    "CGSSessionScreenIsLocked" = Yes\n'), true);
+  assert.equal(parseMacOsLocked('    "CGSSessionScreenIsLocked" = No\n'), false);
+  assert.deepEqual(
+    parseMacOsFrontmostOutput('{"appName":"Safari","bundleId":"com.apple.Safari","windowTitle":"GitHub"}'),
+    { appId: "com.apple.Safari", windowTitle: "GitHub" },
+  );
+
+  assert.deepEqual(
+    parseWindowsSnapshotLine('{"appId":"Code","windowTitle":"src/index.ts","idleMs":1200,"locked":false}'),
+    { appId: "Code", windowTitle: "src/index.ts", idleMs: 1200, locked: false },
+  );
+});
+
+test("cross-platform browser discovery covers Linux/macOS/Windows and Safari History.db reader", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-xplat-browser-"));
+  try {
+    // 1. macOS discovery (Chrome, Arc, Zen, Safari)
+    const macHome = path.join(root, "mac-home");
+    const macChrome = path.join(macHome, "Library", "Application Support", "Google", "Chrome", "Default", "History");
+    const macArc = path.join(macHome, "Library", "Application Support", "Arc", "User Data", "Default", "History");
+    const macZen = path.join(macHome, "Library", "Application Support", "zen", "Profiles", "abc.default", "places.sqlite");
+    const macSafari = path.join(macHome, "Library", "Safari", "History.db");
+    for (const p of [macChrome, macArc, macZen, macSafari]) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, "");
+    }
+    const macProfiles = discoverBrowserProfiles(null, { platform: "darwin", env: {}, homeDir: macHome });
+    const macBrowsers = new Set(macProfiles.map((p) => p.browser));
+    assert.ok(macBrowsers.has("chrome"));
+    assert.ok(macBrowsers.has("arc"));
+    assert.ok(macBrowsers.has("zen"));
+    assert.ok(macBrowsers.has("safari"));
+
+    // 2. Windows discovery (Edge, Firefox)
+    const winHome = path.join(root, "win-home");
+    const localAppData = path.join(winHome, "AppData", "Local");
+    const appData = path.join(winHome, "AppData", "Roaming");
+    const winEdge = path.join(localAppData, "Microsoft", "Edge", "User Data", "Default", "History");
+    const winFf = path.join(appData, "Mozilla", "Firefox", "Profiles", "xyz.default", "places.sqlite");
+    for (const p of [winEdge, winFf]) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, "");
+    }
+    const winProfiles = discoverBrowserProfiles(null, {
+      platform: "win32",
+      env: { LOCALAPPDATA: localAppData, APPDATA: appData },
+      homeDir: winHome,
+    });
+    const winBrowsers = new Set(winProfiles.map((p) => p.browser));
+    assert.ok(winBrowsers.has("edge"));
+    assert.ok(winBrowsers.has("firefox"));
+
+    // 3. Linux roots include BrowserOS & Zen
+    const linuxRoots = getBrowserRootsForPlatform("linux", {}, "/home/demo");
+    assert.ok(linuxRoots.chromium.some((r) => r.browser === "browseros"));
+    assert.ok(linuxRoots.firefox.some((r) => r.browser === "zen"));
+
+    // 4. Safari History.db reader + epoch conversion
+    const tsMs = Date.parse("2027-01-02T11:30:00Z");
+    assert.equal(safariTimeToUnixMs(unixMsToSafariTime(tsMs)), tsMs);
+    const safariDbPath = path.join(root, "SafariHistory.db");
+    const sdb = new DatabaseSync(safariDbPath);
+    sdb.exec(`
+      CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT);
+      CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, visit_time REAL, title TEXT);
+    `);
+    sdb.prepare("INSERT INTO history_items VALUES (1, ?)").run("https://developer.apple.com/docs?ref=1");
+    sdb.prepare("INSERT INTO history_visits VALUES (10, 1, ?, ?)").run(unixMsToSafariTime(tsMs), "Apple Docs");
+    sdb.close();
+
+    const safariRes = readSafariHistoryRows(safariDbPath, {
+      browser: "safari",
+      profile: "Default",
+      stripQuery: true,
+    });
+    assert.equal(safariRes.visits.length, 1);
+    assert.equal(safariRes.visits[0].url, "https://developer.apple.com/docs");
+    assert.equal(safariRes.visits[0].domain, "developer.apple.com");
+    assert.equal(safariRes.visits[0].title, "Apple Docs");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
