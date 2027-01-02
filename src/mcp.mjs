@@ -19,6 +19,13 @@ import {
   saveExplicitMemoryAndRefresh,
 } from "./explicit.mjs";
 import { getMcpResourceDisabledState, getMcpResourceEmptyState } from "./i18n.mjs";
+import {
+  formatLocalDate,
+  queryLifelogDay,
+  queryLifelogEvents,
+  queryLifelogOverview,
+  runLifelogSqlAsync,
+} from "./lifelog/index.mjs";
 import { SERVER_INFO } from "./meta.mjs";
 import { recommendContext } from "./recommender.mjs";
 import { createStoreApi, SQL_LIMITS } from "./store.mjs";
@@ -198,6 +205,7 @@ export const MCP_TOOLS = [
       "explicit_memories_fts(memory_id, category, project, content, search_text). " +
       "Obelisk tables: sessions(id, source, title, project_path, started_at, ended_at, message_count); " +
       "messages(uuid, session_id, role, text, timestamp, visibility, is_meta); messages_fts(rowid, ...). " +
+      "Lifelog tables (target='lifelog'): sleep_sessions, health_samples, daily_health_summaries, workouts, desktop_sessions, browser_visits, lifelog_meta. " +
       "Discover full schemas via SELECT name FROM sqlite_master WHERE type='table' or PRAGMA table_info(<table>).",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
@@ -217,8 +225,67 @@ export const MCP_TOOLS = [
         },
         target: {
           type: "string",
-          enum: ["local", "obelisk"],
-          description: "Target SQLite database: 'local' (default L2 archive) or 'obelisk' (external Obelisk DB when enabled).",
+          enum: ["local", "obelisk", "lifelog"],
+          description: "Target SQLite database: 'local' (default L2 archive), 'obelisk' (external Obelisk DB), or 'lifelog' (isolated personal lifelog DB).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_lifelog",
+    description:
+      "Read-only structured query over the isolated personal lifelog SQLite database (sleep, heart rate/SpO2/stress/HRV/steps, workouts, desktop app durations, and browser visits). Supports view='overview', 'day' (single-day summary), or 'events' (filtered raw timeline).",
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: ["overview", "day", "events"],
+          description: "Query view: 'overview' (table counts & watermarks), 'day' (default, daily summary), or 'events' (filtered raw events).",
+        },
+        date: {
+          type: "string",
+          maxLength: 10,
+          description: "Calendar date YYYY-MM-DD for view='day' (defaults to local today).",
+        },
+        top: {
+          type: "integer",
+          minimum: 1,
+          maximum: 50,
+          description: "Top N desktop apps and browser domains for view='day' (default: 10).",
+        },
+        source: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional source filter for view='events' (xiaomi, apple_health, sleep, health, workouts, desktop, browser).",
+        },
+        metric: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional health metric filter for view='events' (heart_rate, resting_heart_rate, abnormal_heart_rate, spo2, stress, hrv, steps, calories).",
+        },
+        from: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional start date (YYYY-MM-DD) or ISO-8601 timestamp for view='events'.",
+        },
+        to: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional end date (YYYY-MM-DD) or ISO-8601 timestamp for view='events'.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum events returned for view='events' (default: 50).",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Pagination offset for view='events' (default: 0).",
         },
       },
       additionalProperties: false,
@@ -610,7 +677,7 @@ async function handleMemoryTurns({ store, args, warnings }) {
   return warnings.length > 0 ? { ...base, warnings } : base;
 }
 
-async function handleMemorySql({ store, args, sqlOptions }) {
+async function handleMemorySql({ cfg, store, args, sqlOptions }) {
   rejectUnknownKeys(args, new Set(["sql", "params", "target"]));
   const sql = parseStringArg(args.sql, "sql", {
     required: true,
@@ -626,15 +693,42 @@ async function handleMemorySql({ store, args, sqlOptions }) {
   }
   const target = parseStringArg(args.target, "target", {
     defaultValue: "local",
-    enumValues: ["local", "obelisk"],
+    enumValues: ["local", "obelisk", "lifelog"],
   });
-  const { rows, truncated, truncatedReason } = await store.sqlAsync(sql, params, {
-    ...sqlOptions,
-    target,
-  });
+  const { rows, truncated, truncatedReason } =
+    target === "lifelog"
+      ? await runLifelogSqlAsync(cfg.lifelogDbPath, sql, params, sqlOptions)
+      : await store.sqlAsync(sql, params, {
+          ...sqlOptions,
+          target,
+        });
   return truncated
     ? { count: rows.length, truncated: true, truncated_reason: truncatedReason, rows }
     : { count: rows.length, truncated: false, rows };
+}
+
+async function handleMemoryLifelog({ cfg, args }) {
+  rejectUnknownKeys(args, new Set(["view", "date", "top", "source", "metric", "from", "to", "limit", "offset"]));
+  const view = parseStringArg(args.view, "view", {
+    defaultValue: "day",
+    enumValues: ["overview", "day", "events"],
+  });
+  if (view === "overview") {
+    return queryLifelogOverview(cfg.lifelogDbPath);
+  }
+  if (view === "day") {
+    const date = parseStringArg(args.date, "date", { defaultValue: formatLocalDate(), maxLength: 10 });
+    const topN = parseIntArg(args.top, "top", { defaultValue: 10, min: 1, max: 50 });
+    return queryLifelogDay(cfg.lifelogDbPath, { date, topN });
+  }
+  return queryLifelogEvents(cfg.lifelogDbPath, {
+    source: parseStringArg(args.source, "source", { defaultValue: null, maxLength: 64 }),
+    metric: parseStringArg(args.metric, "metric", { defaultValue: null, maxLength: 64 }),
+    from: parseStringArg(args.from, "from", { defaultValue: null, maxLength: 64 }),
+    to: parseStringArg(args.to, "to", { defaultValue: null, maxLength: 64 }),
+    limit: parseIntArg(args.limit, "limit", { defaultValue: 50, min: 1, max: 200 }),
+    offset: parseIntArg(args.offset, "offset", { defaultValue: 0, min: 0 }),
+  });
 }
 
 async function handleMemoryRead({ cfg, store, args }) {
@@ -771,6 +865,7 @@ const MCP_TOOL_HANDLERS = Object.freeze({
   memory_sessions: handleMemorySessions,
   memory_turns: handleMemoryTurns,
   memory_sql: handleMemorySql,
+  memory_lifelog: handleMemoryLifelog,
   memory_read: handleMemoryRead,
   memory_save: handleMemorySave,
   memory_edit: handleMemoryEdit,

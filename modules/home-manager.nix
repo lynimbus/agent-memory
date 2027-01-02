@@ -61,6 +61,42 @@ let
       dir = cfg.backup.dir;
       keep = cfg.backup.keep;
     };
+    lifelog = {
+      enable = cfg.lifelog.enable;
+      backup = cfg.lifelog.backup;
+      xiaomi = {
+        enable = cfg.lifelog.xiaomi.enable;
+        region = cfg.lifelog.xiaomi.region;
+        credentialsFile = cfg.lifelog.xiaomi.credentialsFile;
+        startDate = cfg.lifelog.xiaomi.startDate;
+        interval = cfg.lifelog.xiaomi.interval;
+      };
+      appleHealth = {
+        enable = cfg.lifelog.appleHealth.enable;
+        ingest = {
+          enable = cfg.lifelog.appleHealth.ingest.enable;
+          host = cfg.lifelog.appleHealth.ingest.host;
+          port = cfg.lifelog.appleHealth.ingest.port;
+          tokenFile = cfg.lifelog.appleHealth.ingest.tokenFile;
+        };
+      };
+      desktop = {
+        enable = cfg.lifelog.desktop.enable;
+        idleTimeoutSeconds = cfg.lifelog.desktop.idleTimeoutSeconds;
+        flushIntervalSeconds = cfg.lifelog.desktop.flushIntervalSeconds;
+        recordWindowTitle = cfg.lifelog.desktop.recordWindowTitle;
+        maxTitleChars = cfg.lifelog.desktop.maxTitleChars;
+        redactTitlePatterns = cfg.lifelog.desktop.redactTitlePatterns;
+        excludeApps = cfg.lifelog.desktop.excludeApps;
+      };
+      browser = {
+        enable = cfg.lifelog.browser.enable;
+        stripQuery = cfg.lifelog.browser.stripQuery;
+        excludeDomains = cfg.lifelog.browser.excludeDomains;
+        profiles = cfg.lifelog.browser.profiles;
+        interval = cfg.lifelog.browser.interval;
+      };
+    };
     sources = {
       alma = {
         enable = cfg.sources.alma.enable;
@@ -719,10 +755,133 @@ in
         description = "Optional override for AGENT_MEMORY_BACKUP_CACHE (defaults to ~/.cache/agent-memory-backup).";
       };
     };
+
+    lifelog = {
+      enable = lib.mkEnableOption "isolated personal lifelog database (<dataDir>/lifelog.sqlite)";
+
+      backup = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Include lifelog.sqlite in local and Git zstd backups (credentials are never backed up).";
+      };
+
+      xiaomi = {
+        enable = lib.mkEnableOption "Xiaomi Mi Fitness cloud health sync (sleep, HR, SpO2, stress, HRV, steps, workouts)";
+        region = lib.mkOption {
+          type = lib.types.str;
+          default = "cn";
+          description = "Xiaomi cloud region (default: cn).";
+        };
+        credentialsFile = lib.mkOption {
+          type = lib.types.str;
+          default = "~/.config/agent-memory/lifelog-xiaomi-auth.json";
+          description = "Path to 0600 JSON credentials file populated by `agent-memory lifelog xiaomi-login` (outside dataDir, never backed up).";
+        };
+        startDate = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional initial backfill date (YYYY-MM-DD) for first Xiaomi sync.";
+        };
+        interval = lib.mkOption {
+          type = lib.types.str;
+          default = "*-*-* 09,14,22:00:00";
+          description = "systemd OnCalendar schedule for Xiaomi health sync.";
+        };
+      };
+
+      appleHealth = {
+        enable = lib.mkEnableOption "Apple Health / Apple Watch lifelog ingestion";
+        ingest = {
+          enable = lib.mkEnableOption "local/LAN HTTP ingest server for Health Auto Export / iOS Shortcuts";
+          host = lib.mkOption {
+            type = lib.types.str;
+            default = "127.0.0.1";
+            description = "Listen address for the Apple Health HTTP ingest server.";
+          };
+          port = lib.mkOption {
+            type = lib.types.port;
+            default = 18790;
+            description = "Listen port for the Apple Health HTTP ingest server.";
+          };
+          tokenFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Path to a chmod 600 file containing the Bearer token required by POST /ingest.";
+          };
+        };
+      };
+
+      desktop = {
+        enable = lib.mkEnableOption "Wayland foreground app & idle/lock session tracker (no keystroke/mouse logging)";
+        idleTimeoutSeconds = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 300;
+          description = "Idle threshold in seconds via ext_idle_notifier_v1.";
+        };
+        flushIntervalSeconds = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 30;
+          description = "Periodic flush interval in seconds to lifelog.sqlite.";
+        };
+        recordWindowTitle = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether to store truncated/sanitized window titles alongside app_id.";
+        };
+        maxTitleChars = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 120;
+          description = "Maximum stored characters per window title.";
+        };
+        redactTitlePatterns = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Regex patterns; matching window titles are replaced with [redacted].";
+        };
+        excludeApps = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "List of Wayland app_id values excluded from desktop_sessions.";
+        };
+      };
+
+      browser = {
+        enable = lib.mkEnableOption "read-only incremental browser history collector (Chromium, Chrome, BrowserOS neo, Firefox)";
+        stripQuery = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Strip URL query strings and fragments before storing browser visits.";
+        };
+        excludeDomains = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Domains (and their subdomains) excluded from browser history collection.";
+        };
+        profiles = lib.mkOption {
+          type = lib.types.nullOr (lib.types.listOf lib.types.attrs);
+          default = null;
+          description = "Optional explicit browser profile list ({ kind, browser, profile, path }); null auto-discovers local profiles.";
+        };
+        interval = lib.mkOption {
+          type = lib.types.str;
+          default = "*-*-* 00/2:15:00";
+          description = "systemd OnCalendar schedule for browser history sync.";
+        };
+      };
+    };
   };
 
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
+      assertions = [
+        {
+          assertion =
+            !(cfg.lifelog.enable && cfg.lifelog.appleHealth.enable && cfg.lifelog.appleHealth.ingest.enable)
+            || cfg.lifelog.appleHealth.ingest.tokenFile != null;
+          message = "programs.agent-memory.lifelog.appleHealth.ingest.tokenFile must be set when Apple Health HTTP ingest is enabled.";
+        }
+      ];
+
       home.packages = [ pkg ];
 
       xdg.configFile."agent-memory/config.json".text = configJson;
@@ -740,60 +899,161 @@ in
         fi
       '';
 
-      systemd.user.services = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-        agent-memory-archive = {
-          Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
-          Service = {
-            Type = "oneshot";
-            UMask = "0077";
-            Environment = [
-              "XDG_CONFIG_HOME=${config.xdg.configHome}"
-              "XDG_STATE_HOME=${config.xdg.stateHome}"
-            ];
-            ExecStart = "${pkg}/bin/agent-memory archive";
-          }
-          // lib.optionalAttrs (cfg.environmentFile != null) {
-            EnvironmentFile = cfg.environmentFile;
+      systemd.user.services = lib.mkIf pkgs.stdenv.hostPlatform.isLinux (
+        {
+          agent-memory-archive = {
+            Unit.Description = "Collect lossless L2 conversations and refresh Recent Conversations memory";
+            Service = {
+              Type = "oneshot";
+              UMask = "0077";
+              Environment = [
+                "XDG_CONFIG_HOME=${config.xdg.configHome}"
+                "XDG_STATE_HOME=${config.xdg.stateHome}"
+              ];
+              ExecStart = "${pkg}/bin/agent-memory archive";
+            }
+            // lib.optionalAttrs (cfg.environmentFile != null) {
+              EnvironmentFile = cfg.environmentFile;
+            };
           };
-        };
 
-        agent-memory-dream = {
-          Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
-          Service = {
-            Type = "oneshot";
-            UMask = "0077";
-            Environment = [
-              "XDG_CONFIG_HOME=${config.xdg.configHome}"
-              "XDG_STATE_HOME=${config.xdg.stateHome}"
-            ];
-            ExecStart = "${pkg}/bin/agent-memory sync";
-          }
-          // lib.optionalAttrs (cfg.environmentFile != null) {
-            EnvironmentFile = cfg.environmentFile;
+          agent-memory-dream = {
+            Unit.Description = "Run offline Dreaming v3 synthesis and inject L0/L1 memory to agents";
+            Service = {
+              Type = "oneshot";
+              UMask = "0077";
+              Environment = [
+                "XDG_CONFIG_HOME=${config.xdg.configHome}"
+                "XDG_STATE_HOME=${config.xdg.stateHome}"
+              ];
+              ExecStart = "${pkg}/bin/agent-memory sync";
+            }
+            // lib.optionalAttrs (cfg.environmentFile != null) {
+              EnvironmentFile = cfg.environmentFile;
+            };
           };
-        };
-      };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.xiaomi.enable) {
+          agent-memory-lifelog-xiaomi = {
+            Unit = {
+              Description = "Sync Xiaomi Mi Fitness health data into lifelog.sqlite";
+              After = [ "network-online.target" ];
+            };
+            Service = {
+              Type = "oneshot";
+              UMask = "0077";
+              Environment = [
+                "XDG_CONFIG_HOME=${config.xdg.configHome}"
+                "XDG_STATE_HOME=${config.xdg.stateHome}"
+              ];
+              ExecStart = "${pkg}/bin/agent-memory lifelog sync xiaomi";
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.browser.enable) {
+          agent-memory-lifelog-browser = {
+            Unit.Description = "Incremental read-only browser history sync into lifelog.sqlite";
+            Service = {
+              Type = "oneshot";
+              UMask = "0077";
+              Environment = [
+                "XDG_CONFIG_HOME=${config.xdg.configHome}"
+                "XDG_STATE_HOME=${config.xdg.stateHome}"
+              ];
+              ExecStart = "${pkg}/bin/agent-memory lifelog sync browser";
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.desktop.enable) {
+          agent-memory-lifelog-desktop = {
+            Unit = {
+              Description = "Track Wayland foreground application and idle/lock sessions into lifelog.sqlite";
+              PartOf = [ "graphical-session.target" ];
+              After = [ "graphical-session.target" ];
+            };
+            Service = {
+              Type = "simple";
+              UMask = "0077";
+              Restart = "on-failure";
+              RestartSec = "5s";
+              Environment = [
+                "XDG_CONFIG_HOME=${config.xdg.configHome}"
+                "XDG_STATE_HOME=${config.xdg.stateHome}"
+              ];
+              ExecStart = "${pkg}/bin/agent-memory lifelog desktop-watch";
+            };
+            Install.WantedBy = [ "graphical-session.target" ];
+          };
+        }
+        //
+          lib.optionalAttrs
+            (cfg.lifelog.enable && cfg.lifelog.appleHealth.enable && cfg.lifelog.appleHealth.ingest.enable)
+            {
+              agent-memory-lifelog-apple-health = {
+                Unit = {
+                  Description = "Apple Health HTTP ingest server for lifelog.sqlite";
+                  After = [ "network-online.target" ];
+                };
+                Service = {
+                  Type = "simple";
+                  UMask = "0077";
+                  Restart = "on-failure";
+                  RestartSec = "5s";
+                  Environment = [
+                    "XDG_CONFIG_HOME=${config.xdg.configHome}"
+                    "XDG_STATE_HOME=${config.xdg.stateHome}"
+                  ];
+                  ExecStart = "${pkg}/bin/agent-memory lifelog apple-health-server";
+                };
+                Install.WantedBy = [ "default.target" ];
+              };
+            }
+      );
 
-      systemd.user.timers = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-        agent-memory-archive = {
-          Unit.Description = "Periodic lossless L2 conversation archiving";
-          Timer = {
-            OnCalendar = cfg.archiveInterval;
-            Persistent = true;
+      systemd.user.timers = lib.mkIf pkgs.stdenv.hostPlatform.isLinux (
+        {
+          agent-memory-archive = {
+            Unit.Description = "Periodic lossless L2 conversation archiving";
+            Timer = {
+              OnCalendar = cfg.archiveInterval;
+              Persistent = true;
+            };
+            Install.WantedBy = [ "timers.target" ];
           };
-          Install.WantedBy = [ "timers.target" ];
-        };
 
-        agent-memory-dream = {
-          Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
-          Timer = {
-            OnCalendar = cfg.dreaming.interval;
-            RandomizedDelaySec = "5m";
-            Persistent = true;
+          agent-memory-dream = {
+            Unit.Description = "Periodic offline Dreaming v3 memory synthesis";
+            Timer = {
+              OnCalendar = cfg.dreaming.interval;
+              RandomizedDelaySec = "5m";
+              Persistent = true;
+            };
+            Install.WantedBy = [ "timers.target" ];
           };
-          Install.WantedBy = [ "timers.target" ];
-        };
-      };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.xiaomi.enable) {
+          agent-memory-lifelog-xiaomi = {
+            Unit.Description = "Periodic Xiaomi Mi Fitness lifelog sync";
+            Timer = {
+              OnCalendar = cfg.lifelog.xiaomi.interval;
+              RandomizedDelaySec = "5m";
+              Persistent = true;
+            };
+            Install.WantedBy = [ "timers.target" ];
+          };
+        }
+        // lib.optionalAttrs (cfg.lifelog.enable && cfg.lifelog.browser.enable) {
+          agent-memory-lifelog-browser = {
+            Unit.Description = "Periodic read-only browser history lifelog sync";
+            Timer = {
+              OnCalendar = cfg.lifelog.browser.interval;
+              RandomizedDelaySec = "2m";
+              Persistent = true;
+            };
+            Install.WantedBy = [ "timers.target" ];
+          };
+        }
+      );
 
       launchd.agents = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
         agent-memory-archive = {
@@ -862,6 +1122,7 @@ in
             "AGENT_MEMORY_BACKUP_REPO=${cfg.backup.repo}"
             "AGENT_MEMORY_BACKUP_SUBDIR=${cfg.backup.subdir}"
             "AGENT_MEMORY_BACKUP_BRANCH=${cfg.backup.branch}"
+            "AGENT_MEMORY_BACKUP_LIFELOG=${if cfg.lifelog.backup then "1" else "0"}"
           ]
           ++ lib.optional (cfg.backup.cacheDir != null) "AGENT_MEMORY_BACKUP_CACHE=${cfg.backup.cacheDir}";
         };
@@ -891,6 +1152,7 @@ in
             AGENT_MEMORY_BACKUP_REPO = cfg.backup.repo;
             AGENT_MEMORY_BACKUP_SUBDIR = cfg.backup.subdir;
             AGENT_MEMORY_BACKUP_BRANCH = cfg.backup.branch;
+            AGENT_MEMORY_BACKUP_LIFELOG = if cfg.lifelog.backup then "1" else "0";
           }
           // lib.optionalAttrs (cfg.backup.cacheDir != null) {
             AGENT_MEMORY_BACKUP_CACHE = cfg.backup.cacheDir;

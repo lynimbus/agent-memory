@@ -1,0 +1,751 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import zlib from "node:zlib";
+
+import { runBackup, restoreBackup } from "../src/backup.mjs";
+import { loadConfig } from "../src/config.mjs";
+import {
+  createAppleHealthIngestServer,
+  importAppleHealthFile,
+  parseAppleHealthJson,
+  parseAppleHealthXml,
+} from "../src/lifelog/apple-health.mjs";
+import {
+  chromiumTimeToUnixMs,
+  isDomainExcluded,
+  sanitizeBrowserUrl,
+  syncBrowserHistory,
+  unixMsToChromiumTime,
+} from "../src/lifelog/browser.mjs";
+import {
+  DesktopSessionAggregator,
+  sanitizeWindowTitle,
+  splitIntervalByLocalDate,
+} from "../src/lifelog/desktop.mjs";
+import {
+  formatLocalDate,
+  getLifelogStatus,
+  queryLifelogDay,
+  queryLifelogEvents,
+  queryLifelogOverview,
+  runLifelogSqlAsync,
+} from "../src/lifelog/index.mjs";
+import {
+  upsertBrowserVisits,
+  upsertDesktopSessions,
+  withLifelogDb,
+} from "../src/lifelog/store.mjs";
+import {
+  deriveSignedNonce,
+  parseXiaomiActivityRecords,
+  parseXiaomiHeartRateRecords,
+  parseXiaomiScalarRecords,
+  parseXiaomiSleepRecords,
+  parseXiaomiWorkouts,
+  rc4Drop1024,
+  readXiaomiCredentials,
+  syncXiaomi,
+  writeXiaomiCredentials,
+  xiaomiQrLogin,
+} from "../src/lifelog/xiaomi.mjs";
+import { handleMcpMessage, MCP_TOOLS } from "../src/mcp.mjs";
+import { execFileAsync } from "./helpers.mjs";
+
+const CLI_BIN = path.resolve("bin/agent-memory.mjs");
+
+function makeTmpCfg(extra = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-memory-lifelog-"));
+  const cfg = loadConfig({
+    dataDir: path.join(root, "state"),
+    configDir: path.join(root, "config"),
+    lifelog: {
+      enable: true,
+      backup: true,
+      xiaomi: {
+        enable: true,
+        region: "cn",
+        credentialsFile: path.join(root, "config", "lifelog-xiaomi-auth.json"),
+      },
+      appleHealth: {
+        enable: true,
+        ingest: {
+          enable: true,
+          host: "127.0.0.1",
+          port: 0,
+          tokenFile: path.join(root, "config", "apple-health-token"),
+        },
+      },
+      desktop: { enable: true },
+      browser: { enable: true },
+      ...(extra.lifelog || {}),
+    },
+    targets: {
+      alma: { enable: false },
+      pi: { enable: false },
+      antigravity: { enable: false },
+      claude: { enable: false },
+      codex: { enable: false },
+      cursor: { enable: false },
+    },
+  });
+  return { root, cfg };
+}
+
+function buildMinimalZip(entryName, dataBuf) {
+  const nameBuf = Buffer.from(entryName, "utf8");
+  const compressed = zlib.deflateRawSync(dataBuf);
+  const crc = zlib.crc32(dataBuf) >>> 0;
+
+  const localHeader = Buffer.alloc(30 + nameBuf.length);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt16LE(0, 6);
+  localHeader.writeUInt16LE(8, 8); // deflate
+  localHeader.writeUInt16LE(0, 10);
+  localHeader.writeUInt16LE(0, 12);
+  localHeader.writeUInt32LE(crc, 14);
+  localHeader.writeUInt32LE(compressed.length, 18);
+  localHeader.writeUInt32LE(dataBuf.length, 22);
+  localHeader.writeUInt16LE(nameBuf.length, 26);
+  localHeader.writeUInt16LE(0, 28);
+  nameBuf.copy(localHeader, 30);
+
+  const cdOffset = localHeader.length + compressed.length;
+  const cdHeader = Buffer.alloc(46 + nameBuf.length);
+  cdHeader.writeUInt32LE(0x02014b50, 0);
+  cdHeader.writeUInt16LE(20, 4);
+  cdHeader.writeUInt16LE(20, 6);
+  cdHeader.writeUInt16LE(0, 8);
+  cdHeader.writeUInt16LE(8, 10);
+  cdHeader.writeUInt16LE(0, 12);
+  cdHeader.writeUInt16LE(0, 14);
+  cdHeader.writeUInt32LE(crc, 16);
+  cdHeader.writeUInt32LE(compressed.length, 20);
+  cdHeader.writeUInt32LE(dataBuf.length, 24);
+  cdHeader.writeUInt16LE(nameBuf.length, 28);
+  cdHeader.writeUInt16LE(0, 30);
+  cdHeader.writeUInt16LE(0, 32);
+  cdHeader.writeUInt16LE(0, 34);
+  cdHeader.writeUInt16LE(0, 36);
+  cdHeader.writeUInt32LE(0, 38);
+  cdHeader.writeUInt32LE(0, 42);
+  nameBuf.copy(cdHeader, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdHeader.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([localHeader, compressed, cdHeader, eocd]);
+}
+
+test("lifelog config defaults are all disabled and isolated from archive.sqlite", () => {
+  const cfg = loadConfig({ dataDir: "/tmp/nonexistent-lifelog-test" });
+  assert.equal(cfg.lifelog.enable, false);
+  assert.equal(cfg.lifelog.backup, true);
+  assert.equal(cfg.lifelog.xiaomi.enable, false);
+  assert.equal(cfg.lifelog.appleHealth.enable, false);
+  assert.equal(cfg.lifelog.appleHealth.ingest.enable, false);
+  assert.equal(cfg.lifelog.appleHealth.ingest.host, "127.0.0.1");
+  assert.equal(cfg.lifelog.desktop.enable, false);
+  assert.equal(cfg.lifelog.browser.enable, false);
+  assert.equal(cfg.lifelog.browser.stripQuery, true);
+  assert.notEqual(cfg.lifelogDbPath, cfg.archiveDbPath);
+  assert.ok(cfg.lifelogDbPath.endsWith("lifelog.sqlite"));
+});
+
+test("xiaomi RC4-drop1024 matches RFC 6229 test vector and parsers normalize all metrics", () => {
+  // RFC 6229 section 2, 256-bit Key 1, keystream at offset 1024
+  const key = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1));
+  const out = rc4Drop1024(key, Buffer.alloc(16, 0));
+  assert.equal(out.toString("hex"), "7fec5bfd9f9b89ce6548309092d7e958");
+
+  const startSec = Math.floor(Date.parse("2027-01-01T23:30:00+08:00") / 1000);
+  const endSec = Math.floor(Date.parse("2027-01-02T07:00:00+08:00") / 1000);
+  const sleepRows = parseXiaomiSleepRecords([
+    {
+      time: endSec,
+      value: JSON.stringify({
+        bedtime: startSec,
+        wake_up_time: endSec,
+        duration: 430,
+        awake_duration: 20,
+        sleep_deep_duration: 110,
+        sleep_light_duration: 220,
+        sleep_rem_duration: 100,
+        score: 86,
+        items: [
+          { start_time: startSec, end_time: startSec + 3600, state: 2 },
+          { start_time: startSec + 3600, end_time: endSec, state: 3 },
+        ],
+      }),
+    },
+  ]);
+  assert.equal(sleepRows.length, 1);
+  assert.equal(sleepRows[0].source, "xiaomi");
+  assert.equal(sleepRows[0].asleep_minutes, 430);
+  assert.equal(sleepRows[0].deep_minutes, 110);
+  assert.equal(sleepRows[0].score, 86);
+  assert.equal(sleepRows[0].is_nap, 0);
+
+  const hr = parseXiaomiHeartRateRecords([{ time: endSec, value: JSON.stringify({ bpm: 72, type: 0 }) }]);
+  assert.equal(hr[0].metric, "heart_rate");
+  assert.equal(hr[0].value, 72);
+
+  const resting = parseXiaomiHeartRateRecords([{ time: endSec, value: JSON.stringify({ bpm: 58 }) }], { resting: true });
+  assert.equal(resting[0].metric, "resting_heart_rate");
+
+  const abnormal = parseXiaomiHeartRateRecords([{ time: endSec, value: JSON.stringify({ bpm: 135, type: "high" }) }], { abnormal: true });
+  assert.equal(abnormal[0].metric, "abnormal_heart_rate");
+
+  const spo2 = parseXiaomiScalarRecords([{ time: endSec, value: JSON.stringify({ spo2: 98 }) }], {
+    metric: "spo2",
+    valueKeys: ["spo2"],
+    unit: "%",
+    min: 50,
+    max: 100,
+  });
+  assert.equal(spo2[0].value, 98);
+
+  const daily = parseXiaomiActivityRecords({
+    steps: [{ time: endSec, value: JSON.stringify({ steps: 8420, distance: 6100, calories: 320 }) }],
+    stand: [{ time: endSec, value: JSON.stringify({ valid_stand: 11 }) }],
+  });
+  assert.equal(daily.length, 1);
+  assert.equal(daily[0].steps, 8420);
+  assert.equal(daily[0].active_stand_hours, 11);
+
+  const workouts = parseXiaomiWorkouts([
+    {
+      time: endSec + 3600,
+      value: JSON.stringify({
+        category: "running",
+        start_time: endSec + 3600,
+        end_time: endSec + 5400,
+        duration: 1800,
+        calories: 240,
+        distance: 4500,
+        avg_hrm: 148,
+      }),
+    },
+  ]);
+  assert.equal(workouts.length, 1);
+  assert.equal(workouts[0].sport_type, "running");
+  assert.equal(workouts[0].duration_seconds, 1800);
+});
+
+test("xiaomi QR login and encrypted cloud sync work end-to-end with mock fetch", async () => {
+  const { root, cfg } = makeTmpCfg();
+  try {
+    // 1. Missing credentials produces actionable message
+    await assert.rejects(() => syncXiaomi(cfg), /xiaomi-login/);
+
+    // 2. Mock QR login
+    const qrFetch = async (url) => {
+      if (url.includes("/longPolling/loginUrl")) {
+        return new Response(
+          `&&&START&&&${JSON.stringify({
+            qr: "https://account.xiaomi.com/qr.png",
+            lp: "https://lp.account.xiaomi.com/poll",
+            loginUrl: "https://account.xiaomi.com/confirm",
+            timeout: 120,
+          })}`,
+          { status: 200 },
+        );
+      }
+      if (url.includes("/qr.png")) {
+        return new Response(Buffer.from([137, 80, 78, 71]), { status: 200 });
+      }
+      if (url.includes("/poll")) {
+        return new Response(
+          `&&&START&&&${JSON.stringify({ code: 0, userId: "123456789", passToken: "tok_initial" })}`,
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    let sawTicket = false;
+    const loginRes = await xiaomiQrLogin(cfg, {
+      fetchImpl: qrFetch,
+      onTicket: () => { sawTicket = true; },
+    });
+    assert.equal(loginRes.ok, true);
+    assert.equal(sawTicket, true);
+    const credStat = fs.statSync(cfg.lifelog.xiaomi.credentialsFile);
+    assert.equal(credStat.mode & 0o777, 0o600);
+    assert.equal(readXiaomiCredentials(cfg.lifelog.xiaomi.credentialsFile).passToken, "tok_initial");
+
+    // 3. Mock encrypted sync with token rotation
+    const ssecurity = crypto.randomBytes(16);
+    const syncTs = Math.floor(Date.parse("2027-01-02T08:00:00+08:00") / 1000);
+    const syncFetch = async (url, init) => {
+      if (url.includes("pass/serviceLogin")) {
+        return new Response(
+          `&&&START&&&${JSON.stringify({
+            userId: "123456789",
+            passToken: "tok_rotated",
+            ssecurity: ssecurity.toString("base64"),
+            location: "https://sts.api.io.mi.com/sts?ticket=ok",
+          })}`,
+          { status: 200 },
+        );
+      }
+      if (url.includes("sts.api.io.mi.com/sts")) {
+        return new Response("ok", {
+          status: 200,
+          headers: { "set-cookie": "serviceToken=abc123; Path=/; HttpOnly" },
+        });
+      }
+      if (url.includes("hlth.io.mi.com")) {
+        const params = new URLSearchParams(init.body);
+        const nonce = Buffer.from(params.get("_nonce"), "base64");
+        const signedNonce = deriveSignedNonce(ssecurity, nonce);
+        const reqJson = JSON.parse(
+          rc4Drop1024(signedNonce, Buffer.from(params.get("data"), "base64")).toString("utf8"),
+        );
+        let result = { data_list: [], has_more: 0 };
+        if (url.includes("get_sport_records_by_time")) {
+          result = {
+            sport_records: [
+              {
+                time: syncTs,
+                value: JSON.stringify({
+                  category: "cycling",
+                  start_time: syncTs,
+                  end_time: syncTs + 1200,
+                  duration: 1200,
+                  calories: 180,
+                }),
+              },
+            ],
+            has_more: 0,
+          };
+        } else if (reqJson.key === "steps") {
+          result = {
+            data_list: [{ time: syncTs, value: JSON.stringify({ steps: 6500, calories: 250 }) }],
+            has_more: 0,
+          };
+        } else if (reqJson.key === "heart_rate") {
+          result = {
+            data_list: [{ time: syncTs, value: JSON.stringify({ bpm: 68, type: 0 }) }],
+            has_more: 0,
+          };
+        }
+        const plain = Buffer.from(JSON.stringify({ code: 0, result }), "utf8");
+        const enc = rc4Drop1024(signedNonce, plain).toString("base64");
+        return new Response(enc, { status: 200 });
+      }
+      throw new Error(`Unexpected sync URL: ${url}`);
+    };
+
+    const res = await syncXiaomi(cfg, {
+      startDate: "2027-01-01",
+      endDate: "2027-01-02",
+      fetchImpl: syncFetch,
+    });
+    assert.equal(res.dailySummaries, 1);
+    assert.equal(res.healthSamples, 1);
+    assert.equal(res.workouts, 1);
+    assert.equal(readXiaomiCredentials(cfg.lifelog.xiaomi.credentialsFile).passToken, "tok_rotated");
+
+    const day = queryLifelogDay(cfg.lifelogDbPath, { date: "2027-01-02" });
+    assert.equal(day.health.steps, 6500);
+    assert.equal(day.health.avgHrBpm, 68);
+    assert.equal(day.workouts.count, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("apple health XML, ZIP, JSON import and Bearer-authenticated HTTP ingest", async () => {
+  const { root, cfg } = makeTmpCfg();
+  try {
+    const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+<HealthData>
+  <Record type="HKCategoryTypeIdentifierSleepAnalysis" sourceName="Apple Watch" startDate="2027-01-01 23:00:00 +0800" endDate="2027-01-02 01:00:00 +0800" value="HKCategoryValueSleepAnalysisAsleepDeep"/>
+  <Record type="HKCategoryTypeIdentifierSleepAnalysis" sourceName="Apple Watch" startDate="2027-01-02 01:00:00 +0800" endDate="2027-01-02 05:30:00 +0800" value="HKCategoryValueSleepAnalysisAsleepCore"/>
+  <Record type="HKCategoryTypeIdentifierSleepAnalysis" sourceName="Apple Watch" startDate="2027-01-02 05:30:00 +0800" endDate="2027-01-02 06:30:00 +0800" value="HKCategoryValueSleepAnalysisAsleepREM"/>
+  <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Apple Watch" unit="count/min" startDate="2027-01-02 09:00:00 +0800" endDate="2027-01-02 09:00:00 +0800" value="74"/>
+  <Record type="HKQuantityTypeIdentifierOxygenSaturation" sourceName="Apple Watch" unit="%" startDate="2027-01-02 09:05:00 +0800" endDate="2027-01-02 09:05:00 +0800" value="0.98"/>
+  <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" unit="count" startDate="2027-01-02 10:00:00 +0800" endDate="2027-01-02 10:15:00 +0800" value="1500"/>
+  <Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="30" durationUnit="min" totalDistance="5" totalDistanceUnit="km" totalEnergyBurned="310" startDate="2027-01-02 18:00:00 +0800" endDate="2027-01-02 18:30:00 +0800"/>
+</HealthData>`;
+
+    const parsedXml = parseAppleHealthXml(sampleXml);
+    assert.equal(parsedXml.sleepSessions.length, 1);
+    assert.equal(parsedXml.sleepSessions[0].deep_minutes, 120);
+    assert.equal(parsedXml.sleepSessions[0].asleep_minutes, 450);
+    assert.equal(parsedXml.workouts.length, 1);
+    assert.equal(parsedXml.workouts[0].distance_m, 5000);
+
+    // Import from export.zip
+    const zipPath = path.join(root, "export.zip");
+    fs.writeFileSync(zipPath, buildMinimalZip("apple_health_export/export.xml", Buffer.from(sampleXml, "utf8")));
+    const zipRes = importAppleHealthFile(cfg, zipPath);
+    assert.equal(zipRes.sleepSessions, 1);
+    assert.equal(zipRes.workouts, 1);
+
+    // JSON parse (Health Auto Export shape)
+    const haeJson = {
+      data: {
+        metrics: [
+          { name: "heart_rate_variability", units: "ms", data: [{ date: "2027-01-02T08:00:00+08:00", qty: 54 }] },
+        ],
+      },
+    };
+    const parsedJson = parseAppleHealthJson(haeJson);
+    assert.equal(parsedJson.healthSamples.length, 1);
+    assert.equal(parsedJson.healthSamples[0].metric, "hrv");
+
+    // HTTP ingest server auth & ingest
+    fs.mkdirSync(path.dirname(cfg.lifelog.appleHealth.ingest.tokenFile), { recursive: true });
+    fs.writeFileSync(cfg.lifelog.appleHealth.ingest.tokenFile, "secret-test-token-123\n", { mode: 0o600 });
+    const server = createAppleHealthIngestServer(cfg);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    try {
+      const healthResp = await fetch(`http://127.0.0.1:${port}/health`);
+      assert.equal(healthResp.status, 200);
+
+      const unauth = await fetch(`http://127.0.0.1:${port}/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(haeJson),
+      });
+      assert.equal(unauth.status, 401);
+
+      const wrongTok = await fetch(`http://127.0.0.1:${port}/ingest`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer wrong-token",
+        },
+        body: JSON.stringify(haeJson),
+      });
+      assert.equal(wrongTok.status, 401);
+
+      const okResp = await fetch(`http://127.0.0.1:${port}/ingest`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer secret-test-token-123",
+        },
+        body: JSON.stringify(haeJson),
+      });
+      assert.equal(okResp.status, 200);
+      const body = await okResp.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.healthSamples, 1);
+
+      const day = queryLifelogDay(cfg.lifelogDbPath, { date: "2027-01-02" });
+      assert.equal(day.health.avgSpo2Pct, 98);
+      assert.equal(day.health.avgHrvMs, 54);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("browser history collector reads Chromium and Firefox snapshots incrementally with privacy filtering", () => {
+  const { root, cfg } = makeTmpCfg();
+  try {
+    assert.equal(sanitizeBrowserUrl("chrome://settings"), null);
+    assert.equal(
+      sanitizeBrowserUrl("https://user:pass@github.com/org/repo?token=secret#frag", { stripQuery: true }).url,
+      "https://github.com/org/repo",
+    );
+    assert.equal(isDomainExcluded("sub.bank.example.com", ["bank.example.com"]), true);
+    assert.equal(isDomainExcluded("github.com", ["bank.example.com"]), false);
+
+    // Seed Chromium History DB
+    const chromDbPath = path.join(root, "History");
+    const cdb = new DatabaseSync(chromDbPath);
+    cdb.exec(`
+      CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+      CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, visit_duration INTEGER);
+    `);
+    const t1 = Date.parse("2027-01-02T10:00:00+08:00");
+    const t2 = Date.parse("2027-01-02T10:05:00+08:00");
+    cdb.prepare("INSERT INTO urls VALUES (1, ?, ?)").run("https://github.com/lynimbus/agent-memory?tab=code", "agent-memory");
+    cdb.prepare("INSERT INTO urls VALUES (2, ?, ?)").run("https://secret.internal.local/login", "Internal");
+    cdb.prepare("INSERT INTO urls VALUES (3, ?, ?)").run("chrome://extensions", "Extensions");
+    cdb.prepare("INSERT INTO visits VALUES (10, 1, ?, 120000000)").run(unixMsToChromiumTime(t1));
+    cdb.prepare("INSERT INTO visits VALUES (11, 2, ?, 5000000)").run(unixMsToChromiumTime(t1 + 1000));
+    cdb.prepare("INSERT INTO visits VALUES (12, 3, ?, 1000000)").run(unixMsToChromiumTime(t1 + 2000));
+    cdb.close();
+
+    // Seed Firefox places.sqlite
+    const ffDbPath = path.join(root, "places.sqlite");
+    const fdb = new DatabaseSync(ffDbPath);
+    fdb.exec(`
+      CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+      CREATE TABLE moz_historyvisits (id INTEGER PRIMARY KEY, place_id INTEGER, visit_date INTEGER);
+    `);
+    fdb.prepare("INSERT INTO moz_places VALUES (1, ?, ?)").run("https://nixos.org/manual?q=flake", "NixOS Manual");
+    fdb.prepare("INSERT INTO moz_historyvisits VALUES (20, 1, ?)").run(t2 * 1000);
+    fdb.close();
+
+    cfg.lifelog.browser.stripQuery = true;
+    cfg.lifelog.browser.excludeDomains = ["internal.local"];
+    cfg.lifelog.browser.profiles = [
+      { kind: "chromium", browser: "browseros-neo", profile: "Default", path: chromDbPath },
+      { kind: "firefox", browser: "firefox", profile: "default-release", path: ffDbPath },
+    ];
+
+    const first = syncBrowserHistory(cfg);
+    assert.equal(first.inserted, 2);
+    assert.equal(first.skipped, 2);
+
+    // Second run with no new visits is a no-op
+    const second = syncBrowserHistory(cfg);
+    assert.equal(second.inserted, 0);
+
+    // Verify query stripped & excluded domain absent
+    const events = queryLifelogEvents(cfg.lifelogDbPath, { source: "browser" });
+    assert.equal(events.count, 2);
+    assert.ok(events.events.every((e) => !e.url.includes("?")));
+    assert.ok(events.events.every((e) => e.domain !== "secret.internal.local"));
+
+    // Verify round-trip chromiumTimeToUnixMs
+    assert.equal(chromiumTimeToUnixMs(unixMsToChromiumTime(t1)), t1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("desktop session aggregator merges intervals, splits across midnight, and redacts titles", () => {
+  assert.equal(sanitizeWindowTitle("My Bank Password", { redactTitlePatterns: ["password"] }), "[redacted]");
+  assert.equal(sanitizeWindowTitle("Anything", { recordWindowTitle: false }), null);
+
+  const beforeMidnight = new Date(2027, 0, 1, 23, 55, 0, 0).getTime();
+  const afterMidnight = new Date(2027, 0, 2, 0, 10, 0, 0).getTime();
+  const slices = splitIntervalByLocalDate(beforeMidnight, afterMidnight);
+  assert.equal(slices.length, 2);
+  assert.equal(slices[0].date, "2027-01-01");
+  assert.equal(slices[0].durationSeconds, 300);
+  assert.equal(slices[1].date, "2027-01-02");
+  assert.equal(slices[1].durationSeconds, 600);
+
+  const agg = new DesktopSessionAggregator({
+    maxTitleChars: 20,
+    redactTitlePatterns: ["keepass"],
+    excludeApps: ["org.keepassxc.KeePassXC"],
+  });
+
+  agg.observe({ appId: "foot", windowTitle: "vim ~/workspace/agent-memory/src/config.mjs", nowMs: beforeMidnight });
+  agg.observe({ appId: "foot", windowTitle: "vim ~/workspace/agent-memory/src/config.mjs", nowMs: beforeMidnight + 60_000 });
+  agg.observe({ appId: "org.keepassxc.KeePassXC", windowTitle: "Vault", nowMs: afterMidnight });
+  agg.observe({ state: "locked", nowMs: afterMidnight + 30_000 });
+  const rows = agg.flush(afterMidnight + 90_000, { close: true });
+
+  assert.equal(rows.length, 3); // 2 midnight-split foot rows + 1 locked row (KeePassXC excluded)
+  assert.equal(rows[0].app_id, "foot");
+  assert.ok(rows[0].window_title.endsWith("…"));
+  assert.equal(rows[2].state, "locked");
+  assert.equal(rows[2].duration_seconds, 60);
+});
+
+test("MCP memory_lifelog and memory_sql(target='lifelog') are strictly read-only", async () => {
+  const { root, cfg } = makeTmpCfg();
+  try {
+    const lifelogTool = MCP_TOOLS.find((t) => t.name === "memory_lifelog");
+    assert.ok(lifelogTool);
+    assert.equal(lifelogTool.annotations.readOnlyHint, true);
+
+    const t = new Date(2027, 0, 2, 14, 0, 0, 0).getTime();
+    withLifelogDb(cfg.lifelogDbPath, (db) => {
+      upsertDesktopSessions(db, [
+        {
+          id: "ds_test_1",
+          date: "2027-01-02",
+          app_id: "steam_app_gta6",
+          window_title: "Vodka",
+          state: "active",
+          start_at: new Date(t).toISOString(),
+          start_at_ms: t,
+          end_at: new Date(t + 3600_000).toISOString(),
+          end_at_ms: t + 3600_000,
+          duration_seconds: 3600,
+        },
+      ]);
+      upsertBrowserVisits(db, [
+        {
+          id: "bv_test_1",
+          browser: "chromium",
+          profile: "Default",
+          date: "2027-01-02",
+          visited_at: new Date(t + 1000).toISOString(),
+          visited_at_ms: t + 1000,
+          domain: "github.com",
+          url: "https://github.com/lynimbus/agent-memory",
+          title: "agent-memory",
+        },
+      ]);
+    });
+
+    const dayResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory_lifelog", arguments: { view: "day", date: "2027-01-02" } },
+      },
+      { cfg },
+    );
+    const dayData = dayResp.result.structuredContent;
+    assert.equal(dayData.desktop.totalActiveSeconds, 3600);
+    assert.equal(dayData.desktop.topApps[0].appId, "steam_app_gta6");
+    assert.equal(dayData.browser.totalVisits, 1);
+
+    const overviewResp = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory_lifelog", arguments: { view: "overview" } },
+      },
+      { cfg },
+    );
+    assert.equal(overviewResp.result.structuredContent.counts.desktop_sessions, 1);
+
+    const sqlOk = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { target: "lifelog", sql: "SELECT app_id, duration_seconds FROM desktop_sessions" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(sqlOk.result.isError, undefined);
+    assert.equal(sqlOk.result.structuredContent.rows[0].app_id, "steam_app_gta6");
+
+    // Write SQL rejected
+    const sqlWrite = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_sql",
+          arguments: { target: "lifelog", sql: "DELETE FROM desktop_sessions" },
+        },
+      },
+      { cfg },
+    );
+    assert.equal(sqlWrite.result.isError, true);
+
+    // Direct runLifelogSqlAsync works on missing DB too
+    const emptySql = await runLifelogSqlAsync(path.join(root, "missing.sqlite"), "SELECT 1");
+    assert.deepEqual(emptySql.rows, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI lifelog status/day/events/sql work end-to-end", async () => {
+  const { root, cfg } = makeTmpCfg();
+  try {
+    const cfgPath = path.join(root, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dataDir: cfg.dataDir,
+        lifelog: { enable: true },
+        targets: { alma: { enable: false }, pi: { enable: false }, antigravity: { enable: false } },
+      }),
+    );
+
+    const { stdout: statusOut } = await execFileAsync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", CLI_BIN, "--config", cfgPath, "--json", "lifelog", "status"],
+    );
+    const statusJson = JSON.parse(statusOut);
+    assert.equal(statusJson.enabled, true);
+    assert.equal(statusJson.dbExists, false);
+
+    const { stdout: dayOut } = await execFileAsync(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", CLI_BIN, "--config", cfgPath, "--json", "lifelog", "day", "--date", "2027-01-02"],
+    );
+    assert.equal(JSON.parse(dayOut).date, "2027-01-02");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("backup and restore include lifelog.sqlite while strictly excluding credentials", async () => {
+  const { root, cfg } = makeTmpCfg();
+  try {
+    // Write a secret Xiaomi credential file outside dataDir
+    writeXiaomiCredentials(cfg.lifelog.xiaomi.credentialsFile, {
+      userId: "999",
+      passToken: "top-secret-pass-token",
+      region: "cn",
+    });
+
+    // Seed lifelog.sqlite
+    withLifelogDb(cfg.lifelogDbPath, (db) => {
+      upsertDesktopSessions(db, [
+        {
+          id: "ds_backup_1",
+          date: formatLocalDate(),
+          app_id: "kitty",
+          window_title: "shell",
+          state: "active",
+          start_at: "2027-01-02T00:00:00.000Z",
+          start_at_ms: 1798848000000,
+          end_at: "2027-01-02T00:10:00.000Z",
+          end_at_ms: 1798848600000,
+          duration_seconds: 600,
+        },
+      ]);
+    });
+
+    const backupRes = await runBackup(cfg);
+    assert.equal(backupRes.snapshot.lifelog.present, true);
+    assert.equal(backupRes.snapshot.lifelog.quickCheck, "ok");
+    assert.ok(backupRes.snapshot.files["lifelog.sqlite"]);
+
+    // Verify no credentials leaked into snapshot directory
+    const snapFiles = fs.readdirSync(backupRes.snapshot.path);
+    assert.ok(!snapFiles.some((f) => f.includes("auth") || f.includes("token") || f.includes("xiaomi")));
+
+    // Delete live lifelog.sqlite and restore
+    fs.rmSync(cfg.lifelogDbPath, { force: true });
+    assert.equal(fs.existsSync(cfg.lifelogDbPath), false);
+
+    const restoreRes = await restoreBackup(cfg, backupRes.snapshot.snapshotId, { noInject: true });
+    assert.equal(restoreRes.restored.lifelogSqlite, true);
+    assert.equal(queryLifelogOverview(cfg.lifelogDbPath).counts.desktop_sessions, 1);
+
+    // Respect lifelog.backup = false
+    cfg.lifelog.backup = false;
+    const noLifelogBackup = await runBackup(cfg);
+    assert.equal(noLifelogBackup.snapshot.lifelog.present, false);
+    assert.equal(noLifelogBackup.snapshot.files["lifelog.sqlite"], undefined);
+
+    // getLifelogStatus redacts userId
+    const st = getLifelogStatus(cfg);
+    assert.equal(st.sources.xiaomi.authenticated, true);
+    assert.equal(st.sources.xiaomi.userId, "999***");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

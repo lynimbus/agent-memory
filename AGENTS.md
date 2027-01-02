@@ -12,6 +12,7 @@
 | `src/cli.mjs` | 声明式命令注册表 `COMMAND_REGISTRY` 与参数解析 |
 | `src/collectors.mjs` | 原生增量采集器（Alma、Antigravity、Claude Code、Codex CLI、Cursor） |
 | `src/store/` | L2 存储抽象（`sqlite.mjs` SQLite+FTS5、`obelisk.mjs` 可选只读联邦、`sql.mjs` 只读 SQL 校验、`source-filter.mjs`、`read-worker.mjs`、`index.mjs`） |
+| `src/lifelog/` | 独立个人生活日志子模块（`store.mjs` `<dataDir>/lifelog.sqlite`、`xiaomi.mjs`、`apple-health.mjs`、`desktop.mjs`、`browser.mjs`、`index.mjs`、`format.mjs`） |
 | `src/explicit.mjs` | 显式置顶记忆的渲染、字符预算检查与 CRUD 刷新 |
 | `src/recent.mjs` | `RECENT.md` 滚动近期用户对话窗口（过滤合成消息与派发模板消息） |
 | `src/dreaming.mjs` | Dreaming v3 离线合成、`MEMORY.md`/`INDEX.md` Git 版本化、`history` 与 `rollback` |

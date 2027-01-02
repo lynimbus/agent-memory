@@ -45,7 +45,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 step "1/6 JS syntax check (node --check)"
-mjs_files=(bin/*.mjs src/*.mjs src/store/*.mjs test/*.mjs)
+mjs_files=(bin/*.mjs src/*.mjs src/store/*.mjs src/lifelog/*.mjs test/*.mjs)
 for mjs_file in "${mjs_files[@]}"; do
   node --check "$mjs_file"
 done

@@ -21,6 +21,7 @@ REPO_URL="${AGENT_MEMORY_BACKUP_REPO:-}"
 BRANCH="${AGENT_MEMORY_BACKUP_BRANCH:-main}"
 SUBDIR="${AGENT_MEMORY_BACKUP_SUBDIR:-agent-memory}"
 RETRY_DELAY="${AGENT_MEMORY_BACKUP_RETRY_DELAY:-1}"
+BACKUP_LIFELOG="${AGENT_MEMORY_BACKUP_LIFELOG:-1}"
 
 # Normalize and validate SUBDIR to prevent accidental root wipes or path traversal.
 SUBDIR="${SUBDIR#/}"
@@ -189,6 +190,15 @@ compute_sqlite_fp() {
     else
       printf 'archive.sqlite-wal\tabsent\n'
     fi
+    printf 'backup_lifelog\t%s\n' "$BACKUP_LIFELOG"
+    if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+      printf 'lifelog.sqlite\tpresent\t%s\n' "$(stat_meta "$DATA_DIR/lifelog.sqlite")"
+      if [[ -f "$DATA_DIR/lifelog.sqlite-wal" ]]; then
+        printf 'lifelog.sqlite-wal\tpresent\t%s\n' "$(stat_meta "$DATA_DIR/lifelog.sqlite-wal")"
+      fi
+    else
+      printf 'lifelog.sqlite\tabsent\n'
+    fi
   } | hash_stdin
 }
 
@@ -226,10 +236,16 @@ compute_files_fp() {
 
 sqlite_dest_ready() {
   if [[ -f "$DATA_DIR/archive.sqlite" ]]; then
-    [[ -f "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]]
+    [[ -f "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]] || return 1
   else
-    [[ ! -e "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]]
+    [[ ! -e "$DEST/archive.sqlite.zst" && ! -e "$DEST/archive.sqlite" ]] || return 1
   fi
+  if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+    [[ -f "$DEST/lifelog.sqlite.zst" && ! -e "$DEST/lifelog.sqlite" ]] || return 1
+  else
+    [[ ! -e "$DEST/lifelog.sqlite.zst" && ! -e "$DEST/lifelog.sqlite" ]] || return 1
+  fi
+  return 0
 }
 
 bundle_dest_ready() {
@@ -487,6 +503,24 @@ stage_snapshot() {
       rm -f "$DEST/archive.sqlite"
     else
       rm -f "$DEST/archive.sqlite" "$DEST/archive.sqlite.zst"
+    fi
+
+    if [[ "$BACKUP_LIFELOG" != "0" && -f "$DATA_DIR/lifelog.sqlite" ]]; then
+      local tmp_ll_db tmp_ll_zst escaped_tmp_ll sq_ll
+      tmp_dir="$(mktemp -d "$CACHE_DIR/lifelog.XXXXXX")"
+      tmp_ll_db="$tmp_dir/lifelog.sqlite"
+      tmp_ll_zst="$tmp_dir/lifelog.sqlite.zst"
+      sq_ll="'"
+      escaped_tmp_ll="${tmp_ll_db//"$sq_ll"/"$sq_ll$sq_ll"}"
+      sqlite3 "$DATA_DIR/lifelog.sqlite" ".timeout 10000" "VACUUM INTO '$escaped_tmp_ll';"
+      grep -qx "ok" < <(sqlite3 "$tmp_ll_db" "PRAGMA quick_check;")
+      zstd -q -f -T0 "$tmp_ll_db" -o "$tmp_ll_zst"
+      mv -f "$tmp_ll_zst" "$DEST/lifelog.sqlite.zst"
+      rm -rf "$tmp_dir"
+      tmp_dir=""
+      rm -f "$DEST/lifelog.sqlite"
+    else
+      rm -f "$DEST/lifelog.sqlite" "$DEST/lifelog.sqlite.zst"
     fi
   fi
 
