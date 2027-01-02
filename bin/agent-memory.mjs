@@ -1330,7 +1330,9 @@ async function handleLifelog({ cfg, positional, flags }) {
         if (terminalQr) {
           process.stderr.write(`${terminalQr}\n`);
         }
-        process.stderr.write(`Scan with Xiaomi Mi Fitness app (timeout ${timeoutSeconds}s):\n`);
+        process.stderr.write(`Scan this Xiaomi Account QR code to confirm login (timeout ${timeoutSeconds}s):\n`);
+        process.stderr.write(`  Use: Mi Home (米家) app scanner, Xiaomi phone Settings -> Xiaomi Account -> Scan, or WeChat / mobile browser to open the login link.\n`);
+        process.stderr.write(`  Note: Do NOT use the Mi Fitness (小米运动健康) app scanner (it only scans device pairing codes).\n`);
         process.stderr.write(`  Login URL: ${loginUrl}\n`);
         if (qrImagePath) {
           process.stderr.write(`  QR PNG:    ${qrImagePath}\n`);

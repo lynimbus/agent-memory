@@ -49,7 +49,7 @@ recent -> l0 -> l1 -> explicit
 
 - **运行时**：Node.js 24+，ESM（`.mjs`），零外部 npm 依赖；使用内置 `node:sqlite`（`DatabaseSync`）、`node:test`、`node:util`（`parseArgs`）与 `node:crypto`。
 - **MCP 服务**：`src/mcp.mjs` 基于 JSON-RPC 2.0 stdio，零依赖提供 11 个工具：`memory_search`、`memory_sessions`、`memory_turns`、`memory_sql`（支持 `local` / `obelisk` / `lifelog`）、`memory_lifelog`（只读生活日志 `overview` / `day` / `events`）、`memory_read`、`memory_save`、`memory_edit`、`memory_forget`、`memory_restore`、`memory_list`；只读工具标注 `readOnlyHint: true`。
-- **独立个人生活日志（`src/lifelog/`）**：物理隔离在 `<dataDir>/lifelog.sqlite`，默认全部关闭；跨平台支持小米运动健康（QR 登录 + 增量同步）、Apple Health（XML/ZIP/JSON 导入 + 可选 Bearer 鉴权 HTTP ingest）、跨平台桌面会话（`auto | wayland-wlr | kde-wayland | gnome-wayland | x11 | macos | windows`，零键鼠录制）与跨平台浏览器历史只读快照（Linux/macOS/Windows 主流 Chromium/Gecko/Safari）。
+- **独立个人生活日志（`src/lifelog/`）**：物理隔离在 `<dataDir>/lifelog.sqlite`，默认全部关闭；跨平台支持小米运动健康（终端 QR 扫码登录小米账号 `sid=xiaomiio`——需用米家 App、小米手机「设置 → 小米账号 → 扫一扫」或微信/手机浏览器扫码确认，勿用小米运动健康 App 扫一扫 + 增量同步）、Apple Health（XML/ZIP/JSON 导入 + 可选 Bearer 鉴权 HTTP ingest）、跨平台桌面会话（`auto | wayland-wlr | kde-wayland | gnome-wayland | x11 | macos | windows`，零键鼠录制）与跨平台浏览器历史只读快照（Linux/macOS/Windows 主流 Chromium/Gecko/Safari）。
 - **通用决策模型与推荐器**：
   - `src/decision-model.mjs` 提供按端点路径自动路由的候选相关性打分接口 `scoreCandidates()`，统一返回 `{ scores: [{ idx, score }], protocol, model, latencyMs, usage? }`（正文复用本地 `extractFocusedSnippet`，不再让侧边模型重写 `summary`/`reason` 以降低延迟与 token 消耗）。
   - **对称配置结构**：`dreaming` 与 `recommender` 各自支持可选 `apiUrl`（默认 `null`，未设时继承顶层 `apiUrl`）、`apiKeyFile`（默认 `null`，未设时继承顶层 `apiKeyFile`）和 `model`；两边共用同一网关时只需在顶层写一次。
