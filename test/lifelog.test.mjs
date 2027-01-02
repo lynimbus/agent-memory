@@ -58,6 +58,13 @@ import {
   withLifelogDb,
 } from "../src/lifelog/store.mjs";
 import {
+  computeFormatBits,
+  computeVersionBits,
+  EC_SPECS,
+  encodeQr,
+  renderQrTerminal,
+} from "../src/lifelog/qr.mjs";
+import {
   deriveSignedNonce,
   parseXiaomiActivityRecords,
   parseXiaomiHeartRateRecords,
@@ -293,12 +300,17 @@ test("xiaomi QR login and encrypted cloud sync work end-to-end with mock fetch",
     };
 
     let sawTicket = false;
+    let sawTerminalQr = false;
     const loginRes = await xiaomiQrLogin(cfg, {
       fetchImpl: qrFetch,
-      onTicket: () => { sawTicket = true; },
+      onTicket: ({ terminalQr }) => {
+        sawTicket = true;
+        sawTerminalQr = typeof terminalQr === "string" && terminalQr.includes("\x1b[30;47m");
+      },
     });
     assert.equal(loginRes.ok, true);
     assert.equal(sawTicket, true);
+    assert.equal(sawTerminalQr, true);
     const credStat = fs.statSync(cfg.lifelog.xiaomi.credentialsFile);
     assert.equal(credStat.mode & 0o777, 0o600);
     assert.equal(readXiaomiCredentials(cfg.lifelog.xiaomi.credentialsFile).passToken, "tok_initial");
@@ -963,4 +975,70 @@ test("cross-platform browser discovery covers Linux/macOS/Windows and Safari His
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("pure-Node QR encoder matches ISO/IEC 18004 format/version bits, EC tables, and terminal rendering", () => {
+  // Known ISO/IEC 18004 format info vectors (BCH(15,5) XOR 0x5412)
+  assert.equal(computeFormatBits("M", 0), 0x5412);
+  assert.equal(computeFormatBits("L", 0), 0x77c4);
+  assert.equal(computeFormatBits("L", 7), 0x6976);
+
+  // Known ISO/IEC 18004 version info vectors (BCH(18,6))
+  assert.equal(computeVersionBits(6), 0);
+  assert.equal(computeVersionBits(7), 0x07c94);
+  assert.equal(computeVersionBits(10), 0x0a4d3);
+
+  // EC_SPECS total codewords for L and M must match each other for every version 1..20
+  for (let v = 1; v <= 20; v += 1) {
+    const [ecL, g1BL, g1DL, g2BL, g2DL] = EC_SPECS.L[v];
+    const [ecM, g1BM, g1DM, g2BM, g2DM] = EC_SPECS.M[v];
+    const totalL = g1BL * (g1DL + ecL) + g2BL * (g2DL + ecL);
+    const totalM = g1BM * (g1DM + ecM) + g2BM * (g2DM + ecM);
+    assert.equal(totalL, totalM, `Version ${v} total codewords must match between L and M`);
+  }
+
+  // Long realistic Xiaomi login URL (triggers Version >= 7 with version info + multi-block RS)
+  const miUrl =
+    "https://c3.lp.account.xiaomi.com/longPolling/loginUrl?sid=xiaomiio&ticket=" +
+    "a1b2c3d4e5f6".repeat(14) +
+    "&_locale=zh_CN";
+  const qr = encodeQr(miUrl, { ecLevel: "L" });
+  assert.ok(qr.version >= 7 && qr.version <= 15);
+  assert.equal(qr.size, qr.version * 4 + 17);
+  assert.equal(qr.modules.length, qr.size);
+  assert.ok(qr.modules.every((row) => row.length === qr.size));
+
+  // Verify finder pattern corners (top-left, top-right, bottom-left) and dark module
+  const checkFinder = (top, left) => {
+    assert.equal(qr.modules[top][left], 1);
+    assert.equal(qr.modules[top + 1][left + 1], 0);
+    assert.equal(qr.modules[top + 3][left + 3], 1);
+  };
+  checkFinder(0, 0);
+  checkFinder(0, qr.size - 7);
+  checkFinder(qr.size - 7, 0);
+  assert.equal(qr.modules[4 * qr.version + 9][8], 1);
+
+  // Verify timing patterns
+  for (let i = 8; i < qr.size - 8; i += 1) {
+    assert.equal(qr.modules[6][i], i % 2 === 0 ? 1 : 0);
+    assert.equal(qr.modules[i][6], i % 2 === 0 ? 1 : 0);
+  }
+
+  // Terminal rendering: ANSI black-on-white + quiet zone >= 2 + uniform row widths
+  const ansiOut = renderQrTerminal(qr, { quietZone: 2, ansi: true });
+  const ansiLines = ansiOut.trimEnd().split("\n");
+  assert.equal(ansiLines.length, Math.ceil((qr.size + 4) / 2));
+  const strippedWidths = ansiLines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, "").length);
+  assert.ok(strippedWidths.every((w) => w === qr.size + 4));
+  assert.ok(ansiLines.every((l) => l.startsWith("\x1b[30;47m") && l.endsWith("\x1b[0m")));
+  // Top quiet zone row (2 rows of light modules) must be all spaces in ANSI black-on-white mode
+  assert.equal(ansiLines[0].replace(/\x1b\[[0-9;]*m/g, ""), " ".repeat(qr.size + 4));
+
+  // Plain Unicode inverted fallback (no ANSI)
+  const plainOut = renderQrTerminal(qr, { quietZone: 2, ansi: false });
+  const plainLines = plainOut.trimEnd().split("\n");
+  assert.equal(plainLines.length, Math.ceil((qr.size + 4) / 2));
+  assert.ok(plainLines.every((l) => l.length === qr.size + 4 && !l.includes("\x1b[")));
+  assert.equal(plainLines[0], "█".repeat(qr.size + 4));
 });

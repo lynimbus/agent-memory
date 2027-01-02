@@ -6,13 +6,13 @@
  * with chmod 0600 so they never enter lifelog.sqlite or backup repositories.
  */
 
-import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { atomicWriteText, safeChmodSync } from "../utils.mjs";
+import { renderQrTerminal } from "./qr.mjs";
 import {
   formatLocalDate,
   getMeta,
@@ -131,13 +131,11 @@ export function writeXiaomiCredentials(credPath, { userId, passToken, region = "
   safeChmodSync(credPath, 0o600);
 }
 
-function tryRenderTerminalQr(url) {
+function renderTerminalQr(url) {
+  if (!url) return null;
   try {
-    return execFileSync("qrencode", ["-t", "UTF8", "-m", "1", url], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 3000,
-    });
+    const useAnsi = !process.env.NO_COLOR;
+    return renderQrTerminal(url, { ecLevel: "L", quietZone: 2, ansi: useAnsi });
   } catch {
     return null;
   }
@@ -196,7 +194,7 @@ export async function xiaomiQrLogin(
     // Non-fatal; loginUrl is still usable
   }
 
-  const terminalQr = ticket.loginUrl ? tryRenderTerminalQr(ticket.loginUrl) : null;
+  const terminalQr = renderTerminalQr(ticket.loginUrl || ticket.qr);
   if (typeof onTicket === "function") {
     onTicket({
       loginUrl: ticket.loginUrl || ticket.qr,
